@@ -84,7 +84,7 @@ def document_text(value):
 
 def parse_requests(text):
     requests = []
-    pattern = re.compile(re.escape(START) + r'\s*(.*?)\s*' + re.escape(END), re.S)
+    pattern = re.compile(r'(?m)^' + re.escape(START) + r'\r?\n([\s\S]*?)\r?\n' + re.escape(END) + r'\r?$')
     for match in pattern.finditer(text):
         raw = match.group(1).strip()
         if raw.startswith('```') and raw.endswith('```'):
