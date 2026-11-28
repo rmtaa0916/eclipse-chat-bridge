@@ -390,6 +390,13 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
                     enqueued_count += 1
                 elif status == 'REJECTED':
                     print(f'Refused changed request with reused ID: {req_id}', flush=True)
+            try:
+                from bridge_status_panel import process_status_panel
+                process_status_panel(client, doc_id, doc_payload, queue)
+            except Exception as status_exc:
+                print("Status panel deferred: "+type(status_exc).__name__, file=sys.stderr, flush=True)
+                last_revisions.pop(doc_id, None)
+                continue
             # Commit only the revision of a fully parsed and enqueued snapshot.
             if isinstance(doc_payload, dict) and doc_payload.get('revisionId'):
                 last_revisions[doc_id] = doc_payload['revisionId']

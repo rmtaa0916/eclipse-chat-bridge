@@ -8,5 +8,3 @@ Whitespace cleanup is a separate housekeeping defect: block pruning currently le
 
 ## Reconciled installations
 Use --deployment-manifest /private/path/deployment.json together with --validated-commit when the installation deliberately preserves reviewed local configuration. The private, operator-owned manifest records the release, installation root, source hashes, and a hashed successful installed regression log. Verification rejects missing coverage, source drift, symlinks, path escapes, and altered regression evidence. It does not claim a clean Git checkout or authenticate a remote release authority. The managed header identifies the reconciled release and manifest digest. The ordinary clean-checkout guard remains the default.
-
-Screen authentication rollout: synchronize both provider templates only after checking the installed source and a live authenticated request. The templates document device_requirement, WAITING_AUTH preservation, same-user continuation, local credential handling, and guarded sleep restoration. Keep credentials and request history outside the published source.

@@ -256,6 +256,9 @@ EOF
 }
 
 cmd_menu() {
+  if [[ -f "${SCRIPT_DIR}/bridge_control_menu.py" ]]; then
+    exec "${PYTHON_BIN}" "${SCRIPT_DIR}/bridge_control_menu.py" --managed
+  fi
   if [[ -f "${SCRIPT_DIR}/bridge_ui.py" ]]; then
     exec "${PYTHON_BIN}" "${SCRIPT_DIR}/bridge_ui.py" "$@"
   fi

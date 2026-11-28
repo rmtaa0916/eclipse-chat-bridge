@@ -6,6 +6,10 @@ import types
 ns=runpy.run_path(str(Path(__file__).with_name('BRIDGE-managed')),run_name='bridge_test')
 g=ns['_lc_shutdown'].__globals__
 class Tests(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+  isolated=patch.dict(g,{'_LC_ROOT':str(Path(self.tmp.name)/'rootfs'),'ensure_started':lambda:True})
+  isolated.start();self.addCleanup(isolated.stop)
  def test_idle_stop(self):
   with patch.dict(g,{'_lc_idle':lambda:True,'_lc_status':iter([42,None]).__next__,'_lc_safe_service':lambda p:True,'_lc_watchers':lambda:[],'_lc_sv':lambda *a:None}):
    self.assertTrue(g['_lc_shutdown']())

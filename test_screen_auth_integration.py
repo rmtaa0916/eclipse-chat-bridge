@@ -1,3 +1,4 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -135,6 +136,7 @@ class QueueAuthenticationTests(unittest.TestCase):
             work.assert_called_once()
 
 class SharedStateTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("eclipse_android_auth_state"), "requires companion ECLIPSE engine")
     def test_keyguard_and_authentication_must_both_confirm(self):
         from eclipse_android_auth_state import screen_unlocked
         header='User "Owner" (id=0, flags=0x13) (current): deviceLocked=0'
@@ -164,6 +166,7 @@ class NativeAndEngineTests(unittest.TestCase):
             self.assertTrue(bridge_screen_auth.authenticate(b)["verified"])
             core.assert_not_called()
         b._call.assert_called_once_with("shell","wm","dismiss-keyguard")
+    @unittest.skipUnless(importlib.util.find_spec("eclipse_device_lease"), "requires companion ECLIPSE engine")
     def test_engine_uses_shared_executor_without_nested_lease(self):
         import eclipse_device_lease
         work=Mock(return_value=42)

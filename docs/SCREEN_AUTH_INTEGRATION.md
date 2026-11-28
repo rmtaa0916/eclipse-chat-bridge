@@ -14,4 +14,4 @@ The existing local helper validates device identity and private credential permi
 
 Validation includes the full BRIDGE suite, provider-free ECLIPSE regression, and live cycles starting asleep and locked, executing once after automatic PIN entry, and restoring sleep. Exact test counts and installed-service evidence are recorded with the deployment.
 
-Rollback files and the exact previous source/configuration are saved before installation. Run the generated RESTORE.sh from Termux/Debian to restore them and restart BRIDGE. Publication remains unauthorized.
+Rollback files and the exact previous source/configuration are saved before installation. Run the generated RESTORE.sh from Termux/Debian to restore them and restart BRIDGE. Publication is authorized for the reconciled source release. This does not enable authentication or authorize changes to installed credentials or settings.

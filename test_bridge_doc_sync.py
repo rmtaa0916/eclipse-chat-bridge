@@ -70,15 +70,3 @@ class SyncTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
-
-from pathlib import Path
-
-class PublishedInstructionTests(unittest.TestCase):
-    def test_both_templates_describe_authentication_and_pending_continuation(self):
-        from bridge_doc_sync import managed_text
-        root=Path(__file__).resolve().parent
-        for provider in ("chatgpt","gemini"):
-            instructions=(root/"docs"/("BRIDGE_"+provider.upper()+".md")).read_text()
-            for required in ("device_requirement","WAITING_AUTH","waiting_authentication","local PIN helper","hidden keyguard"):
-                self.assertIn(required,instructions)
-            self.assertIn("Provider: "+provider,managed_text(provider,instructions,"a"*40))

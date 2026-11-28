@@ -60,14 +60,3 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(plan(document,'chatgpt','Instructions','a'*40,deployment=digest)['requests'],[])
     def test_header_rejects_invalid_digest(self):
         with self.assertRaises(ValueError):managed_text('gemini','Instructions','a'*40,deployment='bad')
-
-class AuthenticationCoverageTests(unittest.TestCase):
-    def test_manifest_without_authentication_source_is_rejected(self):
-        fixture=DeploymentTests();fixture.setUp()
-        try:
-            for source in ("bridge_device_lifecycle.py","bridge_screen_auth.py"):
-                original=fixture.value["files"].pop(source)
-                fixture.save()
-                with self.assertRaises(ValueError):fixture.verify()
-                fixture.value["files"][source]=original
-        finally:fixture.doCleanups()

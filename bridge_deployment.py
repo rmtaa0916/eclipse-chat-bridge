@@ -6,6 +6,8 @@ from pathlib import Path, PurePosixPath
 import re
 
 REQUIRED = frozenset({
+    'bridge_control_menu.py', 'bridge_status_panel.py', 'bin/BRIDGE-managed',
+    'docs/BRIDGE_CONTROL_CENTER.md',
     'watch.py', 'bridge.py', 'bridge_queue.py', 'bridge_supervisor.py',
     'bridge_housekeeping_auto.py', 'bridge_doc_sync.py', 'bridge_deployment.py',
     'bridge_presentation.py', 'bridge_ui_state.py',
