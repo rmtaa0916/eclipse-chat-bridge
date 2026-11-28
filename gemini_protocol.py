@@ -310,57 +310,27 @@ def verify_write_delivery_capability(client: Any, doc_id: str) -> bool:
 
 
 def _find_gemini_diagnostic_span(doc_payload: Dict[str, Any]) -> Optional[Tuple[int, int]]:
-    body = doc_payload.get("body") or {}
-    content = body.get("content") or []
-    full_text_parts: List[str] = []
-    element_map: List[Tuple[int, int, int]] = []
-    curr_char_idx = 0
-    for block in content:
-        if not isinstance(block, dict):
-            continue
-        paragraph = block.get("paragraph")
-        if not isinstance(paragraph, dict):
-            continue
-        elements = paragraph.get("elements") or []
-        for elem in elements:
-            if not isinstance(elem, dict):
-                continue
-            text_run = elem.get("textRun")
-            if not isinstance(text_run, dict):
-                continue
-            content_str = text_run.get("content")
-            if not isinstance(content_str, str) or not content_str:
-                continue
-            start_idx = elem.get("startIndex")
-            end_idx = elem.get("endIndex")
-            if isinstance(start_idx, int) and isinstance(end_idx, int):
-                length = len(content_str)
-                element_map.append((curr_char_idx, curr_char_idx + length, start_idx))
-                full_text_parts.append(content_str)
-                curr_char_idx += length
-
-    full_text = "".join(full_text_parts)
-    start_pos = full_text.find(DIAGNOSTIC_SECTION_START)
-    if start_pos == -1:
+    """Find one standalone slot, preserving Docs UTF-16 and structural bounds."""
+    from latest_response_slot import SlotError, _runs, _location
+    full_text, rows = _runs(doc_payload)
+    starts = list(re.finditer(r"(?m)^" + re.escape(DIAGNOSTIC_SECTION_START) + r"\r?$", full_text))
+    ends = list(re.finditer(r"(?m)^" + re.escape(DIAGNOSTIC_SECTION_END) + r"\r?$", full_text))
+    if not starts and not ends:
         return None
-    end_pos = full_text.find(DIAGNOSTIC_SECTION_END, start_pos)
-    if end_pos == -1:
-        return None
-    end_pos += len(DIAGNOSTIC_SECTION_END)
+    if len(starts) != 1 or len(ends) != 1:
+        raise SlotError("Expected one standalone Gemini diagnostic marker pair.")
+    if ends[0].start() <= starts[0].end():
+        raise SlotError("Gemini diagnostic markers are not ordered.")
+    start_pos, end_pos = starts[0].start(), ends[0].end()
     if end_pos < len(full_text) and full_text[end_pos] == "\n":
         end_pos += 1
-
-    doc_start: Optional[int] = None
-    doc_end: Optional[int] = None
-    for c_start, c_end, d_start in element_map:
-        if doc_start is None and c_start <= start_pos < c_end:
-            doc_start = d_start + (start_pos - c_start)
-        if doc_end is None and c_start < end_pos <= c_end:
-            doc_end = d_start + (end_pos - c_start)
-            break
-    if doc_start is not None and doc_end is not None and doc_start < doc_end:
-        return (doc_start, doc_end)
-    return None
+    covered = [row for row in rows if row[1] > start_pos and row[0] < end_pos]
+    if not covered or any(left[3] != right[2] for left, right in zip(covered, covered[1:])):
+        raise SlotError("Gemini diagnostic span crosses non-text elements.")
+    start_idx, end_idx = _location(covered, start_pos), _location(covered, end_pos)
+    if start_idx >= end_idx:
+        raise SlotError("Invalid Gemini diagnostic replacement range.")
+    return start_idx, end_idx
 
 
 def sync_gemini_response_to_doc(client: Any, doc_id: str, req_id: str, result: Dict[str, Any]) -> bool:
