@@ -167,7 +167,7 @@ class NativeAndEngineTests(unittest.TestCase):
     def test_engine_uses_shared_executor_without_nested_lease(self):
         import eclipse_device_lease
         work=Mock(return_value=42)
-        with patch("bridge_device_lifecycle.screen_auth_enabled",return_value=True), \
+        with patch("eclipse_android_auth_state.screen_auth_enabled",return_value=True), \
              patch("bridge_device_lifecycle.execute_with_device",side_effect=lambda req,work,**kw:work()) as dispatch, \
              patch.object(eclipse_device_lease,"device_lease") as lease:
             self.assertEqual(eclipse_device_lease.guard_provider_exchange(work)(),42)

@@ -162,3 +162,11 @@ python3 -m unittest -v test_watch.py
 ## 📄 License
 
 This project is licensed under the [MIT License](LICENSE).
+
+## Managed device lifecycle
+
+The reconciled release includes the queue, supervisor, provider protocols, context helpers, monitor, documentation synchronizer, and screen authentication adapter. The companion ECLIPSE checkout supplies chat_docs_core and the local Android authentication helper. Configure ECLIPSE_CORE_DIR when it is not at /root/projects/chat-run-docs; bundled BRIDGE helpers are used by default, while an explicit ECLIPSE_BRIDGE_HELPERS_DIR remains supported.
+
+Use device_requirement=authenticated for authorized requests that need an unlocked screen. The local opt-in invokes the existing device-bound PIN helper, verifies the current user and hidden keyguard, executes once under the shared lease, and restores an owned wake when activity remains unchanged. Credentials and deployment evidence stay outside Git. Authentication failures preserve requests as WAITING_AUTH; do not requeue or repeat PIN entry.
+
+See docs/SCREEN_AUTH_INTEGRATION.md for enablement and limitations, and docs/BRIDGE_DOC_SYNC.md for revision-guarded synchronization of the ChatGPT and Gemini instruction templates.

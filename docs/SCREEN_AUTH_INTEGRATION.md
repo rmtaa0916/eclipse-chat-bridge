@@ -12,6 +12,6 @@ Sleep restoration retains the original wake ownership checks. A verified receipt
 
 The existing local helper validates device identity and private credential permissions. It verifies the active user, unchanged activity, and visible keyguard before submitting a credential. Its existing cooldown and lock prevent conflicting or repeated PIN attempts.
 
-Validation: 202 BRIDGE tests; 26 focused ECLIPSE tests; staged live BRIDGE and ECLIPSE cycles starting asleep and locked, executing once after automatic PIN entry, and restoring sleep. Final installed-service evidence is recorded separately.
+Validation includes the full BRIDGE suite, provider-free ECLIPSE regression, and live cycles starting asleep and locked, executing once after automatic PIN entry, and restoring sleep. Exact test counts and installed-service evidence are recorded with the deployment.
 
 Rollback files and the exact previous source/configuration are saved before installation. Run the generated RESTORE.sh from Termux/Debian to restore them and restart BRIDGE. Publication remains unauthorized.
