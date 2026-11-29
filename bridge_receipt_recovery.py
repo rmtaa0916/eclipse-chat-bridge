@@ -43,8 +43,7 @@ def publish(expected,read,compare_append,limit=3,max_total=262144):
 import sqlite3,time,urllib.request,urllib.error
 from pathlib import Path
 from latest_response_slot import _runs
-import os
-DOC_ID=os.environ.get('ECLIPSE_BRIDGE_RECOVERY_DOC_ID','')
+DOC_ID='1N_TYeHUTexHaU2eiZ40hMWsaNNl-GaZJ-6H1MxHPPYM'
 PREFIX='<<<ECLIPSE_BRIDGE_RECOVERY_RECEIPT_V1>>> '
 MAX_TOTAL=24576
 _last=0.0
@@ -60,7 +59,7 @@ def read_journal(doc):
     return doc['revisionId'],rows
 class DocsJournal:
     def __init__(self,client,doc_id):
-        if not DOC_ID or doc_id!=DOC_ID:raise ValueError('document not allowlisted')
+        if doc_id!=DOC_ID:raise ValueError('document not allowlisted')
         self.client=client;self.doc_id=doc_id
     def read(self):
         c=self.client

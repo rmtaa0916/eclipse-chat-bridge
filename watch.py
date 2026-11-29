@@ -48,7 +48,7 @@ from gemini_protocol import (  # noqa: E402
     exec_context_reader,
 )
 
-DOC_ID = os.environ.get('ECLIPSE_DOC_ID', '')
+DOC_ID = '1N_TYeHUTexHaU2eiZ40hMWsaNNl-GaZJ-6H1MxHPPYM'
 ROOT = Path('/root/projects')
 STATE_DIR = Path('/root/.local/state/eclipse-chat-bridge')
 START = '<<<ECLIPSE_BRIDGE_REQUEST_V1>>>'
@@ -390,6 +390,13 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
                     enqueued_count += 1
                 elif status == 'REJECTED':
                     print(f'Refused changed request with reused ID: {req_id}', flush=True)
+            try:
+                from bridge_status_panel import process_status_panel
+                process_status_panel(client, doc_id, doc_payload, queue)
+            except Exception as status_exc:
+                print("Status panel deferred: "+type(status_exc).__name__, file=sys.stderr, flush=True)
+                last_revisions.pop(doc_id, None)
+                continue
             # Commit only the revision of a fully parsed and enqueued snapshot.
             if isinstance(doc_payload, dict) and doc_payload.get('revisionId'):
                 last_revisions[doc_id] = doc_payload['revisionId']
@@ -410,6 +417,8 @@ def execute_next_queued_task(
     housekeeping_enabled: bool,
 ) -> bool:
     """Atomically fetch and execute the next task in FIFO order."""
+    from bridge_device_lifecycle import AuthenticationPending
+    queue.resume_authenticated_waiters()
     task = queue.fetch_next_fifo()
     if task is None:
         if not no_sync_doc:
@@ -440,8 +449,16 @@ def execute_next_queued_task(
             return True
 
     try:
-        exec_res = execute(req_payload, results_dir)
+        from bridge_device_lifecycle import execute_with_device, record_lifecycle
+        exec_res = execute_with_device(
+            req_payload, lambda: execute(req_payload, results_dir),
+            authentication_attempted=queue.authentication_attempted(req_id),
+            observer=lambda event: record_lifecycle(STATE_DIR / "device_lifecycle.json", event))
         result: Dict[str, Any] = {'status': 'completed', 'action': action, 'result': exec_res}
+    except AuthenticationPending as exc:
+        queue.defer_authentication(req_id, exc.user_id)
+        result = {'status': 'waiting_authentication', 'action': action,
+                  'error': str(exc), 'executed': False}
     except Exception as exc:
         result = {'status': 'error', 'action': action, 'error': f'{type(exc).__name__}: {exc}'}
 
@@ -464,7 +481,7 @@ def execute_next_queued_task(
 
     if result.get('status') == 'completed':
         queue.mark_completed(req_id, result, doc_synced=synced, delivery_channel="google_doc" if synced else "local")
-    else:
+    elif result.get('status') != 'waiting_authentication':
         queue.mark_failed(req_id, result.get('error', 'Execution error'), result=result, doc_synced=synced)
 
     queue.sync_legacy_state_file(state_path)
@@ -551,6 +568,18 @@ def main() -> int:
         def poller_loop():
             poller_client = GoogleDocsClient()
             while not stop_event.is_set():
+                # Shared persistent recovery; no provider prompts or task replay.
+                try:
+                    from bridge_gemini_recovery import recovery_tick
+                    recovery_tick(STATE_DIR, args.execution, stop_event)
+                except Exception as exc:
+                    print("Gemini recovery failed closed: " + type(exc).__name__, flush=True)
+                # Bounded browser telemetry; no page cleanup or device power actions.
+                try:
+                    from bridge_memory_resources import watcher_tick
+                    watcher_tick()
+                except Exception:
+                    pass
                 try:
                     poll_docs_and_enqueue(poller_client, doc_ids, queue, last_revisions)
                 except Exception as p_exc:
@@ -559,6 +588,12 @@ def main() -> int:
 
         poller_thread = threading.Thread(target=poller_loop, name="BridgePollerThread", daemon=True)
         poller_thread.start()
+        telegram_thread = None
+        try:
+            from bridge_telegram_runtime import start_from_watcher
+            telegram_thread = start_from_watcher(stop_event, STATE_DIR)
+        except Exception as exc:
+            print("Telegram startup failed closed: " + type(exc).__name__, flush=True)
 
         try:
             while not stop_event.is_set():
@@ -572,6 +607,24 @@ def main() -> int:
                     housekeeping_enabled=args.housekeeping,
                 )
                 if not ran:
+                    try:
+                        from bridge_correction_worker import worker_tick
+                        worker_tick(STATE_DIR, args.execution)
+                    except Exception as exc:
+                        print("Correction worker failed closed: " + type(exc).__name__, flush=True)
+                    try:
+                        from bridge_chatgpt_continuation import continuation_tick
+                        tick_res = continuation_tick(STATE_DIR, queue=queue)
+                        if tick_res and tick_res.action in {
+                            "prompted",
+                            "clicked_continue",
+                            "dry_run",
+                            "stopped_complete",
+                            "stopped_max",
+                        }:
+                            print(f"[chatgpt-continue:{tick_res.action}] {tick_res.detail}", flush=True)
+                    except Exception as exc:
+                        print("ChatGPT continuation failed closed: " + type(exc).__name__, flush=True)
                     time.sleep(0.25)
         except KeyboardInterrupt:
             stop_event.set()
@@ -579,6 +632,8 @@ def main() -> int:
             return 0
         finally:
             stop_event.set()
+            if telegram_thread is not None:
+                telegram_thread.join(timeout=16)
     return 0
 
 

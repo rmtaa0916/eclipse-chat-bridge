@@ -11,3 +11,14 @@ credentials.json
 requests.json
 watch.lock
 results/
+
+# Local execution state and rollback archives
+backups/
+logs/
+state/
+memory/
+*.bak
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*

@@ -52,7 +52,7 @@ ORANGE = "" if NO_COLOR else "\033[38;5;208m"
 # State & Config
 STATE_DIR = Path(os.environ.get("ECLIPSE_BRIDGE_STATE", "/root/.local/state/eclipse-chat-bridge"))
 WATCH_SCRIPT = Path(__file__).resolve().parent / "watch.py"
-DEFAULT_DOC_ID = os.environ.get("ECLIPSE_DOC_ID", "")
+DEFAULT_DOC_ID = os.environ.get("ECLIPSE_DOC_ID", "1N_TYeHUTexHaU2eiZ40hMWsaNNl-GaZJ-6H1MxHPPYM")
 
 # Telemetry Wave & Spinner Glyphs
 WAVE_GLYPHS = (" ", "▂", "▃", "▄", "▅", "▆", "▇", "█")
@@ -131,8 +131,11 @@ def get_terminal_dimensions() -> tuple[int, int]:
 
 def get_bridge_state() -> dict:
     from bridge_ui_state import read_state
-    return read_state(STATE_DIR, WATCH_SCRIPT, DEFAULT_DOC_ID,
-                      os.environ.get('ECLIPSE_GEMINI_DOC_ID', ''))
+    state = read_state(STATE_DIR, WATCH_SCRIPT, DEFAULT_DOC_ID,
+                       os.environ.get('ECLIPSE_GEMINI_DOC_ID', ''))
+    from bridge_device_lifecycle import read_lifecycle_status
+    state["device_lifecycle"] = read_lifecycle_status(STATE_DIR / "device_lifecycle.json")
+    return state
 
 
 def generate_telemetry_wave(frame: int, width: int = 32, active: bool = True) -> str:
@@ -810,189 +813,17 @@ def play_startup_sequence():
 
 
 def interactive_menu_loop():
-    """Live kinetic animated dashboard with instant non-blocking hotkey dispatch."""
-    global _ORIGINAL_TERMIOS
-
+    """Navigate installed BRIDGE features through the managed control center."""
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        state = get_bridge_state()
-        render_dashboard_inplace(state, frame=0)
-        return
-
-    play_startup_sequence()
-
+        render_dashboard_inplace(get_bridge_state(), frame=0)
+        return 0
+    restore_terminal()
+    from bridge_control_menu import run_menu
     try:
-        _ORIGINAL_TERMIOS = termios.tcgetattr(sys.stdin)
-        tty.setcbreak(sys.stdin.fileno())
-    except Exception:
-        pass
-
-    try:
-        # Hide cursor and clear once cleanly
-        enter_screen()
-        sys.stdout.write("\033[?25l\033[2J")
-        sys.stdout.flush()
-
-        frame = 0
-        last_state_poll = 0.0
-        cached_state = get_bridge_state()
-        flash_message = ""
-        flash_until = 0.0
-
-        bridge_bin = "/root/projects/eclipse-chat-bridge/bin/eclipse-bridge"
-
-        while True:
-            now = time.monotonic()
-
-            # Non-blocking hotkey check
-            if sys.stdin.isatty():
-                r, _, _ = select.select([sys.stdin], [], [], 0)
-                if r:
-                    ch = sys.stdin.read(1)
-                    if ch in ("\x03", "\x1b", "q", "Q"):  # Ctrl+C, Esc, Q
-                        break
-                    elif navigation_key(ch):
-                        pass
-                    elif ch in ("s", "S"):
-                        restore_terminal()
-                        print(f"\n{CYAN}{BOLD}=== ECLIPSE CHAT BRIDGE STATUS ==={RESET}")
-                        subprocess.run([bridge_bin, "status"])
-                        print(f"\n{MUTED}Resuming animated bridge in 2.5s (or press any key)...{RESET}")
-                        if sys.stdin.isatty():
-                            select.select([sys.stdin], [], [], 2.5)
-                            if select.select([sys.stdin], [], [], 0)[0]:
-                                sys.stdin.read(1)
-                        try:
-                            _ORIGINAL_TERMIOS = termios.tcgetattr(sys.stdin)
-                            tty.setcbreak(sys.stdin.fileno())
-                        except Exception:
-                            pass
-                        enter_screen()
-                        sys.stdout.write("\033[?25l\033[2J")
-                        sys.stdout.flush()
-                        cached_state = get_bridge_state()
-                    elif ch in ("r", "R"):
-                        restore_terminal()
-                        print(f"\n{YELLOW}{BOLD}⟳ Restarting ECLIPSE Chat Bridge daemon...{RESET}")
-                        subprocess.run([bridge_bin, "restart"])
-                        time.sleep(1)
-                        try:
-                            _ORIGINAL_TERMIOS = termios.tcgetattr(sys.stdin)
-                            tty.setcbreak(sys.stdin.fileno())
-                        except Exception:
-                            pass
-                        enter_screen()
-                        sys.stdout.write("\033[?25l\033[2J")
-                        sys.stdout.flush()
-                        cached_state = get_bridge_state()
-                        flash_message = f"{GREEN}✓ Daemon restarted successfully (PID: {cached_state.get('pid')}){RESET}"
-                        flash_until = time.monotonic() + 3.0
-                    elif ch in ("a", "A"):
-                        restore_terminal()
-                        print(f"\n{GREEN}{BOLD}▶ Starting ECLIPSE Chat Bridge daemon...{RESET}")
-                        subprocess.run([bridge_bin, "start"])
-                        time.sleep(1)
-                        try:
-                            _ORIGINAL_TERMIOS = termios.tcgetattr(sys.stdin)
-                            tty.setcbreak(sys.stdin.fileno())
-                        except Exception:
-                            pass
-                        enter_screen()
-                        sys.stdout.write("\033[?25l\033[2J")
-                        sys.stdout.flush()
-                        cached_state = get_bridge_state()
-                        flash_message = f"{GREEN}✓ Daemon started{RESET}"
-                        flash_until = time.monotonic() + 3.0
-                    elif ch in ("t", "T"):
-                        restore_terminal()
-                        print(f"\n{RED}{BOLD}■ Stopping ECLIPSE Chat Bridge daemon...{RESET}")
-                        subprocess.run([bridge_bin, "stop"])
-                        time.sleep(1)
-                        try:
-                            _ORIGINAL_TERMIOS = termios.tcgetattr(sys.stdin)
-                            tty.setcbreak(sys.stdin.fileno())
-                        except Exception:
-                            pass
-                        enter_screen()
-                        sys.stdout.write("\033[?25l\033[2J")
-                        sys.stdout.flush()
-                        cached_state = get_bridge_state()
-                        flash_message = f"{RED}○ Daemon stopped{RESET}"
-                        flash_until = time.monotonic() + 3.0
-                    elif ch in ("l", "L"):
-                        restore_terminal()
-                        print(f"\n{CYAN}{BOLD}Opening live bridge logs (Press Ctrl+C to return)...{RESET}")
-                        subprocess.run([bridge_bin, "logs", "-f"])
-                        try:
-                            _ORIGINAL_TERMIOS = termios.tcgetattr(sys.stdin)
-                            tty.setcbreak(sys.stdin.fileno())
-                        except Exception:
-                            pass
-                        enter_screen()
-                        sys.stdout.write("\033[?25l\033[2J")
-                        sys.stdout.flush()
-                        cached_state = get_bridge_state()
-                    elif ch in ("o", "O"):
-                        restore_terminal()
-                        print(f"\n{CYAN}{BOLD}Running single poll iteration...{RESET}")
-                        subprocess.run([bridge_bin, "once"])
-                        time.sleep(1)
-                        try:
-                            _ORIGINAL_TERMIOS = termios.tcgetattr(sys.stdin)
-                            tty.setcbreak(sys.stdin.fileno())
-                        except Exception:
-                            pass
-                        enter_screen()
-                        sys.stdout.write("\033[?25l\033[2J")
-                        sys.stdout.flush()
-                        cached_state = get_bridge_state()
-                        flash_message = f"{CYAN}✓ Single poll completed{RESET}"
-                        flash_until = time.monotonic() + 3.0
-                    elif ch in ("m", "M"):
-                        run_live_monitor()
-                        try:
-                            _ORIGINAL_TERMIOS = termios.tcgetattr(sys.stdin)
-                            tty.setcbreak(sys.stdin.fileno())
-                        except Exception:
-                            pass
-                        enter_screen()
-                        sys.stdout.write("\033[?25l\033[2J")
-                        sys.stdout.flush()
-                        cached_state = get_bridge_state()
-                    elif ch in ("u", "U"):
-                        restore_terminal()
-                        print(f"\n{CYAN}{BOLD}Running test suite...{RESET}")
-                        subprocess.run([bridge_bin, "test"])
-                        print(f"\n{MUTED}Resuming animated bridge in 3s (or press any key)...{RESET}")
-                        if sys.stdin.isatty():
-                            select.select([sys.stdin], [], [], 3.0)
-                            if select.select([sys.stdin], [], [], 0)[0]:
-                                sys.stdin.read(1)
-                        try:
-                            _ORIGINAL_TERMIOS = termios.tcgetattr(sys.stdin)
-                            tty.setcbreak(sys.stdin.fileno())
-                        except Exception:
-                            pass
-                        enter_screen()
-                        sys.stdout.write("\033[?25l\033[2J")
-                        sys.stdout.flush()
-                        cached_state = get_bridge_state()
-
-            # Refresh disk state every 1.5s
-            if now - last_state_poll > 1.5:
-                cached_state = get_bridge_state()
-                last_state_poll = now
-
-            active_flash = flash_message if now < flash_until else ""
-            render_dashboard_inplace(cached_state, frame=frame, flash_message=active_flash)
-            
-            frame += 1
-            time.sleep(0.5 if os.environ.get('BRIDGE_UI_REDUCED_MOTION') == '1' else 0.08)
-
-    except KeyboardInterrupt:
-        pass
+        return run_menu(sys.modules[__name__])
     finally:
         restore_terminal()
-        print(f"\n{GREEN}Exited ECLIPSE Chat Bridge console.{RESET}")
+
 
 
 def main():
@@ -1005,8 +836,8 @@ def main():
             run_live_monitor(duration_seconds=1.5)
             return
 
-    interactive_menu_loop()
+    return interactive_menu_loop()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

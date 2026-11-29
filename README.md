@@ -162,3 +162,7 @@ python3 -m unittest -v test_watch.py
 ## 📄 License
 
 This project is licensed under the [MIT License](LICENSE).
+
+## Current installed source
+
+See [the complete installed BRIDGE snapshot](docs/CURRENT_INSTALLED_BRIDGE.md) for the integrated features, native launcher, service wiring and ECLIPSE recovery dependencies.

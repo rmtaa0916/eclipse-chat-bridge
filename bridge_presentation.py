@@ -190,13 +190,24 @@ def render(state, status, columns, rows, frame=0, flash_message='', page=0, scro
     if not live and running:activity = ['RECORDED RUNNING · watcher not verified']
     recent = [label.lower().ljust(11) + ' ' + ident for ident, label in entries]
     metrics = 'RUN ' + str(running) + '  WAIT ' + str(queued) + '  DONE ' + str(completed) + '  FAIL ' + str(failed) + '  INT ' + str(interrupted)
+    lifecycle = state.get("device_lifecycle")
+    lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
+    def observed(value, yes, no):
+        return yes if value is True else no if value is False else "not observed"
+    lifecycle_lines = [
+        "Device lifecycle  " + clean(lifecycle.get("stage") or "NOT REPORTED"),
+        "Display  " + observed(lifecycle.get("awake"), "awake", "sleeping"),
+        "Readiness  " + observed(lifecycle.get("authenticated"), "unlocked observed", "locked"),
+        "BRIDGE lease  " + ("held at sample" if lifecycle.get("lease") is True else "not reported held"),
+        "Sleep restoration  " + clean(lifecycle.get("restoration") or "not reported")
+    ]
     items = [
         ('WATCHER / SERVICE', ['Watcher ' + str(live) + ' · PID ' + str(state.get('pid', '—')),
                                'Service ' + service + ' · ' + owner, 'Supervisor ' + supervisor], 'ice'),
         ('RECENT EXECUTIONS', recent or ['No requests recorded'], 'violet'),
         ('ECLIPSE TASK', ['Task ' + task_id, 'Phase ' + phase + ' · attempt ' + attempt, 'Pending ' + pending], 'glow'),
         ('RECOVERY / HEALTH', ['Heartbeat ' + heartbeat, 'Recoveries ' + str(recoveries) + ' · interrupted ' + str(interrupted),
-                               'Failed ' + str(failed) + ' · queue ' + source], 'warn'),
+                               'Failed ' + str(failed) + ' · queue ' + source, *lifecycle_lines], 'warn'),
         ('PROVIDER LINKS', [*links, 'Durable queue + local result receipts'], 'ice'),
         ('CONTROLS', ['BRIDGE menu · service controls', 'BRIDGE status / logs / doctor', 'Q closes view; watcher stays running'], 'violet')]
     out = []

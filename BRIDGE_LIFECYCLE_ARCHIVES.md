@@ -13,7 +13,3 @@ Original replacement is deliberately not enabled until all archive consumers are
 The housekeeping integration patch targets the installed queue-based watcher architecture;
 older Git baselines may require the queue and housekeeping dependencies first.
 The actual service must reload the updated module before the hook becomes active.
-
-## Experimental architecture
-
-The queue-based watcher, housekeeping, supervisor and supporting modules are now present. The receipt recovery and archive compression hooks are integrated into their source files. The historical patch files are retained as development records, not as additional installation steps. Set ECLIPSE_DOC_ID and ECLIPSE_BRIDGE_RECOVERY_DOC_ID explicitly for the authorized primary document, and optionally ECLIPSE_GEMINI_DOC_ID for the secondary document. Archive compression retains original JSON by default. Unit tests do not establish live operation of a fresh installation.

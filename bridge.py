@@ -23,7 +23,7 @@ STATE = Path(os.environ.get("ECLIPSE_BRIDGE_STATE", "/root/.local/state/eclipse-
 WATCHER = Path(os.environ.get("ECLIPSE_BRIDGE_WATCHER_PATH", str(ROOT / "watch.py")))
 SUPERVISOR = ROOT / "bridge_supervisor.py"
 
-ACTIONS = ("menu", "start", "status", "doctor", "logs", "ui", "run", "supervise", "setup")
+ACTIONS = ("menu", "start", "status", "doctor", "logs", "ui", "run", "supervise", "setup", "continue")
 
 
 def capture(argv: list[str], timeout: int = 7) -> tuple[int, str]:
@@ -296,7 +296,8 @@ def main(argv=None) -> int:
     parser.add_argument("--service", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--lines", type=int, default=15)
-    ns = parser.parse_args(argv)
+    ns, unknown = parser.parse_known_args(argv)
+    extra_args = list(ns.extra) + list(unknown)
     cmd = ns.command
     if cmd == "menu":
         return show_menu()
@@ -312,13 +313,116 @@ def main(argv=None) -> int:
     if cmd == "setup":
         return print_setup()
     if cmd == "run":
-        return direct_run(ns.extra)
+        return direct_run(extra_args)
     if cmd == "supervise":
         return supervise(managed_service=ns.service)
     if cmd == "start":
         print("Start is managed by the native Termux BRIDGE launcher.")
         data = print_status()
         return 0 if data["service"] == "RUNNING" else 1
+    if cmd == "continue":
+        from bridge_chatgpt_continuation import (
+            disable_session,
+            enroll_session,
+            gather_continuation_context,
+            get_continuation_status,
+            list_chatgpt_tabs,
+            resolve_context_via_antigravity,
+        )
+        sub = extra_args[0] if extra_args else "status"
+        if sub == "status":
+            print(json.dumps(get_continuation_status(STATE), indent=2))
+            return 0
+        if sub == "list-tabs":
+            print(json.dumps(list_chatgpt_tabs(), indent=2))
+            return 0
+        if sub == "inspect-context":
+            p = argparse.ArgumentParser(prog="BRIDGE continue inspect-context")
+            p.add_argument("--tab-url", default="")
+            p.add_argument("--tab-title", default="")
+            p.add_argument("--pick", action="store_true")
+            p.add_argument("--max-chars", type=int, default=8000)
+            opts = p.parse_args(extra_args[1:])
+            tab_url, tab_title = opts.tab_url, opts.tab_title
+            if opts.pick:
+                tabs = list_chatgpt_tabs()
+                if not tabs:
+                    print("No open ChatGPT tabs found on CDP 9222.", file=sys.stderr)
+                    return 1
+                for idx, t in enumerate(tabs, 1):
+                    print(f"[{idx}] {t['title']} | session={t['session_id'] or '-'} | {t['url']}", file=sys.stderr)
+                choice = int(input("Select tab number: ").strip())
+                if not 1 <= choice <= len(tabs):
+                    print("Invalid selection.", file=sys.stderr)
+                    return 2
+                tab_url = tabs[choice - 1]["url"]
+                tab_title = tabs[choice - 1]["title"]
+            ctx = gather_continuation_context(
+                STATE,
+                tab_title=tab_title,
+                tab_url=tab_url,
+                max_chars=opts.max_chars,
+            )
+            print(json.dumps(ctx, indent=2))
+            return 0
+        if sub == "stop":
+            print(json.dumps(disable_session(STATE), indent=2))
+            return 0
+        if sub == "enroll":
+            p = argparse.ArgumentParser(prog="BRIDGE continue enroll")
+            p.add_argument("--tab-url", default="")
+            p.add_argument("--tab-title", default="")
+            p.add_argument("--pick", action="store_true", help="Pick an open ChatGPT tab/session interactively.")
+            p.add_argument("--context-json", default="", help="Optional JSON file with tab_url/tab_title/goal_context/stop_marker.")
+            p.add_argument("--goal", default="")
+            p.add_argument("--stop-marker", default="")
+            p.add_argument("--prompt-mode", choices=("antigravity", "smart"), default="antigravity")
+            p.add_argument("--agy-model", default="")
+            p.add_argument("--dry-run", action="store_true")
+            opts = p.parse_args(extra_args[1:])
+            tab_url, tab_title = opts.tab_url, opts.tab_title
+            goal, marker = opts.goal, opts.stop_marker
+            if opts.context_json:
+                loaded = json.loads(Path(opts.context_json).read_text(encoding="utf-8"))
+                tab_url = tab_url or str(loaded.get("tab_url") or "")
+                tab_title = tab_title or str(loaded.get("tab_title") or "")
+                goal = goal or str(loaded.get("goal_context") or "")
+                marker = marker or str(loaded.get("stop_marker") or "")
+            if opts.pick:
+                tabs = list_chatgpt_tabs()
+                if not tabs:
+                    print("No open ChatGPT tabs found on CDP 9222.", file=sys.stderr)
+                    return 1
+                for idx, t in enumerate(tabs, 1):
+                    print(f"[{idx}] {t['title']} | session={t['session_id'] or '-'} | {t['url']}")
+                choice = int(input("Select tab number: ").strip())
+                if not 1 <= choice <= len(tabs):
+                    print("Invalid selection.", file=sys.stderr)
+                    return 2
+                tab_url = tabs[choice - 1]["url"]
+                tab_title = tabs[choice - 1]["title"]
+            if not goal and (tab_url or tab_title):
+                ctx_bundle = gather_continuation_context(
+                    STATE,
+                    tab_title=tab_title,
+                    tab_url=tab_url,
+                )
+                resolved = resolve_context_via_antigravity(ctx_bundle, model=opts.agy_model)
+                goal = resolved["goal_context"]
+                marker = marker or resolved["stop_marker"]
+            res = enroll_session(
+                STATE,
+                tab_title=tab_title,
+                tab_url=tab_url,
+                goal_context=goal,
+                stop_marker=marker,
+                prompt_mode=opts.prompt_mode,
+                agy_model=opts.agy_model,
+                dry_run=opts.dry_run,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        return 2
     return 2
 
 

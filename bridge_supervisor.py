@@ -37,22 +37,41 @@ def existing_watchers():
             found.append(int(ent.name))
     return sorted(set(found))
 
+# Result metadata is informational; ownership/restart checks remain live.
+_RESULT_SCAN_INTERVAL = 60.0
+_result_cache = None
 def last_result():
     try:
-        paths = (p for p in RESULTS.iterdir() if p.is_file() and p.name.endswith(".raw"))
-        newest = max(paths, key=lambda p: p.stat().st_mtime, default=None)
-        if newest is None:
+        with os.scandir(RESULTS) as entries:
+            latest = None
+            for entry in entries:
+                if not entry.name.endswith(".raw") or not entry.is_file():
+                    continue
+                mtime = entry.stat().st_mtime
+                if latest is None or mtime > latest[1]:
+                    latest = (entry.name, mtime)
+        if latest is None:
             return {"id": None, "age_seconds": None}
-        return {"id": newest.stem, "age_seconds": round(time.time() - newest.stat().st_mtime, 1)}
+        return {"id": Path(latest[0]).stem, "age_seconds": round(time.time() - latest[1], 1)}
     except OSError:
         return {"id": None, "age_seconds": None}
-
+def cached_last_result():
+    global _result_cache
+    now = time.monotonic()
+    if (_result_cache is None or _result_cache[0] != RESULTS
+            or now - _result_cache[1] >= _RESULT_SCAN_INTERVAL):
+        result = last_result()
+        _result_cache = (RESULTS, time.monotonic(), time.time(), result)
+    _, _, observed, result = _result_cache
+    age = result["age_seconds"]
+    return {"id": result["id"], "age_seconds": None if age is None else
+            round(age + time.time() - observed, 1)}
 def publish(mode, watcher=None, pids=(), restarts=0, note=""):
     STATE.mkdir(parents=True, exist_ok=True)
     report = {
         "utc": utc(), "mode": mode, "supervisor_pid": os.getpid(),
         "managed_watcher_pid": watcher, "watcher_pids": list(pids),
-        "restarts": restarts, "note": note, "last_result": last_result(),
+        "restarts": restarts, "note": note, "last_result": cached_last_result(),
         "critic_automatic_resume": False,
         "replay_uncertain_submissions": False,
     }

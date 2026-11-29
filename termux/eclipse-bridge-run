@@ -1,0 +1,7 @@
+#!/data/data/com.termux/files/usr/bin/sh
+set -eu
+PREFIX=/data/data/com.termux/files/usr
+export PREFIX HOME=/data/data/com.termux/files/home
+export PATH="$PREFIX/bin:/system/bin:/system/xbin"
+"$PREFIX/bin/termux-wake-lock" >/dev/null 2>&1 || true
+exec "$PREFIX/bin/proot-distro" login debian -- /usr/bin/python3 -u /root/projects/eclipse-chat-bridge/bridge.py supervise --service

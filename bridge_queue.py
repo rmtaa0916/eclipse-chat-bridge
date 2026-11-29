@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from contextlib import contextmanager, closing
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -37,14 +38,24 @@ class BridgeQueue:
             timeout=30.0,
             isolation_level=None,  # autocommit / manual control
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    @contextmanager
+    def _connection_scope(self):
+        with closing(self._get_connection()) as conn:
+            with conn:
+                yield conn
 
     def _init_db(self) -> None:
-        with self._get_connection() as conn:
+        with self._connection_scope() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS queue (
                     id TEXT PRIMARY KEY,
@@ -61,6 +72,13 @@ class BridgeQueue:
                     completed_at REAL,
                     doc_synced INTEGER NOT NULL DEFAULT 0,
                     delivery_channel TEXT
+                );
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS authentication_wait (
+                    request_id TEXT PRIMARY KEY,
+                    user_id TEXT,
+                    attempted_at REAL NOT NULL
                 );
             """)
             conn.execute("""
@@ -118,6 +136,52 @@ class BridgeQueue:
             raise exc
         finally:
             conn.close()
+
+    def authentication_attempted(self, request_id):
+        with self._connection_scope() as conn:
+            return conn.execute("SELECT 1 FROM authentication_wait WHERE request_id=?", (request_id,)).fetchone() is not None
+
+    def defer_authentication(self, request_id, user_id):
+        if user_id is not None and (not isinstance(user_id, str) or not user_id.isdecimal()):
+            user_id = None
+        with self._connection_scope() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT status FROM queue WHERE id=?", (request_id,)).fetchone()
+                if row is None or row["status"] != "RUNNING":
+                    raise RuntimeError("Only an unexecuted RUNNING task can wait for authentication")
+                conn.execute("INSERT OR IGNORE INTO authentication_wait VALUES(?,?,?)",
+                             (request_id, user_id, time.time()))
+                conn.execute("UPDATE queue SET status='WAITING_AUTH', started_at=NULL, error_msg='Authentication required; task preserved' WHERE id=?", (request_id,))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def resume_authenticated_waiters(self, backend=None, lease_path=None):
+        from bridge_device_lifecycle import AndroidReadiness, device_lease
+        now = time.monotonic()
+        if backend is None and now - getattr(self, "_last_auth_check", -10) < 5:
+            return 0
+        self._last_auth_check = now
+        with self._connection_scope() as conn:
+            users = [r[0] for r in conn.execute("SELECT DISTINCT a.user_id FROM authentication_wait a JOIN queue q ON a.request_id=q.id WHERE q.status='WAITING_AUTH' AND a.user_id IS NOT NULL")]
+        if not users:
+            return 0
+        backend = backend if backend is not None else AndroidReadiness()
+        path = lease_path if lease_path is not None else Path.home()/".local/state/eclipse-device-lifecycle/device.lock"
+        try:
+            with device_lease(path):
+                if not backend.state().awake:
+                    return 0
+                user = backend.current_user()
+                if user not in users or backend.screen_unlocked(user) is not True:
+                    return 0
+                with self._connection_scope() as conn:
+                    cur = conn.execute("UPDATE queue SET status='QUEUED', error_msg=NULL WHERE status='WAITING_AUTH' AND id IN (SELECT request_id FROM authentication_wait WHERE user_id=?)", (user,))
+                    return cur.rowcount
+        except Exception:
+            return 0
 
     def fetch_next_fifo(self) -> Optional[Dict[str, Any]]:
         """Atomically fetch and mark the next QUEUED request as RUNNING."""
@@ -273,6 +337,7 @@ class BridgeQueue:
             return {
                 "total": sum(counts.values()),
                 "queued": counts.get("QUEUED", 0),
+                "waiting_authentication": counts.get("WAITING_AUTH", 0),
                 "running": counts.get("RUNNING", 0),
                 "completed": counts.get("COMPLETED", 0),
                 "failed": counts.get("FAILED", 0),
