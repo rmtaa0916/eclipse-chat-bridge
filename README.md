@@ -174,3 +174,8 @@ See docs/SCREEN_AUTH_INTEGRATION.md for enablement and limitations, and docs/BRI
 ## Control center and diagnostic lane
 
 See [BRIDGE control center](docs/BRIDGE_CONTROL_CENTER.md) for the unified menus, managed restart and independent request/queue status panels. Both native Termux and Debian entries use the managed service.
+
+
+## Browser memory diagnostics
+
+Storage & Maintenance includes bounded memory telemetry and optional companion-gated cleanup/recovery controls. Telemetry works in a standalone BRIDGE checkout. See [Browser memory diagnostics](docs/BROWSER_MEMORY.md) for capabilities, the S3 retirement pilot, activation, data limits, and device-isolated tests.

@@ -169,10 +169,17 @@ class NativeAndEngineTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("eclipse_device_lease"), "requires companion ECLIPSE engine")
     def test_engine_uses_shared_executor_without_nested_lease(self):
         import eclipse_device_lease
+        from contextlib import ExitStack
+        import bridge_device_lifecycle
         work=Mock(return_value=42)
-        with patch("eclipse_android_auth_state.screen_auth_enabled",return_value=True), \
-             patch("bridge_device_lifecycle.execute_with_device",side_effect=lambda req,work,**kw:work()) as dispatch, \
-             patch.object(eclipse_device_lease,"device_lease") as lease:
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(bridge_device_lifecycle,"screen_auth_enabled",return_value=True))
+            if importlib.util.find_spec("eclipse_android_auth_state") is not None:
+                legacy=importlib.import_module("eclipse_android_auth_state")
+                if hasattr(legacy,"screen_auth_enabled"):
+                    stack.enter_context(patch.object(legacy,"screen_auth_enabled",return_value=True))
+            dispatch=stack.enter_context(patch.object(bridge_device_lifecycle,"execute_with_device",side_effect=lambda req,work,**kw:work()))
+            lease=stack.enter_context(patch.object(eclipse_device_lease,"device_lease"))
             self.assertEqual(eclipse_device_lease.guard_provider_exchange(work)(),42)
             dispatch.assert_called_once();work.assert_called_once();lease.assert_not_called()
 

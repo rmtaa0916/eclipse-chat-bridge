@@ -568,6 +568,12 @@ def main() -> int:
         def poller_loop():
             poller_client = GoogleDocsClient()
             while not stop_event.is_set():
+                # Bounded browser telemetry; no page cleanup or device power actions.
+                try:
+                    from bridge_memory_resources import watcher_tick
+                    watcher_tick()
+                except Exception:
+                    pass
                 try:
                     poll_docs_and_enqueue(poller_client, doc_ids, queue, last_revisions)
                 except Exception as p_exc:

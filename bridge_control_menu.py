@@ -355,6 +355,52 @@ class Menu:
         self.show("Submitted "+request["id"]+". Follow its receipt in Queue & requests.")
         return request["id"]
     def storage(self):
+        return self.section("Storage & Maintenance", [
+            ("Disk and storage watchdog", self.storage_info),
+            ("Memory: sample now", self.memory_sample),
+            ("Memory: latest persistent diagnostics", self.memory_history),
+            ("Completed S3 tab: cleanup preview", self.memory_preview),
+            ("Completed S3 tab: retire if verified", self.memory_cleanup),
+            ("Recovery: memory admission readiness", self.memory_recovery),
+            ("Housekeeping preview", self.housekeeping),
+        ])
+
+    def memory_sample(self):
+        import bridge_memory_resources as memory
+        self.show(memory.sample_once())
+        self.pause()
+
+    def memory_history(self):
+        import bridge_memory_resources as memory
+        self.show(memory.history())
+        self.pause()
+
+    def memory_preview(self):
+        import bridge_browser_lifecycle as lifecycle
+        self.show(lifecycle.status_only())
+        self.pause()
+
+    def memory_cleanup(self):
+        import bridge_browser_lifecycle as lifecycle
+        proof = lifecycle.status_only()
+        self.show(proof)
+        if not proof.get("eligible"):
+            self.pause()
+            return
+        decision = self.choose("Retire only this verified completed S3 tab?", [
+            ("Retire verified tab; preserve standby, receipt and binding", True),
+        ])
+        if decision is not True:
+            return decision
+        self.show(lifecycle.cleanup())
+        self.pause()
+
+    def memory_recovery(self):
+        import bridge_memory_resources as memory
+        self.show(memory.recovery_readiness())
+        self.pause()
+
+    def storage_info(self):
         stat = os.statvfs(ROOT)
         self.show({"free_GiB": round(stat.f_bavail*stat.f_frsize/2**30, 3)})
         path = Path("/data/data/com.termux/files/usr/var/lib/eclipse-storage-watchdog/status.json")
