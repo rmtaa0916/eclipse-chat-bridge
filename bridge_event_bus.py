@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import closing
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import time
@@ -83,7 +84,7 @@ class EventBus:
                 return None
         return event_id
 
-    def dispatch_pending(self, *, objective_id: str | None = None, limit: int = 50, lease_ttl: float = 30.0) -> list[str]:
+    def dispatch_pending(self, *, objective_id: str | None = None, limit: int = 50, lease_ttl: float = 30.0, isolate_failures: bool = False) -> list[str]:
         """Claim each event just before use; ACK only its own unexpired lease.
 
         Delivery remains at least once. Handlers with external effects must
@@ -125,8 +126,13 @@ class EventBus:
             try:
                 for handler in self._handlers.get(ev["topic"], ()):
                     handler(ev)
-            except Exception:
-                # Leave failed work leased for recovery, without starving unrelated events.
+            except Exception as exc:
+                # Existing callers receive the original failure. Managed dispatch
+                # can opt into isolation, but the failed event stays leased.
+                if not isolate_failures:
+                    raise
+                logging.getLogger(__name__).warning(
+                    "Event %s handler failed: %s", event_id, type(exc).__name__)
                 continue
             with closing(self._connect()) as conn, conn:
                 now = time.time()

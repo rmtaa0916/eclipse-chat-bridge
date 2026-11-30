@@ -514,7 +514,7 @@ def agentic_runtime_tick(
     for obj_id in active_objs:
         dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, effective_executor)})
 
-    dispatched = bus.dispatch_pending(limit=25)
+    dispatched = bus.dispatch_pending(limit=25, isolate_failures=True)
     delivery_recovery = gateway.outbox.retry_due(
         send_fn or send_telegram_notification, limit=2,
         checkpoint_current=gateway._checkpoint_current,

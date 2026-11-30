@@ -76,7 +76,7 @@ class BatchScopeTests(unittest.TestCase):
             def first(_):
                 with sqlite3.connect(db) as conn:
                     conn.execute("UPDATE bridge_events SET lease_expires_at=? WHERE event_id=?", (time.time()-1, eid))
-                self.assertEqual(b.dispatch_pending(), [])
+                self.assertEqual(b.dispatch_pending(isolate_failures=True), [])
             a.subscribe("x", first)
             self.assertEqual(a.dispatch_pending(), [])
             self.assertEqual(a.list_events()[0]["status"], "LEASED")
@@ -91,7 +91,7 @@ class BatchScopeTests(unittest.TestCase):
             bus.subscribe("bad", fail)
             seen = []
             bus.subscribe("good", seen.append)
-            self.assertEqual(bus.dispatch_pending(), [good])
+            self.assertEqual(bus.dispatch_pending(isolate_failures=True), [good])
             self.assertEqual(len(seen), 1)
 
 
