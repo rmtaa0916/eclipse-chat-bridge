@@ -156,7 +156,7 @@ def _admit(engine: GoalEngine, plans):
 
 
 def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
-                         min_interval_sec=5.0, send_fn=None, response_path=None):
+                         min_interval_sec=5.0, send_fn=None, response_path=None, scope_guard=None):
     """Watcher entry point; fail closed when local operator configuration is absent."""
     active = os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1" if enabled is None else bool(enabled)
     if not active:
@@ -169,6 +169,8 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
     source = manifest_path or os.environ.get("ECLIPSE_AGENTIC_MANIFEST")
     if not source:
         return {"enabled": True, "blocked": "local_manifest_required"}
+    if scope_guard is not None and not scope_guard():
+        return {"enabled":True,"blocked":"contextual_scope_revoked"}
     plans = _validate(_read_manifest(Path(source)))
     engine = GoalEngine(Path(state_dir)/"bridge_goals.db")
     accepted = _admit(engine, plans)
@@ -178,7 +180,7 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
         try:
             fresh=_validate(_read_manifest(Path(source)))
             plan=accepted.get(oid)
-            return plan if plan is not None and fresh.get(oid)==plan else None
+            return plan if plan is not None and fresh.get(oid)==plan and (scope_guard is None or scope_guard()) else None
         except (OSError,ValueError,TypeError):
             return None
 
@@ -189,7 +191,12 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
                 or node.lane != "read_only" or node.depends_on
                 or node.payload != plan["tasks"].get(node.task_id)):
             raise PermissionError("managed_task_not_in_approved_manifest")
-        return executor(node)
+        if scope_guard is not None and not scope_guard():
+            raise PermissionError("contextual_scope_revoked")
+        result=executor(node)
+        if scope_guard is not None and not scope_guard():
+            raise PermissionError("contextual_scope_revoked_during_read")
+        return result
 
     # A local owner explicitly supplies a response from the authorized session.
     # No automatic browser access and no inference of session authority from DB memory.
@@ -227,7 +234,7 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
         send_fn = make_sender(state_dir)
     result = agentic_runtime_tick(state_dir, enabled=True, min_interval_sec=0,
         executor=dispatch, allowed_objectives=frozenset(accepted), send_fn=send_fn,
-        waiting_response_provider=response_provider)
+        waiting_response_provider=response_provider,scope_guard=scope_guard)
     result["manifest_accepted"] = sorted(accepted)
     result["manifest_rejected"] = sorted(set(plans) - set(accepted))
     return result

@@ -171,7 +171,7 @@ class TelegramDecisionGateway:
             self.engine.graph.refresh_readiness(dec["objective_id"])
         return res
 
-    def apply_resolved_decision(self, objective_id: str, decision_id: str, selected_choice_id: str) -> dict[str, Any]:
+    def apply_resolved_decision(self, objective_id: str, decision_id: str, selected_choice_id: str, *, scope_guard=None) -> dict[str, Any]:
         """Execute task-scoped, journal-verified side-effects for a resolved Telegram choice (I3, B5)."""
         dec = self.journal.get(decision_id)
         if dec is None:
@@ -187,6 +187,25 @@ class TelegramDecisionGateway:
             return {"applied": False, "reason": "unknown_choice"}
         action = str(choice.get("action") or "")
         affected = set(dec.get("affected_task_ids") or [])
+        if scope_guard is not None and not scope_guard():
+            raise PermissionError("contextual_scope_revoked")
+        # Guarded staging stop/defer uses a single transaction and a fresh
+        # grant check before state mutation. Legacy callers remain unchanged.
+        if scope_guard is not None and action in {"stop_objective","defer_affected"}:
+            with closing(self.engine._connect()) as conn,conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not scope_guard():raise PermissionError("contextual_scope_revoked")
+                if action=="stop_objective":
+                    cur=conn.execute("UPDATE objectives SET status='STOPPED',updated_at=? WHERE objective_id=? AND status='ACTIVE'",(time.time(),objective_id))
+                    return {"applied":cur.rowcount==1,"action":action}
+                updated=[]
+                for tid in sorted(affected):
+                    cur=conn.execute("""UPDATE task_nodes SET status='BLOCKED',receipt_json=?,worker_id=NULL,
+                        lease_expires_at=NULL,updated_at=? WHERE objective_id=? AND task_id=? AND status='WAITING_APPROVAL'
+                        AND EXISTS(SELECT 1 FROM objectives WHERE objective_id=? AND status='ACTIVE')""",
+                        (json.dumps({"deferred_by_decision":decision_id}),time.time(),objective_id,tid,objective_id))
+                    if cur.rowcount:updated.append(tid)
+                return {"applied":bool(updated),"action":action,"updated_tasks":updated}
         if action == "stop_objective":
             self.engine._set_objective_status(objective_id, "STOPPED", active_only=True)
             return {"applied": True, "action": action}
@@ -271,6 +290,8 @@ class TelegramDecisionGateway:
                     }
                     promotions.append((tid, receipt))
                 # No writes until every affected task has passed all checks.
+                if scope_guard is not None and not scope_guard():
+                    raise PermissionError("contextual_scope_revoked")
                 for tid, receipt in promotions:
                     cur = conn.execute(
                         """UPDATE task_nodes SET status='APPROVED', receipt_json=?,
@@ -321,6 +342,7 @@ def register_default_handlers(
     gateway: TelegramDecisionGateway,
     *,
     send_fn: Callable[[str], Any] | None = None,
+    scope_guard=None,
 ) -> None:
     """Register coordinator, replanner, and decision-resolution subscribers on EventBus (I1, I3, B3)."""
     from bridge_replanner import Replanner
@@ -346,7 +368,7 @@ def register_default_handlers(
             gateway.apply_resolved_decision(
                 ev["objective_id"],
                 str(p["decision_id"]),
-                str(p["selected_choice_id"]),
+                str(p["selected_choice_id"]),scope_guard=scope_guard,
             )
 
     def _on_decision_required(ev: dict[str, Any]) -> None:
@@ -512,6 +534,7 @@ def agentic_runtime_tick(
     allowed_objectives: frozenset[str] | None = None,
     waiting_response_provider: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     send_fn: Callable[[str], Any] | None = None,
+    scope_guard=None,
 ) -> dict[str, Any]:
     """Feature-flagged, throttled watcher tick with objective dispatch & registered handlers (B1-B3, I1, I6)."""
     is_enabled = (os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1") if enabled is None else bool(enabled)
@@ -534,7 +557,9 @@ def agentic_runtime_tick(
     # The originating-session adapter must be explicitly supplied by a trusted caller.
     effective_ai = ai_generator
     gateway = TelegramDecisionGateway(engine, registry=registry, bus=bus, ai_generator=effective_ai)
-    register_default_handlers(engine, registry, bus, gateway, send_fn=send_fn)
+    if scope_guard is not None and not scope_guard():
+        return {"enabled":True,"blocked":"contextual_scope_revoked"}
+    register_default_handlers(engine, registry, bus, gateway, send_fn=send_fn,scope_guard=scope_guard)
 
     dispatched_cycles: list[dict[str, Any]] = []
     # B1: Use provided executor or fall back to safe default_managed_executor.
@@ -558,7 +583,7 @@ def agentic_runtime_tick(
         pending_resolution={r[0] for r in conn.execute(
             "SELECT DISTINCT objective_id FROM bridge_events WHERE topic='decision.resolved' AND status!='ACKED'")}
     for obj_id in active_objs:
-        if obj_id in pending_resolution:continue
+        if obj_id in pending_resolution or (scope_guard is not None and not scope_guard()):continue
         if engine.get_objective(obj_id)["status"]=="ACTIVE":
             dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, effective_executor)})
 

@@ -218,6 +218,8 @@ class DecisionJournal:
                     (now, decision_id),
                 )
                 return {"accepted": False, "status": "STALE_REJECTED", "reason": "checkpoint_changed"}
+            if authorize is not None and not authorize(conn,row):
+                return {"accepted":False,"reason":"decision_scope_or_delivery_unverified"}
             cur = conn.execute(
                 """
                 UPDATE decision_journal

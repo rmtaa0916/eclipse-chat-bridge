@@ -72,7 +72,19 @@ def _active(root):
         raise ValueError("invalid_activation")
     stage,scope,envelope,gw,dec=_load(root,a["stage"])
     if digest(scope)!=a["scope_sha256"] or digest(envelope)!=a["response_sha256"]:raise ValueError("activation_changed")
-    return stage,scope,gw,dec
+    # Capture immutable authorization identities from the validated activation.
+    # This guard is filesystem-only: safe inside the reply/application SQLite
+    # transactions and immediately before a worker or outbound call.
+    def scope_guard():
+        try:
+            _private_dir(stage);_private_dir(stage/"fixture")
+            return (_read_manifest(Path(root).absolute()/ACTIVATION)==a
+                and _read_manifest(stage/"owner-scope.json")==scope
+                and digest(_read_manifest(stage/"manifest.json"))==scope["manifest_sha256"]
+                and digest(_read_manifest(stage/"origin-response.json"))==a["response_sha256"]
+                and time.time()<scope["expires_at"])
+        except (OSError,ValueError,TypeError):return False
+    return stage,scope,gw,dec,scope_guard
 
 def arm(root,name):
     """Explicit local operator action after receiver installation; no send here."""
@@ -113,7 +125,7 @@ def make_contextual_router(root,bot,chat,user,*,ack=None):
                 try:ack(cb["id"],"rejected")
                 except Exception:pass
             return True
-        try:stage,scope,gw,dec=_active(root)
+        try:stage,scope,gw,dec,scope_guard=_active(root)
         except (FileNotFoundError,PermissionError,ValueError,TypeError):return reject()
         except OSError:return False
         did=dec["decision_id"]
@@ -128,7 +140,7 @@ def make_contextual_router(root,bot,chat,user,*,ack=None):
             receipt=gw.outbox.get(did,"choices")
             if not receipt or receipt["status"]!="SENT" or m["reply_to_message"].get("message_id")!=receipt["telegram_message_id"]:return reject()
         env={"ECLIPSE_AGENTIC_RUNTIME":"1","ECLIPSE_AGENTIC_MANIFEST":str(stage/"manifest.json")}
-        return make_reply_router(stage,bot,chat,user,env=env,ack=ack)(update)
+        return make_reply_router(stage,bot,chat,user,env=env,ack=ack,scope_guard=scope_guard)(update)
     return route
 
 def contextual_staging_tick(root,*,send_fn=None,min_interval_sec=5.0):
@@ -138,7 +150,7 @@ def contextual_staging_tick(root,*,send_fn=None,min_interval_sec=5.0):
     key=str(root);now=time.monotonic()
     if now-_LAST_TICK.get(key,-1e9)<min_interval_sec:return {"throttled":True}
     _LAST_TICK[key]=now
-    try:stage,scope,gw,dec=_active(root)
+    try:stage,scope,gw,dec,scope_guard=_active(root)
     except (FileNotFoundError,PermissionError,ValueError,TypeError):return {"active":False,"blocked":"scope_invalid_or_expired"}
     did=dec["decision_id"];e=gw.engine;gate=e.graph.get_task(OBJECTIVE,"gate")
     out=gw.outbox.get(did,"choices")
@@ -150,8 +162,11 @@ def contextual_staging_tick(root,*,send_fn=None,min_interval_sec=5.0):
         markup={"inline_keyboard":[[{"text":("Recommended: " if c["id"]==dec["recommended_id"] else "")+c["label"][:60],
             "callback_data":f"cstg:{did}:{i}"}] for i,c in enumerate(dec["choices"],1)]}
         # The configured sender belongs to the existing receiver's root.
-        status=gw.outbox.deliver(did,"choices",send_fn or make_sender(root,reply_markup=markup),
-            checkpoint_current=gw._checkpoint_current)
+        sender=send_fn or make_sender(root,reply_markup=markup,scope_guard=scope_guard)
+        def guarded_send(message):
+            return sender(message) if scope_guard() else False
+        status=gw.outbox.deliver(did,"choices",guarded_send,
+            checkpoint_current=lambda oid,cp:scope_guard() and gw._checkpoint_current(oid,cp))
         return {"delivery":status,"decision":"PENDING"}
     if dec["status"]!="RESOLVED":return {"blocked":"decision_not_resolved"}
     if out["status"]!="SENT" or not all(type(out[k]) is int and out[k]>0 for k in ("telegram_bot_id","telegram_chat_id","telegram_message_id")):
@@ -159,7 +174,7 @@ def contextual_staging_tick(root,*,send_fn=None,min_interval_sec=5.0):
     # Process only the exact existing isolated manifest. No new delivery or browser action.
     if e.get_objective(OBJECTIVE)["status"]=="ACTIVE":
         managed_runtime_tick(stage,enabled=True,manifest_path=stage/"manifest.json",response_path=stage/"origin-response.json",
-            min_interval_sec=0,send_fn=lambda _:False)
+            min_interval_sec=0,send_fn=lambda _:False,scope_guard=scope_guard)
     gate=e.graph.get_task(OBJECTIVE,"gate")
     return {"decision":"RESOLVED","selected":dec["selected_choice_id"],"gate":gate.status,
         "attempts":gate.attempts,"objective":e.get_objective(OBJECTIVE)["status"]}

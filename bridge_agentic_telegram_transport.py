@@ -34,7 +34,7 @@ def _inline_markup(root,message):
     return {"inline_keyboard":buttons}
 
 
-def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None):
+def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None, scope_guard=None):
     env = os.environ if env is None else env
 
     def send(message):
@@ -66,6 +66,7 @@ def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None):
         except Exception:
             return False
         try:
+            if scope_guard is not None and not scope_guard():return False
             res = api("sendMessage", payload)
             sent = res.get("result", {})
             mid = sent.get("message_id")
@@ -81,7 +82,7 @@ def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None):
     return send
 
 
-def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, ack=None):
+def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, ack=None, scope_guard=None):
     """Return None for unrelated traffic, True for handled/rejected decisions.
 
     False means transient failure: the existing poller must not advance its cursor.
@@ -190,7 +191,7 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
                     fresh = _validate(_read_manifest(Path(source)))
                 except (OSError, ValueError, TypeError):
                     return False
-                return fresh.get(oid) == plan
+                return fresh.get(oid) == plan and (scope_guard is None or scope_guard())
 
             if button:
                 idx=int(body)-1
