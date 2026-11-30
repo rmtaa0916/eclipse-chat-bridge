@@ -24,22 +24,76 @@ def default_managed_executor(node: TaskNode, *, authorized_root=None) -> dict[st
     if action != "verify_file" or authorized_root is None or payload.get("capability") != "read_file":
         raise PermissionError("managed_action_not_authorized")
     import hashlib
+    import os
+    import stat
     from pathlib import Path
-    root = Path(authorized_root).resolve(strict=True)
+
+    root = Path(authorized_root)
     relative = Path(str(payload.get("path") or ""))
-    if relative.is_absolute() or ".." in relative.parts:
-        raise PermissionError("file_scope_violation")
-    path = (root / relative).resolve(strict=True)
-    if not path.is_relative_to(root) or not path.is_file():
+    if (not root.is_absolute() or not relative.parts or relative.is_absolute()
+            or ".." in relative.parts):
         raise PermissionError("file_scope_violation")
     expected = payload.get("expected_hash")
     if not isinstance(expected, str) or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
         raise ValueError("expected_sha256_required")
-    if path.stat().st_size > 16 * 1024 * 1024:
-        raise ValueError("verification_file_too_large")
-    with path.open("rb") as handle:
-        h = hashlib.file_digest(handle, "sha256").hexdigest()
+    if not all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")):
+        raise PermissionError("secure_file_open_unsupported")
+
+    # Walk from the filesystem root via pinned directory descriptors. Reject all
+    # symlinks and special files rather than trusting a resolved pathname.
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root.anchor, dir_flags)
+    try:
+        for part in (*root.parts[1:], *relative.parts[:-1]):
+            if part in ("..", "."):
+                raise PermissionError("file_scope_violation")
+            child = os.open(part, dir_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        file_fd = os.open(relative.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            info = os.fstat(file_fd)
+            maximum = 16 * 1024 * 1024
+            if not stat.S_ISREG(info.st_mode):
+                raise PermissionError("file_scope_violation")
+            if info.st_size > maximum:
+                raise ValueError("verification_file_too_large")
+            digest = hashlib.sha256()
+            remaining = maximum + 1
+            while remaining:
+                chunk = os.read(file_fd, min(65536, remaining))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if remaining == 0:
+                raise ValueError("verification_file_too_large")
+            final = os.fstat(file_fd)
+            if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (final.st_size, final.st_mtime_ns, final.st_ctime_ns):
+                raise ValueError("verification_file_changed")
+            h = digest.hexdigest()
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(fd)
     return {"ok": h == expected, "hash": h}
+
+
+def build_scoped_executor(authorized_roots):
+    """Bind immutable objective-specific scopes supplied by a trusted caller.
+
+    Task payloads and objective memory cannot authorize a filesystem root.
+    No shell, write, push or browser action is admitted by this adapter.
+    """
+    from pathlib import Path
+    roots = {str(oid): Path(root) for oid, root in authorized_roots.items()}
+    if any(not oid or not root.is_absolute() or ".." in root.parts or root == Path(root.anchor)
+           for oid, root in roots.items()):
+        raise ValueError("invalid_trusted_scope")
+
+    def execute(node):
+        return default_managed_executor(node, authorized_root=roots.get(node.objective_id))
+    return execute
 
 
 class AgenticWorkerPool:

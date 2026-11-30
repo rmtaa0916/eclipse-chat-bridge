@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import closing
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import time
@@ -37,6 +38,7 @@ class EventBus:
                     payload_json TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'PENDING',
                     lease_expires_at REAL,
+                    lease_token TEXT,
                     created_at REAL NOT NULL,
                     acked_at REAL
                 )
@@ -45,6 +47,8 @@ class EventBus:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(bridge_events)").fetchall()}
             if "lease_expires_at" not in cols:
                 conn.execute("ALTER TABLE bridge_events ADD COLUMN lease_expires_at REAL")
+            if "lease_token" not in cols:
+                conn.execute("ALTER TABLE bridge_events ADD COLUMN lease_token TEXT")
 
     def subscribe(self, topic: str, handler: Callable[[dict[str, Any]], None]) -> None:
         self._handlers[topic].append(handler)
@@ -80,57 +84,65 @@ class EventBus:
                 return None
         return event_id
 
-    def dispatch_pending(self, *, objective_id: str | None = None, limit: int = 50, lease_ttl: float = 30.0) -> list[str]:
-        """Lease pending/expired events, invoke handlers, and ACK only after success (F13)."""
-        dispatched: list[str] = []
-        now = time.time()
-        expires = now + max(0.05, float(lease_ttl))
-        with closing(self._connect()) as conn, conn:
-            topics = sorted(topic for topic, handlers in self._handlers.items() if handlers)
-            if not topics:
-                return []
-            eligible_where = "(status = 'PENDING' OR (status = 'LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?))"
-            topic_where = "topic IN (" + ",".join("?" for _ in topics) + ")"
-            if objective_id is not None:
-                rows = conn.execute(
-                    f"SELECT * FROM bridge_events WHERE objective_id = ? AND {eligible_where} AND {topic_where} ORDER BY rowid ASC LIMIT ?",
-                    (objective_id, now, *topics, max(1, int(limit))),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT * FROM bridge_events WHERE {eligible_where} AND {topic_where} ORDER BY rowid ASC LIMIT ?",
-                    (now, *topics, max(1, int(limit))),
-                ).fetchall()
+    def dispatch_pending(self, *, objective_id: str | None = None, limit: int = 50, lease_ttl: float = 30.0, isolate_failures: bool = False) -> list[str]:
+        """Claim each event just before use; ACK only its own unexpired lease.
 
-            claimed_events: list[dict[str, Any]] = []
-            for r in rows:
-                # I1: Leave events PENDING if no subscriber is registered for their topic.
-                if not self._handlers.get(r["topic"]):
-                    continue
+        Delivery remains at least once. Handlers with external effects must
+        independently deduplicate or reconcile uncertain outcomes.
+        """
+        dispatched: list[str] = []
+        topics = sorted(topic for topic, handlers in self._handlers.items() if handlers)
+        if not topics:
+            return dispatched
+        eligible = "(status='PENDING' OR (status='LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at<?))"
+        topic_where = "topic IN (" + ",".join("?" for _ in topics) + ")"
+        where = eligible + " AND " + topic_where
+        params = [time.time(), *topics]
+        if objective_id is not None:
+            where += " AND objective_id=?"
+            params.append(objective_id)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT event_id FROM bridge_events WHERE {where} ORDER BY rowid LIMIT ?",
+                (*params, max(1, int(limit))),
+            ).fetchall()
+
+        for row in rows:
+            event_id = row["event_id"]
+            now = time.time()
+            token = uuid.uuid4().hex
+            with closing(self._connect()) as conn, conn:
                 cur = conn.execute(
-                    f"UPDATE bridge_events SET status = 'LEASED', lease_expires_at = ? WHERE event_id = ? AND {eligible_where}",
-                    (expires, r["event_id"], now),
+                    f"""UPDATE bridge_events SET status='LEASED',lease_expires_at=?,lease_token=?
+                        WHERE event_id=? AND {eligible}""",
+                    (now + max(0.05, float(lease_ttl)), token, event_id, now),
+                )
+                if cur.rowcount != 1:
+                    continue
+                r = conn.execute("SELECT * FROM bridge_events WHERE event_id=?", (event_id,)).fetchone()
+                ev = {"event_id": event_id, "objective_id": r["objective_id"],
+                      "topic": r["topic"], "payload": json.loads(r["payload_json"]),
+                      "created_at": float(r["created_at"])}
+            try:
+                for handler in self._handlers.get(ev["topic"], ()):
+                    handler(ev)
+            except Exception as exc:
+                # Existing callers receive the original failure. Managed dispatch
+                # can opt into isolation, but the failed event stays leased.
+                if not isolate_failures:
+                    raise
+                logging.getLogger(__name__).warning(
+                    "Event %s handler failed: %s", event_id, type(exc).__name__)
+                continue
+            with closing(self._connect()) as conn, conn:
+                now = time.time()
+                cur = conn.execute(
+                    """UPDATE bridge_events SET status='ACKED',acked_at=?,lease_expires_at=NULL,lease_token=NULL
+                       WHERE event_id=? AND status='LEASED' AND lease_token=? AND lease_expires_at>=?""",
+                    (now, event_id, token, now),
                 )
                 if cur.rowcount == 1:
-                    claimed_events.append(
-                        {
-                            "event_id": r["event_id"],
-                            "objective_id": r["objective_id"],
-                            "topic": r["topic"],
-                            "payload": json.loads(r["payload_json"]),
-                            "created_at": float(r["created_at"]),
-                        }
-                    )
-
-        for ev in claimed_events:
-            for handler in self._handlers.get(ev["topic"], ()):
-                handler(ev)
-            with closing(self._connect()) as conn, conn:
-                conn.execute(
-                    "UPDATE bridge_events SET status = 'ACKED', acked_at = ?, lease_expires_at = NULL WHERE event_id = ? AND status = 'LEASED'",
-                    (time.time(), ev["event_id"]),
-                )
-            dispatched.append(ev["event_id"])
+                    dispatched.append(event_id)
         return dispatched
 
     def list_events(self, *, objective_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
