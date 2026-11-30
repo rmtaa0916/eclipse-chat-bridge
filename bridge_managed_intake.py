@@ -295,7 +295,10 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
             return None
         bound_packet = {**packet, "origin_conv_uuid": auth_uuid}
         gen = cdp_generator or chatgpt_cdp_decision_generator
-        return gen(bound_packet, conv_uuid=auth_uuid, scope_guard=scope_guard)
+        out = gen(bound_packet, conv_uuid=auth_uuid, scope_guard=scope_guard)
+        if not scope_guard():
+            return None
+        return out
 
     # A local owner explicitly supplies a response from the authorized session,
     # or enables opt-in automatic originating-session CDP transport with scope_guard.

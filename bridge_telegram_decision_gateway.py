@@ -77,9 +77,15 @@ class TelegramDecisionGateway:
             return False
 
     def resume_waiting_decision(
-        self, decision_id: str, *, send_fn: Callable[[str], Any] | None = None,
+        self,
+        decision_id: str,
+        *,
+        send_fn: Callable[[str], Any] | None = None,
+        scope_guard: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Resume only via an explicitly supplied, authorized originating-session adapter."""
+        if scope_guard is not None and not scope_guard():
+            return {"status": "SCOPE_REVOKED", "decision_id": decision_id}
         dec = self.journal.get(decision_id)
         if not dec or dec["status"] != "WAITING_AI_SESSION":
             return {"status": "CONFLICT", "decision_id": decision_id}
@@ -91,6 +97,8 @@ class TelegramDecisionGateway:
         proposal = self.decision_engine.propose(
             packet, waiting_decision_id=decision_id, queue_delivery=send_fn is not None,
         )
+        if scope_guard is not None and not scope_guard():
+            return {"status": "SCOPE_REVOKED", "decision_id": decision_id}
         if proposal.get("status") == "PENDING" and send_fn is not None:
             status = self.outbox.deliver(decision_id, "choices", send_fn,
                                          checkpoint_current=self._checkpoint_current)
@@ -534,13 +542,13 @@ def resolve_authorized_origin_uuid(
         ).fetchone()
         if not orig_row or json.loads(orig_row[0]) != manifest_origin_uuid:
             return None
-        if rebind_grant is None:
-            return manifest_origin_uuid
-
         rebind_row = conn.execute(
             "SELECT value_json FROM working_memory WHERE objective_id = ? AND category = 'objective' AND mem_key = 'origin_session_rebind'",
             (objective_id,),
         ).fetchone()
+        if rebind_grant is None:
+            # Once an active rebind exists, never silently fall back to the old session.
+            return None if rebind_row is not None else manifest_origin_uuid
         if not rebind_row:
             return None
         stored = json.loads(rebind_row[0])
@@ -552,6 +560,7 @@ def resolve_authorized_origin_uuid(
             or rebind_grant.get("checkpoint_hash") != live_cp
             or stored.get("checkpoint_hash") != live_cp
             or stored.get("from_conv_uuid") != manifest_origin_uuid
+            or (rebind_grant.get("rebind_digest") is not None and rebind_grant.get("rebind_digest") != stored.get("rebind_digest"))
         ):
             return None
         return str(stored["to_conv_uuid"])
@@ -759,7 +768,7 @@ def agentic_runtime_tick(
             bound = TelegramDecisionGateway(engine, registry=registry, bus=bus,
                                             ai_generator=lambda _packet: response)
             resumed.append(bound.resume_waiting_decision(
-                waiting["decision_id"], send_fn=send_fn or send_telegram_notification))
+                waiting["decision_id"], send_fn=send_fn or send_telegram_notification, scope_guard=scope_guard))
             break
     renewed_decisions=gateway.journal.renew_expired(
         live_checkpoint=lambda oid,c:engine.current_checkpoint_hash(oid,conn=c),
