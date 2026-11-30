@@ -99,7 +99,7 @@ class AgenticWorkerPool:
 
         self.engine.graph.refresh_readiness(objective_id)
         ready = [n for n in self.engine.graph.list_tasks(objective_id) if n.status == "READY"]
-        selected = self.scheduler.select_eligible(ready, max_total=self.max_workers)
+        selected = self.scheduler.select_eligible(ready, max_total=self.max_workers, lease_ttl=self.lease_ttl)
         if not selected:
             # F12: Evaluate completion if recovered receipts finished remaining milestones.
             final_ver = self.engine._evaluate_completion(objective_id) if rec["recovered_receipts"] else None
@@ -125,12 +125,14 @@ class AgenticWorkerPool:
 
         # F7: Atomically claim the exact tasks selected by the scheduler.
         claimed: list[TaskNode] = []
+        reservations: dict[str, TaskNode] = {}
         unclaimed = 0
         for idx, n in enumerate(to_run):
             wid = f"pool-w{idx}"
             got = self.engine.graph.claim_specific_task(objective_id, n.task_id, worker_id=wid, lease_ttl=self.lease_ttl)
             if got is not None:
                 claimed.append(got)
+                reservations[got.task_id] = n
             else:
                 unclaimed += 1
                 self.scheduler.release(n)
@@ -154,7 +156,8 @@ class AgenticWorkerPool:
                 if not ok:
                     break
                 # H2: Renew scheduler_locks lease alongside task lease heartbeat.
-                self.scheduler.renew_lock(node, lease_ttl=self.lease_ttl)
+                if not self.scheduler.renew_lock(reservations[node.task_id], lease_ttl=self.lease_ttl):
+                    break
 
         def _run_one(node: TaskNode) -> str:
             stop_ev = threading.Event()
@@ -254,7 +257,7 @@ class AgenticWorkerPool:
             finally:
                 stop_ev.set()
                 hb.join(timeout=1.0)
-                self.scheduler.release(node)
+                self.scheduler.release(reservations[node.task_id])
             return node.task_id
 
         with ThreadPoolExecutor(max_workers=len(claimed) or 1) as pool:

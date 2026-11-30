@@ -8,6 +8,7 @@ import json
 import hashlib
 import threading
 import time
+import uuid
 from typing import Any, Iterable
 
 from bridge_resource_governor import LANE_MIN_MEM_KIB, ResourceGovernor
@@ -41,6 +42,8 @@ class MultiLaneScheduler:
         self._lock = threading.Lock()
         self._active_by_lane: dict[str, int] = {}
         self._project_locks: set[str] = set()
+        # Keep the original reservation node alive; a later claim is a different object.
+        self._reservations: dict[int, tuple[TaskNode, str]] = {}
         if self.db_path is not None:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._init_schema()
@@ -61,6 +64,7 @@ class MultiLaneScheduler:
                     project_key TEXT NOT NULL DEFAULT '',
                     reserved_kib INTEGER NOT NULL DEFAULT 0,
                     lease_expires_at REAL,
+                    owner_token TEXT,
                     updated_at REAL NOT NULL
                 )
                 """
@@ -68,6 +72,8 @@ class MultiLaneScheduler:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(scheduler_locks)").fetchall()}
             if "lease_expires_at" not in cols:
                 conn.execute("ALTER TABLE scheduler_locks ADD COLUMN lease_expires_at REAL")
+            if "owner_token" not in cols:
+                conn.execute("ALTER TABLE scheduler_locks ADD COLUMN owner_token TEXT")
 
     @staticmethod
     def _lock_key(node: TaskNode) -> str:
@@ -190,7 +196,10 @@ class MultiLaneScheduler:
         est_kib = LANE_MIN_MEM_KIB.get(lane, 256 * 1024)
         now = time.time()
         expires = now + max(0.05, float(lease_ttl))
+        owner_token = uuid.uuid4().hex
         with self._lock:
+            if id(node) in self._reservations:
+                return False
             if self.db_path is not None:
                 # H1 + H2: Atomic BEGIN IMMEDIATE check + reservation insert with lease expiry.
                 conn = self._connect()
@@ -206,11 +215,11 @@ class MultiLaneScheduler:
                         return False
                     cur = conn.execute(
                         """
-                        INSERT INTO scheduler_locks (lock_key, lane, project_key, reserved_kib, lease_expires_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT INTO scheduler_locks (lock_key, lane, project_key, reserved_kib, lease_expires_at, updated_at, owner_token)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(lock_key) DO NOTHING
                         """,
-                        (lock_key, lane, project_key, est_kib, expires, now),
+                        (lock_key, lane, project_key, est_kib, expires, now, owner_token),
                     )
                     if cur.rowcount != 1:
                         conn.execute("ROLLBACK")
@@ -236,43 +245,54 @@ class MultiLaneScheduler:
                 self._active_by_lane[lane] = active + 1
                 if project_key:
                     self._project_locks.add(project_key)
-            self.governor.reserve(lock_key, lane)
+            self._reservations[id(node)] = (node, owner_token)
+            self.governor.reserve(owner_token, lane)
             return True
 
     def renew_lock(self, node: TaskNode, *, lease_ttl: float = 60.0) -> bool:
-        """Extend scheduler_locks lease alongside worker heartbeat (H2)."""
-        if self.db_path is None:
-            return True
-        now = time.time()
-        expires = now + max(0.05, float(lease_ttl))
-        lock_key = self._lock_key(node)
-        with closing(self._connect()) as conn, conn:
-            cur = conn.execute(
-                "UPDATE scheduler_locks SET lease_expires_at = ?, updated_at = ? WHERE lock_key = ?",
-                (expires, now, lock_key),
-            )
-            return cur.rowcount == 1
+        """Renew only this exact, still-live scheduler reservation."""
+        with self._lock:
+            reservation = self._reservations.get(id(node))
+            if reservation is None:
+                return False
+            if self.db_path is None:
+                return True
+            now = time.time()
+            expires = now + max(0.05, float(lease_ttl))
+            with closing(self._connect()) as conn, conn:
+                cur = conn.execute(
+                    """UPDATE scheduler_locks SET lease_expires_at = ?, updated_at = ?
+                       WHERE lock_key = ? AND owner_token = ? AND lease_expires_at >= ?""",
+                    (expires, now, self._lock_key(node), reservation[1], now),
+                )
+                return cur.rowcount == 1
 
     def release(self, node: TaskNode) -> None:
         lane = node.lane or "lightweight"
         project_key = str((node.payload or {}).get("project_lock") or "")
-        lock_key = self._lock_key(node)
         with self._lock:
+            reservation = self._reservations.get(id(node))
+            if reservation is None:
+                return
+            token = reservation[1]
             if self.db_path is not None:
                 with closing(self._connect()) as conn, conn:
-                    conn.execute("DELETE FROM scheduler_locks WHERE lock_key = ?", (lock_key,))
+                    conn.execute(
+                        "DELETE FROM scheduler_locks WHERE lock_key = ? AND owner_token = ?",
+                        (self._lock_key(node), token),
+                    )
             else:
-                cur = self._active_by_lane.get(lane, 0)
-                self._active_by_lane[lane] = max(0, cur - 1)
+                self._active_by_lane[lane] = max(0, self._active_by_lane.get(lane, 0) - 1)
                 if project_key:
                     self._project_locks.discard(project_key)
-            self.governor.release(lock_key)
+            self._reservations.pop(id(node))
+            self.governor.release(token)
 
-    def select_eligible(self, ready_nodes: Iterable[TaskNode], max_total: int = 4) -> list[TaskNode]:
+    def select_eligible(self, ready_nodes: Iterable[TaskNode], max_total: int = 4, *, lease_ttl: float = 60.0) -> list[TaskNode]:
         selected: list[TaskNode] = []
         for node in ready_nodes:
             if len(selected) >= max_total:
                 break
-            if self.acquire(node):
+            if self.acquire(node, lease_ttl=lease_ttl):
                 selected.append(node)
         return selected
