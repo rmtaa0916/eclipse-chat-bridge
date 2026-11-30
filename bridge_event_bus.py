@@ -84,6 +84,16 @@ class EventBus:
                 return None
         return event_id
 
+    @staticmethod
+    def publish_in_transaction(conn, topic, payload, *, objective_id="", dedupe_key=None):
+        """Insert a durable event using the caller's transaction."""
+        event_id = f"ev-{uuid.uuid4().hex[:12]}"
+        cur = conn.execute(
+            """INSERT INTO bridge_events(event_id,dedupe_key,objective_id,topic,payload_json,status,created_at)
+               VALUES(?,?,?,?,?,'PENDING',?) ON CONFLICT(dedupe_key) DO NOTHING""",
+            (event_id,dedupe_key,objective_id,topic,json.dumps(payload),time.time()))
+        return event_id if cur.rowcount == 1 else None
+
     def dispatch_pending(self, *, objective_id: str | None = None, limit: int = 50, lease_ttl: float = 30.0, isolate_failures: bool = False) -> list[str]:
         """Claim each event just before use; ACK only its own unexpired lease.
 

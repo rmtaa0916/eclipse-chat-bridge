@@ -186,10 +186,13 @@ class DecisionJournal:
         selected_choice_id: str,
         current_checkpoint_hash: str,
         custom_instruction: str | None = None,
+        live_checkpoint: Callable[[str, sqlite3.Connection], str] | None = None,
+        on_resolved: Callable[[sqlite3.Connection, sqlite3.Row], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Resolve a pending decision iff checkpoint_hash still matches current state (D16)."""
         now = time.time()
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM decision_journal WHERE decision_id = ?", (decision_id,)).fetchone()
             if not row:
                 raise KeyError(f"Unknown decision: {decision_id}")
@@ -198,7 +201,8 @@ class DecisionJournal:
             presented_ids = {str(c.get("id")) for c in json.loads(row["choices_json"])}
             if selected_choice_id not in presented_ids:
                 return {"accepted": False, "status": "INVALID_CHOICE", "reason": "choice_not_presented"}
-            if row["checkpoint_hash"] != current_checkpoint_hash:
+            authoritative = live_checkpoint(row["objective_id"], conn) if live_checkpoint else current_checkpoint_hash
+            if row["checkpoint_hash"] != current_checkpoint_hash or row["checkpoint_hash"] != authoritative:
                 conn.execute(
                     "UPDATE decision_journal SET status = 'STALE_REJECTED', resolved_at = ? WHERE decision_id = ? AND status = 'PENDING'",
                     (now, decision_id),
@@ -214,7 +218,8 @@ class DecisionJournal:
             )
             if cur.rowcount != 1:
                 return {"accepted": False, "status": "CONFLICT", "reason": "concurrent_resolution"}
-        return {"accepted": True, "status": "RESOLVED", "selected_choice_id": selected_choice_id}
+            extra = on_resolved(conn, row) if on_resolved else {}
+        return {"accepted": True, "status": "RESOLVED", "selected_choice_id": selected_choice_id, **extra}
 
     def list_pending(self, objective_id: str | None = None) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
