@@ -228,6 +228,18 @@ class Phase5DependencyAcceptanceTests(unittest.TestCase):
             self.assertEqual(gw.journal.get(did)["status"], "PENDING")
             self.assertEqual(engine.graph.get_task("obj_mod", "gate").status, "WAITING_APPROVAL")
 
+            # Alternate DECISION <id>: Modify instructions syntax without reply_to_message must also be rejected
+            alt_unbound_update = {
+                "message": {
+                    "text": f"DECISION {did}: Modify instructions: approve gate",
+                    "from": {"id": 999, "is_bot": False},
+                    "chat": {"id": 999, "type": "private"},
+                }
+            }
+            self.assertTrue(router(alt_unbound_update))
+            self.assertEqual(gw.journal.get(did)["status"], "PENDING")
+            self.assertEqual(engine.graph.get_task("obj_mod", "gate").status, "WAITING_APPROVAL")
+
             # Valid narrow directive transitions gate and records atomic receipt
             ok_update = {
                 "message": {

@@ -116,7 +116,16 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                     api("answerCallbackQuery",{"callback_query_id":callback_id,"text":messages.get(reason,"Decision not accepted.")})
                 from bridge_contextual_staging import make_contextual_router
                 contextual=make_contextual_router(root,bot,chat,user,ack=agentic_ack)
-                agentic = make_reply_router(root,bot,chat,user,env=env,ack=agentic_ack)
+                allow_deps = env.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1"
+                strict_mod = env.get("ECLIPSE_AGENTIC_STRICT_MODIFY", "0") == "1"
+                router_scope = (
+                    (lambda: env.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1")
+                    if (allow_deps or strict_mod) else None
+                )
+                agentic = make_reply_router(
+                    root, bot, chat, user, env=env, ack=agentic_ack,
+                    scope_guard=router_scope, allow_dependencies=allow_deps, strict_modify=strict_mod,
+                )
                 def isolated(update):
                     routed=staging(update)
                     return contextual(update) if routed is None else routed

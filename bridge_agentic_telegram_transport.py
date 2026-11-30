@@ -194,10 +194,11 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
                     fresh = _validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
                 except (OSError, ValueError, TypeError):
                     return False
-                if strict_modify and direct_modify:
+                if strict_modify and body.strip().lower().startswith("modify instructions:"):
                     if (not allow_dependencies or scope_guard is None
-                            or body.strip().lower()!="modify instructions: approve gate"
-                            or json.loads(row["affected_tasks_json"])!=["gate"]):
+                            or not isinstance(replied, dict)
+                            or body.strip().lower() != "modify instructions: approve gate"
+                            or json.loads(row["affected_tasks_json"]) != ["gate"]):
                         return False
                     gate=conn.execute("SELECT status,attempts FROM task_nodes WHERE objective_id=? AND task_id='gate'",(oid,)).fetchone()
                     if not gate or gate["status"]!="WAITING_APPROVAL" or gate["attempts"]!=0:

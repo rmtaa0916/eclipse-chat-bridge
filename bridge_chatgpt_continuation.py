@@ -599,6 +599,8 @@ def decide_prompt_via_antigravity(
     timeout_s: int = 45,
 ) -> tuple[bool, str]:
     """Ask Antigravity CLI (`agy -p`) to decide whether the goal is done or craft the next prompt."""
+    if os.environ.get("BRIDGE_ALLOW_AUTONOMOUS_AGY", "").strip() != "1":
+        raise RuntimeError("Autonomous Antigravity continuation is disabled.")
     exe = agy_bin or shutil.which("agy") or "/root/.local/bin/agy"
     if not exe or not Path(exe).is_file():
         raise FileNotFoundError("agy CLI not found")
@@ -1072,6 +1074,9 @@ def resolve_context_via_antigravity(
     tab_url = str(tab.get("url") or "")
     fallback_goal = tab_title or "Complete active ChatGPT task"
     fallback_marker = derive_goal_marker(fallback_goal, tab_url, tab_title)
+
+    if agy_bin is None and os.environ.get("BRIDGE_ALLOW_AUTONOMOUS_AGY", "").strip() != "1":
+        return {"goal_context": fallback_goal, "stop_marker": fallback_marker}
 
     if not exe or not Path(exe).is_file():
         return {"goal_context": fallback_goal, "stop_marker": fallback_marker}
