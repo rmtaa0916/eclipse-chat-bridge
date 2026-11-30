@@ -61,6 +61,25 @@ class DecisionRecoveryTests(unittest.TestCase):
         self.assertEqual(self.eng.graph.get_task("o","t").status,"BLOCKED")
         self.assertEqual(bus.dispatch_pending(),[])
 
+    def test_atomic_dual_lease_renewal_rejects_lost_reservation(self):
+        import sqlite3
+        import time
+        from bridge_scheduler import MultiLaneScheduler
+        from bridge_resource_governor import ResourceGovernor
+        gov=ResourceGovernor(admit_fn=lambda **kw:(True,"ok",{"mem_available_kib":4000000}),
+                             load_fn=lambda:(0,0,0))
+        sch=MultiLaneScheduler(db_path=self.eng.db_path,governor=gov)
+        reservation=self.eng.graph.get_task("o","t")
+        self.assertTrue(sch.acquire(reservation,lease_ttl=30))
+        claimed=self.eng.graph.claim_specific_task("o","t",lease_ttl=30)
+        self.assertTrue(sch.renew_task_and_lock(reservation,claimed,lease_ttl=30))
+        before=self.eng.graph.get_task("o","t").lease_expires_at
+        with sqlite3.connect(self.eng.db_path) as conn:
+            conn.execute("UPDATE scheduler_locks SET lease_expires_at=?",(time.time()-1,))
+        self.assertFalse(sch.renew_task_and_lock(reservation,claimed,lease_ttl=30))
+        self.assertEqual(self.eng.graph.get_task("o","t").lease_expires_at,before)
+        sch.release(reservation)
+
     def test_owner_attested_handoff_requires_exact_binding(self):
         scope=self.root/"scope"
         scope.mkdir()

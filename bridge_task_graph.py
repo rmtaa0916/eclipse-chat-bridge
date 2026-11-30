@@ -366,9 +366,10 @@ class TaskGraph:
         lease_ttl: float = 60.0,
     ) -> bool:
         """Extend lease_expires_at only if worker_id and attempt_id still own the RUNNING task (R1)."""
-        now = time.time()
-        expires = now + max(0.05, float(lease_ttl))
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            expires = now + max(0.05, float(lease_ttl))
             cur = conn.execute(
                 """
                 UPDATE task_nodes

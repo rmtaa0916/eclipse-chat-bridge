@@ -62,7 +62,8 @@ def run_agentic_demo_001(work_dir: Path | None = None) -> dict[str, Any]:
         )
         # Put gate_1 in WAITING_APPROVAL so cycle 1 runs inspect_1 + build_1 concurrently while approval is pending.
         engine.graph.mark_status(obj_id, "gate_1", "WAITING_APPROVAL")
-        prop = gw.present_decision({"objective_id": obj_id, "checkpoint_hash": "demo-cp1", "situation": "Optional audit pending"})
+        original_cp = engine.current_checkpoint_hash(obj_id)
+        prop = gw.present_decision({"objective_id": obj_id, "checkpoint_hash": original_cp, "situation": "Optional audit pending"})
 
         pool = AgenticWorkerPool(engine, scheduler=sched, max_workers=3)
 
@@ -71,14 +72,24 @@ def run_agentic_demo_001(work_dir: Path | None = None) -> dict[str, Any]:
             return {"ok": True, "task": node.task_id}
 
         c1 = pool.run_cycle(obj_id, _exec)
-        # Human responds via Telegram Modify instructions to unblock gate_1 -> cycle 2 finishes objective.
-        gw.handle_telegram_reply(
+        # Independent progress invalidates the old full-objective checkpoint.
+        stale = gw.handle_telegram_reply(sender_id="owner-1",allowed_senders={"owner-1"},
+            decision_id=prop["decision_id"],reply_text="Modify instructions: unblock gate_1",
+            current_checkpoint_hash=original_cp)
+        if stale.get("accepted"):
+            raise RuntimeError("stale_demo_decision_accepted")
+        fresh_cp = engine.current_checkpoint_hash(obj_id)
+        prop = gw.present_decision({"objective_id":obj_id,"checkpoint_hash":fresh_cp,
+                                    "situation":"Optional audit pending after independent work"})
+        accepted = gw.handle_telegram_reply(
             sender_id="owner-1",
             allowed_senders={"owner-1"},
             decision_id=prop["decision_id"],
             reply_text="Modify instructions: unblock gate_1",
-            current_checkpoint_hash="demo-cp1",
+            current_checkpoint_hash=fresh_cp,
         )
+        if not accepted.get("accepted"):
+            raise RuntimeError("fresh_demo_decision_rejected")
         c2 = pool.run_cycle(obj_id, _exec)
         bus.dispatch_pending(objective_id=obj_id)
 

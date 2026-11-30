@@ -196,34 +196,42 @@ class AgenticWorkerPool:
 
         executed: list[str] = []
 
-        def _lease_heartbeat(node: TaskNode, stop_ev: threading.Event) -> None:
+        def _renew(node):
+            reservation = reservations[node.task_id]
+            if self.scheduler.db_path is not None:
+                if self.scheduler.db_path.resolve() != self.engine.db_path.resolve():
+                    return False
+                return self.scheduler.renew_task_and_lock(reservation,node,lease_ttl=self.lease_ttl)
+            return (self.scheduler.renew_lock(reservation,lease_ttl=self.lease_ttl)
+                    and self.engine.graph.renew_lease(objective_id,node.task_id,
+                        worker_id=node.worker_id,attempt_id=node.attempt_id,lease_ttl=self.lease_ttl))
+
+        def _lease_heartbeat(node: TaskNode, stop_ev: threading.Event, lost: threading.Event) -> None:
             while not stop_ev.wait(self.lease_renew_interval):
-                if not node.worker_id or not node.attempt_id:
-                    break
-                ok = self.engine.graph.renew_lease(
-                    objective_id,
-                    node.task_id,
-                    worker_id=node.worker_id,
-                    attempt_id=node.attempt_id,
-                    lease_ttl=self.lease_ttl,
-                )
-                if not ok:
-                    break
-                # H2: Renew scheduler_locks lease alongside task lease heartbeat.
-                if not self.scheduler.renew_lock(reservations[node.task_id], lease_ttl=self.lease_ttl):
-                    break
+                try:
+                    if _renew(node):
+                        continue
+                except Exception:
+                    pass
+                lost.set()
+                break
 
         def _run_one(node: TaskNode) -> str:
             stop_ev = threading.Event()
+            lost = threading.Event()
             hb = threading.Thread(
                 target=_lease_heartbeat,
-                args=(node, stop_ev),
+                args=(node, stop_ev, lost),
                 daemon=True,
                 name=f"lease-hb-{node.task_id}",
             )
-            hb.start()
             try:
+                if not _renew(node):
+                    return node.task_id
+                hb.start()
                 out = executor(node)
+                if lost.is_set() or not _renew(node):
+                    return node.task_id
                 # H3: Transactional ownership verification + checkpoint persistence (heartbeat stays alive).
                 if not self.engine.store.save_checkpoint_if_owner(
                     objective_id,
@@ -238,6 +246,8 @@ class AgenticWorkerPool:
 
                 check_fn = (task_checks or {}).get(node.task_id)
                 ver = self.engine.verifier.verify_task_output(node.task_id, out, acceptance_check=check_fn)
+                if lost.is_set() or not _renew(node):
+                    return node.task_id
                 if ver.passed:
                     receipt = {"ok": True, "output": out, "evidence": ver.evidence_summary}
                     if not self.engine.store.save_checkpoint_if_owner(
@@ -286,7 +296,7 @@ class AgenticWorkerPool:
                         expected_attempt_id=node.attempt_id,
                     )
             except Exception as exc:
-                if self.engine.graph.verify_ownership(
+                if not lost.is_set() and self.engine.graph.verify_ownership(
                     objective_id,
                     node.task_id,
                     worker_id=node.worker_id,
@@ -310,7 +320,8 @@ class AgenticWorkerPool:
                     )
             finally:
                 stop_ev.set()
-                hb.join(timeout=1.0)
+                if hb.ident is not None:
+                    hb.join(timeout=1.0)
                 self.scheduler.release(reservations[node.task_id])
             return node.task_id
 

@@ -206,6 +206,7 @@ class MultiLaneScheduler:
                 conn.isolation_level = None
                 try:
                     conn.execute("BEGIN IMMEDIATE")
+                    now = time.time()
                     active, proj_locked, total_reserved = self._db_stats_conn(conn, lane, project_key, now=now)
                     extra_reserved = max(0, total_reserved - self.governor.reserved_kib())
                     dec = self.governor.evaluate(lane, extra_reserved_kib=extra_reserved)
@@ -213,6 +214,8 @@ class MultiLaneScheduler:
                     if not dec.allowed or active >= ceiling or proj_locked:
                         conn.execute("ROLLBACK")
                         return False
+                    now = time.time()
+                    expires = now + max(0.05, float(lease_ttl))
                     cur = conn.execute(
                         """
                         INSERT INTO scheduler_locks (lock_key, lane, project_key, reserved_kib, lease_expires_at, updated_at, owner_token)
@@ -266,6 +269,37 @@ class MultiLaneScheduler:
                     (expires, now, self._lock_key(node), reservation[1], now),
                 )
                 return cur.rowcount == 1
+
+    def renew_task_and_lock(self, reservation_node: TaskNode, task: TaskNode, *,
+                            lease_ttl: float = 60.0) -> bool:
+        """All-or-nothing renewal of the two leases in their shared SQLite database."""
+        if self.db_path is None or not task.worker_id or not task.attempt_id:
+            return False
+        if (reservation_node.objective_id,reservation_node.task_id) != (task.objective_id,task.task_id):
+            return False
+        with self._lock:
+            reservation = self._reservations.get(id(reservation_node))
+            if reservation is None:
+                return False
+            with closing(self._connect()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                now = time.time()
+                expires = now + max(0.05,float(lease_ttl))
+                lock = conn.execute("""SELECT 1 FROM scheduler_locks WHERE lock_key=?
+                    AND owner_token=? AND lease_expires_at>=?""",
+                    (self._lock_key(reservation_node),reservation[1],now)).fetchone()
+                owned = conn.execute("""SELECT 1 FROM task_nodes WHERE objective_id=? AND task_id=?
+                    AND status='RUNNING' AND worker_id=? AND attempt_id=? AND lease_expires_at>=?""",
+                    (task.objective_id,task.task_id,task.worker_id,task.attempt_id,now)).fetchone()
+                if not lock or not owned:
+                    return False
+                conn.execute("""UPDATE scheduler_locks SET lease_expires_at=?,updated_at=?
+                    WHERE lock_key=? AND owner_token=?""",
+                    (expires,now,self._lock_key(reservation_node),reservation[1]))
+                conn.execute("""UPDATE task_nodes SET lease_expires_at=?,updated_at=?
+                    WHERE objective_id=? AND task_id=? AND worker_id=? AND attempt_id=?""",
+                    (expires,now,task.objective_id,task.task_id,task.worker_id,task.attempt_id))
+                return True
 
     def release(self, node: TaskNode) -> None:
         lane = node.lane or "lightweight"

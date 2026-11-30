@@ -153,11 +153,11 @@ class CheckpointStore:
         if not worker_id or not attempt_id:
             return False
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
-        now = time.time()
         conn = self._connect()
         conn.isolation_level = None
         try:
             conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
             row = conn.execute(
                 """
                 SELECT 1 FROM task_nodes
