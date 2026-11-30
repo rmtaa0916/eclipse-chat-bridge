@@ -70,6 +70,43 @@ class MemoryGateAndLanesTests(unittest.TestCase):
             )
         self.assertIsNone(tab)
 
+    def test_continuation_fails_closed_when_config_missing(self) -> None:
+        from bridge_chatgpt_continuation import BridgeChatGPTContinuationMonitor, DOMState
+
+        class DummyDriver:
+            def __init__(self) -> None:
+                self.clicks = 0
+                self.submits = 0
+
+            def get_dom_state(self) -> DOMState:
+                return DOMState(
+                    url="https://chatgpt.com/c/6b0cd1b0",
+                    title="Test",
+                    is_streaming=False,
+                    has_continue_button=True,
+                    assistant_count=1,
+                    last_assistant_text="Step 1 done.",
+                    has_composer=True,
+                    has_send_button=True,
+                )
+
+            def click_continue_button(self) -> bool:
+                self.clicks += 1
+                return True
+
+            def submit_prompt(self, text: str) -> bool:
+                self.submits += 1
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "chatgpt_continuation_state.json"
+            drv = DummyDriver()
+            mon = BridgeChatGPTContinuationMonitor(drv, state_path=state_path, settle_polls=1)
+            res = mon.step()
+            self.assertEqual(res.action, "stopped_by_user")
+            self.assertEqual(drv.clicks, 0)
+            self.assertEqual(drv.submits, 0)
+
     def test_diagnostic_lanes_skips_connectivity_under_pressure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td)

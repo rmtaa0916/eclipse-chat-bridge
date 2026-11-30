@@ -865,9 +865,9 @@ class BridgeChatGPTContinuationMonitor:
 
         if self.state_path:
             cfg_now = _read_json(self.state_path.parent / CONFIG_FILENAME)
-            if cfg_now and not bool(cfg_now.get("enabled", True)):
+            if not cfg_now or not bool(cfg_now.get("enabled", False)):
                 self._save_state(state, "stopped_by_user")
-                return StepResult("stopped_by_user", "Continuation was stopped before dispatch.")
+                return StepResult("stopped_by_user", "Continuation config missing or disabled.")
 
         if state.has_continue_button and self.driver.click_continue_button():
             self.last_prompted_hash = msg_hash

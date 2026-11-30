@@ -16,6 +16,7 @@ from bridge_memory_resources import can_admit_run
 DIAG_INTERVAL = 60.0
 _DIAG_LOCK = threading.Lock()
 _NEXT_DIAG_CHECK = 0.0
+_DIAG_RUNNING = False
 
 
 def _probe_http_json(url: str, timeout: float = 1.5) -> dict[str, Any]:
@@ -120,3 +121,25 @@ def run_diagnostic_lanes(
     tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(out_path)
     return payload
+
+
+def run_diagnostic_lanes_async(state_dir: Path, queue: Any = None) -> bool:
+    """Schedule diagnostic lanes on a daemon thread without blocking the caller loop."""
+    global _DIAG_RUNNING, _NEXT_DIAG_CHECK
+    ts = time.time()
+    with _DIAG_LOCK:
+        if _DIAG_RUNNING or ts < _NEXT_DIAG_CHECK:
+            return False
+        _DIAG_RUNNING = True
+        _NEXT_DIAG_CHECK = ts + DIAG_INTERVAL
+
+    def _runner() -> None:
+        global _DIAG_RUNNING
+        try:
+            run_diagnostic_lanes(state_dir, queue=queue, now=ts, force=True)
+        finally:
+            with _DIAG_LOCK:
+                _DIAG_RUNNING = False
+
+    threading.Thread(target=_runner, name="bridge-diag-lanes", daemon=True).start()
+    return True

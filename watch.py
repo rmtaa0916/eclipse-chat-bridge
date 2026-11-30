@@ -550,16 +550,26 @@ def main() -> int:
 
         if args.once:
             poll_docs_and_enqueue(client, doc_ids, queue, last_revisions)
-            while execute_next_queued_task(
-                client=client,
-                queue=queue,
-                results_dir=results,
-                state_path=state_path,
-                execution_mode=args.execution,
-                no_sync_doc=args.no_sync_doc,
-                housekeeping_enabled=args.housekeeping,
-            ):
-                pass
+            while True:
+                mem_allowed, mem_reason = True, "ok"
+                try:
+                    from bridge_memory_resources import can_admit_run
+                    mem_allowed, mem_reason, _ = can_admit_run()
+                except Exception:
+                    mem_allowed, mem_reason = False, "memory_check_error"
+                if not mem_allowed:
+                    print(f"[memory-gate:deferred] {mem_reason}", flush=True)
+                    break
+                if not execute_next_queued_task(
+                    client=client,
+                    queue=queue,
+                    results_dir=results,
+                    state_path=state_path,
+                    execution_mode=args.execution,
+                    no_sync_doc=args.no_sync_doc,
+                    housekeeping_enabled=args.housekeeping,
+                ):
+                    break
             return 0
 
         # Daemon mode: run poller in background thread, worker in main thread
@@ -599,8 +609,8 @@ def main() -> int:
         try:
             while not stop_event.is_set():
                 try:
-                    from bridge_diagnostic_lanes import run_diagnostic_lanes
-                    run_diagnostic_lanes(STATE_DIR, queue=queue)
+                    from bridge_diagnostic_lanes import run_diagnostic_lanes_async
+                    run_diagnostic_lanes_async(STATE_DIR, queue=queue)
                 except Exception as exc:
                     print("Diagnostic lanes failed closed: " + type(exc).__name__, flush=True)
                 mem_allowed, mem_reason = True, "ok"
