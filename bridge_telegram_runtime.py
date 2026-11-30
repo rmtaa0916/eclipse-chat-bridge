@@ -120,29 +120,31 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                 allow_deps = env.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1"
                 strict_mod = env.get("ECLIPSE_AGENTIC_STRICT_MODIFY", "0") == "1"
                 grant_path = env.get("ECLIPSE_AGENTIC_STAGING_GRANT")
-                grant = verify_staging_grant(root, grant_path=grant_path) if (allow_deps or strict_mod) else None
-                router_scope = (
-                    (lambda g=grant: verify_staging_grant(
-                        root,
-                        grant_path=grant_path,
-                        expected_objective_id=g["objective_id"],
-                        expected_manifest_digest=g["manifest_digest"],
-                        expected_candidate_sha=g["candidate_sha"],
-                        expected_grant_digest=g["grant_digest"],
-                    ) is not None)
-                    if grant is not None else ((lambda: False) if (allow_deps or strict_mod) else None)
-                )
-                agentic = make_reply_router(
-                    root, bot, chat, user, env=env, ack=agentic_ack,
-                    scope_guard=router_scope, allow_dependencies=allow_deps,
-                    strict_modify=strict_mod, staging_grant_path=grant_path,
-                )
+                def _agentic_for_update(update):
+                    # E5-F12: Refresh grant between updates while pinning grant_digest per transaction.
+                    grant = verify_staging_grant(root, grant_path=grant_path) if (allow_deps or strict_mod) else None
+                    router_scope = (
+                        (lambda g=grant: verify_staging_grant(
+                            root,
+                            grant_path=grant_path,
+                            expected_objective_id=g["objective_id"],
+                            expected_manifest_digest=g["manifest_digest"],
+                            expected_candidate_sha=g["candidate_sha"],
+                            expected_grant_digest=g["grant_digest"],
+                        ) is not None)
+                        if grant is not None else ((lambda: False) if (allow_deps or strict_mod) else None)
+                    )
+                    return make_reply_router(
+                        root, bot, chat, user, env=env, ack=agentic_ack,
+                        scope_guard=router_scope, allow_dependencies=allow_deps,
+                        strict_modify=strict_mod, staging_grant_path=grant_path,
+                    )(update)
                 def isolated(update):
                     routed=staging(update)
                     return contextual(update) if routed is None else routed
                 def route_decision(update):
                     routed=isolated(update)
-                    return agentic(update) if routed is None else routed
+                    return _agentic_for_update(update) if routed is None else routed
                 yield ManagedPoller(Lane(h,api),bot,legacy,agentic_handler=route_decision,
                                      isolated_staging_handler=isolated,
                                      diagnostic=lambda data:write_route_diagnostic(root,data))

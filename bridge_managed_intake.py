@@ -226,6 +226,8 @@ def matches_existing_plan(conn, oid, plan):
 
 def _admit(engine: GoalEngine, plans):
     """Atomically create each objective with its full immutable approved task set."""
+    from bridge_event_bus import EventBus
+    bus = EventBus(engine.db_path)
     accepted = {}
     with closing(engine._connect()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -247,6 +249,15 @@ def _admit(engine: GoalEngine, plans):
                         VALUES(?,?,?,'read_only',?,?,0,2,?,?)""",
                         (tid, oid, tid, json.dumps(plan.get("dependencies",{}).get(tid,[])),
                          init_status, json.dumps(payload), now))
+                    if init_status == "WAITING_APPROVAL":
+                        # E5-F11: Publish deduplicated decision.required transactionally on admission.
+                        bus.publish_in_transaction(
+                            conn,
+                            "decision.required",
+                            {"task_id": tid, "reason": "initial_gate", "detail": f"Initial approval required for {tid}"},
+                            objective_id=oid,
+                            dedupe_key=f"admit_gate:{oid}:{tid}",
+                        )
                 memory = [("title", plan["title"]), ("acceptance_criteria", criteria),
                           ("managed_manifest_digest", plan["digest"])]
                 if "origin_conv_uuid" in plan:

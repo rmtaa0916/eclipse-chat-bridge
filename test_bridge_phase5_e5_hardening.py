@@ -288,12 +288,7 @@ class Phase5E5HardeningTests(unittest.TestCase):
                 },
             )
             db = state_dir / "bridge_goals.db"
-            EventBus(db).publish(
-                "decision.required",
-                {"task_id": "gate", "reason": "initial_gate", "detail": "Gate awaiting approval"},
-                objective_id="obj_f06",
-                dedupe_key="f06:gate",
-            )
+            # E5-F11: Do NOT manually publish decision.required — _admit() must publish it transactionally!
 
             sent: list[str] = []
 
@@ -605,6 +600,109 @@ class Phase5E5HardeningTests(unittest.TestCase):
                 row = conn.execute("SELECT status FROM bridge_events WHERE event_id=?", (eid,)).fetchone()
                 self.assertIsNotNone(row)
                 self.assertNotEqual(row[0], "ACKED")
+
+    def test_e5_f12_telegram_receiver_sees_grant_issued_after_startup(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import bridge_telegram_runtime as tr
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            work = root / "work"
+            work.mkdir()
+            (work / "g.txt").write_text("gate", encoding="utf-8")
+
+            manifest = _write_owner_json(
+                root / "manifest.json",
+                {
+                    "schema_version": 2,
+                    "objectives": [{
+                        "id": "obj_f12",
+                        "title": "F12 post-startup grant",
+                        "root": str(work),
+                        "tasks": [{"id": "gate", "path": "g.txt", "sha256": _sha256(work / "g.txt"), "depends_on": [], "initial_status": "WAITING_APPROVAL"}],
+                    }],
+                },
+            )
+            digest = _validate(json.loads(manifest.read_text(encoding="utf-8")), allow_dependencies=True)["obj_f12"]["digest"]
+            db = state_dir / "bridge_goals.db"
+            engine = GoalEngine(db)
+            _admit(engine, _validate(json.loads(manifest.read_text(encoding="utf-8")), allow_dependencies=True))
+            gw = TelegramDecisionGateway(engine)
+            did = gw.journal.record_pending(
+                "obj_f12",
+                checkpoint_hash=engine.current_checkpoint_hash("obj_f12"),
+                situation="Approve gate",
+                choices=[{"id": "modify_instructions", "label": "Modify instructions", "action": "modify_instructions"}],
+                recommended_id="modify_instructions",
+                affected_task_ids=["gate"],
+            )
+            with closing(engine._connect()) as conn, conn:
+                conn.execute(
+                    """INSERT INTO decision_outbox
+                       (decision_id, stage, message, status, next_at, telegram_bot_id, telegram_chat_id, telegram_message_id)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (did, "choices", "Approve gate", "SENT", time.time(), 10, 999, 321),
+                )
+
+            grant_path = root / "grant.json"
+            env = {
+                "ECLIPSE_AGENTIC_RUNTIME": "0",
+                "ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES": "1",
+                "ECLIPSE_AGENTIC_STRICT_MODIFY": "1",
+                "ECLIPSE_AGENTIC_MANIFEST": str(manifest),
+                "ECLIPSE_AGENTIC_STAGING_GRANT": str(grant_path),
+            }
+
+            # Start receiver BEFORE grant exists
+            captured_pollers = []
+            class FakePoller:
+                def __init__(self, lane, bot, legacy, *, agentic_handler=None, **_k):
+                    self.agentic_handler = agentic_handler
+                    captured_pollers.append(self)
+
+            def fake_api_factory(_tok):
+                def _call(method, _payload):
+                    if method == "getMe":
+                        return {"ok": True, "result": {"id": 10}}
+                    if method == "getWebhookInfo":
+                        return {"ok": True, "result": {"url": ""}}
+                    return {"ok": True, "result": {}}
+                return _call
+
+            with patch.object(tr, "ManagedPoller", FakePoller), \
+                 patch.object(tr, "Lane", lambda *a: None):
+                factory = tr.make_factory(state_dir, ("tok", 10, 999, 999), api_factory=fake_api_factory, env=env)
+                with factory() as poller:
+                    # Issue grant AFTER receiver startup
+                    now = time.time()
+                    real_sha = installed_candidate_sha() or ("a" * 40)
+                    _write_owner_json(
+                        grant_path,
+                        {
+                            "schema_version": 1,
+                            "objective_id": "obj_f12",
+                            "manifest_digest": digest,
+                            "manifest_path": str(manifest),
+                            "candidate_sha": real_sha,
+                            "issued_at": now,
+                            "expires_at": now + 300,
+                            "revoked": False,
+                        },
+                    )
+                    res = poller.agentic_handler({
+                        "message": {
+                            "text": "Modify instructions: Approve gate",
+                            "from": {"id": 999, "is_bot": False},
+                            "chat": {"id": 999, "type": "private"},
+                            "reply_to_message": {"message_id": 321, "from": {"id": 10}},
+                        }
+                    })
+                    self.assertTrue(res)
+                    self.assertEqual(gw.journal.get(did)["status"], "RESOLVED")
+                    self.assertEqual(engine.graph.get_task("obj_f12", "gate").status, "READY")
 
 
 if __name__ == "__main__":
