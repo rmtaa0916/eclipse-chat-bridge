@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import time
 
 
 def make_sender(state_dir, *, env=None, api_factory=None):
@@ -109,7 +110,18 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None):
                 receipt = conn.execute("""SELECT telegram_message_id FROM decision_outbox
                     WHERE decision_id=? AND stage='choices' AND status='SENT'
                       AND telegram_bot_id=? AND telegram_chat_id=?""",(did,bot,chat)).fetchone()
-                if receipt is None or type(receipt[0]) is not int or receipt[0] <= 0:
+                if receipt is None:
+                    pending = conn.execute("""SELECT status,lease_until FROM decision_outbox
+                        WHERE decision_id=? AND stage='choices'""",(did,)).fetchone()
+                    if (pending and pending["status"] == "SENDING"
+                            and pending["lease_until"] is not None
+                            and pending["lease_until"] > time.time()):
+                        # Sender may already have delivered the notification, but
+                        # its confirmed receipt has not committed. Preserve the
+                        # update cursor and retry; never authorize on uncertainty.
+                        raise RuntimeError("delivery_receipt_pending")
+                    return False
+                if type(receipt[0]) is not int or receipt[0] <= 0:
                     return False
                 # If the user replies directly to a message, it must be the exact notification.
                 replied = m.get("reply_to_message")

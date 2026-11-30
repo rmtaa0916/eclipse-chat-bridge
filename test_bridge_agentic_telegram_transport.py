@@ -80,6 +80,23 @@ class BoundTelegramTests(unittest.TestCase):
         self.assertEqual(self.engine.graph.get_task("o","t").status,"BLOCKED")
         self.assertEqual(self.calls.count("sendMessage"),1)
 
+    def test_reply_waits_for_delivery_receipt_commit(self):
+        import sqlite3
+        import time
+        self.proposal()
+        with sqlite3.connect(self.engine.db_path) as conn:
+            conn.execute("""UPDATE decision_outbox SET status='SENDING',lease_until=?,
+                telegram_bot_id=NULL,telegram_chat_id=NULL,telegram_message_id=NULL
+                WHERE decision_id=? AND stage='choices'""",(time.time()+30,self.did))
+        self.assertFalse(self.router(self.update()))
+        self.assertEqual(self.gw.journal.get(self.did)["status"],"PENDING")
+        with sqlite3.connect(self.engine.db_path) as conn:
+            conn.execute("""UPDATE decision_outbox SET status='SENT',lease_until=NULL,
+                telegram_bot_id=123,telegram_chat_id=42,telegram_message_id=99
+                WHERE decision_id=? AND stage='choices'""",(self.did,))
+        self.assertTrue(self.router(self.update()))
+        self.assertEqual(self.gw.journal.get(self.did)["status"],"RESOLVED")
+
     def test_boolean_synthetic_delivery_does_not_authorize_live_reply(self):
         self.proposal(send=lambda _:True)
         self.assertTrue(self.router(self.update()))
