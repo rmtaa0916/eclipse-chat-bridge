@@ -23,6 +23,8 @@ class GoalEngine:
         *,
         verifier: GoalVerifier | None = None,
         memory_gate: Callable[[], tuple[bool, str, dict[str, Any]]] | None = None,
+        worker_id: str = "worker-0",
+        lease_ttl: float = 60.0,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -30,6 +32,8 @@ class GoalEngine:
         self.store = CheckpointStore(self.db_path)
         self.verifier = verifier or GoalVerifier()
         self.memory_gate = memory_gate or can_admit_run
+        self.worker_id = worker_id
+        self.lease_ttl = lease_ttl
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -48,6 +52,7 @@ class GoalEngine:
                     status TEXT NOT NULL,
                     budget_max_steps INTEGER NOT NULL DEFAULT 50,
                     steps_used INTEGER NOT NULL DEFAULT 0,
+                    version INTEGER NOT NULL DEFAULT 1,
                     updated_at REAL NOT NULL
                 )
                 """
@@ -60,19 +65,24 @@ class GoalEngine:
         *,
         acceptance_criteria: list[str] | tuple[str, ...] = (),
         budget_max_steps: int = 50,
-    ) -> None:
+    ) -> bool:
+        """Create an immutable-scope objective; returns False if it already exists (F6)."""
         now = time.time()
         with closing(self._connect()) as conn, conn:
-            conn.execute(
+            cur = conn.execute(
                 """
-                INSERT INTO objectives (objective_id, title, criteria_json, status, budget_max_steps, steps_used, updated_at)
-                VALUES (?, ?, ?, 'ACTIVE', ?, 0, ?)
+                INSERT INTO objectives (
+                    objective_id, title, criteria_json, status, budget_max_steps, steps_used, version, updated_at
+                ) VALUES (?, ?, ?, 'ACTIVE', ?, 0, 1, ?)
                 ON CONFLICT(objective_id) DO NOTHING
                 """,
-                (objective_id, title, json.dumps(list(acceptance_criteria)), int(budget_max_steps), now),
+                (objective_id, title, json.dumps(list(acceptance_criteria)), max(1, int(budget_max_steps)), now),
             )
-        self.store.put_memory(objective_id, "objective", "title", title)
-        self.store.put_memory(objective_id, "objective", "acceptance_criteria", list(acceptance_criteria))
+            inserted = cur.rowcount == 1
+        if inserted:
+            self.store.put_memory(objective_id, "objective", "title", title)
+            self.store.put_memory(objective_id, "objective", "acceptance_criteria", list(acceptance_criteria))
+        return inserted
 
     def get_objective(self, objective_id: str) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
@@ -89,6 +99,7 @@ class GoalEngine:
             "status": row["status"],
             "budget_max_steps": int(row["budget_max_steps"]),
             "steps_used": int(row["steps_used"]),
+            "version": int(row["version"]),
             "updated_at": float(row["updated_at"]),
         }
 
@@ -114,7 +125,7 @@ class GoalEngine:
         )
 
     def recover_pending_receipts(self, objective_id: str) -> list[str]:
-        """Reconcile completed checkpoints whose receipt was lost before delivery (P9)."""
+        """Reconcile only VERIFIED_PENDING_RECEIPT checkpoints whose receipt was lost (F1 & P9)."""
         recovered: list[str] = []
         for cp in self.store.list_pending_receipts(objective_id):
             task_id = cp["task_id"]
@@ -125,6 +136,38 @@ class GoalEngine:
             recovered.append(task_id)
         return recovered
 
+    def _reserve_budget_slots(self, objective_id: str, requested: int) -> int:
+        """Atomically reserve up to `requested` budget slots without exceeding budget_max_steps (F5)."""
+        reserved = 0
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            for _ in range(max(0, int(requested))):
+                cur = conn.execute(
+                    """
+                    UPDATE objectives
+                    SET steps_used = steps_used + 1, updated_at = ?
+                    WHERE objective_id = ? AND steps_used < budget_max_steps
+                    """,
+                    (now, objective_id),
+                )
+                if cur.rowcount != 1:
+                    break
+                reserved += 1
+        return reserved
+
+    def _release_budget_slots(self, objective_id: str, unused: int) -> None:
+        if unused <= 0:
+            return
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE objectives
+                SET steps_used = MAX(0, steps_used - ?), updated_at = ?
+                WHERE objective_id = ?
+                """,
+                (int(unused), time.time(), objective_id),
+            )
+
     def step(
         self,
         objective_id: str,
@@ -133,27 +176,40 @@ class GoalEngine:
         task_checks: dict[str, Callable[[dict[str, Any]], bool]] | None = None,
         max_parallel: int = 1,
     ) -> dict[str, Any]:
-        """Execute one memory-gated step of eligible tasks and verify outputs."""
+        """Execute one memory-gated, budget-reserved step of eligible tasks."""
+        reconciled_running = self.graph.reconcile_stale_running(objective_id)
         recovered = self.recover_pending_receipts(objective_id)
         obj = self.get_objective(objective_id)
         if not obj:
             raise KeyError(f"Unknown objective: {objective_id}")
         if obj["status"] in {"VERIFIED", "STOPPED", "FAILED"}:
-            return {"status": obj["status"], "executed": [], "recovered": recovered}
+            return {"status": obj["status"], "executed": [], "recovered": recovered, "reconciled": reconciled_running}
+
+        dag_errors = self.graph.validate_dag(objective_id)
+        if dag_errors:
+            self._set_objective_status(objective_id, "FAILED")
+            return {"status": "FAILED", "reason": "invalid_dag", "errors": dag_errors, "executed": [], "recovered": recovered}
 
         allowed, reason, _ = self.memory_gate()
         if not allowed:
             return {"status": "DEFERRED_MEMORY", "reason": reason, "executed": [], "recovered": recovered}
 
-        if obj["steps_used"] >= obj["budget_max_steps"]:
+        slots = self._reserve_budget_slots(objective_id, max_parallel)
+        if slots == 0:
             self._set_objective_status(objective_id, "FAILED")
             return {"status": "FAILED", "reason": "budget_exceeded", "executed": [], "recovered": recovered}
 
-        claimed = self.graph.claim_ready_tasks(objective_id, limit=max_parallel)
+        claimed = self.graph.claim_ready_tasks(
+            objective_id,
+            limit=slots,
+            worker_id=self.worker_id,
+            lease_ttl=self.lease_ttl,
+        )
+        self._release_budget_slots(objective_id, slots - len(claimed))
+
         executed: list[str] = []
         for node in claimed:
             executed.append(node.task_id)
-            self._increment_steps(objective_id)
             try:
                 out = executor(node)
             except Exception as exc:
@@ -162,15 +218,17 @@ class GoalEngine:
                 self.graph.mark_status(objective_id, node.task_id, next_status)
                 continue
 
-            self.store.save_checkpoint(objective_id, node.task_id, phase="COMPLETED", payload=out, receipt_delivered=False)
+            self.store.save_checkpoint(objective_id, node.task_id, phase="EXECUTED", payload=out, receipt_delivered=False)
             check_fn = (task_checks or {}).get(node.task_id)
             ver = self.verifier.verify_task_output(node.task_id, out, acceptance_check=check_fn)
             if ver.passed:
                 receipt = {"ok": True, "output": out, "evidence": ver.evidence_summary}
+                self.store.save_checkpoint(objective_id, node.task_id, phase="VERIFIED_PENDING_RECEIPT", payload=receipt, receipt_delivered=False)
                 self.graph.mark_status(objective_id, node.task_id, "VERIFIED", receipt=receipt)
                 self.store.mark_receipt_delivered(objective_id, node.task_id)
                 self.store.put_memory(objective_id, "evidence", f"receipt:{node.task_id}", receipt)
             else:
+                self.store.save_checkpoint(objective_id, node.task_id, phase="VERIFICATION_FAILED", payload=out, receipt_delivered=False)
                 self.store.put_memory(objective_id, "failure", node.task_id, {"unmet": list(ver.unmet_criteria)})
                 next_status = "FAILED" if node.attempts >= node.max_attempts else "READY"
                 self.graph.mark_status(objective_id, node.task_id, next_status, receipt={"ok": False, "unmet": list(ver.unmet_criteria)})
@@ -180,15 +238,9 @@ class GoalEngine:
             "status": self.get_objective(objective_id)["status"],
             "executed": executed,
             "recovered": recovered,
+            "reconciled": reconciled_running,
             "verification": final_ver,
         }
-
-    def _increment_steps(self, objective_id: str) -> None:
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
-                "UPDATE objectives SET steps_used = steps_used + 1, updated_at = ? WHERE objective_id = ?",
-                (time.time(), objective_id),
-            )
 
     def _set_objective_status(self, objective_id: str, status: str) -> None:
         with closing(self._connect()) as conn, conn:

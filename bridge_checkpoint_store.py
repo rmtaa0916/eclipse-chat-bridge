@@ -149,10 +149,10 @@ class CheckpointStore:
         }
 
     def list_pending_receipts(self, objective_id: str) -> list[dict[str, Any]]:
-        """Return completed checkpoints whose receipt was not yet delivered (P9)."""
+        """Return verified checkpoints whose receipt was not yet delivered (F1 & P9)."""
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM checkpoints WHERE objective_id = ? AND phase = 'COMPLETED' AND receipt_delivered = 0",
+                "SELECT * FROM checkpoints WHERE objective_id = ? AND phase = 'VERIFIED_PENDING_RECEIPT' AND receipt_delivered = 0",
                 (objective_id,),
             ).fetchall()
         return [

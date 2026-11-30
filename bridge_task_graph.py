@@ -33,6 +33,8 @@ class TaskNode:
     payload: dict[str, Any]
     result_receipt: dict[str, Any] | None
     updated_at: float
+    worker_id: str | None = None
+    lease_expires_at: float | None = None
 
 
 class TaskGraph:
@@ -63,11 +65,30 @@ class TaskGraph:
                     max_attempts INTEGER NOT NULL DEFAULT 2,
                     payload_json TEXT NOT NULL,
                     receipt_json TEXT,
+                    worker_id TEXT,
+                    lease_expires_at REAL,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (objective_id, task_id)
                 )
                 """
             )
+
+    def _has_cycle_if_added(self, objective_id: str, task_id: str, deps: list[str]) -> bool:
+        if task_id in deps:
+            return True
+        existing = {n.task_id: set(n.depends_on) for n in self.list_tasks(objective_id)}
+        existing[task_id] = set(deps)
+        stack = list(deps)
+        visited: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur == task_id:
+                return True
+            if cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(existing.get(cur, ()))
+        return False
 
     def add_task(
         self,
@@ -80,16 +101,19 @@ class TaskGraph:
         max_attempts: int = 2,
         payload: dict[str, Any] | None = None,
     ) -> None:
-        now = time.time()
         deps = list(dict.fromkeys(str(d) for d in depends_on if str(d)))
+        if self._has_cycle_if_added(objective_id, task_id, deps):
+            raise ValueError(f"Cycle detected in task graph for {task_id}")
+        now = time.time()
         initial_status = "PENDING" if deps else "READY"
         with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO task_nodes (
                     task_id, objective_id, title, lane, depends_on_json,
-                    status, attempts, max_attempts, payload_json, receipt_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, ?)
+                    status, attempts, max_attempts, payload_json, receipt_json,
+                    worker_id, lease_expires_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, NULL, ?)
                 ON CONFLICT(objective_id, task_id) DO NOTHING
                 """,
                 (
@@ -105,6 +129,19 @@ class TaskGraph:
                 ),
             )
 
+    def validate_dag(self, objective_id: str) -> list[str]:
+        """Return validation errors for missing prerequisites or dependency cycles (F4)."""
+        nodes = self.list_tasks(objective_id)
+        by_id = {n.task_id: n for n in nodes}
+        errors: list[str] = []
+        for node in nodes:
+            for dep in node.depends_on:
+                if dep not in by_id:
+                    errors.append(f"missing_dependency:{node.task_id}->{dep}")
+            if self._has_cycle_if_added(objective_id, node.task_id, list(node.depends_on)):
+                errors.append(f"cycle:{node.task_id}")
+        return errors
+
     def _row_to_node(self, row: sqlite3.Row) -> TaskNode:
         receipt_raw = row["receipt_json"]
         return TaskNode(
@@ -119,6 +156,8 @@ class TaskGraph:
             payload=json.loads(row["payload_json"]),
             result_receipt=json.loads(receipt_raw) if receipt_raw else None,
             updated_at=float(row["updated_at"]),
+            worker_id=row["worker_id"],
+            lease_expires_at=row["lease_expires_at"],
         )
 
     def list_tasks(self, objective_id: str) -> list[TaskNode]:
@@ -138,11 +177,15 @@ class TaskGraph:
         return self._row_to_node(row) if row else None
 
     def refresh_readiness(self, objective_id: str) -> list[TaskNode]:
-        """Promote PENDING tasks whose dependencies are all VERIFIED to READY."""
-        nodes = self.list_tasks(objective_id)
-        by_id = {n.task_id: n for n in nodes}
+        """Conditionally promote PENDING tasks whose dependencies are all VERIFIED to READY (F2)."""
         now = time.time()
         with closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT * FROM task_nodes WHERE objective_id = ? ORDER BY rowid ASC",
+                (objective_id,),
+            ).fetchall()
+            nodes = [self._row_to_node(r) for r in rows]
+            by_id = {n.task_id: n for n in nodes}
             for node in nodes:
                 if node.status != "PENDING":
                     continue
@@ -151,29 +194,62 @@ class TaskGraph:
                     for dep in node.depends_on
                 ):
                     conn.execute(
-                        "UPDATE task_nodes SET status = 'READY', updated_at = ? WHERE objective_id = ? AND task_id = ?",
+                        "UPDATE task_nodes SET status = 'READY', updated_at = ? WHERE objective_id = ? AND task_id = ? AND status = 'PENDING'",
                         (now, objective_id, node.task_id),
                     )
         return self.list_tasks(objective_id)
 
-    def claim_ready_tasks(self, objective_id: str, limit: int = 1) -> list[TaskNode]:
-        """Atomically transition up to `limit` READY tasks to RUNNING."""
-        self.refresh_readiness(objective_id)
-        now = time.time()
-        claimed: list[TaskNode] = []
+    def reconcile_stale_running(self, objective_id: str, *, now: float | None = None) -> list[str]:
+        """Reconcile RUNNING tasks whose worker lease has expired (F3)."""
+        ts = time.time() if now is None else now
+        reconciled: list[str] = []
         with closing(self._connect()) as conn, conn:
             rows = conn.execute(
-                "SELECT * FROM task_nodes WHERE objective_id = ? AND status = 'READY' ORDER BY rowid ASC LIMIT ?",
-                (objective_id, max(1, int(limit))),
+                "SELECT * FROM task_nodes WHERE objective_id = ? AND status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+                (objective_id, ts),
             ).fetchall()
-            for row in rows:
+            for r in rows:
+                next_status = "FAILED" if int(r["attempts"]) >= int(r["max_attempts"]) else "READY"
                 updated = conn.execute(
                     """
                     UPDATE task_nodes
-                    SET status = 'RUNNING', attempts = attempts + 1, updated_at = ?
+                    SET status = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ?
+                    WHERE objective_id = ? AND task_id = ? AND status = 'RUNNING'
+                    """,
+                    (next_status, ts, objective_id, r["task_id"]),
+                )
+                if updated.rowcount == 1:
+                    reconciled.append(r["task_id"])
+        return reconciled
+
+    def claim_ready_tasks(
+        self,
+        objective_id: str,
+        limit: int = 1,
+        *,
+        worker_id: str = "worker-0",
+        lease_ttl: float = 60.0,
+    ) -> list[TaskNode]:
+        """Atomically transition up to `limit` READY tasks to RUNNING with worker lease (F2)."""
+        self.refresh_readiness(objective_id)
+        now = time.time()
+        expires = now + max(1.0, float(lease_ttl))
+        claimed: list[TaskNode] = []
+        with closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT * FROM task_nodes WHERE objective_id = ? AND status = 'READY' ORDER BY rowid ASC",
+                (objective_id,),
+            ).fetchall()
+            for row in rows:
+                if len(claimed) >= max(1, int(limit)):
+                    break
+                updated = conn.execute(
+                    """
+                    UPDATE task_nodes
+                    SET status = 'RUNNING', attempts = attempts + 1, worker_id = ?, lease_expires_at = ?, updated_at = ?
                     WHERE objective_id = ? AND task_id = ? AND status = 'READY'
                     """,
-                    (now, objective_id, row["task_id"]),
+                    (worker_id, expires, now, objective_id, row["task_id"]),
                 )
                 if updated.rowcount == 1:
                     refreshed = conn.execute(
@@ -199,12 +275,12 @@ class TaskGraph:
         with closing(self._connect()) as conn, conn:
             if receipt is not None:
                 conn.execute(
-                    "UPDATE task_nodes SET status = ?, receipt_json = ?, updated_at = ? WHERE objective_id = ? AND task_id = ?",
+                    "UPDATE task_nodes SET status = ?, receipt_json = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ? WHERE objective_id = ? AND task_id = ?",
                     (status, receipt_json, now, objective_id, task_id),
                 )
             else:
                 conn.execute(
-                    "UPDATE task_nodes SET status = ?, updated_at = ? WHERE objective_id = ? AND task_id = ?",
+                    "UPDATE task_nodes SET status = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ? WHERE objective_id = ? AND task_id = ?",
                     (status, now, objective_id, task_id),
                 )
         self.refresh_readiness(objective_id)
