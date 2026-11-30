@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -95,7 +96,7 @@ def run_agentic_demo_001(work_dir: Path | None = None) -> dict[str, Any]:
 
 def run_fifo_vs_multilane_benchmark() -> dict[str, Any]:
     """Compare single-worker FIFO vs concurrent multi-lane execution on identical tasks."""
-    def _run(max_workers: int) -> float:
+    def _run(max_workers: int) -> dict[str, Any]:
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "bench.db"
             gov = ResourceGovernor(admit_fn=lambda **_k: (True, "ok", {"mem_available_kib": 2048 * 1024}), load_fn=lambda: (0.1, 0.1, 0.1))
@@ -106,17 +107,38 @@ def run_fifo_vs_multilane_benchmark() -> dict[str, Any]:
             engine.add_milestone("bench", "r2", "Read 2", lane="read_only")
             engine.add_milestone("bench", "r3", "Read 3", lane="read_only")
             pool = AgenticWorkerPool(engine, scheduler=MultiLaneScheduler(governor=gov, db_path=db), max_workers=max_workers)
+            lock = threading.Lock()
+            active = 0
+            peak = 0
+            def execute(_node: TaskNode) -> dict[str, Any]:
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    # Model a bounded I/O operation rather than a 50 ms scheduling microbenchmark.
+                    time.sleep(0.20)
+                    return {"ok": True}
+                finally:
+                    with lock:
+                        active -= 1
+
             t0 = time.monotonic()
             for _ in range(5):
-                res = pool.run_cycle("bench", lambda _n: (time.sleep(0.05), {"ok": True})[1])
+                res = pool.run_cycle("bench", execute)
                 if res["status"] == "VERIFIED":
                     break
-            return time.monotonic() - t0
+            return {"seconds": time.monotonic() - t0, "peak": peak, "status": res["status"]}
 
-    fifo_sec = _run(1)
-    multi_sec = _run(4)
+    fifo = _run(1)
+    multi = _run(4)
     return {
-        "fifo_sec": round(fifo_sec, 4),
-        "multilane_sec": round(multi_sec, 4),
-        "speedup_ratio": round(fifo_sec / max(0.001, multi_sec), 2),
+        "fifo_sec": round(fifo["seconds"], 4),
+        "multilane_sec": round(multi["seconds"], 4),
+        "speedup_ratio": round(fifo["seconds"] / max(0.001, multi["seconds"]), 2),
+        "fifo_peak_concurrency": fifo["peak"],
+        "multilane_peak_concurrency": multi["peak"],
+        "fifo_status": fifo["status"],
+        "multilane_status": multi["status"],
+        "synthetic_io_delay_sec": 0.20,
     }
