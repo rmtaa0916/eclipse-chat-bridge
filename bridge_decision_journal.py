@@ -260,7 +260,11 @@ class DecisionJournal:
                     ("EXPIRED" if current else "STALE_REJECTED",clock,old))
                 # Keep the original confirmed receipt intact for audit.
                 if not can_renew:
-                    renewed.append({"old":old,"status":"EXPIRED" if current else "STALE_REJECTED"})
+                    status="EXPIRED" if current else "STALE_REJECTED"
+                    if current and awaiting and row["renewal_count"]>=2:
+                        status="RECOVERY_EXHAUSTED"
+                        conn.execute("UPDATE decision_journal SET status=? WHERE decision_id=?",(status,old))
+                    renewed.append({"old":old,"status":status})
                     continue
                 conn.execute("""INSERT INTO decision_journal(decision_id,objective_id,checkpoint_hash,
                     situation,choices_json,affected_tasks_json,recommended_id,status,created_at,renewal_count,replaces_decision_id)
@@ -330,8 +334,11 @@ class DecisionJournal:
                     choices_json,affected_tasks_json,recommended_id,status,created_at,renewal_count,replaces_decision_id)
                     VALUES(?,?,?,?,?,?,'','WAITING_AI_SESSION',?,?,?)""",
                     (new,oid,cp,json.dumps(fresh),"[]",json.dumps(tasks),now,row["renewal_count"]+1,old))
-                # No stale AI-generated menu, no automatic approval, no new outbound
-                # notification until a fresh authorized response is supplied.
+                # Inform the operator once through the existing durable outbox.
+                # This is a blocker notice, not a fabricated choice menu.
+                DecisionOutbox.enqueue(conn,new,"waiting",
+                    "ECLIPSE BRIDGE: objective changed; fresh originating-session guidance required.\n"
+                    +"Decision reference: "+new)
                 results.append({"old":old,"new":new,"status":"WAITING_AI_SESSION"})
         return results
 

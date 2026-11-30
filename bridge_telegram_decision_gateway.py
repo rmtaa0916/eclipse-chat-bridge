@@ -147,8 +147,13 @@ class TelegramDecisionGateway:
         def persist_resolution(conn, row):
             extra = {}
             if selected_id == "modify_instructions" and custom_instruction:
+                affected=frozenset(json.loads(row["affected_tasks_json"]))
+                # Legacy trusted direct gateway callers may explicitly work at
+                # objective scope; managed receipt-bound replies never inherit it.
+                scope=affected if affected or authorize is not None else None
                 extra["instruction_result"] = self.interpreter.apply(
-                    row["objective_id"], custom_instruction, conn=conn)
+                    row["objective_id"], custom_instruction, conn=conn,
+                    allowed_task_ids=scope)
             self.bus.publish_in_transaction(
                 conn, "decision.resolved",
                 {"decision_id": decision_id, "selected_choice_id": selected_id},

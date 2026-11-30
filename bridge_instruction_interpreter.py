@@ -20,11 +20,11 @@ class InstructionInterpreter:
         self.registry = registry or CapabilityRegistry(load_defaults=True)
 
     def apply(self, objective_id: str, instruction_text: str, *,
-              conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+              conn: sqlite3.Connection | None = None, allowed_task_ids=None) -> dict[str, Any]:
         if conn is None:
             with closing(self.engine._connect()) as owned, owned:
                 owned.execute("BEGIN IMMEDIATE")
-                result = self.apply(objective_id, instruction_text, conn=owned)
+                result = self.apply(objective_id, instruction_text, conn=owned, allowed_task_ids=allowed_task_ids)
             self.engine.graph.refresh_readiness(objective_id)
             return result
 
@@ -63,6 +63,9 @@ class InstructionInterpreter:
         if directive is None:
             return {"objective_id":objective_id,"instruction":text,"applied":["recorded_constraint"],
                     "rejected":["requires_review"],"constraints":constraints}
+        if allowed_task_ids is not None and directive.group(2) not in allowed_task_ids:
+            return {"objective_id":objective_id,"instruction":text,"applied":["recorded_constraint"],
+                    "rejected":["task_outside_decision_scope"],"constraints":constraints}
         for m in ([directive] if directive.group(1).lower() in {"skip","defer"} else []):
             tid = m.group(2)
             cur = conn.execute("""UPDATE task_nodes SET status='BLOCKED',receipt_json=?,

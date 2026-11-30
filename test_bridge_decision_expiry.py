@@ -29,7 +29,8 @@ class ExpiryTests(unittest.TestCase):
   self.assertFalse(self.j.resolve(self.did,selected_choice_id="approve",current_checkpoint_hash=self.cp)["accepted"])
   self.assertIn(new,self.b.get(new,"choices")["message"])
   self.send(new,100);new2=self.renew()[0]["new"];self.send(new2,101)
-  self.assertEqual(self.renew()[0]["status"],"EXPIRED");self.assertEqual(self.renew(),[])
+  self.assertEqual(self.renew()[0]["status"],"RECOVERY_EXHAUSTED");self.assertEqual(self.renew(),[])
+  self.assertEqual(self.j.get(new2)["status"],"RECOVERY_EXHAUSTED")
  def test_drift_never_renews_stale_menu(self):
   self.e.add_milestone("o","independent","Other")
   self.assertEqual(self.renew()[0]["status"],"STALE_REJECTED")
