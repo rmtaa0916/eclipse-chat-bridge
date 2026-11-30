@@ -1,0 +1,17 @@
+import tempfile,unittest
+from pathlib import Path
+from bridge_goal_engine import GoalEngine
+from bridge_instruction_interpreter import InstructionInterpreter
+class InstructionSafety(unittest.TestCase):
+ def test_negation_and_prose_do_not_mutate(self):
+  with tempfile.TemporaryDirectory() as d:
+   engine=GoalEngine(Path(d)/"goals.db")
+   engine.create_objective("o","Test")
+   engine.add_milestone("o","t","Task")
+   before=engine.graph.get_task("o","t").status
+   i=InstructionInterpreter(engine)
+   for text in ["Do not defer t","Maybe skip t if needed","defer t and approve x"]:
+    self.assertIn("requires_review",i.apply("o",text)["rejected"])
+    self.assertEqual(engine.graph.get_task("o","t").status,before)
+   self.assertIn("deferred:t",i.apply("o","defer t")["applied"])
+   self.assertEqual(engine.graph.get_task("o","t").status,"BLOCKED")

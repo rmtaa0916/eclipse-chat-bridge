@@ -50,8 +50,14 @@ class InstructionInterpreter:
             (objective_id,json.dumps(constraints),now))
 
         applied, rejected = ["recorded_constraint"], []
-        for m in re.finditer(r"\b(?:skip|defer)\s+([a-zA-Z0-9_-]+)", text, re.IGNORECASE):
-            tid = m.group(1)
+        # Free-form prose is a proposal, not a command. Only a complete,
+        # unambiguous single-task directive can mutate task state.
+        directive=re.fullmatch(r"(skip|defer|unblock|retry|approve)\s+([a-zA-Z0-9_-]+)",text,re.IGNORECASE)
+        if directive is None:
+            return {"objective_id":objective_id,"instruction":text,"applied":["recorded_constraint"],
+                    "rejected":["requires_review"],"constraints":constraints}
+        for m in ([directive] if directive.group(1).lower() in {"skip","defer"} else []):
+            tid = m.group(2)
             cur = conn.execute("""UPDATE task_nodes SET status='BLOCKED',receipt_json=?,
                 worker_id=NULL,lease_expires_at=NULL,updated_at=?
                 WHERE objective_id=? AND task_id=? AND status IN ('PENDING','READY','WAITING_APPROVAL','APPROVED')""",
@@ -59,8 +65,8 @@ class InstructionInterpreter:
             if cur.rowcount:
                 applied.append(f"deferred:{tid}")
 
-        for m in re.finditer(r"\b(?:unblock|retry|approve)\s+([a-zA-Z0-9_-]+)", text, re.IGNORECASE):
-            tid = m.group(1)
+        for m in ([directive] if directive.group(1).lower() in {"unblock","retry","approve"} else []):
+            tid = m.group(2)
             row = conn.execute("SELECT * FROM task_nodes WHERE objective_id=? AND task_id=?",
                                (objective_id,tid)).fetchone()
             if row is None or row["status"] not in {"BLOCKED","WAITING_APPROVAL"}:
