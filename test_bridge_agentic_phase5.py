@@ -81,13 +81,14 @@ class AgenticPhase5Tests(unittest.TestCase):
                 },
             )
             register_default_handlers(engine, reg, bus, gw)
-            prop = gw.present_decision({"objective_id": "o-i3", "checkpoint_hash": "cp-1", "task_id": "t1", "situation": "Blocked"})
+            cp = engine.current_checkpoint_hash("o-i3")
+            prop = gw.present_decision({"objective_id": "o-i3", "checkpoint_hash": cp, "task_id": "t1", "situation": "Blocked"})
             res = gw.handle_telegram_reply(
                 sender_id="1",
                 allowed_senders={"1"},
                 decision_id=prop["decision_id"],
                 reply_text="1",
-                current_checkpoint_hash="cp-1",
+                current_checkpoint_hash=cp,
             )
             self.assertTrue(res["accepted"])
             bus.dispatch_pending(objective_id="o-i3")

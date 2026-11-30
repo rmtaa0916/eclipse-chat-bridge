@@ -15,6 +15,7 @@ import re
 import sqlite3
 import stat
 import time
+from uuid import UUID
 
 from bridge_goal_engine import GoalEngine
 from bridge_worker_pool import build_scoped_executor
@@ -55,7 +56,7 @@ def _validate(data):
         raise ValueError("invalid_objective_count")
     plans = {}
     for obj in objectives:
-        if not isinstance(obj, dict) or set(obj) != {"id", "title", "root", "tasks"}:
+        if not isinstance(obj, dict) or set(obj) not in ({"id", "title", "root", "tasks"}, {"id", "title", "root", "tasks", "origin_conv_uuid"}):
             raise ValueError("invalid_objective")
         oid, title, root, tasks = obj["id"], obj["title"], obj["root"], obj["tasks"]
         if not isinstance(oid, str) or not _ID.fullmatch(oid) or oid in plans:
@@ -86,6 +87,11 @@ def _validate(data):
             spec[tid] = {"action": "verify_file", "capability": "read_file",
                          "path": relative, "expected_hash": digest}
         plan = {"title": title, "root": str(root), "tasks": spec}
+        if "origin_conv_uuid" in obj:
+            origin = obj["origin_conv_uuid"]
+            if not isinstance(origin, str) or str(UUID(origin)) != origin:
+                raise ValueError("invalid_origin_conversation")
+            plan["origin_conv_uuid"] = origin
         plan["digest"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
         plans[oid] = plan
     return plans
@@ -110,8 +116,11 @@ def _admit(engine: GoalEngine, plans):
                         (task_id,objective_id,title,lane,depends_on_json,status,attempts,max_attempts,payload_json,updated_at)
                         VALUES(?,?,?,'read_only','[]','READY',0,2,?,?)""",
                         (tid, oid, tid, json.dumps(payload), now))
-                for key, value in (("title", plan["title"]), ("acceptance_criteria", criteria),
-                                   ("managed_manifest_digest", plan["digest"])):
+                memory = [("title", plan["title"]), ("acceptance_criteria", criteria),
+                          ("managed_manifest_digest", plan["digest"])]
+                if "origin_conv_uuid" in plan:
+                    memory.append(("origin_conv_uuid",plan["origin_conv_uuid"]))
+                for key, value in memory:
                     conn.execute("""INSERT INTO working_memory
                         (objective_id,category,mem_key,value_json,updated_at)
                         VALUES(?,'objective',?,?,?)""", (oid, key, json.dumps(value), now))
@@ -137,7 +146,7 @@ def _admit(engine: GoalEngine, plans):
 
 
 def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
-                         min_interval_sec=5.0, send_fn=None):
+                         min_interval_sec=5.0, send_fn=None, response_path=None):
     """Watcher entry point; fail closed when local operator configuration is absent."""
     active = os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1" if enabled is None else bool(enabled)
     if not active:
@@ -162,9 +171,40 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
             raise PermissionError("managed_task_not_in_approved_manifest")
         return executor(node)
 
+    # A local owner explicitly supplies a response from the authorized session.
+    # No automatic browser access and no inference of session authority from DB memory.
+    response_source = response_path or os.environ.get("ECLIPSE_AGENTIC_ORIGIN_RESPONSE")
+    def response_provider(waiting):
+        if not response_source:
+            return None
+        plan = accepted.get(waiting["objective_id"])
+        if not plan or not plan.get("origin_conv_uuid"):
+            return None
+        try:
+            envelope = _read_manifest(Path(response_source))
+        except FileNotFoundError:
+            return None
+        if not isinstance(envelope, dict) or set(envelope) != {
+                "schema_version","objective_id","decision_id","checkpoint_hash","origin_conv_uuid","response"}:
+            return None
+        if (envelope["schema_version"] != 1
+                or envelope["objective_id"] != waiting["objective_id"]
+                or envelope["decision_id"] != waiting["decision_id"]
+                or envelope["checkpoint_hash"] != waiting["checkpoint_hash"]
+                or envelope["origin_conv_uuid"] != plan["origin_conv_uuid"]
+                or waiting["context_packet"].get("origin_conv_uuid") != plan["origin_conv_uuid"]):
+            return None
+        raw = envelope["response"]
+        if (not isinstance(raw, dict) or not isinstance(raw.get("choices"), list)
+                or not 1 <= len(raw["choices"]) <= 8
+                or not all(isinstance(c, dict) for c in raw["choices"])):
+            return None
+        return raw
+
     from bridge_telegram_decision_gateway import agentic_runtime_tick
     result = agentic_runtime_tick(state_dir, enabled=True, min_interval_sec=0,
-        executor=dispatch, allowed_objectives=frozenset(accepted), send_fn=send_fn)
+        executor=dispatch, allowed_objectives=frozenset(accepted), send_fn=send_fn,
+        waiting_response_provider=response_provider)
     result["manifest_accepted"] = sorted(accepted)
     result["manifest_rejected"] = sorted(set(plans) - set(accepted))
     return result

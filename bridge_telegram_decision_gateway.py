@@ -140,25 +140,29 @@ class TelegramDecisionGateway:
         if selected_id == "modify_instructions" and not custom_instruction:
             return {"accepted": False, "reason": "empty_modify_instruction"}
 
+        if custom_instruction and len(custom_instruction) > 4096:
+            return {"accepted": False, "reason": "instruction_too_long"}
+
+        def persist_resolution(conn, row):
+            extra = {}
+            if selected_id == "modify_instructions" and custom_instruction:
+                extra["instruction_result"] = self.interpreter.apply(
+                    row["objective_id"], custom_instruction, conn=conn)
+            self.bus.publish_in_transaction(
+                conn, "decision.resolved",
+                {"decision_id": decision_id, "selected_choice_id": selected_id},
+                objective_id=row["objective_id"], dedupe_key=f"dec_resolved:{decision_id}")
+            return extra
+
         res = self.journal.resolve(
-            decision_id,
-            selected_choice_id=selected_id,
+            decision_id, selected_choice_id=selected_id,
             current_checkpoint_hash=current_checkpoint_hash,
             custom_instruction=custom_instruction,
+            live_checkpoint=lambda oid, conn: self.engine.current_checkpoint_hash(oid, conn=conn),
+            on_resolved=persist_resolution,
         )
-        if not res.get("accepted"):
-            return res
-
-        if selected_id == "modify_instructions" and custom_instruction:
-            interp = self.interpreter.apply(dec["objective_id"], custom_instruction)
-            res["instruction_result"] = interp
-
-        self.bus.publish(
-            "decision.resolved",
-            {"decision_id": decision_id, "selected_choice_id": selected_id},
-            objective_id=dec["objective_id"],
-            dedupe_key=f"dec_resolved:{decision_id}",
-        )
+        if res.get("accepted") and selected_id == "modify_instructions":
+            self.engine.graph.refresh_readiness(dec["objective_id"])
         return res
 
     def apply_resolved_decision(self, objective_id: str, decision_id: str, selected_choice_id: str) -> dict[str, Any]:
@@ -478,6 +482,7 @@ def agentic_runtime_tick(
     executor: Callable[[Any], dict[str, Any]] | None = None,
     authorized_roots: dict[str, Path] | None = None,
     allowed_objectives: frozenset[str] | None = None,
+    waiting_response_provider: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     send_fn: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Feature-flagged, throttled watcher tick with objective dispatch & registered handlers (B1-B3, I1, I6)."""
@@ -522,6 +527,22 @@ def agentic_runtime_tick(
     else:
         dispatched = [eid for oid in sorted(allowed_objectives)
                       for eid in bus.dispatch_pending(objective_id=oid, limit=3, isolate_failures=True)]
+    resumed = []
+    if waiting_response_provider is not None:
+        for waiting in gateway.journal.list_waiting_ai():
+            if allowed_objectives is not None and waiting["objective_id"] not in allowed_objectives:
+                continue
+            if not gateway._checkpoint_current(waiting["objective_id"], waiting["checkpoint_hash"]):
+                continue
+            response = waiting_response_provider(waiting)
+            if response is None:
+                continue
+            # Provider supplied by the trusted operator. Only one response per tick.
+            bound = TelegramDecisionGateway(engine, registry=registry, bus=bus,
+                                            ai_generator=lambda _packet: response)
+            resumed.append(bound.resume_waiting_decision(
+                waiting["decision_id"], send_fn=send_fn or send_telegram_notification))
+            break
     delivery_recovery = gateway.outbox.retry_due(
         send_fn or send_telegram_notification, limit=2,
         checkpoint_current=gateway._checkpoint_current, allowed_objectives=allowed_objectives,
@@ -538,6 +559,7 @@ def agentic_runtime_tick(
         "dispatched_cycles": dispatched_cycles,
         "dispatched_events": len(dispatched),
         "delivery_recovery": delivery_recovery,
+        "resumed_decisions": [r.get("decision_id") for r in resumed],
         "cleaned_locks": cleaned_locks,
         "snapshot": snapshot,
     }

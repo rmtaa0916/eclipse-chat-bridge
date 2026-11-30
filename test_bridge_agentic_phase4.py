@@ -110,13 +110,14 @@ class AgenticPhase4Tests(unittest.TestCase):
                 }
 
             gw = TelegramDecisionGateway(engine, registry=reg, ai_generator=fake_chatgpt)
-            prop = gw.present_decision({"objective_id": "obj-f16", "checkpoint_hash": "cp-1", "situation": "Need choice"})
+            cp = engine.current_checkpoint_hash("obj-f16")
+            prop = gw.present_decision({"objective_id": "obj-f16", "checkpoint_hash": cp, "situation": "Need choice"})
             dec_id = prop["decision_id"]
 
-            unauth = gw.handle_telegram_reply(sender_id="999", allowed_senders={"123"}, decision_id=dec_id, reply_text="1", current_checkpoint_hash="cp-1")
+            unauth = gw.handle_telegram_reply(sender_id="999", allowed_senders={"123"}, decision_id=dec_id, reply_text="1", current_checkpoint_hash=cp)
             self.assertEqual(unauth["reason"], "unauthorized_sender")
 
-            bad_choice = gw.handle_telegram_reply(sender_id="123", allowed_senders={"123"}, decision_id=dec_id, reply_text="99", current_checkpoint_hash="cp-1")
+            bad_choice = gw.handle_telegram_reply(sender_id="123", allowed_senders={"123"}, decision_id=dec_id, reply_text="99", current_checkpoint_hash=cp)
             self.assertEqual(bad_choice["reason"], "invalid_choice_selection")
 
             ok_mod = gw.handle_telegram_reply(
@@ -124,7 +125,7 @@ class AgenticPhase4Tests(unittest.TestCase):
                 allowed_senders={"123"},
                 decision_id=dec_id,
                 reply_text="Modify instructions: defer m1",
-                current_checkpoint_hash="cp-1",
+                current_checkpoint_hash=cp,
             )
             self.assertTrue(ok_mod["accepted"])
             self.assertEqual(engine.graph.get_task("obj-f16", "m1").status, "BLOCKED")
