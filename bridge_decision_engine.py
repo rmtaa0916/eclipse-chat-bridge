@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 import hashlib
+import re
 
 from bridge_decision_outbox import DecisionOutbox
 
@@ -66,6 +67,22 @@ class DecisionEngine:
             if existing is not None:
                 return existing
         raw = self.ai_generator(packet) if self.ai_generator is not None else None
+        # Never synthesize a choice menu from invalid or ambiguous AI output.
+        if isinstance(raw,dict):
+            proposed=raw.get("choices")
+            ids=set()
+            valid=isinstance(proposed,list) and 1<=len(proposed)<=8
+            for c in proposed if valid else []:
+                cid=c.get("id") if isinstance(c,dict) else None
+                label=c.get("label") if isinstance(c,dict) else None
+                if (not isinstance(cid,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",cid)
+                    or cid.casefold() in ids or not isinstance(label,str) or not label.strip()
+                    or len(label)>120 or not self.validator.validate_choice(c)[0]
+                    or ((cid=="modify_instructions")!=(c.get("action")=="modify_instructions"))):
+                    valid=False;break
+                ids.add(cid.casefold())
+            if not valid:raw=None
+        else:raw=None
 
         if not raw or not raw.get("choices"):
             notice = self.format_blocker_notice(
