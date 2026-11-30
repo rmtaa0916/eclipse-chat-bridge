@@ -537,7 +537,13 @@ def agentic_runtime_tick(
     scope=sorted(active_objs)
     dispatched=[eid for oid in scope for eid in bus.dispatch_pending(
         objective_id=oid,limit=3,isolate_failures=True,only_topics={"decision.resolved"})]
+    # A bounded pre-pass may leave applicable decisions pending or leased.
+    # Never dispatch new work for those objectives until the backlog is drained.
+    with closing(sqlite3.connect(str(db_path),timeout=5.0)) as conn:
+        pending_resolution={r[0] for r in conn.execute(
+            "SELECT DISTINCT objective_id FROM bridge_events WHERE topic='decision.resolved' AND status!='ACKED'")}
     for obj_id in active_objs:
+        if obj_id in pending_resolution:continue
         if engine.get_objective(obj_id)["status"]=="ACTIVE":
             dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, effective_executor)})
 
