@@ -272,7 +272,7 @@ def build_dashboard_lines(state: dict, frame: int = 0, flash_message: str = "") 
     bar_sep = "─" * box_w
     out.append(f" {CYAN}┌{bar_sep}┐{RESET}")
     out.append(f" {CYAN}│{RESET} {BOLD}Daemon State:{RESET}   {status_badge}  {MUTED}│{RESET} {BOLD}Telemetry:{RESET} {pulse_indicator}")
-    
+
     # Doc URL truncated gracefully
     doc_display = f"https://docs.google.com/document/d/{state['doc_id']}/edit"
     if len(doc_display) > box_w - 18:
@@ -759,15 +759,15 @@ def run_live_monitor(duration_seconds: float = 0) -> None:
         enter_screen()
         sys.stdout.write("\033[?25l\033[2J")
         sys.stdout.flush()
-        
+
         last_state_check = 0.0
         cached_state = get_bridge_state()
-        
+
         while True:
             now = time.monotonic()
             if duration_seconds > 0 and (now - start_time) >= duration_seconds:
                 break
-                
+
             # Non-blocking keypress check (instant exit on any key)
             if sys.stdin.isatty():
                 r, _, _ = select.select([sys.stdin], [], [], 0)

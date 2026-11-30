@@ -1,3 +1,4 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -135,6 +136,7 @@ class QueueAuthenticationTests(unittest.TestCase):
             work.assert_called_once()
 
 class SharedStateTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("eclipse_android_auth_state"), "requires companion ECLIPSE engine")
     def test_keyguard_and_authentication_must_both_confirm(self):
         from eclipse_android_auth_state import screen_unlocked
         header='User "Owner" (id=0, flags=0x13) (current): deviceLocked=0'
@@ -164,12 +166,20 @@ class NativeAndEngineTests(unittest.TestCase):
             self.assertTrue(bridge_screen_auth.authenticate(b)["verified"])
             core.assert_not_called()
         b._call.assert_called_once_with("shell","wm","dismiss-keyguard")
+    @unittest.skipUnless(importlib.util.find_spec("eclipse_device_lease"), "requires companion ECLIPSE engine")
     def test_engine_uses_shared_executor_without_nested_lease(self):
         import eclipse_device_lease
+        from contextlib import ExitStack
+        import bridge_device_lifecycle
         work=Mock(return_value=42)
-        with patch("bridge_device_lifecycle.screen_auth_enabled",return_value=True), \
-             patch("bridge_device_lifecycle.execute_with_device",side_effect=lambda req,work,**kw:work()) as dispatch, \
-             patch.object(eclipse_device_lease,"device_lease") as lease:
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(bridge_device_lifecycle,"screen_auth_enabled",return_value=True))
+            if importlib.util.find_spec("eclipse_android_auth_state") is not None:
+                legacy=importlib.import_module("eclipse_android_auth_state")
+                if hasattr(legacy,"screen_auth_enabled"):
+                    stack.enter_context(patch.object(legacy,"screen_auth_enabled",return_value=True))
+            dispatch=stack.enter_context(patch.object(bridge_device_lifecycle,"execute_with_device",side_effect=lambda req,work,**kw:work()))
+            lease=stack.enter_context(patch.object(eclipse_device_lease,"device_lease"))
             self.assertEqual(eclipse_device_lease.guard_provider_exchange(work)(),42)
             dispatch.assert_called_once();work.assert_called_once();lease.assert_not_called()
 
