@@ -125,14 +125,22 @@ class DecisionOutbox:
 
     def retry_due(self, send_fn: Callable[[str], Any], *, limit: int = 2,
                   now: float | None = None,
-                  checkpoint_current: Callable[[str, str], bool] | None = None) -> list[dict[str, str]]:
+                  checkpoint_current: Callable[[str, str], bool] | None = None,
+                  allowed_objectives: frozenset[str] | None = None) -> list[dict[str, str]]:
         clock = time.time() if now is None else now
+        if allowed_objectives is not None and not allowed_objectives:
+            return []
+        where = "((b.status IN ('PENDING','RETRY') AND b.next_at<=?) OR (b.status='SENDING' AND b.lease_until<=?))"
+        params = [clock, clock]
+        if allowed_objectives is not None:
+            where += " AND d.objective_id IN (" + ",".join("?" for _ in allowed_objectives) + ")"
+            params.extend(sorted(allowed_objectives))
         with closing(self._connect()) as conn:
-            rows = conn.execute("""SELECT decision_id,stage FROM decision_outbox
-                                   WHERE (status IN ('PENDING','RETRY') AND next_at<=?)
-                                      OR (status='SENDING' AND lease_until<=?)
-                                   ORDER BY next_at LIMIT ?""",
-                                (clock, clock, max(0, min(int(limit), 8)))).fetchall()
+            rows = conn.execute(
+                f"""SELECT b.decision_id,b.stage FROM decision_outbox b
+                    JOIN decision_journal d ON d.decision_id=b.decision_id
+                    WHERE {where} ORDER BY b.next_at LIMIT ?""",
+                (*params, max(0, min(int(limit), 8)))).fetchall()
         return [{"decision_id": r["decision_id"], "stage": r["stage"],
                  "status": self.deliver(r["decision_id"], r["stage"], send_fn,
                                         now=now, checkpoint_current=checkpoint_current)}
