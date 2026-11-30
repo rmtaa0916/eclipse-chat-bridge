@@ -477,6 +477,7 @@ def agentic_runtime_tick(
     ai_generator: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     executor: Callable[[Any], dict[str, Any]] | None = None,
     authorized_roots: dict[str, Path] | None = None,
+    allowed_objectives: frozenset[str] | None = None,
     send_fn: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Feature-flagged, throttled watcher tick with objective dispatch & registered handlers (B1-B3, I1, I6)."""
@@ -511,13 +512,19 @@ def agentic_runtime_tick(
             r[0]
             for r in conn.execute("SELECT objective_id FROM objectives WHERE status = 'ACTIVE'").fetchall()
         ]
+    if allowed_objectives is not None:
+        active_objs = [oid for oid in active_objs if oid in allowed_objectives]
     for obj_id in active_objs:
         dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, effective_executor)})
 
-    dispatched = bus.dispatch_pending(limit=25, isolate_failures=True)
+    if allowed_objectives is None:
+        dispatched = bus.dispatch_pending(limit=25, isolate_failures=True)
+    else:
+        dispatched = [eid for oid in sorted(allowed_objectives)
+                      for eid in bus.dispatch_pending(objective_id=oid, limit=3, isolate_failures=True)]
     delivery_recovery = gateway.outbox.retry_due(
         send_fn or send_telegram_notification, limit=2,
-        checkpoint_current=gateway._checkpoint_current,
+        checkpoint_current=gateway._checkpoint_current, allowed_objectives=allowed_objectives,
     )
     cleaned_locks = MultiLaneScheduler(db_path=db_path).reconcile_expired_locks()
     snapshot = build_agentic_status_snapshot(db_path)

@@ -9,6 +9,8 @@ import sqlite3
 import time
 from typing import Any
 
+from bridge_capability_registry import CapabilityRegistry
+
 VALID_TASK_STATUSES = frozenset({
     "PENDING",
     "READY",
@@ -213,18 +215,30 @@ class TaskGraph:
                         )
         return self.list_tasks(objective_id)
 
-    def reconcile_stale_running(self, objective_id: str, *, now: float | None = None) -> list[str]:
+    def reconcile_stale_running(self, objective_id: str, *, now: float | None = None,
+                                registry: CapabilityRegistry | None = None) -> list[str]:
         """Reconcile RUNNING tasks whose worker lease has expired without blind replay (F3, F10)."""
         ts = time.time() if now is None else now
         reconciled: list[str] = []
+        registry = registry if registry is not None else CapabilityRegistry(load_defaults=True)
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 "SELECT * FROM task_nodes WHERE objective_id = ? AND status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
                 (objective_id, ts),
             ).fetchall()
             for r in rows:
                 payload = json.loads(r["payload_json"])
-                is_idempotent = (r["lane"] == "read_only") or bool(payload.get("idempotent"))
+                cap = payload.get("capability")
+                if cap:
+                    spec = registry.get(str(cap))
+                    is_idempotent = bool(spec and spec.authorized and spec.idempotent
+                                         and not spec.side_effects and spec.lane == r["lane"])
+                elif payload.get("action") not in (None, "noop"):
+                    is_idempotent = False
+                else:
+                    # Legacy injected synthetic tasks, not production action grants.
+                    is_idempotent = r["lane"] == "read_only" or payload.get("idempotent") is True
                 if int(r["attempts"]) >= int(r["max_attempts"]):
                     next_status = "FAILED"
                 elif is_idempotent:
@@ -336,9 +350,9 @@ class TaskGraph:
                 """
                 SELECT 1 FROM task_nodes
                 WHERE objective_id = ? AND task_id = ? AND status = 'RUNNING'
-                  AND worker_id = ? AND attempt_id = ?
+                  AND worker_id = ? AND attempt_id = ? AND lease_expires_at >= ?
                 """,
-                (objective_id, task_id, worker_id, attempt_id),
+                (objective_id, task_id, worker_id, attempt_id, time.time()),
             ).fetchone()
         return row is not None
 
@@ -360,9 +374,9 @@ class TaskGraph:
                 UPDATE task_nodes
                 SET lease_expires_at = ?, updated_at = ?
                 WHERE objective_id = ? AND task_id = ? AND status = 'RUNNING'
-                  AND worker_id = ? AND attempt_id = ?
+                  AND worker_id = ? AND attempt_id = ? AND lease_expires_at >= ?
                 """,
-                (expires, now, objective_id, task_id, worker_id, attempt_id),
+                (expires, now, objective_id, task_id, worker_id, attempt_id, now),
             )
         return cur.rowcount == 1
 

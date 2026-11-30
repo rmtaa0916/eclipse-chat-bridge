@@ -655,8 +655,8 @@ def main() -> int:
                     except Exception as exc:
                         print("Continuation tick failed closed: " + type(exc).__name__, flush=True)
                     try:
-                        from bridge_telegram_decision_gateway import agentic_runtime_tick
-                        agentic_runtime_tick(STATE_DIR)
+                        from bridge_managed_intake import managed_runtime_tick
+                        managed_runtime_tick(STATE_DIR)
                     except Exception as exc:
                         print("Agentic runtime tick failed closed: " + type(exc).__name__, flush=True)
                         print("ChatGPT continuation failed closed: " + type(exc).__name__, flush=True)

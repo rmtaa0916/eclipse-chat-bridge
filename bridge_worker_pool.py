@@ -133,7 +133,7 @@ class AgenticWorkerPool:
     def reconcile_expired_leases(self, objective_id: str) -> dict[str, list[str]]:
         """Evidence-aware reconciliation of expired RUNNING leases (R2)."""
         recovered_receipts = self.engine.recover_pending_receipts(objective_id)
-        reconciled = self.engine.graph.reconcile_stale_running(objective_id)
+        reconciled = self.engine.graph.reconcile_stale_running(objective_id, registry=self.registry)
         return {"recovered_receipts": recovered_receipts, "reconciled_running": reconciled}
 
     def run_cycle(
