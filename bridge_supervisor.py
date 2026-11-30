@@ -126,7 +126,8 @@ def main():
                 else:
                     try:
                         child_env = dict(os.environ)
-                        child_env.setdefault("ECLIPSE_AGENTIC_RUNTIME", "1")
+                        # Agentic runtime is opt-in until integrated e2e tests pass.
+                        child_env.setdefault("ECLIPSE_AGENTIC_RUNTIME", "0")
                         child = subprocess.Popen(WATCH_ARGS, stdin=subprocess.DEVNULL, env=child_env)
                         attempts.append(now)
                         restarts += 1

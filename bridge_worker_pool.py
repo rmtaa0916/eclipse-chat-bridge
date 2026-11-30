@@ -11,6 +11,49 @@ from bridge_scheduler import MultiLaneScheduler
 from bridge_task_graph import TaskNode
 
 
+def default_managed_executor(node: TaskNode) -> dict[str, Any]:
+    """Safe default executor for managed agentic objectives (B1).
+
+    Dispatches based on task payload ``action`` field.  Only executes
+    recognised, safe actions.  Unknown actions raise ``ValueError`` so that
+    B6 logic marks non-idempotent tasks ``BLOCKED`` rather than blindly
+    retrying.
+    """
+    payload = node.payload or {}
+    action = str(payload.get("action", ""))
+
+    if action == "verify_file":
+        import hashlib
+        from pathlib import Path as _P
+        path = payload.get("path")
+        if not path:
+            return {"ok": False, "error": "missing_path"}
+        p = _P(path)
+        if not p.is_file():
+            return {"ok": False, "error": "file_not_found", "path": str(p)}
+        h = hashlib.sha256(p.read_bytes()).hexdigest()
+        expected = payload.get("expected_hash")
+        return {"ok": (not expected or h == expected), "hash": h, "path": str(p)}
+
+    if action == "run_check":
+        import subprocess
+        cmd = payload.get("command")
+        if not cmd or not isinstance(cmd, list):
+            return {"ok": False, "error": "missing_command"}
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            return {"ok": r.returncode == 0, "returncode": r.returncode,
+                    "stdout": r.stdout[:500], "stderr": r.stderr[:500]}
+        except Exception as e:
+            return {"ok": False, "error": type(e).__name__}
+
+    if action == "noop":
+        return {"ok": True}
+
+    # Unknown action — raise so B6 marks non-idempotent tasks BLOCKED.
+    raise ValueError(f"Unrecognised managed action: {action!r}")
+
+
 class AgenticWorkerPool:
     """Executes eligible tasks concurrently across lanes with ownership-checked state transitions."""
 
@@ -181,7 +224,14 @@ class AgenticWorkerPool:
                         if node.attempt_id:
                             self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
                         return node.task_id
-                    next_status = "FAILED" if node.attempts >= node.max_attempts else "READY"
+                    is_idempotent = (node.lane == "read_only") or bool((node.payload or {}).get("idempotent"))
+                    if node.attempts >= node.max_attempts:
+                        next_status = "FAILED"
+                    elif is_idempotent:
+                        next_status = "READY"
+                    else:
+                        # B6: Non-idempotent tasks must not auto-retry after failed verification.
+                        next_status = "BLOCKED"
                     self.engine.graph.mark_status(
                         objective_id,
                         node.task_id,

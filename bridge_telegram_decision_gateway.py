@@ -55,7 +55,12 @@ class TelegramDecisionGateway:
                 enriched["origin_conv_uuid"] = obj_mem["origin_conv_uuid"]
         proposal = self.decision_engine.propose(enriched)
         if send_fn is not None:
-            send_fn(proposal["telegram_text"])
+            # B3: Track delivery outcome; never silently drop failures.
+            try:
+                delivered = send_fn(proposal["telegram_text"])
+            except Exception:
+                delivered = False
+            proposal["delivery_confirmed"] = bool(delivered)
         return proposal
 
     def handle_telegram_reply(
@@ -128,6 +133,8 @@ class TelegramDecisionGateway:
             return {"applied": False, "reason": "unknown_decision"}
         if dec["status"] != "RESOLVED" or dec["selected_choice_id"] != selected_choice_id:
             return {"applied": False, "reason": "decision_not_resolved_with_choice"}
+        # B5: Revalidate checkpoint for actions that promote tasks to executable states.
+        #     Safe actions (stop_objective, defer_affected) are exempt from drift checks.
         choice = next((c for c in dec["choices"] if str(c.get("id")) == selected_choice_id), None)
         if choice is None:
             return {"applied": False, "reason": "unknown_choice"}
@@ -150,11 +157,16 @@ class TelegramDecisionGateway:
             # B5: Only authorize explicitly scoped affected_task_ids, never all tasks in objective.
             if not affected:
                 return {"applied": False, "reason": "no_affected_tasks"}
+            # B5: Revalidate checkpoint before promoting tasks — refuse stale approvals.
+            live_cp = self.engine.current_checkpoint_hash(objective_id)
+            recorded_cp = dec.get("checkpoint_hash")
+            if recorded_cp and live_cp != recorded_cp:
+                return {"applied": False, "reason": "checkpoint_drifted", "expected": recorded_cp, "current": live_cp}
             updated = []
             for tid in affected:
                 n = self.engine.graph.get_task(objective_id, tid)
                 if n is not None and n.status == "WAITING_APPROVAL":
-                    self.engine.graph.mark_status(objective_id, tid, "READY")
+                    self.engine.graph.mark_status(objective_id, tid, "APPROVED")
                     updated.append(tid)
             return {"applied": True, "action": action, "updated_tasks": updated}
         return {"applied": True, "action": action}
@@ -217,7 +229,7 @@ def register_default_handlers(
         p = ev.get("payload") or {}
         if ev.get("objective_id"):
             tid = p.get("task_id")
-            gateway.present_decision(
+            result = gateway.present_decision(
                 {
                     "objective_id": ev["objective_id"],
                     "task_id": tid,
@@ -228,6 +240,14 @@ def register_default_handlers(
                 },
                 send_fn=outbound_send,
             )
+            # B3: Persist delivery failure for downstream retry/alerting.
+            if not result.get("delivery_confirmed", True):
+                bus.publish(
+                    "decision.delivery_failed",
+                    {"decision_id": result.get("decision_id"), "reason": "send_fn_returned_false"},
+                    objective_id=ev["objective_id"],
+                    dedupe_key=f"delivery_fail:{result.get('decision_id')}",
+                )
 
     bus.subscribe("task.failed", _on_task_failed)
     bus.subscribe("decision.required", _on_decision_required)
@@ -253,6 +273,9 @@ def chatgpt_cdp_decision_generator(
         tab = next((t for t in tabs if target_uuid in (t.get("url") or "")), None)
         if not tab:
             return None
+        ws_url = tab.get("webSocketDebuggerUrl")
+        if not ws_url:
+            return None
 
         prompt = (
             "BRIDGE contextual decision needed. Reply ONLY with JSON "
@@ -261,7 +284,12 @@ def chatgpt_cdp_decision_generator(
         )
 
         def _ask() -> dict[str, Any] | None:
-            cdp = CDPClient(tab["webSocketDebuggerUrl"])
+            # B2: Re-verify tab is still present and authorized before submitting.
+            recheck = requests.get(f"{cdp_http_url}/json/list", timeout=2.0).json()
+            live = next((t for t in recheck if target_uuid in (t.get("url") or "")), None)
+            if not live or live.get("webSocketDebuggerUrl") != ws_url:
+                return None  # Session no longer authorized
+            cdp = CDPClient(ws_url)
             try:
                 before = cdp.get_dom_state()
                 if not cdp.submit_prompt(prompt):
@@ -334,7 +362,7 @@ def agentic_runtime_tick(
     send_fn: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Feature-flagged, throttled watcher tick with objective dispatch & registered handlers (B1-B3, I1, I6)."""
-    is_enabled = (os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "1") == "1") if enabled is None else bool(enabled)
+    is_enabled = (os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1") if enabled is None else bool(enabled)
     if not is_enabled:
         return {"enabled": False}
 
@@ -344,7 +372,7 @@ def agentic_runtime_tick(
         return {"enabled": True, "throttled": True}
     _LAST_TICK_BY_DIR[key] = now
 
-    from bridge_worker_pool import AgenticWorkerPool
+    from bridge_worker_pool import AgenticWorkerPool, default_managed_executor
 
     db_path = Path(state_dir) / "bridge_goals.db"
     engine = GoalEngine(db_path)
@@ -355,15 +383,16 @@ def agentic_runtime_tick(
     register_default_handlers(engine, registry, bus, gateway, send_fn=send_fn)
 
     dispatched_cycles: list[dict[str, Any]] = []
-    if executor is not None:
-        pool = AgenticWorkerPool(engine, scheduler=MultiLaneScheduler(db_path=db_path, registry=registry), registry=registry)
-        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
-            active_objs = [
-                r[0]
-                for r in conn.execute("SELECT objective_id FROM objectives WHERE status = 'ACTIVE'").fetchall()
-            ]
-        for obj_id in active_objs:
-            dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, executor)})
+    # B1: Use provided executor or fall back to safe default_managed_executor.
+    effective_executor = executor if executor is not None else default_managed_executor
+    pool = AgenticWorkerPool(engine, scheduler=MultiLaneScheduler(db_path=db_path, registry=registry), registry=registry)
+    with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+        active_objs = [
+            r[0]
+            for r in conn.execute("SELECT objective_id FROM objectives WHERE status = 'ACTIVE'").fetchall()
+        ]
+    for obj_id in active_objs:
+        dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, effective_executor)})
 
     dispatched = bus.dispatch_pending(limit=25)
     cleaned_locks = MultiLaneScheduler(db_path=db_path).reconcile_expired_locks()

@@ -66,7 +66,7 @@ class Poller:
                 try:
                     import os
                     from pathlib import Path
-                    if os.environ.get("ECLIPSE_AGENTIC_RUNTIME","1")=="1":
+                    if os.environ.get("ECLIPSE_AGENTIC_RUNTIME","0")=="1":
                         from bridge_goal_engine import GoalEngine
                         from bridge_telegram_decision_gateway import TelegramDecisionGateway
                         head,body=txt.split(":",1)

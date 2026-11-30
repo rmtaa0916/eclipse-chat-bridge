@@ -174,6 +174,7 @@ class AgenticPhase5Tests(unittest.TestCase):
             )
             self.assertTrue(ok_res["accepted"])
             gw.apply_resolved_decision("o-b", dec2, "app1")
+            # B5: request_approval transitions WAITING_APPROVAL → APPROVED → READY (via refresh_readiness).
             self.assertEqual(engine.graph.get_task("o-b", "t_wait_1").status, "READY")
             self.assertEqual(engine.graph.get_task("o-b", "t_wait_2").status, "WAITING_APPROVAL")
 

@@ -12,6 +12,7 @@ from typing import Any
 VALID_TASK_STATUSES = frozenset({
     "PENDING",
     "READY",
+    "APPROVED",
     "RUNNING",
     "WAITING_APPROVAL",
     "FAILED",
@@ -191,16 +192,25 @@ class TaskGraph:
             nodes = [self._row_to_node(r) for r in rows]
             by_id = {n.task_id: n for n in nodes}
             for node in nodes:
-                if node.status != "PENDING":
-                    continue
-                if all(
-                    (dep in by_id and by_id[dep].status in {"VERIFIED", "SUPERSEDED"})
-                    for dep in node.depends_on
-                ):
-                    conn.execute(
-                        "UPDATE task_nodes SET status = 'READY', updated_at = ? WHERE objective_id = ? AND task_id = ? AND status = 'PENDING'",
-                        (now, objective_id, node.task_id),
-                    )
+                if node.status == "PENDING":
+                    if all(
+                        (dep in by_id and by_id[dep].status in {"VERIFIED", "SUPERSEDED"})
+                        for dep in node.depends_on
+                    ):
+                        conn.execute(
+                            "UPDATE task_nodes SET status = 'READY', updated_at = ? WHERE objective_id = ? AND task_id = ? AND status = 'PENDING'",
+                            (now, objective_id, node.task_id),
+                        )
+                elif node.status == "APPROVED":
+                    # B5: Promote APPROVED → READY only when dependencies are met.
+                    if all(
+                        (dep in by_id and by_id[dep].status in {"VERIFIED", "SUPERSEDED"})
+                        for dep in node.depends_on
+                    ):
+                        conn.execute(
+                            "UPDATE task_nodes SET status = 'READY', updated_at = ? WHERE objective_id = ? AND task_id = ? AND status = 'APPROVED'",
+                            (now, objective_id, node.task_id),
+                        )
         return self.list_tasks(objective_id)
 
     def reconcile_stale_running(self, objective_id: str, *, now: float | None = None) -> list[str]:
