@@ -1,0 +1,167 @@
+"""Persistent working memory and durable checkpoint store (P4 & P9)."""
+from __future__ import annotations
+
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any
+
+MEMORY_CATEGORIES = frozenset({
+    "objective",
+    "operational",
+    "task",
+    "evidence",
+    "failure",
+    "decision",
+})
+
+
+class CheckpointStore:
+    """Durable working memory + checkpoint recovery store separate from chat history."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS working_memory (
+                    objective_id TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    mem_key TEXT NOT NULL,
+                    value_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (objective_id, category, mem_key)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    objective_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    artifact_hash TEXT NOT NULL,
+                    receipt_delivered INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (objective_id, task_id)
+                )
+                """
+            )
+
+    def put_memory(self, objective_id: str, category: str, key: str, value: Any) -> None:
+        if category not in MEMORY_CATEGORIES:
+            raise ValueError(f"Unknown memory category: {category}")
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO working_memory (objective_id, category, mem_key, value_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(objective_id, category, mem_key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (objective_id, category, key, json.dumps(value), now),
+            )
+
+    def get_memory(self, objective_id: str, category: str | None = None) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            if category is not None:
+                rows = conn.execute(
+                    "SELECT category, mem_key, value_json FROM working_memory WHERE objective_id = ? AND category = ?",
+                    (objective_id, category),
+                ).fetchall()
+                return {r["mem_key"]: json.loads(r["value_json"]) for r in rows}
+            rows = conn.execute(
+                "SELECT category, mem_key, value_json FROM working_memory WHERE objective_id = ?",
+                (objective_id,),
+            ).fetchall()
+        grouped: dict[str, dict[str, Any]] = {c: {} for c in MEMORY_CATEGORIES}
+        for r in rows:
+            grouped.setdefault(r["category"], {})[r["mem_key"]] = json.loads(r["value_json"])
+        return grouped
+
+    def save_checkpoint(
+        self,
+        objective_id: str,
+        task_id: str,
+        *,
+        phase: str,
+        payload: dict[str, Any],
+        receipt_delivered: bool = False,
+    ) -> str:
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO checkpoints (
+                    objective_id, task_id, phase, artifact_hash, receipt_delivered, payload_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(objective_id, task_id) DO UPDATE SET
+                    phase = excluded.phase,
+                    artifact_hash = excluded.artifact_hash,
+                    receipt_delivered = excluded.receipt_delivered,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (objective_id, task_id, phase, digest, 1 if receipt_delivered else 0, json.dumps(payload), now),
+            )
+        return digest
+
+    def mark_receipt_delivered(self, objective_id: str, task_id: str) -> None:
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE checkpoints SET receipt_delivered = 1, updated_at = ? WHERE objective_id = ? AND task_id = ?",
+                (now, objective_id, task_id),
+            )
+
+    def get_checkpoint(self, objective_id: str, task_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM checkpoints WHERE objective_id = ? AND task_id = ?",
+                (objective_id, task_id),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "objective_id": row["objective_id"],
+            "task_id": row["task_id"],
+            "phase": row["phase"],
+            "artifact_hash": row["artifact_hash"],
+            "receipt_delivered": bool(row["receipt_delivered"]),
+            "payload": json.loads(row["payload_json"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def list_pending_receipts(self, objective_id: str) -> list[dict[str, Any]]:
+        """Return completed checkpoints whose receipt was not yet delivered (P9)."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM checkpoints WHERE objective_id = ? AND phase = 'COMPLETED' AND receipt_delivered = 0",
+                (objective_id,),
+            ).fetchall()
+        return [
+            {
+                "objective_id": r["objective_id"],
+                "task_id": r["task_id"],
+                "phase": r["phase"],
+                "artifact_hash": r["artifact_hash"],
+                "payload": json.loads(r["payload_json"]),
+            }
+            for r in rows
+        ]
