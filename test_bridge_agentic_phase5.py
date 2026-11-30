@@ -230,6 +230,10 @@ class AgenticPhase5Tests(unittest.TestCase):
         self.assertEqual(demo["status"], "VERIFIED")
         self.assertIn("test_1", demo["superseded"])
         bench = run_fifo_vs_multilane_benchmark()
+        self.assertEqual(bench["fifo_status"], "VERIFIED")
+        self.assertEqual(bench["multilane_status"], "VERIFIED")
+        self.assertEqual(bench["fifo_peak_concurrency"], 1)
+        self.assertGreaterEqual(bench["multilane_peak_concurrency"], 2)
         self.assertGreater(bench["speedup_ratio"], 1.2)
 
 
