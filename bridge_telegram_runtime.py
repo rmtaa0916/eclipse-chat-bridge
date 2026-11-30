@@ -95,7 +95,8 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                 def route_decision(update):
                     routed = staging(update)
                     return agentic(update) if routed is None else routed
-                yield ManagedPoller(Lane(h,api),bot,legacy,agentic_handler=route_decision)
+                yield ManagedPoller(Lane(h,api),bot,legacy,agentic_handler=route_decision,
+                                     isolated_staging_handler=staging)
             finally:j.close()
     return factory
 

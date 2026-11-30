@@ -29,7 +29,7 @@ class PollOwner:
             self.fd=None
 
 class Poller:
-    def __init__(self,lane,bot_id,legacy_handler,*,agentic_handler=None):
+    def __init__(self,lane,bot_id,legacy_handler,*,agentic_handler=None,isolated_staging_handler=None):
         if type(bot_id) is not int or bot_id<=0 or not callable(legacy_handler):
             raise ValueError("verified bot identity and legacy routing required")
         self.lane=lane
@@ -38,6 +38,7 @@ class Poller:
         self.bot_id=bot_id
         self.legacy=legacy_handler
         self.agentic_handler=agentic_handler
+        self.isolated_staging_handler=isolated_staging_handler
         self.j.db.execute("CREATE TABLE IF NOT EXISTS telegram_cursor(bot_id INTEGER PRIMARY KEY,next_offset INTEGER NOT NULL)")
     def cursor(self):
         r=self.j.db.execute("SELECT next_offset FROM telegram_cursor WHERE bot_id=?",(self.bot_id,)).fetchone()
@@ -86,10 +87,25 @@ class Poller:
         updates=r["result"]
         if any(not isinstance(u,dict) or type(u.get("update_id")) is not int or u["update_id"]<0 for u in updates):
             return "MALFORMED"
-        for u in sorted(updates,key=lambda u:u["update_id"]):
+        ordered=sorted(updates,key=lambda u:u["update_id"])
+        for i,u in enumerate(ordered):
             n=u["update_id"]
             if n<self.cursor():continue
-            if not self.route(u):return "ROUTE_PENDING"
+            if not self.route(u):
+                # A pending legacy update must retain its cursor. An independent,
+                # expiring staging approval can be journaled from this SAME
+                # bounded batch without acknowledging any later update.
+                # Do not reorder staging decisions if one itself is pending.
+                def staging_candidate(v):
+                    m=v.get("message")
+                    txt=m.get("text") if isinstance(m,dict) else None
+                    return isinstance(txt,str) and txt.startswith("DECISION stage-")
+                if self.isolated_staging_handler is not None and not staging_candidate(u):
+                    for later in ordered[i+1:]:
+                        if staging_candidate(later):
+                            if self.isolated_staging_handler(later) is False:
+                                break
+                return "ROUTE_PENDING"
             self.advance(n+1)
         return "OK"
 

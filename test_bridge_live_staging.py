@@ -4,6 +4,10 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+
+from correction_journal import Journal
+from bridge_telegram_poller import Poller
 
 from bridge_live_staging import prepare,status,finish,make_staging_router
 
@@ -60,6 +64,53 @@ class LiveStagingTests(unittest.TestCase):
         self.assertEqual(status(self.root)["decision_status"],"PENDING")
         with self.assertRaises(ValueError):
             finish(self.root)
+
+    def test_staging_reply_behind_pending_legacy_preserves_cursor(self):
+        journal=Journal(self.root/"poll.db")
+        self.addCleanup(journal.close)
+        old={"update_id":10,"message":{"text":"legacy pending"}}
+        reply=self.update()
+        reply["update_id"]=11
+        other={"update_id":12,"message":{"text":"unrelated"}}
+        legacy_calls=[]
+        def api(method,payload):
+            self.assertEqual(method,"getUpdates")
+            self.assertEqual(payload["offset"],10)
+            return {"ok":True,"result":[other,reply,old]}
+        lane=SimpleNamespace(api=api,h=SimpleNamespace(j=journal),
+                             handle_callback=lambda u:"IGNORED")
+        poller=Poller(lane,123,lambda u:legacy_calls.append(u["update_id"]) or False,
+                      agentic_handler=self.route,isolated_staging_handler=self.route)
+        poller.advance(10)
+        self.assertEqual(poller.step(0),"ROUTE_PENDING")
+        self.assertEqual(poller.cursor(),10)
+        self.assertEqual(status(self.root)["decision_status"],"RESOLVED")
+        self.assertEqual(finish(self.root)["attempts"],1)
+        self.assertEqual(poller.step(0),"ROUTE_PENDING")
+        self.assertEqual(poller.cursor(),10)
+        self.assertEqual(finish(self.root)["attempts"],1)
+        self.assertEqual(legacy_calls,[10,10])
+
+    def test_pending_staging_head_does_not_reorder_staging(self):
+        journal=Journal(self.root/"poll.db")
+        self.addCleanup(journal.close)
+        first=self.update()
+        first["update_id"]=10
+        second=self.update(choice=2)
+        second["update_id"]=11
+        seen=[]
+        def isolated(u):
+            seen.append(u["update_id"])
+            return False
+        lane=SimpleNamespace(api=lambda method,payload:{"ok":True,"result":[first,second]},
+                             h=SimpleNamespace(j=journal),handle_callback=lambda u:"IGNORED")
+        poller=Poller(lane,123,lambda u:False,agentic_handler=isolated,
+                      isolated_staging_handler=isolated)
+        poller.advance(10)
+        self.assertEqual(poller.step(0),"ROUTE_PENDING")
+        self.assertEqual(seen,[10])
+        self.assertEqual(poller.cursor(),10)
+        self.assertEqual(status(self.root)["decision_status"],"PENDING")
 
     def test_second_prepare_refuses_duplicate(self):
         with self.assertRaises(FileExistsError):
