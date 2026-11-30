@@ -82,7 +82,8 @@ def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None, sco
     return send
 
 
-def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, ack=None, scope_guard=None):
+def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, ack=None, scope_guard=None,
+                      allow_dependencies=False, strict_modify=False):
     """Return None for unrelated traffic, True for handled/rejected decisions.
 
     False means transient failure: the existing poller must not advance its cursor.
@@ -142,7 +143,9 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
         from bridge_goal_engine import GoalEngine
         from bridge_telegram_decision_gateway import TelegramDecisionGateway
         try:
-            plans = _validate(_read_manifest(Path(source)))
+            if allow_dependencies and scope_guard is None:
+                answer("rejected");return True
+            plans = _validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
         except (FileNotFoundError, PermissionError, ValueError, TypeError):
             answer("rejected");return True
         except OSError:
@@ -188,9 +191,17 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
                         return False
                 # Re-read scope before resolution to reject locally revoked manifests.
                 try:
-                    fresh = _validate(_read_manifest(Path(source)))
+                    fresh = _validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
                 except (OSError, ValueError, TypeError):
                     return False
+                if strict_modify and direct_modify:
+                    if (not allow_dependencies or scope_guard is None
+                            or body.strip().lower()!="modify instructions: approve gate"
+                            or json.loads(row["affected_tasks_json"])!=["gate"]):
+                        return False
+                    gate=conn.execute("SELECT status,attempts FROM task_nodes WHERE objective_id=? AND task_id='gate'",(oid,)).fetchone()
+                    if not gate or gate["status"]!="WAITING_APPROVAL" or gate["attempts"]!=0:
+                        return False
                 return fresh.get(oid) == plan and (scope_guard is None or scope_guard())
 
             if button:
@@ -207,7 +218,7 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
             outcome=gw.handle_telegram_reply(sender_id=user, allowed_senders={user},
                 decision_id=did, reply_text=body,
                 current_checkpoint_hash=engine.current_checkpoint_hash(dec["objective_id"]),
-                authorize=authorize)
+                authorize=authorize,strict_modify=strict_modify)
             answer("accepted" if outcome.get("accepted") is True else "already_resolved" if outcome.get("reason")=="already_resolved" else "rejected")
             if diagnostic is not None:
                 reason=outcome.get("reason")

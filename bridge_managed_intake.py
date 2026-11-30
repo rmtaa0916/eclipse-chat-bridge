@@ -48,9 +48,14 @@ def _read_manifest(path: Path):
         os.close(fd)
 
 
-def _validate(data):
-    if not isinstance(data, dict) or set(data) != {"schema_version", "objectives"} or data["schema_version"] != 1:
+def _validate(data, *, allow_dependencies=False):
+    # V1 remains unchanged, including its digest. V2 is a separately opted-in
+    # isolated read-only DAG profile; the ordinary runtime does not accept it.
+    if (not isinstance(data, dict) or set(data) != {"schema_version", "objectives"}
+            or type(data["schema_version"]) is not int
+            or data["schema_version"] not in ({1,2} if allow_dependencies else {1})):
         raise ValueError("invalid_manifest_schema")
+    dag=data["schema_version"]==2
     objectives = data["objectives"]
     if not isinstance(objectives, list) or not 1 <= len(objectives) <= 8:
         raise ValueError("invalid_objective_count")
@@ -71,8 +76,9 @@ def _validate(data):
         if not isinstance(tasks, list) or not 1 <= len(tasks) <= 32:
             raise ValueError("invalid_task_count")
         spec = {}
+        dependencies = {}
         for task in tasks:
-            if not isinstance(task, dict) or set(task) != {"id", "path", "sha256"}:
+            if not isinstance(task, dict) or set(task) != ({"id", "path", "sha256", "depends_on"} if dag else {"id", "path", "sha256"}):
                 raise ValueError("invalid_task")
             tid, relative, digest = task["id"], task["path"], task["sha256"]
             if not isinstance(tid, str) or not _ID.fullmatch(tid) or tid in spec:
@@ -86,7 +92,22 @@ def _validate(data):
                 raise ValueError("invalid_expected_hash")
             spec[tid] = {"action": "verify_file", "capability": "read_file",
                          "path": relative, "expected_hash": digest}
+            if dag:
+                deps=task["depends_on"]
+                if (not isinstance(deps,list) or len(deps)>31 or any(not isinstance(d,str) or not _ID.fullmatch(d) for d in deps)
+                        or len(set(deps))!=len(deps) or tid in deps):
+                    raise ValueError("invalid_dependencies")
+                dependencies[tid]=sorted(deps)
         plan = {"title": title, "root": str(root), "tasks": spec}
+        if dag:
+            if any(d not in spec for deps in dependencies.values() for d in deps):
+                raise ValueError("unknown_dependency")
+            remaining=set(spec);complete=set()
+            while remaining:
+                ready={t for t in remaining if set(dependencies[t])<=complete}
+                if not ready:raise ValueError("dependency_cycle")
+                complete.update(ready);remaining.difference_update(ready)
+            plan["dependencies"]=dependencies
         if "origin_conv_uuid" in obj:
             origin = obj["origin_conv_uuid"]
             if not isinstance(origin, str) or str(UUID(origin)) != origin:
@@ -117,7 +138,7 @@ def matches_existing_plan(conn, oid, plan):
     return len(rows) == len(plan["tasks"]) and all(
         row["task_id"] in plan["tasks"] and row["lane"] == "read_only"
         and row["title"] == row["task_id"] and row["max_attempts"] == 2
-        and json.loads(row["depends_on_json"]) == []
+        and json.loads(row["depends_on_json"]) == plan.get("dependencies",{}).get(row["task_id"],[])
         and json.loads(row["payload_json"]) == plan["tasks"][row["task_id"]]
         for row in rows)
 
@@ -139,8 +160,9 @@ def _admit(engine: GoalEngine, plans):
                 for tid, payload in plan["tasks"].items():
                     conn.execute("""INSERT INTO task_nodes
                         (task_id,objective_id,title,lane,depends_on_json,status,attempts,max_attempts,payload_json,updated_at)
-                        VALUES(?,?,?,'read_only','[]','READY',0,2,?,?)""",
-                        (tid, oid, tid, json.dumps(payload), now))
+                        VALUES(?,?,?,'read_only',?,?,0,2,?,?)""",
+                        (tid, oid, tid, json.dumps(plan.get("dependencies",{}).get(tid,[])),
+                         "PENDING" if plan.get("dependencies",{}).get(tid) else "READY",json.dumps(payload),now))
                 memory = [("title", plan["title"]), ("acceptance_criteria", criteria),
                           ("managed_manifest_digest", plan["digest"])]
                 if "origin_conv_uuid" in plan:
@@ -156,7 +178,8 @@ def _admit(engine: GoalEngine, plans):
 
 
 def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
-                         min_interval_sec=5.0, send_fn=None, response_path=None, scope_guard=None):
+                         min_interval_sec=5.0, send_fn=None, response_path=None, scope_guard=None,
+                         allow_dependencies=False):
     """Watcher entry point; fail closed when local operator configuration is absent."""
     active = os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1" if enabled is None else bool(enabled)
     if not active:
@@ -171,14 +194,16 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
         return {"enabled": True, "blocked": "local_manifest_required"}
     if scope_guard is not None and not scope_guard():
         return {"enabled":True,"blocked":"contextual_scope_revoked"}
-    plans = _validate(_read_manifest(Path(source)))
+    if allow_dependencies and scope_guard is None:
+        return {"enabled":True,"blocked":"explicit_dag_scope_required"}
+    plans = _validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
     engine = GoalEngine(Path(state_dir)/"bridge_goals.db")
     accepted = _admit(engine, plans)
     executor = build_scoped_executor({oid: Path(p["root"]) for oid, p in accepted.items()})
 
     def fresh_plan(oid):
         try:
-            fresh=_validate(_read_manifest(Path(source)))
+            fresh=_validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
             plan=accepted.get(oid)
             return plan if plan is not None and fresh.get(oid)==plan and (scope_guard is None or scope_guard()) else None
         except (OSError,ValueError,TypeError):
@@ -188,14 +213,44 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
         plan = fresh_plan(node.objective_id)
         objective=engine.get_objective(node.objective_id)
         if (plan is None or not objective or objective["status"]!="ACTIVE"
-                or node.lane != "read_only" or node.depends_on
+                or node.lane != "read_only"
+                or list(node.depends_on) != plan.get("dependencies",{}).get(node.task_id,[])
                 or node.payload != plan["tasks"].get(node.task_id)):
             raise PermissionError("managed_task_not_in_approved_manifest")
         if scope_guard is not None and not scope_guard():
             raise PermissionError("contextual_scope_revoked")
+        # Require durable, attempt-bound verified prerequisite receipts, not
+        # mere graph status (including SUPERSEDED). V2 forbids replacements.
+        if "dependencies" in plan:
+            with closing(engine._connect()) as conn:
+                if not matches_existing_plan(conn,node.objective_id,plan):
+                    raise PermissionError("dag_plan_changed")
+                for dep in plan["dependencies"][node.task_id]:
+                    row=conn.execute("""SELECT t.status,t.attempt_id,t.receipt_json,c.attempt_id AS cp_attempt,
+                        c.phase,c.receipt_delivered,c.payload_json
+                        FROM task_nodes t JOIN checkpoints c ON t.objective_id=c.objective_id AND t.task_id=c.task_id
+                        WHERE t.objective_id=? AND t.task_id=?""",(node.objective_id,dep)).fetchone()
+                    if (row is None or row["status"]!="VERIFIED" or not row["attempt_id"]
+                        or row["attempt_id"]!=row["cp_attempt"] or row["phase"]!="VERIFIED_PENDING_RECEIPT"
+                        or not row["receipt_delivered"]):
+                        raise PermissionError("prerequisite_receipt_unverified")
+                    receipt=json.loads(row["receipt_json"] or "{}")
+                    saved=json.loads(row["payload_json"] or "{}")
+                    if (receipt.get("ok") is not True or saved.get("ok") is not True
+                        or receipt.get("output")!=saved.get("output")
+                        or receipt.get("output",{}).get("hash")!=plan["tasks"][dep]["expected_hash"]):
+                        raise PermissionError("prerequisite_receipt_mismatch")
+        if scope_guard is not None and not scope_guard():
+            raise PermissionError("contextual_scope_revoked")
+        if "dependencies" in plan:
+            import threading
+            started=time.monotonic_ns()
         result=executor(node)
         if scope_guard is not None and not scope_guard():
             raise PermissionError("contextual_scope_revoked_during_read")
+        if "dependencies" in plan:
+            result={**result,"execution_interval":{"start_ns":started,"end_ns":time.monotonic_ns(),
+                "pid":os.getpid(),"thread":threading.get_native_id(),"attempt_id":node.attempt_id}}
         return result
 
     # A local owner explicitly supplies a response from the authorized session.
@@ -234,7 +289,8 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
         send_fn = make_sender(state_dir)
     result = agentic_runtime_tick(state_dir, enabled=True, min_interval_sec=0,
         executor=dispatch, allowed_objectives=frozenset(accepted), send_fn=send_fn,
-        waiting_response_provider=response_provider,scope_guard=scope_guard)
+        waiting_response_provider=response_provider,scope_guard=scope_guard,
+        max_workers=2 if allow_dependencies else 4)
     result["manifest_accepted"] = sorted(accepted)
     result["manifest_rejected"] = sorted(set(plans) - set(accepted))
     return result

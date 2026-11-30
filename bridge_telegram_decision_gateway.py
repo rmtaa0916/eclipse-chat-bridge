@@ -107,6 +107,7 @@ class TelegramDecisionGateway:
         reply_text: str,
         current_checkpoint_hash: str,
         authorize: Callable[[sqlite3.Connection, sqlite3.Row], bool] | None = None,
+        strict_modify=False,
     ) -> dict[str, Any]:
         """Strictly validate sender, decision, choice membership, checkpoint, and instructions (F17)."""
         allowed = {str(s) for s in allowed_senders}
@@ -154,6 +155,26 @@ class TelegramDecisionGateway:
                 extra["instruction_result"] = self.interpreter.apply(
                     row["objective_id"], custom_instruction, conn=conn,
                     allowed_task_ids=scope)
+                if strict_modify:
+                    # Narrow staging directive only, no task replacement.
+                    # A failed validation raises, rolling back the journal
+                    # resolution and all instruction effects together.
+                    if (authorize is None or custom_instruction.lower()!="approve gate" or affected!={"gate"}
+                            or extra["instruction_result"]["rejected"]
+                            or "validated_ready:gate" not in extra["instruction_result"]["applied"]):
+                        raise PermissionError("invalid_scoped_modify")
+                    node=conn.execute("SELECT payload_json,attempts,status FROM task_nodes WHERE objective_id=? AND task_id='gate'",(row["objective_id"],)).fetchone()
+                    if not node or node["status"]!="APPROVED" or node["attempts"]!=0:
+                        raise PermissionError("modify_gate_state_changed")
+                    payload=json.loads(node["payload_json"])
+                    receipt={"approved_by_decision":decision_id,"capability":payload.get("capability"),
+                        "payload_sha256":hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest(),
+                        "approved_attempts":0,"plan_change":"WAITING_APPROVAL_TO_APPROVED","prior_checkpoint":row["checkpoint_hash"]}
+                    conn.execute("UPDATE task_nodes SET receipt_json=? WHERE objective_id=? AND task_id='gate'",
+                        (json.dumps(receipt),row["objective_id"]))
+                    outcome={"applied":True,"action":"modify_instructions","updated_tasks":["gate"],"plan_change":receipt}
+                    conn.execute("INSERT INTO decision_application_receipts VALUES(?,?,?,?,?)",
+                        (decision_id,row["objective_id"],selected_id,json.dumps(outcome),time.time()))
             self.bus.publish_in_transaction(
                 conn, "decision.resolved",
                 {"decision_id": decision_id, "selected_choice_id": selected_id},
@@ -535,6 +556,7 @@ def agentic_runtime_tick(
     waiting_response_provider: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     send_fn: Callable[[str], Any] | None = None,
     scope_guard=None,
+    max_workers=4,
 ) -> dict[str, Any]:
     """Feature-flagged, throttled watcher tick with objective dispatch & registered handlers (B1-B3, I1, I6)."""
     is_enabled = (os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1") if enabled is None else bool(enabled)
@@ -564,7 +586,7 @@ def agentic_runtime_tick(
     dispatched_cycles: list[dict[str, Any]] = []
     # B1: Use provided executor or fall back to safe default_managed_executor.
     effective_executor = executor if executor is not None else build_scoped_executor(authorized_roots or {})
-    pool = AgenticWorkerPool(engine, scheduler=MultiLaneScheduler(db_path=db_path, registry=registry), registry=registry)
+    pool = AgenticWorkerPool(engine, scheduler=MultiLaneScheduler(db_path=db_path, registry=registry), registry=registry,max_workers=max_workers)
     with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
         active_objs = [
             r[0]
