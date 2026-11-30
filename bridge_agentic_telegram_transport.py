@@ -144,9 +144,15 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
         from bridge_goal_engine import GoalEngine
         from bridge_telegram_decision_gateway import TelegramDecisionGateway
         try:
-            if allow_dependencies and scope_guard is None:
+            if allow_dependencies and scope_guard is None and grant is None:
                 answer("rejected");return True
             plans = _validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
+            if grant is not None and env.get("ECLIPSE_AGENTIC_RUNTIME", "0") != "1":
+                oid_g = grant["objective_id"]
+                if oid_g not in plans or plans[oid_g]["digest"] != grant["manifest_digest"]:
+                    answer("rejected");return True
+                # E5-F02: Restrict router strictly to the granted objective + manifest digest.
+                plans = {oid_g: plans[oid_g]}
         except (FileNotFoundError, PermissionError, ValueError, TypeError):
             answer("rejected");return True
         except OSError:
@@ -204,7 +210,17 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
                     gate=conn.execute("SELECT status,attempts FROM task_nodes WHERE objective_id=? AND task_id='gate'",(oid,)).fetchone()
                     if not gate or gate["status"]!="WAITING_APPROVAL" or gate["attempts"]!=0:
                         return False
-                return fresh.get(oid) == plan and (scope_guard is None or scope_guard())
+                grant_ok = True
+                if grant is not None and env.get("ECLIPSE_AGENTIC_RUNTIME", "0") != "1":
+                    grant_ok = verify_staging_grant(
+                        root,
+                        grant_path=staging_grant_path or env.get("ECLIPSE_AGENTIC_STAGING_GRANT"),
+                        expected_objective_id=grant["objective_id"],
+                        expected_manifest_digest=grant["manifest_digest"],
+                        expected_candidate_sha=grant["candidate_sha"],
+                        expected_grant_digest=grant["grant_digest"],
+                    ) is not None
+                return grant_ok and fresh.get(oid) == plan and (scope_guard is None or scope_guard())
 
             if button:
                 idx=int(body)-1

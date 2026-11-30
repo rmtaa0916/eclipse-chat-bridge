@@ -660,9 +660,16 @@ def main() -> int:
                         from bridge_managed_intake import managed_runtime_tick, verify_staging_grant
                         allow_deps = os.environ.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1"
                         allow_cdp = os.environ.get("ECLIPSE_AGENTIC_ALLOW_ORIGIN_CDP", "0") == "1"
+                        grant = verify_staging_grant(STATE_DIR) if (allow_deps or allow_cdp) else None
                         staging_scope = (
-                            (lambda: verify_staging_grant(STATE_DIR) is not None)
-                            if (allow_deps or allow_cdp) else None
+                            (lambda g=grant: verify_staging_grant(
+                                STATE_DIR,
+                                expected_objective_id=g["objective_id"],
+                                expected_manifest_digest=g["manifest_digest"],
+                                expected_candidate_sha=g["candidate_sha"],
+                                expected_grant_digest=g["grant_digest"],
+                            ) is not None)
+                            if grant is not None else ((lambda: False) if (allow_deps or allow_cdp) else None)
                         )
                         managed_runtime_tick(
                             STATE_DIR,

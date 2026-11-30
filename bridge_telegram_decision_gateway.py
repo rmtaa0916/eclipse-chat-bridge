@@ -69,7 +69,8 @@ class TelegramDecisionGateway:
         if send_fn is not None and proposal.get("status") in {"PENDING", "WAITING_AI_SESSION"}:
             stage = "waiting" if proposal["status"] == "WAITING_AI_SESSION" else "choices"
             status = self.outbox.deliver(proposal["decision_id"], stage, send_fn,
-                checkpoint_current=self._checkpoint_current if source_event_id else None)
+                checkpoint_current=self._checkpoint_current if source_event_id else None,
+                scope_guard=scope_guard)
             proposal["delivery_status"] = status
             proposal["delivery_confirmed"] = status == "SENT"
         return proposal
@@ -106,7 +107,8 @@ class TelegramDecisionGateway:
             return {"status": "SCOPE_REVOKED", "decision_id": decision_id}
         if proposal.get("status") == "PENDING" and send_fn is not None:
             status = self.outbox.deliver(decision_id, "choices", send_fn,
-                                         checkpoint_current=self._checkpoint_current)
+                                         checkpoint_current=self._checkpoint_current,
+                                         scope_guard=scope_guard)
             proposal["delivery_status"] = status
             proposal["delivery_confirmed"] = status == "SENT"
         return proposal
@@ -764,7 +766,8 @@ def agentic_runtime_tick(
                       for eid in bus.dispatch_pending(objective_id=oid, limit=3, isolate_failures=True)]
     refreshed_contexts=gateway.journal.refresh_stale_context(
         live_checkpoint=lambda oid,c:engine.current_checkpoint_hash(oid,conn=c),
-        allowed_objectives=allowed_objectives)
+        allowed_objectives=allowed_objectives,
+        scope_guard=scope_guard)
     resumed = []
     if waiting_response_provider is not None:
         for waiting in gateway.journal.list_waiting_ai():
@@ -783,10 +786,12 @@ def agentic_runtime_tick(
             break
     renewed_decisions=gateway.journal.renew_expired(
         live_checkpoint=lambda oid,c:engine.current_checkpoint_hash(oid,conn=c),
-        allowed_objectives=allowed_objectives)
+        allowed_objectives=allowed_objectives,
+        scope_guard=scope_guard)
     delivery_recovery = gateway.outbox.retry_due(
         send_fn or send_telegram_notification, limit=2,
         checkpoint_current=gateway._checkpoint_current, allowed_objectives=allowed_objectives,
+        scope_guard=scope_guard,
     )
     cleaned_locks = MultiLaneScheduler(db_path=db_path).reconcile_expired_locks()
     snapshot = build_agentic_status_snapshot(db_path)

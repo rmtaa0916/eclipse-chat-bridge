@@ -96,11 +96,15 @@ class DecisionEngine:
             )
             def waiting_text(did: str) -> str:
                 return notice + f"\n\nDecision reference: {did}"
-            waiting_id = waiting_decision_id or self.journal.record_waiting_ai(
-                packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
-                context_packet=packet, decision_id=event_decision_id,
-                delivery_factory=waiting_text if queue_delivery else None,
-            )
+            try:
+                waiting_id = waiting_decision_id or self.journal.record_waiting_ai(
+                    packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
+                    context_packet=packet, decision_id=event_decision_id,
+                    delivery_factory=waiting_text if queue_delivery else None,
+                    scope_guard=scope_guard,
+                )
+            except PermissionError:
+                return {"status": "SCOPE_REVOKED", "decision_id": event_decision_id or "", "choices": []}
             if event_decision_id and queue_delivery and not waiting_decision_id:
                 existing = self._existing_proposal(waiting_id)
                 if existing is not None and existing["status"] != "WAITING_AI_SESSION":

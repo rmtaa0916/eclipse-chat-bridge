@@ -261,7 +261,7 @@ class Phase5DependencyAcceptanceTests(unittest.TestCase):
                 self.assertEqual(rec[0], "modify_instructions")
 
     def test_e5_expiring_staging_grant_and_atomic_waiting_approval_gate(self) -> None:
-        from bridge_managed_intake import _validate, verify_staging_grant
+        from bridge_managed_intake import _validate, installed_candidate_sha, verify_staging_grant
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             state_dir = root / "state"
@@ -290,6 +290,8 @@ class Phase5DependencyAcceptanceTests(unittest.TestCase):
             )
             digest = _validate(json.loads(manifest.read_text(encoding="utf-8")), allow_dependencies=True)["obj_e5"]["digest"]
             grant_path = root / "grant.json"
+            head_sha = installed_candidate_sha() or ("a" * 40)
+            now = time.time()
 
             # Expired grant keeps managed_runtime_tick disabled when ECLIPSE_AGENTIC_RUNTIME=0
             _write_owner_json(
@@ -299,12 +301,13 @@ class Phase5DependencyAcceptanceTests(unittest.TestCase):
                     "objective_id": "obj_e5",
                     "manifest_digest": digest,
                     "manifest_path": str(manifest),
-                    "candidate_sha": "ef549a0",
-                    "expires_at": time.time() - 10,
+                    "candidate_sha": head_sha,
+                    "issued_at": now - 100,
+                    "expires_at": now - 10,
                     "revoked": False,
                 },
             )
-            self.assertIsNone(verify_staging_grant(state_dir, grant_path=grant_path))
+            self.assertIsNone(verify_staging_grant(state_dir, grant_path=grant_path, expected_candidate_sha=head_sha))
             old_env = os.environ.get("ECLIPSE_AGENTIC_RUNTIME")
             os.environ["ECLIPSE_AGENTIC_RUNTIME"] = "0"
             try:
@@ -321,8 +324,9 @@ class Phase5DependencyAcceptanceTests(unittest.TestCase):
                         "objective_id": "obj_e5",
                         "manifest_digest": digest,
                         "manifest_path": str(manifest),
-                        "candidate_sha": "ef549a0",
-                        "expires_at": time.time() + 300,
+                        "candidate_sha": head_sha,
+                        "issued_at": now,
+                        "expires_at": now + 300,
                         "revoked": False,
                     },
                 )

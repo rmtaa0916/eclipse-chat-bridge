@@ -120,9 +120,17 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                 allow_deps = env.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1"
                 strict_mod = env.get("ECLIPSE_AGENTIC_STRICT_MODIFY", "0") == "1"
                 grant_path = env.get("ECLIPSE_AGENTIC_STAGING_GRANT")
+                grant = verify_staging_grant(root, grant_path=grant_path) if (allow_deps or strict_mod) else None
                 router_scope = (
-                    (lambda: verify_staging_grant(root, grant_path=grant_path) is not None)
-                    if (allow_deps or strict_mod) else None
+                    (lambda g=grant: verify_staging_grant(
+                        root,
+                        grant_path=grant_path,
+                        expected_objective_id=g["objective_id"],
+                        expected_manifest_digest=g["manifest_digest"],
+                        expected_candidate_sha=g["candidate_sha"],
+                        expected_grant_digest=g["grant_digest"],
+                    ) is not None)
+                    if grant is not None else ((lambda: False) if (allow_deps or strict_mod) else None)
                 )
                 agentic = make_reply_router(
                     root, bot, chat, user, env=env, ack=agentic_ack,

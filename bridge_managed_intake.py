@@ -9,11 +9,13 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
+import subprocess
 import time
 from uuid import UUID
 
@@ -48,6 +50,25 @@ def _read_manifest(path: Path):
         os.close(fd)
 
 
+MAX_STAGING_GRANT_TTL_SEC = 7200.0
+
+
+def installed_candidate_sha(repo_dir: Path | None = None) -> str | None:
+    """Return the 40-hex installed git HEAD revision, or None if unavailable (E5-F01)."""
+    target = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(target),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        ).strip()
+        return out if re.fullmatch(r"[0-9a-f]{40}", out) else None
+    except Exception:
+        return None
+
+
 def verify_staging_grant(
     state_dir: Path,
     *,
@@ -55,8 +76,9 @@ def verify_staging_grant(
     expected_objective_id: str | None = None,
     expected_manifest_digest: str | None = None,
     expected_candidate_sha: str | None = None,
+    expected_grant_digest: str | None = None,
 ) -> dict[str, Any] | None:
-    """Validate an owner-only, expiring, objective-specific staging grant (E5, keeps ECLIPSE_AGENTIC_RUNTIME=0)."""
+    """Validate an owner-only, expiring, objective-specific staging grant (E5-F01, F04, F07)."""
     raw_path = grant_path or os.environ.get("ECLIPSE_AGENTIC_STAGING_GRANT") or (Path(state_dir) / "agentic_staging_grant.json")
     try:
         grant = _read_manifest(Path(raw_path))
@@ -66,8 +88,13 @@ def verify_staging_grant(
         return None
     if grant.get("revoked") is not False:
         return None
+    iat = grant.get("issued_at")
     exp = grant.get("expires_at")
-    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp <= time.time():
+    if (
+        not isinstance(iat, (int, float)) or isinstance(iat, bool) or not math.isfinite(iat)
+        or not isinstance(exp, (int, float)) or isinstance(exp, bool) or not math.isfinite(exp)
+        or exp <= time.time() or exp <= iat or (exp - iat) > MAX_STAGING_GRANT_TTL_SEC
+    ):
         return None
     oid = grant.get("objective_id")
     digest = grant.get("manifest_digest")
@@ -76,15 +103,20 @@ def verify_staging_grant(
         return None
     if not isinstance(digest, str) or not _HASH.fullmatch(digest):
         return None
-    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+    # E5-F01: Require full 40-hex candidate SHA bound to the installed revision.
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return None
+    target_sha = expected_candidate_sha if expected_candidate_sha is not None else installed_candidate_sha()
+    if not target_sha or sha != target_sha:
         return None
     if expected_objective_id is not None and oid != expected_objective_id:
         return None
     if expected_manifest_digest is not None and digest != expected_manifest_digest:
         return None
-    if expected_candidate_sha is not None and sha != expected_candidate_sha:
+    grant_digest = hashlib.sha256(json.dumps(grant, sort_keys=True).encode()).hexdigest()
+    if expected_grant_digest is not None and grant_digest != expected_grant_digest:
         return None
-    return grant
+    return {**grant, "grant_digest": grant_digest}
 
 
 def _validate(data, *, allow_dependencies=False):
@@ -254,6 +286,7 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
             expected_objective_id=grant["objective_id"],
             expected_manifest_digest=grant["manifest_digest"],
             expected_candidate_sha=grant["candidate_sha"],
+            expected_grant_digest=grant["grant_digest"],
         ) is not None
     if scope_guard is not None and not scope_guard():
         return {"enabled":True,"blocked":"contextual_scope_revoked"}

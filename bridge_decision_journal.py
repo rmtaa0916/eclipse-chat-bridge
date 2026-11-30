@@ -126,11 +126,15 @@ class DecisionJournal:
         context_packet: dict[str, Any],
         decision_id: str | None = None,
         delivery_factory: Callable[[str], str] | None = None,
+        scope_guard: Callable[[], bool] | None = None,
     ) -> str:
-        """Persist pending decision context when originating AI session is unavailable (I2)."""
+        """Persist pending decision context when originating AI session is unavailable (I2, E5-F03)."""
         decision_id = decision_id or f"wait-{uuid.uuid4().hex[:10]}"
         now = time.time()
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                raise PermissionError("contextual_scope_revoked")
             cur = conn.execute(
                 """
                 INSERT INTO decision_journal (
@@ -241,7 +245,7 @@ class DecisionJournal:
             extra = on_resolved(conn, row) if on_resolved else {}
         return {"accepted": True, "status": "RESOLVED", "selected_choice_id": selected_choice_id, **extra}
 
-    def renew_expired(self, *, live_checkpoint, allowed_objectives, now=None, limit=2):
+    def renew_expired(self, *, live_checkpoint, allowed_objectives, now=None, limit=2, scope_guard=None):
         """Atomically retire a confirmed expired decision and issue a fresh ID.
         Never replay an uncertain send, transfer an approval, or reuse a stale menu.
         Two automatic renewals maximum; exhaustion remains visible to the operator.
@@ -251,6 +255,8 @@ class DecisionJournal:
         renewed=[]
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                return []
             marks=",".join("?" for _ in allowed_objectives)
             rows=conn.execute(f"""SELECT d.*,b.message AS delivered_text FROM decision_journal d
                 JOIN decision_outbox b ON b.decision_id=d.decision_id AND b.stage='choices'
@@ -290,7 +296,7 @@ class DecisionJournal:
                 renewed.append({"old":old,"new":new,"status":"RENEWED"})
         return renewed
 
-    def refresh_stale_context(self, *, live_checkpoint, allowed_objectives, limit=2):
+    def refresh_stale_context(self, *, live_checkpoint, allowed_objectives, limit=2, scope_guard=None):
         """Retire stale decision context; request fresh AI guidance without copying choices.
         Only authorized active objectives with still-waiting affected tasks qualify.
         Preserve all delivery receipts; never replay a possibly delivered message.
@@ -299,6 +305,8 @@ class DecisionJournal:
         results=[]
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                return []
             marks=",".join("?" for _ in allowed_objectives)
             rows=conn.execute(f"""SELECT d.* FROM decision_journal d JOIN objectives o
                 ON o.objective_id=d.objective_id
