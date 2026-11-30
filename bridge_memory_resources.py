@@ -22,6 +22,7 @@ DEFAULT_MAX_BROWSER_RSS_KIB = int(os.environ.get('BRIDGE_MAX_BROWSER_RSS_MIB', '
 _WORKER_LOCK = threading.Lock()
 _NEXT_CHECK = 0.0
 _ADMIT_LOCK = threading.Lock()
+_ADMIT_CACHE_MAX = 64
 _ADMIT_CACHE: dict[tuple[int, int, str, int], tuple[float, tuple[bool, str, dict]]] = {}
 
 COMPANION_CONTRACTS = {
@@ -199,7 +200,8 @@ def can_admit_run(min_available_kib=DEFAULT_MIN_AVAILABLE_KIB, max_browser_rss_k
         with _ADMIT_LOCK:
             cached = _ADMIT_CACHE.get(key)
             if cached and (now - cached[0]) < cache_ttl:
-                return cached[1]
+                allowed,reason,metrics=cached[1]
+                return allowed,reason,dict(metrics)
     snap = snapshot(proc=proc, port=port)
     avail = (snap.get('system') or {}).get('MemAvailable')
     rss = (snap.get('totals') or {}).get('rss_kib')
@@ -214,7 +216,14 @@ def can_admit_run(min_available_kib=DEFAULT_MIN_AVAILABLE_KIB, max_browser_rss_k
         result = (True, 'ok', metrics)
     if cache_ttl > 0:
         with _ADMIT_LOCK:
-            _ADMIT_CACHE[key] = (now, result)
+            # Reservation-dependent thresholds can create many distinct keys.
+            # Bound the cache and keep its metrics isolated from callers.
+            expired=[k for k,(at,_) in _ADMIT_CACHE.items() if now-at>=cache_ttl]
+            for k in expired:_ADMIT_CACHE.pop(k,None)
+            if key not in _ADMIT_CACHE and len(_ADMIT_CACHE)>=_ADMIT_CACHE_MAX:
+                oldest=min(_ADMIT_CACHE,key=lambda k:_ADMIT_CACHE[k][0])
+                _ADMIT_CACHE.pop(oldest,None)
+            _ADMIT_CACHE[key] = (now, (result[0],result[1],dict(metrics)))
     return result
 
 def telemetry_tick(state=STATE, now=None, collect=snapshot):
