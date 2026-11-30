@@ -93,7 +93,9 @@ class LiveStagingTests(unittest.TestCase):
         self.assertEqual(legacy_calls,[10,10])
         self.assertEqual(diagnostics,[{"batch_size":3,"head_stage_candidate":False,
             "later_stage_candidates":1,"later_stage_handled":1,"later_stage_pending":0,
-            "later_stage_ignored":0,"scan_skipped":False}])
+            "later_stage_ignored":0,"scan_skipped":False},
+            {"batch_size":3,"head_stage_candidate":False,"later_stage_candidates":1,
+             "later_stage_handled":0,"later_stage_pending":0,"later_stage_ignored":0,"scan_skipped":False}])
 
     def test_pending_staging_head_does_not_reorder_staging(self):
         journal=Journal(self.root/"poll.db")
@@ -125,13 +127,16 @@ class LiveStagingTests(unittest.TestCase):
         self.addCleanup(journal.close)
         lane=SimpleNamespace(api=lambda method,payload:{"ok":True,"result":[self.update()]},
                              h=SimpleNamespace(j=journal),handle_callback=lambda u:"IGNORED")
+        calls=[]
         def broken(_):
+            calls.append(1)
             raise OSError("diagnostic unavailable")
         poller=Poller(lane,123,lambda u:False,agentic_handler=lambda u:False,
                       diagnostic=broken)
         poller.advance(1)
         self.assertEqual(poller.step(0),"ROUTE_PENDING")
         self.assertEqual(poller.cursor(),1)
+        self.assertEqual(calls,[1])
 
     def button(self,choice=1,user=42,mid=99):
         return {"update_id":1,"callback_query":{"id":"test",

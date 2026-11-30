@@ -151,11 +151,16 @@ class Poller:
                 handled=pending=ignored=0
                 if self.isolated_staging_handler is not None and not head_stage:
                     for later in candidates:
+                        if self._deferred_done(later["update_id"]):continue
                         routed=self.isolated_staging_handler(later)
                         if routed is False:
                             pending+=1
                             break
-                        if routed is True:handled+=1
+                        if routed is True:
+                            with self.j.tx():
+                                self.j.db.execute("INSERT OR IGNORE INTO telegram_deferred_agentic VALUES(?,?)",
+                                                  (self.bot_id,later["update_id"]))
+                            handled+=1
                         else:ignored+=1
                 # Counts and booleans only. Never store message text, sender IDs,
                 # message IDs, update IDs, or credentials in this diagnostic.

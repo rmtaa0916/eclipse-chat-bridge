@@ -40,3 +40,11 @@ class InlineTests(unittest.TestCase):
   self.assertTrue(self.route({"message":msg}))
   self.assertEqual(self.gw.journal.get(self.did)["status"],"RESOLVED")
   self.assertEqual(self.engine.graph.get_task("obj","t").status,"BLOCKED")
+
+ def test_early_rejections_acknowledged(self):
+  malformed=self.button();malformed["callback_query"]["data"]="agd:invalid"
+  self.assertTrue(self.route(malformed));self.assertEqual(self.acks[-1],"rejected")
+  self.assertTrue(self.route(self.button(user=7)));self.assertEqual(self.acks[-1],"rejected")
+  self.manifest.unlink()
+  self.assertTrue(self.route(self.button()));self.assertEqual(self.acks[-1],"rejected")
+  self.assertEqual(self.gw.journal.get(self.did)["status"],"PENDING")

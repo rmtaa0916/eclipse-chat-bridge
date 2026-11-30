@@ -77,7 +77,10 @@ class DecisionEngine:
                 label=c.get("label") if isinstance(c,dict) else None
                 if (not isinstance(cid,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",cid)
                     or cid.casefold() in ids or not isinstance(label,str) or not label.strip()
-                    or len(label)>120 or not self.validator.validate_choice(c)[0]
+                    or len(label.encode("utf-16-le",errors="surrogatepass"))>240
+                    or any(0xD800<=ord(ch)<=0xDFFF for ch in label)
+                    or not self.validator.validate_choice(c)[0]
+                    or (cid.casefold()=="modify_instructions" and cid!="modify_instructions")
                     or ((cid=="modify_instructions")!=(c.get("action")=="modify_instructions"))):
                     valid=False;break
                 ids.add(cid.casefold())
@@ -163,13 +166,19 @@ class DecisionEngine:
         }
 
     @staticmethod
+    def _bounded_text(value, units):
+        raw=str(value).encode("utf-16-le",errors="replace")
+        if len(raw)<=units*2:return raw.decode("utf-16-le")
+        return raw[:max(0,units-1)*2].decode("utf-16-le",errors="ignore")+"…"
+
+    @staticmethod
     def format_blocker_notice(*, objective_title: str, blocker: str, independent_ready_count: int) -> str:
         lines = [
             "ECLIPSE BRIDGE",
             "Blocker notice (awaiting originating AI session)",
-            f"Objective: {objective_title}",
+            f"Objective: {DecisionEngine._bounded_text(objective_title,200)}",
             "",
-            blocker,
+            DecisionEngine._bounded_text(blocker,2500),
         ]
         if independent_ready_count > 0:
             lines.append(f"Continuing {independent_ready_count} independent milestone(s) while awaiting AI guidance.")
@@ -187,13 +196,13 @@ class DecisionEngine:
         lines = [
             "ECLIPSE BRIDGE",
             "Contextual decision required",
-            f"Objective: {objective_title}",
+            f"Objective: {DecisionEngine._bounded_text(objective_title,200)}",
             "",
-            situation,
-            f"AI recommendation: {recommendation}",
+            DecisionEngine._bounded_text(situation,700),
+            f"AI recommendation: {DecisionEngine._bounded_text(recommendation,500)}",
         ]
         if risks:
-            lines.append(f"Risks: {risks}")
+            lines.append(f"Risks: {DecisionEngine._bounded_text(risks,500)}")
         lines.append("")
         for idx, c in enumerate(choices, 1):
             lines.append(f"{idx}. {c['label']}")

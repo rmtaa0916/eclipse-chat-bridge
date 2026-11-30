@@ -101,7 +101,7 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
         if button:
             match=re.fullmatch(r"agd:([A-Za-z0-9_-]{1,48}):([1-9])",callback["data"])
             original=callback.get("message")
-            if not match or not isinstance(original,dict):return True
+            if not match or not isinstance(original,dict):answer("rejected");return True
             m={"text":"DECISION "+match.group(1)+": "+match.group(2),
                "from":callback.get("from"),"chat":original.get("chat"),
                "reply_to_message":original}
@@ -110,17 +110,18 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
         if not isinstance(text,str) or (not text.startswith("DECISION ") and not direct_modify):
             return None
         if env.get("ECLIPSE_AGENTIC_RUNTIME", "0") != "1":
+            if button:answer("rejected");return True
             return None
         if chat <= 0 or user != chat:
-            return True
+            answer("rejected");return True
         who, where = m.get("from"), m.get("chat")
         if (not isinstance(who, dict) or not isinstance(where, dict)
                 or who.get("id") != user or who.get("is_bot") is True
                 or where.get("id") != chat or where.get("type") != "private"):
-            return True
+            answer("rejected");return True
         source = env.get("ECLIPSE_AGENTIC_MANIFEST")
         db = root / "bridge_goals.db"
-        if not source or not db.is_file():return True
+        if not source or not db.is_file():answer("rejected");return True
         if direct_modify:
             replied=m["reply_to_message"]
             try:
@@ -129,12 +130,12 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
                         WHERE stage='choices' AND status='SENT' AND telegram_bot_id=?
                         AND telegram_chat_id=? AND telegram_message_id=?""",
                         (bot,chat,replied.get("message_id"))).fetchall()
-                if len(rows)!=1:return True
+                if len(rows)!=1:answer("rejected");return True
                 did,body=rows[0][0],text
             except sqlite3.Error:return False
         else:
             match = re.fullmatch(r"DECISION ([A-Za-z0-9_-]{1,80}):\s*(.{1,4096})", text, re.DOTALL)
-            if match is None:return True
+            if match is None:answer("rejected");return True
             did,body=match.groups()
         from bridge_managed_intake import _read_manifest, _validate, matches_existing_plan
         from bridge_goal_engine import GoalEngine
@@ -142,7 +143,7 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
         try:
             plans = _validate(_read_manifest(Path(source)))
         except (FileNotFoundError, PermissionError, ValueError, TypeError):
-            return True
+            answer("rejected");return True
         except OSError:
             return False
         try:
@@ -150,7 +151,7 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
             gw = TelegramDecisionGateway(engine)
             dec = gw.journal.get(did)
             if dec is None or dec["objective_id"] not in plans:
-                return True
+                answer("rejected");return True
 
             def authorize(conn, row):
                 oid = row["objective_id"]
