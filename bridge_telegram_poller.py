@@ -67,6 +67,8 @@ class Poller:
                     import os
                     from pathlib import Path
                     if os.environ.get("ECLIPSE_AGENTIC_RUNTIME","0")=="1":
+                        if (m.get("chat") or {}).get("id") != self.lane.h.chat_id or (m.get("from") or {}).get("id") != self.lane.h.user_id:
+                            return True  # Reject and consume unauthorized update.
                         from bridge_goal_engine import GoalEngine
                         from bridge_telegram_decision_gateway import TelegramDecisionGateway
                         head,body=txt.split(":",1)
@@ -78,7 +80,7 @@ class Poller:
                         if dec:
                             live_cp=engine.current_checkpoint_hash(dec["objective_id"])
                             r=gw.handle_telegram_reply(sender_id=(m.get("from") or {}).get("id",""),allowed_senders={str(self.lane.h.user_id)},decision_id=dec_id,reply_text=body.strip(),current_checkpoint_hash=live_cp)
-                            return bool(r.get("accepted"))
+                            return True  # A resolved or rejected decision is a consumed update.
                 except Exception:
                     return False
         if result=="IGNORED":

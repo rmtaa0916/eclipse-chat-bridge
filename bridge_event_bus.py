@@ -86,16 +86,20 @@ class EventBus:
         now = time.time()
         expires = now + max(0.05, float(lease_ttl))
         with closing(self._connect()) as conn, conn:
+            topics = sorted(topic for topic, handlers in self._handlers.items() if handlers)
+            if not topics:
+                return []
             eligible_where = "(status = 'PENDING' OR (status = 'LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?))"
+            topic_where = "topic IN (" + ",".join("?" for _ in topics) + ")"
             if objective_id is not None:
                 rows = conn.execute(
-                    f"SELECT * FROM bridge_events WHERE objective_id = ? AND {eligible_where} ORDER BY rowid ASC LIMIT ?",
-                    (objective_id, now, max(1, int(limit))),
+                    f"SELECT * FROM bridge_events WHERE objective_id = ? AND {eligible_where} AND {topic_where} ORDER BY rowid ASC LIMIT ?",
+                    (objective_id, now, *topics, max(1, int(limit))),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    f"SELECT * FROM bridge_events WHERE {eligible_where} ORDER BY rowid ASC LIMIT ?",
-                    (now, max(1, int(limit))),
+                    f"SELECT * FROM bridge_events WHERE {eligible_where} AND {topic_where} ORDER BY rowid ASC LIMIT ?",
+                    (now, *topics, max(1, int(limit))),
                 ).fetchall()
 
             claimed_events: list[dict[str, Any]] = []

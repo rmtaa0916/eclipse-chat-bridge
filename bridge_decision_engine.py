@@ -91,6 +91,7 @@ class DecisionEngine:
             risks=risks,
             choices=choices,
         )
+        telegram_text += f"\n\nDecision ID: {decision_id}\nReply DECISION {decision_id}: <number> or DECISION {decision_id}: Modify instructions: <text>"
         return {
             "status": "PENDING",
             "source": "ai",

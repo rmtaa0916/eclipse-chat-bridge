@@ -131,6 +131,8 @@ class TelegramDecisionGateway:
         dec = self.journal.get(decision_id)
         if dec is None:
             return {"applied": False, "reason": "unknown_decision"}
+        if dec["objective_id"] != objective_id:
+            return {"applied": False, "reason": "objective_mismatch"}
         if dec["status"] != "RESOLVED" or dec["selected_choice_id"] != selected_choice_id:
             return {"applied": False, "reason": "decision_not_resolved_with_choice"}
         # B5: Revalidate checkpoint for actions that promote tasks to executable states.
@@ -378,7 +380,9 @@ def agentic_runtime_tick(
     engine = GoalEngine(db_path)
     registry = CapabilityRegistry(load_defaults=True)
     bus = EventBus(db_path)
-    effective_ai = ai_generator if ai_generator is not None else chatgpt_cdp_decision_generator
+    # An objective's stored conversation UUID is not an authorization grant.
+    # The originating-session adapter must be explicitly supplied by a trusted caller.
+    effective_ai = ai_generator
     gateway = TelegramDecisionGateway(engine, registry=registry, bus=bus, ai_generator=effective_ai)
     register_default_handlers(engine, registry, bus, gateway, send_fn=send_fn)
 

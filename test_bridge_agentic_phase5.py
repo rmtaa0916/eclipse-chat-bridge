@@ -195,7 +195,7 @@ class AgenticPhase5Tests(unittest.TestCase):
             engine.add_milestone("o-kill", "t_mut", "Mutating work", lane="heavy")
 
             child_code = (
-                "import sys, time; sys.path.insert(0, '/root/projects/eclipse-chat-bridge'); "
+                f"import sys, time; sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); "
                 "from pathlib import Path; "
                 "from bridge_goal_engine import GoalEngine; "
                 "from bridge_scheduler import MultiLaneScheduler; "
@@ -214,6 +214,7 @@ class AgenticPhase5Tests(unittest.TestCase):
             self.assertEqual(line, "CLAIMED")
             proc.kill()
             proc.wait(timeout=5)
+            proc.stdout.close()
 
             time.sleep(0.15)
             sched = MultiLaneScheduler(db_path=db)

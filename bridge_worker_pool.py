@@ -11,47 +11,35 @@ from bridge_scheduler import MultiLaneScheduler
 from bridge_task_graph import TaskNode
 
 
-def default_managed_executor(node: TaskNode) -> dict[str, Any]:
-    """Safe default executor for managed agentic objectives (B1).
+def default_managed_executor(node: TaskNode, *, authorized_root=None) -> dict[str, Any]:
+    """Fail-closed managed adapter. A trusted caller must provide file scope.
 
-    Dispatches based on task payload ``action`` field.  Only executes
-    recognised, safe actions.  Unknown actions raise ``ValueError`` so that
-    B6 logic marks non-idempotent tasks ``BLOCKED`` rather than blindly
-    retrying.
+    Payloads cannot grant themselves permission or supply arbitrary commands.
+    Real commands belong in the existing explicitly authorized execution path.
     """
     payload = node.payload or {}
-    action = str(payload.get("action", ""))
-
-    if action == "verify_file":
-        import hashlib
-        from pathlib import Path as _P
-        path = payload.get("path")
-        if not path:
-            return {"ok": False, "error": "missing_path"}
-        p = _P(path)
-        if not p.is_file():
-            return {"ok": False, "error": "file_not_found", "path": str(p)}
-        h = hashlib.sha256(p.read_bytes()).hexdigest()
-        expected = payload.get("expected_hash")
-        return {"ok": (not expected or h == expected), "hash": h, "path": str(p)}
-
-    if action == "run_check":
-        import subprocess
-        cmd = payload.get("command")
-        if not cmd or not isinstance(cmd, list):
-            return {"ok": False, "error": "missing_command"}
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            return {"ok": r.returncode == 0, "returncode": r.returncode,
-                    "stdout": r.stdout[:500], "stderr": r.stderr[:500]}
-        except Exception as e:
-            return {"ok": False, "error": type(e).__name__}
-
-    if action == "noop":
-        return {"ok": True}
-
-    # Unknown action — raise so B6 marks non-idempotent tasks BLOCKED.
-    raise ValueError(f"Unrecognised managed action: {action!r}")
+    action = payload.get("action")
+    if action == "noop" and set(payload) == {"action"}:
+        return {"ok": True, "synthetic": True}
+    if action != "verify_file" or authorized_root is None or payload.get("capability") != "read_file":
+        raise PermissionError("managed_action_not_authorized")
+    import hashlib
+    from pathlib import Path
+    root = Path(authorized_root).resolve(strict=True)
+    relative = Path(str(payload.get("path") or ""))
+    if relative.is_absolute() or ".." in relative.parts:
+        raise PermissionError("file_scope_violation")
+    path = (root / relative).resolve(strict=True)
+    if not path.is_relative_to(root) or not path.is_file():
+        raise PermissionError("file_scope_violation")
+    expected = payload.get("expected_hash")
+    if not isinstance(expected, str) or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        raise ValueError("expected_sha256_required")
+    if path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("verification_file_too_large")
+    with path.open("rb") as handle:
+        h = hashlib.file_digest(handle, "sha256").hexdigest()
+    return {"ok": h == expected, "hash": h}
 
 
 class AgenticWorkerPool:
