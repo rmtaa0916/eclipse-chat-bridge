@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Advisory independent review lane; never a substitute for CI or live acceptance.
+language: en-US
+early_access: false
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  review_status: true
+  review_details: true
+  poem: false
+  high_level_summary_in_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: true
+    base_branches:
+      - "^feat/agentic-phase5$"
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 3
+  path_instructions:
+    - path: "**/*.py"
+      instructions: |
+        Prioritize demonstrable correctness and security defects over style.
+        Trace call sites and actual state transitions before alleging a bug.
+        Examine authorization scope, capability checks, SQLite transaction
+        boundaries, concurrent claims, lease expiry, stale checkpoints,
+        idempotency, crash recovery, bounded retries and resource pressure.
+        Identify a concrete failure scenario, exact source location, impact,
+        and a regression test that would distinguish correct from broken behavior.
+        Distinguish verified defects from hypotheses and missing test coverage.
+        Flag untrusted inputs granting their own authority, unsafe command or
+        browser execution, secrets exposure, and duplicate external side effects.
+        Never recommend bypassing provider restrictions, approval gates,
+        memory protections, or weakening tests to obtain green CI.
+    - path: "test*.py"
+      instructions: |
+        Check whether tests exercise real code paths and meaningful assertions.
+        Flag mock-only evidence presented as live acceptance, false positives,
+        missing negative and recovery cases, and flaky timing assertions.
+        Preserve existing acceptance thresholds.
+    - path: "**/*.md"
+      instructions: |
+        Flag deployment claims unsupported by exact revision and test evidence.
+        Distinguish offline verification from live production acceptance.
+        Ignore minor stylistic preferences.
