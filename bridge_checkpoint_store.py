@@ -55,11 +55,15 @@ class CheckpointStore:
                     artifact_hash TEXT NOT NULL,
                     receipt_delivered INTEGER NOT NULL DEFAULT 0,
                     payload_json TEXT NOT NULL,
+                    attempt_id TEXT,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (objective_id, task_id)
                 )
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(checkpoints)").fetchall()}
+            if "attempt_id" not in cols:
+                conn.execute("ALTER TABLE checkpoints ADD COLUMN attempt_id TEXT")
 
     def put_memory(self, objective_id: str, category: str, key: str, value: Any) -> None:
         if category not in MEMORY_CATEGORIES:
@@ -102,6 +106,7 @@ class CheckpointStore:
         phase: str,
         payload: dict[str, Any],
         receipt_delivered: bool = False,
+        attempt_id: str | None = None,
     ) -> str:
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         now = time.time()
@@ -109,18 +114,29 @@ class CheckpointStore:
             conn.execute(
                 """
                 INSERT INTO checkpoints (
-                    objective_id, task_id, phase, artifact_hash, receipt_delivered, payload_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    objective_id, task_id, phase, artifact_hash, receipt_delivered, payload_json, attempt_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(objective_id, task_id) DO UPDATE SET
                     phase = excluded.phase,
                     artifact_hash = excluded.artifact_hash,
                     receipt_delivered = excluded.receipt_delivered,
                     payload_json = excluded.payload_json,
+                    attempt_id = excluded.attempt_id,
                     updated_at = excluded.updated_at
                 """,
-                (objective_id, task_id, phase, digest, 1 if receipt_delivered else 0, json.dumps(payload), now),
+                (objective_id, task_id, phase, digest, 1 if receipt_delivered else 0, json.dumps(payload), attempt_id, now),
             )
         return digest
+
+    def invalidate_checkpoint(self, objective_id: str, task_id: str, *, attempt_id: str) -> bool:
+        """Invalidate a checkpoint written by a specific stale attempt (F9)."""
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                "UPDATE checkpoints SET phase = 'STALE_REJECTED', updated_at = ? WHERE objective_id = ? AND task_id = ? AND attempt_id = ?",
+                (now, objective_id, task_id, attempt_id),
+            )
+        return cur.rowcount == 1
 
     def mark_receipt_delivered(self, objective_id: str, task_id: str) -> None:
         now = time.time()

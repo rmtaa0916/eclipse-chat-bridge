@@ -203,7 +203,7 @@ class TaskGraph:
         return self.list_tasks(objective_id)
 
     def reconcile_stale_running(self, objective_id: str, *, now: float | None = None) -> list[str]:
-        """Reconcile RUNNING tasks whose worker lease has expired (F3)."""
+        """Reconcile RUNNING tasks whose worker lease has expired without blind replay (F3, F10)."""
         ts = time.time() if now is None else now
         reconciled: list[str] = []
         with closing(self._connect()) as conn, conn:
@@ -212,7 +212,15 @@ class TaskGraph:
                 (objective_id, ts),
             ).fetchall()
             for r in rows:
-                next_status = "FAILED" if int(r["attempts"]) >= int(r["max_attempts"]) else "READY"
+                payload = json.loads(r["payload_json"])
+                is_idempotent = (r["lane"] == "read_only") or bool(payload.get("idempotent"))
+                if int(r["attempts"]) >= int(r["max_attempts"]):
+                    next_status = "FAILED"
+                elif is_idempotent:
+                    next_status = "READY"
+                else:
+                    # F10: Non-idempotent expired tasks may have caused external effects; block instead of blind replay.
+                    next_status = "BLOCKED"
                 updated = conn.execute(
                     """
                     UPDATE task_nodes
@@ -224,6 +232,42 @@ class TaskGraph:
                 if updated.rowcount == 1:
                     reconciled.append(r["task_id"])
         return reconciled
+
+    def claim_specific_task(
+        self,
+        objective_id: str,
+        task_id: str,
+        *,
+        worker_id: str = "worker-0",
+        lease_ttl: float = 60.0,
+    ) -> TaskNode | None:
+        """Atomically claim a specific READY task selected by the scheduler (F7)."""
+        self.refresh_readiness(objective_id)
+        now = time.time()
+        expires = now + max(0.05, float(lease_ttl))
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT * FROM task_nodes WHERE objective_id = ? AND task_id = ? AND status = 'READY'",
+                (objective_id, task_id),
+            ).fetchone()
+            if not row:
+                return None
+            attempt_id = f"{worker_id}:{task_id}:{int(row['attempts']) + 1}:{int(now * 1000)}"
+            updated = conn.execute(
+                """
+                UPDATE task_nodes
+                SET status = 'RUNNING', attempts = attempts + 1, worker_id = ?, lease_expires_at = ?, attempt_id = ?, updated_at = ?
+                WHERE objective_id = ? AND task_id = ? AND status = 'READY'
+                """,
+                (worker_id, expires, attempt_id, now, objective_id, task_id),
+            )
+            if updated.rowcount != 1:
+                return None
+            refreshed = conn.execute(
+                "SELECT * FROM task_nodes WHERE objective_id = ? AND task_id = ?",
+                (objective_id, task_id),
+            ).fetchone()
+            return self._row_to_node(refreshed) if refreshed else None
 
     def claim_ready_tasks(
         self,
@@ -264,6 +308,28 @@ class TaskGraph:
                         claimed.append(self._row_to_node(refreshed))
         return claimed
 
+    def verify_ownership(
+        self,
+        objective_id: str,
+        task_id: str,
+        *,
+        worker_id: str | None,
+        attempt_id: str | None,
+    ) -> bool:
+        """Return True iff worker_id and attempt_id currently own the RUNNING task (F9)."""
+        if not worker_id or not attempt_id:
+            return False
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM task_nodes
+                WHERE objective_id = ? AND task_id = ? AND status = 'RUNNING'
+                  AND worker_id = ? AND attempt_id = ?
+                """,
+                (objective_id, task_id, worker_id, attempt_id),
+            ).fetchone()
+        return row is not None
+
     def renew_lease(
         self,
         objective_id: str,
@@ -275,7 +341,7 @@ class TaskGraph:
     ) -> bool:
         """Extend lease_expires_at only if worker_id and attempt_id still own the RUNNING task (R1)."""
         now = time.time()
-        expires = now + max(1.0, float(lease_ttl))
+        expires = now + max(0.05, float(lease_ttl))
         with closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 """

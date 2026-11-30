@@ -154,7 +154,7 @@ class AgenticPhase1Tests(unittest.TestCase):
             db = Path(td) / "goals.db"
             e1 = GoalEngine(db, memory_gate=lambda: (True, "ok", {}), lease_ttl=1.0)
             e1.create_objective("obj-f3", "Stale running")
-            e1.add_milestone("obj-f3", "m1", "Interrupted task", max_attempts=2)
+            e1.add_milestone("obj-f3", "m1", "Interrupted task", max_attempts=2, payload={"idempotent": True})
             claimed = e1.graph.claim_ready_tasks("obj-f3", limit=1, worker_id="dead-w", lease_ttl=1.0)
             self.assertEqual(len(claimed), 1)
             # Force lease expiration in the past

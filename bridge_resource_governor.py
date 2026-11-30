@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import threading
 from typing import Any, Callable
 
 from bridge_memory_resources import can_admit_run
@@ -26,7 +27,7 @@ class GovernorDecision:
 
 
 class ResourceGovernor:
-    """Evaluates per-lane admission using memory, browser RSS, and CPU load."""
+    """Evaluates per-lane admission using memory, aggregate reservations, browser RSS, and CPU load."""
 
     def __init__(
         self,
@@ -38,10 +39,28 @@ class ResourceGovernor:
         self.admit_fn = admit_fn or can_admit_run
         self.load_fn = load_fn or os.getloadavg
         self.max_load_per_cpu = max_load_per_cpu
+        self._lock = threading.Lock()
+        self._reserved_by_key: dict[str, int] = {}
 
-    def evaluate(self, lane: str = "lightweight") -> GovernorDecision:
+    def reserved_kib(self) -> int:
+        with self._lock:
+            return sum(self._reserved_by_key.values())
+
+    def reserve(self, key: str, lane: str) -> int:
+        est_kib = LANE_MIN_MEM_KIB.get(lane, 256 * 1024)
+        with self._lock:
+            self._reserved_by_key[key] = est_kib
+            return est_kib
+
+    def release(self, key: str) -> None:
+        with self._lock:
+            self._reserved_by_key.pop(key, None)
+
+    def evaluate(self, lane: str = "lightweight", *, extra_reserved_kib: int = 0) -> GovernorDecision:
         min_kib = LANE_MIN_MEM_KIB.get(lane, 256 * 1024)
-        allowed, reason, metrics = self.admit_fn(min_available_kib=min_kib)
+        reserved = self.reserved_kib() + max(0, int(extra_reserved_kib))
+        allowed, reason, metrics = self.admit_fn(min_available_kib=min_kib + reserved)
+        metrics = {**metrics, "reserved_mem_kib": reserved}
         if not allowed:
             return GovernorDecision(False, reason, 0, metrics)
 
@@ -56,11 +75,11 @@ class ResourceGovernor:
         if lane in {"heavy", "lightweight"} and load_ratio > self.max_load_per_cpu:
             return GovernorDecision(False, "high_cpu_load", 0, metrics)
 
-        avail_kib = metrics.get("mem_available_kib") or 0
+        effective_avail_kib = max(0, (metrics.get("mem_available_kib") or 0) - reserved)
         if lane == "read_only":
             slots = 3
         elif lane == "lightweight":
-            slots = 2 if avail_kib >= 512 * 1024 else 1
+            slots = 2 if effective_avail_kib >= 512 * 1024 else 1
         else:
             slots = 1
         return GovernorDecision(True, "ok", slots, metrics)

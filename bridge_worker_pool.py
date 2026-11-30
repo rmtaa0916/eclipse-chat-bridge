@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 from typing import Any, Callable
 
 from bridge_goal_engine import GoalEngine
@@ -19,11 +20,17 @@ class AgenticWorkerPool:
         scheduler: MultiLaneScheduler | None = None,
         max_workers: int = 4,
         lease_ttl: float = 30.0,
+        lease_renew_interval: float | None = None,
     ) -> None:
         self.engine = engine
-        self.scheduler = scheduler or MultiLaneScheduler()
+        self.scheduler = scheduler or MultiLaneScheduler(db_path=self.engine.db_path)
         self.max_workers = max(1, int(max_workers))
         self.lease_ttl = lease_ttl
+        self.lease_renew_interval = (
+            float(lease_renew_interval)
+            if lease_renew_interval is not None
+            else max(0.02, float(lease_ttl) / 3.0)
+        )
 
     def reconcile_expired_leases(self, objective_id: str) -> dict[str, list[str]]:
         """Evidence-aware reconciliation of expired RUNNING leases (R2)."""
@@ -50,8 +57,12 @@ class AgenticWorkerPool:
         ready = [n for n in self.engine.graph.list_tasks(objective_id) if n.status == "READY"]
         selected = self.scheduler.select_eligible(ready, max_total=self.max_workers)
         if not selected:
+            # F12: Evaluate completion if recovered receipts finished remaining milestones.
+            final_ver = self.engine._evaluate_completion(objective_id) if rec["recovered_receipts"] else None
+            obj = self.engine.get_objective(objective_id) or obj
             running = [n for n in self.engine.graph.list_tasks(objective_id) if n.status == "RUNNING"]
-            return {"status": "IDLE_OR_ACTIVE" if running else obj["status"], "executed": [], **rec}
+            status = "IDLE_OR_ACTIVE" if (running and obj["status"] == "ACTIVE") else obj["status"]
+            return {"status": status, "executed": [], "verification": final_ver, **rec}
 
         slots = self.engine._reserve_budget_slots(objective_id, len(selected))
         if slots == 0:
@@ -68,26 +79,88 @@ class AgenticWorkerPool:
             self.scheduler.release(n)
         to_run = selected[:slots]
 
+        # F7: Atomically claim the exact tasks selected by the scheduler.
         claimed: list[TaskNode] = []
+        unclaimed = 0
         for idx, n in enumerate(to_run):
             wid = f"pool-w{idx}"
-            got = self.engine.graph.claim_ready_tasks(objective_id, limit=1, worker_id=wid, lease_ttl=self.lease_ttl)
-            if got:
-                claimed.append(got[0])
+            got = self.engine.graph.claim_specific_task(objective_id, n.task_id, worker_id=wid, lease_ttl=self.lease_ttl)
+            if got is not None:
+                claimed.append(got)
             else:
+                unclaimed += 1
                 self.scheduler.release(n)
+        if unclaimed:
+            # F12: Release budget slots reserved for tasks that failed to be claimed.
+            self.engine._release_budget_slots(objective_id, unclaimed)
 
         executed: list[str] = []
 
+        def _lease_heartbeat(node: TaskNode, stop_ev: threading.Event) -> None:
+            while not stop_ev.wait(self.lease_renew_interval):
+                if not node.worker_id or not node.attempt_id:
+                    break
+                ok = self.engine.graph.renew_lease(
+                    objective_id,
+                    node.task_id,
+                    worker_id=node.worker_id,
+                    attempt_id=node.attempt_id,
+                    lease_ttl=self.lease_ttl,
+                )
+                if not ok:
+                    break
+
         def _run_one(node: TaskNode) -> str:
+            stop_ev = threading.Event()
+            hb = threading.Thread(
+                target=_lease_heartbeat,
+                args=(node, stop_ev),
+                daemon=True,
+                name=f"lease-hb-{node.task_id}",
+            )
+            hb.start()
             try:
                 out = executor(node)
-                self.engine.store.save_checkpoint(objective_id, node.task_id, phase="EXECUTED", payload=out, receipt_delivered=False)
+                stop_ev.set()
+                hb.join(timeout=1.0)
+                # F9: Verify ownership before writing any checkpoint or evidence.
+                if not self.engine.graph.verify_ownership(
+                    objective_id,
+                    node.task_id,
+                    worker_id=node.worker_id,
+                    attempt_id=node.attempt_id,
+                ):
+                    return node.task_id
+
+                self.engine.store.save_checkpoint(
+                    objective_id,
+                    node.task_id,
+                    phase="EXECUTED",
+                    payload=out,
+                    receipt_delivered=False,
+                    attempt_id=node.attempt_id,
+                )
                 check_fn = (task_checks or {}).get(node.task_id)
                 ver = self.engine.verifier.verify_task_output(node.task_id, out, acceptance_check=check_fn)
                 if ver.passed:
                     receipt = {"ok": True, "output": out, "evidence": ver.evidence_summary}
-                    self.engine.store.save_checkpoint(objective_id, node.task_id, phase="VERIFIED_PENDING_RECEIPT", payload=receipt, receipt_delivered=False)
+                    if not self.engine.graph.verify_ownership(
+                        objective_id,
+                        node.task_id,
+                        worker_id=node.worker_id,
+                        attempt_id=node.attempt_id,
+                    ):
+                        if node.attempt_id:
+                            self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
+                        return node.task_id
+                    self.engine.store.save_checkpoint(
+                        objective_id,
+                        node.task_id,
+                        phase="VERIFIED_PENDING_RECEIPT",
+                        payload=receipt,
+                        receipt_delivered=False,
+                        attempt_id=node.attempt_id,
+                    )
                     # R1: Ownership-checked status transition
                     updated = self.engine.graph.mark_status(
                         objective_id,
@@ -100,8 +173,26 @@ class AgenticWorkerPool:
                     if updated:
                         self.engine.store.mark_receipt_delivered(objective_id, node.task_id)
                         self.engine.store.put_memory(objective_id, "evidence", f"receipt:{node.task_id}", receipt)
+                    elif node.attempt_id:
+                        self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
                 else:
-                    self.engine.store.save_checkpoint(objective_id, node.task_id, phase="VERIFICATION_FAILED", payload=out, receipt_delivered=False)
+                    if not self.engine.graph.verify_ownership(
+                        objective_id,
+                        node.task_id,
+                        worker_id=node.worker_id,
+                        attempt_id=node.attempt_id,
+                    ):
+                        if node.attempt_id:
+                            self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
+                        return node.task_id
+                    self.engine.store.save_checkpoint(
+                        objective_id,
+                        node.task_id,
+                        phase="VERIFICATION_FAILED",
+                        payload=out,
+                        receipt_delivered=False,
+                        attempt_id=node.attempt_id,
+                    )
                     next_status = "FAILED" if node.attempts >= node.max_attempts else "READY"
                     self.engine.graph.mark_status(
                         objective_id,
@@ -111,16 +202,26 @@ class AgenticWorkerPool:
                         expected_attempt_id=node.attempt_id,
                     )
             except Exception as exc:
-                self.engine.store.put_memory(objective_id, "failure", node.task_id, {"error": type(exc).__name__})
-                next_status = "FAILED" if node.attempts >= node.max_attempts else "READY"
-                self.engine.graph.mark_status(
+                stop_ev.set()
+                hb.join(timeout=1.0)
+                if self.engine.graph.verify_ownership(
                     objective_id,
                     node.task_id,
-                    next_status,
-                    expected_worker_id=node.worker_id,
-                    expected_attempt_id=node.attempt_id,
-                )
+                    worker_id=node.worker_id,
+                    attempt_id=node.attempt_id,
+                ):
+                    self.engine.store.put_memory(objective_id, "failure", node.task_id, {"error": type(exc).__name__})
+                    next_status = "FAILED" if node.attempts >= node.max_attempts else "READY"
+                    self.engine.graph.mark_status(
+                        objective_id,
+                        node.task_id,
+                        next_status,
+                        expected_worker_id=node.worker_id,
+                        expected_attempt_id=node.attempt_id,
+                    )
             finally:
+                stop_ev.set()
+                hb.join(timeout=1.0)
                 self.scheduler.release(node)
             return node.task_id
 
