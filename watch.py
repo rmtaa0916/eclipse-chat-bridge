@@ -595,8 +595,27 @@ def main() -> int:
         except Exception as exc:
             print("Telegram startup failed closed: " + type(exc).__name__, flush=True)
 
+        _last_mem_defer_log = 0.0
         try:
             while not stop_event.is_set():
+                try:
+                    from bridge_diagnostic_lanes import run_diagnostic_lanes
+                    run_diagnostic_lanes(STATE_DIR, queue=queue)
+                except Exception as exc:
+                    print("Diagnostic lanes failed closed: " + type(exc).__name__, flush=True)
+                mem_allowed, mem_reason = True, "ok"
+                try:
+                    from bridge_memory_resources import can_admit_run
+                    mem_allowed, mem_reason, _ = can_admit_run()
+                except Exception:
+                    mem_allowed, mem_reason = False, "memory_check_error"
+                if not mem_allowed:
+                    now_ts = time.monotonic()
+                    if (now_ts - _last_mem_defer_log) >= 30.0:
+                        _last_mem_defer_log = now_ts
+                        print(f"[memory-gate:deferred] {mem_reason}", flush=True)
+                    time.sleep(0.25)
+                    continue
                 ran = execute_next_queued_task(
                     client=client,
                     queue=queue,
@@ -608,37 +627,23 @@ def main() -> int:
                 )
                 if not ran:
                     try:
-                        from bridge_diagnostic_lanes import run_diagnostic_lanes
-                        run_diagnostic_lanes(STATE_DIR, queue=queue)
+                        from bridge_correction_worker import worker_tick
+                        worker_tick(STATE_DIR, args.execution)
                     except Exception as exc:
-                        print("Diagnostic lanes failed closed: " + type(exc).__name__, flush=True)
-                    mem_allowed, mem_reason = True, "ok"
+                        print("Correction worker failed closed: " + type(exc).__name__, flush=True)
                     try:
-                        from bridge_memory_resources import can_admit_run
-                        mem_allowed, mem_reason, _ = can_admit_run()
-                    except Exception:
-                        mem_allowed, mem_reason = False, "memory_check_error"
-                    if not mem_allowed:
-                        print(f"[memory-gate:deferred] {mem_reason}", flush=True)
-                    else:
-                        try:
-                            from bridge_correction_worker import worker_tick
-                            worker_tick(STATE_DIR, args.execution)
-                        except Exception as exc:
-                            print("Correction worker failed closed: " + type(exc).__name__, flush=True)
-                        try:
-                            from bridge_chatgpt_continuation import continuation_tick
-                            tick_res = continuation_tick(STATE_DIR, queue=queue)
-                            if tick_res and tick_res.action in {
-                                "prompted",
-                                "clicked_continue",
-                                "dry_run",
-                                "stopped_complete",
-                                "stopped_max",
-                            }:
-                                print(f"[chatgpt-continue:{tick_res.action}] {tick_res.detail}", flush=True)
-                        except Exception as exc:
-                            print("ChatGPT continuation failed closed: " + type(exc).__name__, flush=True)
+                        from bridge_chatgpt_continuation import continuation_tick
+                        tick_res = continuation_tick(STATE_DIR, queue=queue)
+                        if tick_res and tick_res.action in {
+                            "prompted",
+                            "clicked_continue",
+                            "dry_run",
+                            "stopped_complete",
+                            "stopped_max",
+                        }:
+                            print(f"[chatgpt-continue:{tick_res.action}] {tick_res.detail}", flush=True)
+                    except Exception as exc:
+                        print("ChatGPT continuation failed closed: " + type(exc).__name__, flush=True)
                     time.sleep(0.25)
         except KeyboardInterrupt:
             stop_event.set()

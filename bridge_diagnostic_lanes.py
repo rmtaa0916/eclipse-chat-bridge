@@ -1,6 +1,7 @@
 """Bounded, memory-gated diagnostic lanes for BRIDGE core."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
 import threading
@@ -102,13 +103,17 @@ def run_diagnostic_lanes(
         _NEXT_DIAG_CHECK = ts + DIAG_INTERVAL
 
     mem = memory_lane()
-    payload = {
-        "at": ts,
-        "memory": mem,
-        "connectivity": connectivity_lane(mem_allowed=mem["allowed"]),
-        "queue": queue_lane(queue=queue),
-        "continuation": continuation_lane(state_dir=state_dir),
-    }
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_conn = pool.submit(connectivity_lane, mem["allowed"])
+        f_queue = pool.submit(queue_lane, queue)
+        f_cont = pool.submit(continuation_lane, state_dir)
+        payload = {
+            "at": ts,
+            "memory": mem,
+            "connectivity": f_conn.result(),
+            "queue": f_queue.result(),
+            "continuation": f_cont.result(),
+        }
     out_path = Path(state_dir) / "diagnostic_lanes.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(".tmp")

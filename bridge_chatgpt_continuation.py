@@ -503,7 +503,7 @@ def find_target_tab(
                 if tab_url:
                     want_uuid = extract_conversation_uuid(tab_url)
                     got_uuid = extract_conversation_uuid(str(page.get("url") or ""))
-                    if want_uuid and got_uuid and want_uuid != got_uuid:
+                    if want_uuid and got_uuid != want_uuid:
                         return None
                 return page
 
@@ -863,6 +863,12 @@ class BridgeChatGPTContinuationMonitor:
                 f"[dry-run] Would prompt '{chosen_prompt}' (turn={state.assistant_count}).",
             )
 
+        if self.state_path:
+            cfg_now = _read_json(self.state_path.parent / CONFIG_FILENAME)
+            if cfg_now and not bool(cfg_now.get("enabled", True)):
+                self._save_state(state, "stopped_by_user")
+                return StepResult("stopped_by_user", "Continuation was stopped before dispatch.")
+
         if state.has_continue_button and self.driver.click_continue_button():
             self.last_prompted_hash = msg_hash
             self.continues_sent += 1
@@ -875,12 +881,6 @@ class BridgeChatGPTContinuationMonitor:
 
         if not state.has_composer:
             return StepResult("waiting_composer", "Composer not visible/ready yet.")
-
-        if self.state_path:
-            cfg_now = _read_json(self.state_path.parent / CONFIG_FILENAME)
-            if cfg_now and not bool(cfg_now.get("enabled", True)):
-                self._save_state(state, "stopped_by_user")
-                return StepResult("stopped_by_user", "Continuation was stopped before dispatch.")
 
         if self.driver.submit_prompt(chosen_prompt):
             self.last_prompted_hash = msg_hash

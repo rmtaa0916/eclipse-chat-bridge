@@ -147,19 +147,35 @@ def sample_once(state=STATE, proc=Path('/proc'), label='manual'):
     finally:
         os.close(fd)
 
-def can_admit_run(min_available_kib=DEFAULT_MIN_AVAILABLE_KIB, max_browser_rss_kib=DEFAULT_MAX_BROWSER_RSS_KIB, proc=Path('/proc'), port=9333):
+_ADMIT_LOCK = threading.Lock()
+_ADMIT_CACHE: dict[tuple[int, int, str, int], tuple[float, tuple[bool, str, dict]]] = {}
+
+
+def can_admit_run(min_available_kib=DEFAULT_MIN_AVAILABLE_KIB, max_browser_rss_kib=DEFAULT_MAX_BROWSER_RSS_KIB, proc=Path('/proc'), port=9333, cache_ttl=10.0):
     """Return (allowed, reason, metrics) gating runs on available system/browser memory."""
+    now = time.monotonic()
+    key = (int(min_available_kib), int(max_browser_rss_kib), str(proc), int(port))
+    if cache_ttl > 0:
+        with _ADMIT_LOCK:
+            cached = _ADMIT_CACHE.get(key)
+            if cached and (now - cached[0]) < cache_ttl:
+                return cached[1]
     snap = snapshot(proc=proc, port=port)
     avail = (snap.get('system') or {}).get('MemAvailable')
     rss = (snap.get('totals') or {}).get('rss_kib')
     metrics = {'mem_available_kib': avail, 'browser_rss_kib': rss, 'min_available_kib': min_available_kib, 'max_browser_rss_kib': max_browser_rss_kib}
     if avail is None:
-        return False, 'meminfo_unavailable', metrics
-    if avail < min_available_kib:
-        return False, 'low_system_memory', metrics
-    if max_browser_rss_kib > 0 and rss is not None and rss > max_browser_rss_kib:
-        return False, 'browser_rss_exceeded', metrics
-    return True, 'ok', metrics
+        result = (False, 'meminfo_unavailable', metrics)
+    elif avail < min_available_kib:
+        result = (False, 'low_system_memory', metrics)
+    elif max_browser_rss_kib > 0 and rss is not None and rss > max_browser_rss_kib:
+        result = (False, 'browser_rss_exceeded', metrics)
+    else:
+        result = (True, 'ok', metrics)
+    if cache_ttl > 0:
+        with _ADMIT_LOCK:
+            _ADMIT_CACHE[key] = (now, result)
+    return result
 
 def telemetry_tick(state=STATE, now=None, collect=snapshot):
     """Existing watcher calls this; no additional watcher or background browser."""
