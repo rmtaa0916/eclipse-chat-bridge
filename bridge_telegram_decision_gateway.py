@@ -643,6 +643,8 @@ def chatgpt_cdp_decision_generator(
                     st = cdp.get_dom_state()
                     if st.assistant_count > before.assistant_count and not st.is_streaming and st.last_assistant_text:
                         txt = st.last_assistant_text
+                        if "ChatGPT said:" in txt:
+                            txt = txt.rsplit("ChatGPT said:", 1)[-1]
                         start, end = txt.find("{"), txt.rfind("}")
                         if start != -1 and end > start:
                             parsed = json.loads(txt[start : end + 1])

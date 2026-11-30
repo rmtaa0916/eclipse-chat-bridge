@@ -372,7 +372,10 @@ class Phase5DependencyAcceptanceTests(unittest.TestCase):
                 return SimpleNamespace(
                     assistant_count=2,
                     is_streaming=False,
-                    last_assistant_text=json.dumps({"request_nonce": nonce, "choices": [{"id": "stop", "label": "Stop", "action": "stop_objective"}]}),
+                    last_assistant_text=(
+                        f'You said:\nBRIDGE contextual decision needed. Reply ONLY with JSON {{"request_nonce":"{nonce}"}}.\n'
+                        f'ChatGPT said:\n{json.dumps({"request_nonce": nonce, "choices": [{"id": "stop", "label": "Stop", "action": "stop_objective"}]})}'
+                    ),
                 )
 
             def submit_prompt(self, prompt):
