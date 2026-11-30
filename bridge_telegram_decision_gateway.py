@@ -641,7 +641,10 @@ def chatgpt_cdp_decision_generator(
                     if scope_guard is not None and not scope_guard():
                         return None
                     st = cdp.get_dom_state()
-                    if st.assistant_count > before.assistant_count and not st.is_streaming and st.last_assistant_text:
+                    changed = (st.assistant_count > before.assistant_count) or bool(
+                        st.last_assistant_text and st.last_assistant_text != before.last_assistant_text
+                    )
+                    if changed and not st.is_streaming and st.last_assistant_text:
                         txt = st.last_assistant_text
                         if "ChatGPT said:" in txt:
                             txt = txt.rsplit("ChatGPT said:", 1)[-1]
