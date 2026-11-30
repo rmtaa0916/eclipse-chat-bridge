@@ -125,7 +125,9 @@ def main():
                     publish("BACKOFF", None, pids, restarts, "Five starts in five minutes")
                 else:
                     try:
-                        child = subprocess.Popen(WATCH_ARGS, stdin=subprocess.DEVNULL)
+                        child_env = dict(os.environ)
+                        child_env.setdefault("ECLIPSE_AGENTIC_RUNTIME", "1")
+                        child = subprocess.Popen(WATCH_ARGS, stdin=subprocess.DEVNULL, env=child_env)
                         attempts.append(now)
                         restarts += 1
                         print("MANAGED_WATCHER_STARTED", child.pid, flush=True)

@@ -28,9 +28,11 @@ class DecisionEngine:
             "objective_id": str(context["objective_id"]),
             "objective_title": str(context.get("objective_title") or context["objective_id"]),
             "checkpoint_hash": str(context.get("checkpoint_hash") or "init"),
+            "origin_conv_uuid": context.get("origin_conv_uuid"),
             "issue_type": str(context.get("issue_type") or "blocked_task"),
             "blocker": str(context.get("situation") or context.get("blocker") or ""),
             "task_id": context.get("task_id"),
+            "affected_task_ids": list(context.get("affected_task_ids") or ([context["task_id"]] if context.get("task_id") else [])),
             "missing_capability": context.get("missing_capability"),
             "alternative_capability": context.get("alternative_capability"),
             "independent_ready_count": int(context.get("independent_ready_count") or 0),
@@ -80,6 +82,7 @@ class DecisionEngine:
             situation=situation,
             choices=choices,
             recommended_id=recommended_id,
+            affected_task_ids=packet["affected_task_ids"],
         )
         telegram_text = self.format_telegram_message(
             objective_title=packet["objective_title"],

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -102,6 +103,18 @@ class GoalEngine:
             "version": int(row["version"]),
             "updated_at": float(row["updated_at"]),
         }
+
+    def current_checkpoint_hash(self, objective_id: str) -> str:
+        """Compute live authoritative checkpoint hash from persisted objective & task state (B4)."""
+        obj = self.get_objective(objective_id)
+        if not obj:
+            raise KeyError(f"Unknown objective: {objective_id}")
+        tasks = [
+            (t.task_id, t.status, t.attempts, t.attempt_id)
+            for t in self.graph.list_tasks(objective_id)
+        ]
+        payload = {"status": obj["status"], "tasks": tasks}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
     def add_milestone(
         self,

@@ -66,16 +66,18 @@ class Poller:
                 try:
                     import os
                     from pathlib import Path
-                    if os.environ.get("ECLIPSE_AGENTIC_RUNTIME","0")=="1":
+                    if os.environ.get("ECLIPSE_AGENTIC_RUNTIME","1")=="1":
                         from bridge_goal_engine import GoalEngine
                         from bridge_telegram_decision_gateway import TelegramDecisionGateway
                         head,body=txt.split(":",1)
                         dec_id=head.split(None,1)[1].strip()
                         db=Path(os.environ.get("ECLIPSE_BRIDGE_STATE_DIR",str(Path.home()/".local/state/eclipse-chat-bridge")))/"bridge_goals.db"
-                        gw=TelegramDecisionGateway(GoalEngine(db))
+                        engine=GoalEngine(db)
+                        gw=TelegramDecisionGateway(engine)
                         dec=gw.journal.get(dec_id)
                         if dec:
-                            r=gw.handle_telegram_reply(sender_id=(m.get("from") or {}).get("id",""),allowed_senders={str(self.lane.h.user_id)},decision_id=dec_id,reply_text=body.strip(),current_checkpoint_hash=dec["checkpoint_hash"])
+                            live_cp=engine.current_checkpoint_hash(dec["objective_id"])
+                            r=gw.handle_telegram_reply(sender_id=(m.get("from") or {}).get("id",""),allowed_senders={str(self.lane.h.user_id)},decision_id=dec_id,reply_text=body.strip(),current_checkpoint_hash=live_cp)
                             return bool(r.get("accepted"))
                 except Exception:
                     return False

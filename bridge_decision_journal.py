@@ -33,6 +33,7 @@ class DecisionJournal:
                     checkpoint_hash TEXT NOT NULL,
                     situation TEXT NOT NULL,
                     choices_json TEXT NOT NULL,
+                    affected_tasks_json TEXT NOT NULL DEFAULT '[]',
                     recommended_id TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'PENDING',
                     selected_choice_id TEXT,
@@ -42,6 +43,9 @@ class DecisionJournal:
                 )
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(decision_journal)").fetchall()}
+            if "affected_tasks_json" not in cols:
+                conn.execute("ALTER TABLE decision_journal ADD COLUMN affected_tasks_json TEXT NOT NULL DEFAULT '[]'")
 
     def record_pending(
         self,
@@ -51,6 +55,7 @@ class DecisionJournal:
         situation: str,
         choices: list[dict[str, Any]],
         recommended_id: str,
+        affected_task_ids: list[str] | tuple[str, ...] = (),
     ) -> str:
         decision_id = f"dec-{uuid.uuid4().hex[:10]}"
         now = time.time()
@@ -58,10 +63,19 @@ class DecisionJournal:
             conn.execute(
                 """
                 INSERT INTO decision_journal (
-                    decision_id, objective_id, checkpoint_hash, situation, choices_json, recommended_id, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                    decision_id, objective_id, checkpoint_hash, situation, choices_json, affected_tasks_json, recommended_id, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
                 """,
-                (decision_id, objective_id, checkpoint_hash, situation, json.dumps(choices), recommended_id, now),
+                (
+                    decision_id,
+                    objective_id,
+                    checkpoint_hash,
+                    situation,
+                    json.dumps(choices),
+                    json.dumps(list(affected_task_ids)),
+                    recommended_id,
+                    now,
+                ),
             )
         return decision_id
 
@@ -76,6 +90,7 @@ class DecisionJournal:
             "checkpoint_hash": row["checkpoint_hash"],
             "situation": row["situation"],
             "choices": json.loads(row["choices_json"]),
+            "affected_task_ids": json.loads(row["affected_tasks_json"] or "[]"),
             "recommended_id": row["recommended_id"],
             "status": row["status"],
             "selected_choice_id": row["selected_choice_id"],

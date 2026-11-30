@@ -45,7 +45,15 @@ class TelegramDecisionGateway:
         send_fn: Callable[[str], Any] | None = None,
     ) -> dict[str, Any]:
         """Generate choices via originating AI session (or send blocker notice if unavailable) and deliver."""
-        proposal = self.decision_engine.propose(context)
+        enriched = dict(context)
+        obj_id = str(enriched["objective_id"])
+        if not enriched.get("checkpoint_hash"):
+            enriched["checkpoint_hash"] = self.engine.current_checkpoint_hash(obj_id)
+        if not enriched.get("origin_conv_uuid"):
+            obj_mem = self.engine.store.get_memory(obj_id, "objective")
+            if obj_mem.get("origin_conv_uuid"):
+                enriched["origin_conv_uuid"] = obj_mem["origin_conv_uuid"]
+        proposal = self.decision_engine.propose(enriched)
         if send_fn is not None:
             send_fn(proposal["telegram_text"])
         return proposal
@@ -114,28 +122,60 @@ class TelegramDecisionGateway:
         return res
 
     def apply_resolved_decision(self, objective_id: str, decision_id: str, selected_choice_id: str) -> dict[str, Any]:
-        """Execute validated side-effects for a resolved Telegram choice (I3)."""
+        """Execute task-scoped, journal-verified side-effects for a resolved Telegram choice (I3, B5)."""
         dec = self.journal.get(decision_id)
         if dec is None:
             return {"applied": False, "reason": "unknown_decision"}
+        if dec["status"] != "RESOLVED" or dec["selected_choice_id"] != selected_choice_id:
+            return {"applied": False, "reason": "decision_not_resolved_with_choice"}
         choice = next((c for c in dec["choices"] if str(c.get("id")) == selected_choice_id), None)
         if choice is None:
             return {"applied": False, "reason": "unknown_choice"}
         action = str(choice.get("action") or "")
+        affected = set(dec.get("affected_task_ids") or [])
         if action == "stop_objective":
             self.engine._set_objective_status(objective_id, "STOPPED")
             return {"applied": True, "action": action}
         if action == "defer_affected":
-            for n in self.engine.graph.list_tasks(objective_id):
-                if n.status == "WAITING_APPROVAL":
-                    self.engine.graph.mark_status(objective_id, n.task_id, "BLOCKED", receipt={"deferred_by_decision": decision_id})
-            return {"applied": True, "action": action}
+            if not affected:
+                return {"applied": False, "reason": "no_affected_tasks"}
+            updated: list[str] = []
+            for tid in affected:
+                n = self.engine.graph.get_task(objective_id, tid)
+                if n is not None and n.status == "WAITING_APPROVAL":
+                    self.engine.graph.mark_status(objective_id, tid, "BLOCKED", receipt={"deferred_by_decision": decision_id})
+                    updated.append(tid)
+            return {"applied": True, "action": action, "updated_tasks": updated}
         if action == "request_approval":
-            for n in self.engine.graph.list_tasks(objective_id):
-                if n.status == "WAITING_APPROVAL":
-                    self.engine.graph.mark_status(objective_id, n.task_id, "READY")
-            return {"applied": True, "action": action}
+            # B5: Only authorize explicitly scoped affected_task_ids, never all tasks in objective.
+            if not affected:
+                return {"applied": False, "reason": "no_affected_tasks"}
+            updated = []
+            for tid in affected:
+                n = self.engine.graph.get_task(objective_id, tid)
+                if n is not None and n.status == "WAITING_APPROVAL":
+                    self.engine.graph.mark_status(objective_id, tid, "READY")
+                    updated.append(tid)
+            return {"applied": True, "action": action, "updated_tasks": updated}
         return {"applied": True, "action": action}
+
+
+def send_telegram_notification(text: str) -> bool:
+    """Deliver outbound decision/blocker message via configured Telegram Bot API (B3)."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("ECLIPSE_TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("ECLIPSE_TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        return False
+    try:
+        import requests
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": text},
+            timeout=5.0,
+        )
+        return resp.ok
+    except Exception:
+        return False
 
 
 def register_default_handlers(
@@ -143,11 +183,14 @@ def register_default_handlers(
     registry: CapabilityRegistry,
     bus: EventBus,
     gateway: TelegramDecisionGateway,
+    *,
+    send_fn: Callable[[str], Any] | None = None,
 ) -> None:
-    """Register coordinator, replanner, and decision-resolution subscribers on EventBus (I1, I3)."""
+    """Register coordinator, replanner, and decision-resolution subscribers on EventBus (I1, I3, B3)."""
     from bridge_replanner import Replanner
 
     replanner = Replanner(engine, registry, bus=bus)
+    outbound_send = send_fn or send_telegram_notification
 
     def _on_task_failed(ev: dict[str, Any]) -> None:
         p = ev.get("payload") or {}
@@ -173,13 +216,18 @@ def register_default_handlers(
     def _on_decision_required(ev: dict[str, Any]) -> None:
         p = ev.get("payload") or {}
         if ev.get("objective_id"):
-            gateway.present_decision({
-                "objective_id": ev["objective_id"],
-                "task_id": p.get("task_id"),
-                "issue_type": str(p.get("reason") or "blocked_task"),
-                "situation": str(p.get("detail") or p.get("reason") or "Intervention required."),
-                "missing_capability": p.get("capability"),
-            })
+            tid = p.get("task_id")
+            gateway.present_decision(
+                {
+                    "objective_id": ev["objective_id"],
+                    "task_id": tid,
+                    "affected_task_ids": [str(tid)] if tid else [],
+                    "issue_type": str(p.get("reason") or "blocked_task"),
+                    "situation": str(p.get("detail") or p.get("reason") or "Intervention required."),
+                    "missing_capability": p.get("capability"),
+                },
+                send_fn=outbound_send,
+            )
 
     bus.subscribe("task.failed", _on_task_failed)
     bus.subscribe("decision.required", _on_decision_required)
@@ -189,17 +237,20 @@ def register_default_handlers(
 def chatgpt_cdp_decision_generator(
     context_packet: dict[str, Any],
     *,
-    conv_uuid: str = "6b0cd1b0-c4e4-83ec-b2bf-ff4f0cad256e",
+    conv_uuid: str | None = None,
     cdp_http_url: str = "http://127.0.0.1:9222",
 ) -> dict[str, Any] | None:
-    """Ask the originating ChatGPT session over CDP for contextual JSON choices (I2)."""
+    """Ask the authorized originating ChatGPT session over CDP for contextual JSON choices (I2, B2)."""
+    target_uuid = str(conv_uuid or context_packet.get("origin_conv_uuid") or "")
+    if not target_uuid:
+        return None
     try:
         import requests
         from bridge_chatgpt_continuation import CDPClient
         from bridge_device_lifecycle import execute_with_device
 
         tabs = requests.get(f"{cdp_http_url}/json/list", timeout=2.0).json()
-        tab = next((t for t in tabs if conv_uuid in (t.get("url") or "")), None)
+        tab = next((t for t in tabs if target_uuid in (t.get("url") or "")), None)
         if not tab:
             return None
 
@@ -279,9 +330,11 @@ def agentic_runtime_tick(
     enabled: bool | None = None,
     min_interval_sec: float = 5.0,
     ai_generator: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+    executor: Callable[[Any], dict[str, Any]] | None = None,
+    send_fn: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
-    """Feature-flagged, throttled watcher tick with registered EventBus handlers (I1, I3, I6)."""
-    is_enabled = (os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1") if enabled is None else bool(enabled)
+    """Feature-flagged, throttled watcher tick with objective dispatch & registered handlers (B1-B3, I1, I6)."""
+    is_enabled = (os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "1") == "1") if enabled is None else bool(enabled)
     if not is_enabled:
         return {"enabled": False}
 
@@ -291,12 +344,26 @@ def agentic_runtime_tick(
         return {"enabled": True, "throttled": True}
     _LAST_TICK_BY_DIR[key] = now
 
+    from bridge_worker_pool import AgenticWorkerPool
+
     db_path = Path(state_dir) / "bridge_goals.db"
     engine = GoalEngine(db_path)
     registry = CapabilityRegistry(load_defaults=True)
     bus = EventBus(db_path)
-    gateway = TelegramDecisionGateway(engine, registry=registry, bus=bus, ai_generator=ai_generator)
-    register_default_handlers(engine, registry, bus, gateway)
+    effective_ai = ai_generator if ai_generator is not None else chatgpt_cdp_decision_generator
+    gateway = TelegramDecisionGateway(engine, registry=registry, bus=bus, ai_generator=effective_ai)
+    register_default_handlers(engine, registry, bus, gateway, send_fn=send_fn)
+
+    dispatched_cycles: list[dict[str, Any]] = []
+    if executor is not None:
+        pool = AgenticWorkerPool(engine, scheduler=MultiLaneScheduler(db_path=db_path, registry=registry), registry=registry)
+        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            active_objs = [
+                r[0]
+                for r in conn.execute("SELECT objective_id FROM objectives WHERE status = 'ACTIVE'").fetchall()
+            ]
+        for obj_id in active_objs:
+            dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, executor)})
 
     dispatched = bus.dispatch_pending(limit=25)
     cleaned_locks = MultiLaneScheduler(db_path=db_path).reconcile_expired_locks()
@@ -308,6 +375,7 @@ def agentic_runtime_tick(
     return {
         "enabled": True,
         "throttled": False,
+        "dispatched_cycles": dispatched_cycles,
         "dispatched_events": len(dispatched),
         "cleaned_locks": cleaned_locks,
         "snapshot": snapshot,

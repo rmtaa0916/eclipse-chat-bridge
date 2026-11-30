@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 from typing import Any, Callable
 
+from bridge_capability_registry import CapabilityRegistry
 from bridge_goal_engine import GoalEngine
 from bridge_scheduler import MultiLaneScheduler
 from bridge_task_graph import TaskNode
@@ -18,12 +19,14 @@ class AgenticWorkerPool:
         engine: GoalEngine,
         *,
         scheduler: MultiLaneScheduler | None = None,
+        registry: CapabilityRegistry | None = None,
         max_workers: int = 4,
         lease_ttl: float = 30.0,
         lease_renew_interval: float | None = None,
     ) -> None:
         self.engine = engine
-        self.scheduler = scheduler or MultiLaneScheduler(db_path=self.engine.db_path)
+        self.registry = registry or CapabilityRegistry(load_defaults=True)
+        self.scheduler = scheduler or MultiLaneScheduler(db_path=self.engine.db_path, registry=self.registry)
         self.max_workers = max(1, int(max_workers))
         self.lease_ttl = lease_ttl
         self.lease_renew_interval = (
@@ -123,9 +126,7 @@ class AgenticWorkerPool:
             hb.start()
             try:
                 out = executor(node)
-                stop_ev.set()
-                hb.join(timeout=1.0)
-                # H3: Transactional ownership verification + checkpoint persistence.
+                # H3: Transactional ownership verification + checkpoint persistence (heartbeat stays alive).
                 if not self.engine.store.save_checkpoint_if_owner(
                     objective_id,
                     node.task_id,
@@ -189,8 +190,6 @@ class AgenticWorkerPool:
                         expected_attempt_id=node.attempt_id,
                     )
             except Exception as exc:
-                stop_ev.set()
-                hb.join(timeout=1.0)
                 if self.engine.graph.verify_ownership(
                     objective_id,
                     node.task_id,
@@ -198,7 +197,14 @@ class AgenticWorkerPool:
                     attempt_id=node.attempt_id,
                 ):
                     self.engine.store.put_memory(objective_id, "failure", node.task_id, {"error": type(exc).__name__})
-                    next_status = "FAILED" if node.attempts >= node.max_attempts else "READY"
+                    is_idempotent = (node.lane == "read_only") or bool((node.payload or {}).get("idempotent"))
+                    if node.attempts >= node.max_attempts:
+                        next_status = "FAILED"
+                    elif is_idempotent:
+                        next_status = "READY"
+                    else:
+                        # B6: Non-idempotent tasks must not blindly retry after executor exceptions.
+                        next_status = "BLOCKED"
                     self.engine.graph.mark_status(
                         objective_id,
                         node.task_id,

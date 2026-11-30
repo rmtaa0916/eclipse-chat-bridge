@@ -81,7 +81,7 @@ class AgenticPhase5Tests(unittest.TestCase):
                 },
             )
             register_default_handlers(engine, reg, bus, gw)
-            prop = gw.present_decision({"objective_id": "o-i3", "checkpoint_hash": "cp-1", "situation": "Blocked"})
+            prop = gw.present_decision({"objective_id": "o-i3", "checkpoint_hash": "cp-1", "task_id": "t1", "situation": "Blocked"})
             res = gw.handle_telegram_reply(
                 sender_id="1",
                 allowed_senders={"1"},
@@ -98,6 +98,92 @@ class AgenticPhase5Tests(unittest.TestCase):
             t2 = agentic_runtime_tick(state_dir, enabled=True, min_interval_sec=5.0)
             self.assertFalse(t1["throttled"])
             self.assertTrue(t2["throttled"])
+
+    def test_b1_to_b6_runtime_dispatch_scoped_approval_live_cp_and_non_idempotent_exc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td)
+            db = state_dir / "bridge_goals.db"
+            engine = GoalEngine(db, memory_gate=lambda: (True, "ok", {}))
+            engine.create_objective("o-b", "B1-B6 check")
+            engine.add_milestone("o-b", "t_ready", "Ready task", lane="read_only")
+            engine.add_milestone("o-b", "t_wait_1", "Scoped wait", lane="lightweight")
+            engine.add_milestone("o-b", "t_wait_2", "Unrelated wait", lane="lightweight")
+            engine.graph.mark_status("o-b", "t_wait_1", "WAITING_APPROVAL")
+            engine.graph.mark_status("o-b", "t_wait_2", "WAITING_APPROVAL")
+
+            # B1 + B3: agentic_runtime_tick dispatches t_ready and sends outbound notification on decision.required.
+            sent: list[str] = []
+            bus = EventBus(db)
+            bus.publish("decision.required", {"task_id": "t_wait_1", "reason": "request_approval", "detail": "Approve t_wait_1"}, objective_id="o-b", dedupe_key="b3:1")
+            res = agentic_runtime_tick(
+                state_dir,
+                enabled=True,
+                min_interval_sec=0.0,
+                ai_generator=lambda p: {
+                    "situation": p["blocker"],
+                    "recommendation": "Approve t_wait_1",
+                    "recommended_id": "approve_1",
+                    "choices": [
+                        {"id": "approve_1", "label": "Approve t_wait_1", "action": "request_approval", "requests_approval": True},
+                        {"id": "modify_instructions", "label": "Modify instructions", "action": "modify_instructions"},
+                    ],
+                },
+                executor=lambda _n: {"ok": True},
+                send_fn=sent.append,
+            )
+            self.assertEqual(res["dispatched_cycles"][0]["executed"], ["t_ready"])
+            self.assertEqual(len(sent), 1)
+
+            # B4 + B5: live checkpoint hash validation + scoped approval only transitions t_wait_1, NOT t_wait_2.
+            gw = TelegramDecisionGateway(engine)
+            dec_id = gw.journal.list_pending("o-b")[0]["decision_id"]
+            live_cp = engine.current_checkpoint_hash("o-b")
+            # Mutate unrelated task -> stale checkpoint must be rejected (B4)
+            engine.graph.mark_status("o-b", "t_wait_2", "BLOCKED")
+            stale_res = gw.handle_telegram_reply(
+                sender_id="1",
+                allowed_senders={"1"},
+                decision_id=dec_id,
+                reply_text="1",
+                current_checkpoint_hash=engine.current_checkpoint_hash("o-b"),
+            )
+            self.assertEqual(stale_res["status"], "STALE_REJECTED")
+
+            # New decision scoped strictly to t_wait_1 -> request_approval only readies t_wait_1.
+            engine.graph.mark_status("o-b", "t_wait_2", "WAITING_APPROVAL")
+            prop2 = gw.present_decision({
+                "objective_id": "o-b",
+                "task_id": "t_wait_1",
+                "affected_task_ids": ["t_wait_1"],
+                "situation": "Scoped",
+            }) if False else None
+            dec2 = gw.journal.record_pending(
+                "o-b",
+                checkpoint_hash=engine.current_checkpoint_hash("o-b"),
+                situation="Scoped",
+                choices=[{"id": "app1", "label": "Approve", "action": "request_approval"}],
+                recommended_id="app1",
+                affected_task_ids=["t_wait_1"],
+            )
+            ok_res = gw.handle_telegram_reply(
+                sender_id="1",
+                allowed_senders={"1"},
+                decision_id=dec2,
+                reply_text="1",
+                current_checkpoint_hash=engine.current_checkpoint_hash("o-b"),
+            )
+            self.assertTrue(ok_res["accepted"])
+            gw.apply_resolved_decision("o-b", dec2, "app1")
+            self.assertEqual(engine.graph.get_task("o-b", "t_wait_1").status, "READY")
+            self.assertEqual(engine.graph.get_task("o-b", "t_wait_2").status, "WAITING_APPROVAL")
+
+            # B6: non-idempotent executor exception transitions to BLOCKED (no blind retry)
+            engine.graph.mark_status("o-b", "t_wait_1", "VERIFIED")
+            engine.add_milestone("o-b", "t_mut_err", "Mutating crash", lane="lightweight", max_attempts=3)
+            gov = ResourceGovernor(admit_fn=lambda **_k: (True, "ok", {"mem_available_kib": 2048 * 1024}), load_fn=lambda: (0.1, 0.1, 0.1))
+            pool = AgenticWorkerPool(engine, scheduler=MultiLaneScheduler(governor=gov, db_path=db, registry=CapabilityRegistry(load_defaults=True)))
+            pool.run_cycle("o-b", lambda n: (_ for _ in ()).throw(RuntimeError("boom")) if n.task_id == "t_mut_err" else {"ok": True})
+            self.assertEqual(engine.graph.get_task("o-b", "t_mut_err").status, "BLOCKED")
 
     def test_real_subprocess_sigkill_recovery(self) -> None:
         """D14 live: Kill a real child worker holding task + scheduler lock, then reconcile."""
