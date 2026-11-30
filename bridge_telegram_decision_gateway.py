@@ -550,6 +550,9 @@ def agentic_runtime_tick(
             resumed.append(bound.resume_waiting_decision(
                 waiting["decision_id"], send_fn=send_fn or send_telegram_notification))
             break
+    renewed_decisions=gateway.journal.renew_expired(
+        live_checkpoint=lambda oid,c:engine.current_checkpoint_hash(oid,conn=c),
+        allowed_objectives=allowed_objectives)
     delivery_recovery = gateway.outbox.retry_due(
         send_fn or send_telegram_notification, limit=2,
         checkpoint_current=gateway._checkpoint_current, allowed_objectives=allowed_objectives,
@@ -566,6 +569,7 @@ def agentic_runtime_tick(
         "dispatched_cycles": dispatched_cycles,
         "dispatched_events": len(dispatched),
         "delivery_recovery": delivery_recovery,
+        "renewed_decisions": renewed_decisions,
         "resumed_decisions": [r.get("decision_id") for r in resumed],
         "cleaned_locks": cleaned_locks,
         "snapshot": snapshot,

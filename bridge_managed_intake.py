@@ -174,8 +174,16 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
     accepted = _admit(engine, plans)
     executor = build_scoped_executor({oid: Path(p["root"]) for oid, p in accepted.items()})
 
+    def fresh_plan(oid):
+        try:
+            fresh=_validate(_read_manifest(Path(source)))
+            plan=accepted.get(oid)
+            return plan if plan is not None and fresh.get(oid)==plan else None
+        except (OSError,ValueError,TypeError):
+            return None
+
     def dispatch(node):
-        plan = accepted.get(node.objective_id)
+        plan = fresh_plan(node.objective_id)
         if (plan is None or node.lane != "read_only" or node.depends_on
                 or node.payload != plan["tasks"].get(node.task_id)):
             raise PermissionError("managed_task_not_in_approved_manifest")
@@ -187,7 +195,7 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
     def response_provider(waiting):
         if not response_source:
             return None
-        plan = accepted.get(waiting["objective_id"])
+        plan = fresh_plan(waiting["objective_id"])
         if not plan or not plan.get("origin_conv_uuid"):
             return None
         try:
