@@ -218,6 +218,12 @@ class TelegramDecisionGateway:
                                if str(c.get("id")) == selected_choice_id), None)
                 if not choice or choice.get("action") != "approve_task":
                     return {"applied": False, "reason": "invalid_approval_choice"}
+                prior=conn.execute("""SELECT objective_id,selected_choice_id,outcome
+                    FROM decision_application_receipts WHERE decision_id=?""",(decision_id,)).fetchone()
+                if prior:
+                    if prior[0]!=objective_id or prior[1]!=selected_choice_id:
+                        return {"applied":False,"reason":"application_receipt_mismatch"}
+                    return json.loads(prior[2])
                 affected = sorted(set(json.loads(journal["affected_tasks_json"])))
                 if not affected:
                     return {"applied": False, "reason": "no_affected_tasks"}
@@ -229,6 +235,11 @@ class TelegramDecisionGateway:
                 live_cp = self.engine.current_checkpoint_hash(objective_id, conn=conn)
                 recorded_cp = journal["checkpoint_hash"]
                 if not recorded_cp or live_cp != recorded_cp:
+                    # Retain the user's selected choice for audit but never apply
+                    # approval against changed state. Existing stale-context
+                    # recovery can now request a new decision.
+                    conn.execute("UPDATE decision_journal SET status='STALE_REJECTED' WHERE decision_id=? AND status='RESOLVED'",
+                                 (decision_id,))
                     return {"applied": False, "reason": "checkpoint_drifted",
                             "expected": recorded_cp, "current": live_cp}
                 promotions = []
@@ -268,8 +279,11 @@ class TelegramDecisionGateway:
                     )
                     if cur.rowcount != 1:
                         raise RuntimeError("approval_scope_changed")
+                outcome={"applied":True,"action":action,"updated_tasks":[tid for tid,_ in promotions]}
+                conn.execute("INSERT INTO decision_application_receipts VALUES(?,?,?,?,?)",
+                    (decision_id,objective_id,selected_choice_id,json.dumps(outcome),time.time()))
             self.engine.graph.refresh_readiness(objective_id)
-            return {"applied": True, "action": action, "updated_tasks": [tid for tid, _ in promotions]}
+            return outcome
         return {"applied": True, "action": action}
 
 

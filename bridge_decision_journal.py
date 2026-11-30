@@ -52,6 +52,9 @@ class DecisionJournal:
                 conn.execute("ALTER TABLE decision_journal ADD COLUMN renewal_count INTEGER NOT NULL DEFAULT 0")
             if "replaces_decision_id" not in cols:
                 conn.execute("ALTER TABLE decision_journal ADD COLUMN replaces_decision_id TEXT")
+            conn.execute("""CREATE TABLE IF NOT EXISTS decision_application_receipts(
+                decision_id TEXT PRIMARY KEY, objective_id TEXT NOT NULL,
+                selected_choice_id TEXT NOT NULL, outcome TEXT NOT NULL, created_at REAL NOT NULL)""")
             DecisionOutbox.ensure_schema(conn)
 
     def record_pending(

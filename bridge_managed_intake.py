@@ -184,7 +184,9 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
 
     def dispatch(node):
         plan = fresh_plan(node.objective_id)
-        if (plan is None or node.lane != "read_only" or node.depends_on
+        objective=engine.get_objective(node.objective_id)
+        if (plan is None or not objective or objective["status"]!="ACTIVE"
+                or node.lane != "read_only" or node.depends_on
                 or node.payload != plan["tasks"].get(node.task_id)):
             raise PermissionError("managed_task_not_in_approved_manifest")
         return executor(node)
