@@ -97,8 +97,11 @@ class AgenticPhase1Tests(unittest.TestCase):
             engine.add_milestone("obj-p9", "m1", "Work")
 
             # Simulate verified checkpoint whose receipt was not yet delivered
-            engine.graph.claim_ready_tasks("obj-p9", limit=1)
-            engine.store.save_checkpoint("obj-p9", "m1", phase="VERIFIED_PENDING_RECEIPT", payload={"ok": True, "artifact": "done"}, receipt_delivered=False)
+            claimed = engine.graph.claim_ready_tasks("obj-p9", limit=1)[0]
+            self.assertTrue(engine.store.save_checkpoint_if_owner(
+                "obj-p9", "m1", phase="VERIFIED_PENDING_RECEIPT", payload={"ok": True, "artifact": "done"},
+                worker_id=claimed.worker_id, attempt_id=claimed.attempt_id,
+            ))
 
             calls: list[str] = []
             res = engine.step("obj-p9", lambda n: (calls.append(n.task_id), {"ok": True})[1])

@@ -124,7 +124,7 @@ class AgenticPhase5Tests(unittest.TestCase):
                     "recommendation": "Approve t_wait_1",
                     "recommended_id": "approve_1",
                     "choices": [
-                        {"id": "approve_1", "label": "Approve t_wait_1", "action": "request_approval", "requests_approval": True},
+                        {"id": "approve_1", "label": "Approve t_wait_1", "action": "approve_task", "requests_approval": True},
                         {"id": "modify_instructions", "label": "Modify instructions", "action": "modify_instructions"},
                     ],
                 },
@@ -161,7 +161,7 @@ class AgenticPhase5Tests(unittest.TestCase):
                 "o-b",
                 checkpoint_hash=engine.current_checkpoint_hash("o-b"),
                 situation="Scoped",
-                choices=[{"id": "app1", "label": "Approve", "action": "request_approval"}],
+                choices=[{"id": "app1", "label": "Approve", "action": "approve_task"}],
                 recommended_id="app1",
                 affected_task_ids=["t_wait_1"],
             )
@@ -174,7 +174,7 @@ class AgenticPhase5Tests(unittest.TestCase):
             )
             self.assertTrue(ok_res["accepted"])
             gw.apply_resolved_decision("o-b", dec2, "app1")
-            # B5: request_approval transitions WAITING_APPROVAL → APPROVED → READY (via refresh_readiness).
+            # B5: approve_task transitions WAITING_APPROVAL → APPROVED → READY (via refresh_readiness).
             self.assertEqual(engine.graph.get_task("o-b", "t_wait_1").status, "READY")
             self.assertEqual(engine.graph.get_task("o-b", "t_wait_2").status, "WAITING_APPROVAL")
 

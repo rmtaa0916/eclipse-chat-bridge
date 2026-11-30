@@ -142,6 +142,23 @@ class DecisionJournal:
             for r in rows
         ]
 
+    def promote_waiting_ai(
+        self, decision_id: str, *, objective_id: str, checkpoint_hash: str,
+        situation: str, choices: list[dict[str, Any]], recommended_id: str,
+        affected_task_ids: list[str],
+    ) -> bool:
+        """Materialize an authorized AI response exactly once on the existing waiting record."""
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                """UPDATE decision_journal SET situation=?, choices_json=?, affected_tasks_json=?,
+                          recommended_id=?, status='PENDING'
+                   WHERE decision_id=? AND objective_id=? AND checkpoint_hash=?
+                     AND status='WAITING_AI_SESSION'""",
+                (situation, json.dumps(choices), json.dumps(affected_task_ids), recommended_id,
+                 decision_id, objective_id, checkpoint_hash),
+            )
+        return cur.rowcount == 1
+
     def resolve(
         self,
         decision_id: str,

@@ -42,14 +42,14 @@ class DecisionEngine:
             "evidence": context.get("evidence") or {},
         }
 
-    def propose(self, context: dict[str, Any]) -> dict[str, Any]:
+    def propose(self, context: dict[str, Any], *, waiting_decision_id: str | None = None) -> dict[str, Any]:
         """Request choices from the originating AI session, validate, and journal them (F16)."""
         packet = self.build_context_packet(context)
         raw = self.ai_generator(packet) if self.ai_generator is not None else None
 
         if not raw or not raw.get("choices"):
             # F16 + I2: Persist pending context durably and never present fake AI menus.
-            waiting_id = self.journal.record_waiting_ai(
+            waiting_id = waiting_decision_id or self.journal.record_waiting_ai(
                 packet["objective_id"],
                 checkpoint_hash=packet["checkpoint_hash"],
                 context_packet=packet,
@@ -76,14 +76,23 @@ class DecisionEngine:
         situation = str(raw.get("situation") or packet["blocker"] or "Decision required.")
         recommendation = str(raw.get("recommendation") or "")
         risks = str(raw.get("risks") or "")
-        decision_id = self.journal.record_pending(
-            packet["objective_id"],
-            checkpoint_hash=packet["checkpoint_hash"],
-            situation=situation,
-            choices=choices,
-            recommended_id=recommended_id,
-            affected_task_ids=packet["affected_task_ids"],
-        )
+        if recommended_id not in {str(c["id"]) for c in choices}:
+            recommended_id = str(choices[0]["id"])
+        if waiting_decision_id:
+            decision_id = waiting_decision_id
+            if not self.journal.promote_waiting_ai(
+                decision_id, objective_id=packet["objective_id"],
+                checkpoint_hash=packet["checkpoint_hash"], situation=situation,
+                choices=choices, recommended_id=recommended_id,
+                affected_task_ids=packet["affected_task_ids"],
+            ):
+                return {"status": "CONFLICT", "decision_id": decision_id, "choices": []}
+        else:
+            decision_id = self.journal.record_pending(
+                packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
+                situation=situation, choices=choices, recommended_id=recommended_id,
+                affected_task_ids=packet["affected_task_ids"],
+            )
         telegram_text = self.format_telegram_message(
             objective_title=packet["objective_title"],
             situation=situation,

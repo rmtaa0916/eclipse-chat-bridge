@@ -35,7 +35,7 @@ class InstructionInterpreter:
         for m in re.finditer(r"\b(?:skip|defer)\s+([a-zA-Z0-9_-]+)", lower):
             tid = m.group(1)
             node = self.engine.graph.get_task(objective_id, tid)
-            if node is not None and node.status not in {"VERIFIED", "SUPERSEDED"}:
+            if node is not None and node.status in {"PENDING", "READY", "WAITING_APPROVAL", "APPROVED"}:
                 self.engine.graph.mark_status(objective_id, tid, "BLOCKED", receipt={"deferred_by_user": True})
                 applied.append(f"deferred:{tid}")
 
@@ -54,8 +54,16 @@ class InstructionInterpreter:
                 if not ok:
                     rejected.append(f"capability_unavailable:{tid}:{reason}")
                     continue
+            spec = self.registry.get(str(cap)) if cap else None
+            if spec and spec.requires_approval:
+                rejected.append(f"explicit_approval_choice_required:{tid}")
+                continue
+            if node.status == "BLOCKED" and node.attempts > 0:
+                if not (spec and spec.idempotent and not spec.side_effects and spec.lane == node.lane):
+                    rejected.append(f"execution_evidence_required:{tid}")
+                    continue
             if node.status in {"BLOCKED", "WAITING_APPROVAL"}:
-                self.engine.graph.mark_status(objective_id, tid, "READY")
+                self.engine.graph.mark_status(objective_id, tid, "APPROVED")
                 applied.append(f"validated_ready:{tid}")
 
         return {

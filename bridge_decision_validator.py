@@ -17,6 +17,7 @@ class DecisionValidator:
         "inspect_evidence",
         "use_alternative",
         "request_approval",
+        "approve_task",
         "custom_replan",
     })
 
@@ -42,6 +43,6 @@ class DecisionValidator:
         req_cap = choice.get("required_capability")
         if req_cap:
             ok, reason = self.registry.is_available(str(req_cap))
-            if not ok and not choice.get("requests_approval"):
+            if not ok and (action == "approve_task" or not choice.get("requests_approval")):
                 return False, reason
         return True, "ok"

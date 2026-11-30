@@ -66,6 +66,16 @@ class AgenticWorkerPool:
             else max(0.02, float(lease_ttl) / 3.0)
         )
 
+    def _safe_retry(self, node: TaskNode) -> bool:
+        cap = (node.payload or {}).get("capability")
+        if cap:
+            spec = self.registry.get(str(cap))
+            return bool(spec and spec.authorized and spec.idempotent and not spec.side_effects and spec.lane == node.lane)
+        if (node.payload or {}).get("action") not in (None, "noop"):
+            return False
+        # Compatibility for explicitly injected synthetic executors.
+        return node.lane == "read_only" or (node.payload or {}).get("idempotent") is True
+
     def reconcile_expired_leases(self, objective_id: str) -> dict[str, list[str]]:
         """Evidence-aware reconciliation of expired RUNNING leases (R2)."""
         recovered_receipts = self.engine.recover_pending_receipts(objective_id)
@@ -185,20 +195,11 @@ class AgenticWorkerPool:
                         if node.attempt_id:
                             self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
                         return node.task_id
-                    # R1: Ownership-checked status transition
-                    updated = self.engine.graph.mark_status(
-                        objective_id,
-                        node.task_id,
-                        "VERIFIED",
-                        receipt=receipt,
-                        expected_worker_id=node.worker_id,
-                        expected_attempt_id=node.attempt_id,
+                    self.engine.store.finalize_verified_checkpoint(
+                        objective_id, node.task_id, attempt_id=node.attempt_id,
+                        worker_id=node.worker_id,
                     )
-                    if updated:
-                        self.engine.store.mark_receipt_delivered(objective_id, node.task_id)
-                        self.engine.store.put_memory(objective_id, "evidence", f"receipt:{node.task_id}", receipt)
-                    elif node.attempt_id:
-                        self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
+                    self.engine.graph.refresh_readiness(objective_id)
                 else:
                     if not self.engine.store.save_checkpoint_if_owner(
                         objective_id,
@@ -212,7 +213,7 @@ class AgenticWorkerPool:
                         if node.attempt_id:
                             self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
                         return node.task_id
-                    is_idempotent = (node.lane == "read_only") or bool((node.payload or {}).get("idempotent"))
+                    is_idempotent = self._safe_retry(node)
                     if node.attempts >= node.max_attempts:
                         next_status = "FAILED"
                     elif is_idempotent:
@@ -235,7 +236,7 @@ class AgenticWorkerPool:
                     attempt_id=node.attempt_id,
                 ):
                     self.engine.store.put_memory(objective_id, "failure", node.task_id, {"error": type(exc).__name__})
-                    is_idempotent = (node.lane == "read_only") or bool((node.payload or {}).get("idempotent"))
+                    is_idempotent = self._safe_retry(node)
                     if node.attempts >= node.max_attempts:
                         next_status = "FAILED"
                     elif is_idempotent:

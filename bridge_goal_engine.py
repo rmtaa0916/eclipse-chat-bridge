@@ -142,17 +142,14 @@ class GoalEngine:
         recovered: list[str] = []
         for cp in self.store.list_pending_receipts(objective_id):
             task_id = cp["task_id"]
-            node = self.graph.get_task(objective_id, task_id)
             cp_full = self.store.get_checkpoint(objective_id, task_id)
-            cp_attempt = (cp_full or {}).get("attempt_id")
-            if node is not None and cp_attempt and node.attempt_id and cp_attempt != node.attempt_id:
-                # H3: Skip stale checkpoint from an older attempt.
-                continue
-            receipt = {"ok": True, "recovered": True, "artifact_hash": cp["artifact_hash"], **cp["payload"]}
-            self.graph.mark_status(objective_id, task_id, "VERIFIED", receipt=receipt)
-            self.store.mark_receipt_delivered(objective_id, task_id)
-            self.store.put_memory(objective_id, "evidence", f"receipt:{task_id}", receipt)
-            recovered.append(task_id)
+            attempt = (cp_full or {}).get("attempt_id")
+            if self.store.finalize_verified_checkpoint(
+                objective_id, task_id, attempt_id=attempt, recovered=True,
+            ):
+                recovered.append(task_id)
+        if recovered:
+            self.graph.refresh_readiness(objective_id)
         return recovered
 
     def _reserve_budget_slots(self, objective_id: str, requested: int) -> int:
@@ -196,8 +193,8 @@ class GoalEngine:
         max_parallel: int = 1,
     ) -> dict[str, Any]:
         """Execute one memory-gated, budget-reserved step of eligible tasks."""
-        reconciled_running = self.graph.reconcile_stale_running(objective_id)
         recovered = self.recover_pending_receipts(objective_id)
+        reconciled_running = self.graph.reconcile_stale_running(objective_id)
         obj = self.get_objective(objective_id)
         if not obj:
             raise KeyError(f"Unknown objective: {objective_id}")
@@ -237,17 +234,29 @@ class GoalEngine:
                 self.graph.mark_status(objective_id, node.task_id, next_status)
                 continue
 
-            self.store.save_checkpoint(objective_id, node.task_id, phase="EXECUTED", payload=out, receipt_delivered=False)
+            if not self.store.save_checkpoint_if_owner(
+                objective_id, node.task_id, phase="EXECUTED", payload=out,
+                worker_id=node.worker_id, attempt_id=node.attempt_id,
+            ):
+                continue
             check_fn = (task_checks or {}).get(node.task_id)
             ver = self.verifier.verify_task_output(node.task_id, out, acceptance_check=check_fn)
             if ver.passed:
                 receipt = {"ok": True, "output": out, "evidence": ver.evidence_summary}
-                self.store.save_checkpoint(objective_id, node.task_id, phase="VERIFIED_PENDING_RECEIPT", payload=receipt, receipt_delivered=False)
-                self.graph.mark_status(objective_id, node.task_id, "VERIFIED", receipt=receipt)
-                self.store.mark_receipt_delivered(objective_id, node.task_id)
-                self.store.put_memory(objective_id, "evidence", f"receipt:{node.task_id}", receipt)
+                if self.store.save_checkpoint_if_owner(
+                    objective_id, node.task_id, phase="VERIFIED_PENDING_RECEIPT", payload=receipt,
+                    worker_id=node.worker_id, attempt_id=node.attempt_id,
+                ):
+                    self.store.finalize_verified_checkpoint(
+                        objective_id, node.task_id, attempt_id=node.attempt_id, worker_id=node.worker_id,
+                    )
+                    self.graph.refresh_readiness(objective_id)
             else:
-                self.store.save_checkpoint(objective_id, node.task_id, phase="VERIFICATION_FAILED", payload=out, receipt_delivered=False)
+                if not self.store.save_checkpoint_if_owner(
+                    objective_id, node.task_id, phase="VERIFICATION_FAILED", payload=out,
+                    worker_id=node.worker_id, attempt_id=node.attempt_id,
+                ):
+                    continue
                 self.store.put_memory(objective_id, "failure", node.task_id, {"unmet": list(ver.unmet_criteria)})
                 next_status = "FAILED" if node.attempts >= node.max_attempts else "READY"
                 self.graph.mark_status(objective_id, node.task_id, next_status, receipt={"ok": False, "unmet": list(ver.unmet_criteria)})

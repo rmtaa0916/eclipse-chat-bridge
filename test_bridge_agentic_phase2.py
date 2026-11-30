@@ -218,8 +218,12 @@ class AgenticPhase2Tests(unittest.TestCase):
             self.assertEqual(r1["executed"], ["w1"])
 
             # Simulate crash after w2 was verified pending receipt, then run_cycle with no READY tasks.
-            engine.store.save_checkpoint("obj-d06", "w2", phase="VERIFIED_PENDING_RECEIPT", payload={"ok": True}, receipt_delivered=False)
-            engine.graph.mark_status("obj-d06", "w2", "RUNNING")
+            claimed = engine.graph.claim_specific_task("obj-d06", "w2", worker_id="crash-worker")
+            self.assertIsNotNone(claimed)
+            self.assertTrue(engine.store.save_checkpoint_if_owner(
+                "obj-d06", "w2", phase="VERIFIED_PENDING_RECEIPT", payload={"ok": True},
+                worker_id=claimed.worker_id, attempt_id=claimed.attempt_id,
+            ))
             r2 = pool.run_cycle("obj-d06", lambda _n: {"ok": True})
             self.assertEqual(r2["recovered_receipts"], ["w2"])
             self.assertEqual(r2["status"], "VERIFIED")

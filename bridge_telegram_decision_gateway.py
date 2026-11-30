@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -61,6 +62,28 @@ class TelegramDecisionGateway:
             except Exception:
                 delivered = False
             proposal["delivery_confirmed"] = bool(delivered)
+        return proposal
+
+    def resume_waiting_decision(
+        self, decision_id: str, *, send_fn: Callable[[str], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resume only via an explicitly supplied, authorized originating-session adapter."""
+        dec = self.journal.get(decision_id)
+        if not dec or dec["status"] != "WAITING_AI_SESSION":
+            return {"status": "CONFLICT", "decision_id": decision_id}
+        if self.engine.current_checkpoint_hash(dec["objective_id"]) != dec["checkpoint_hash"]:
+            return {"status": "STALE_REJECTED", "decision_id": decision_id}
+        if self.decision_engine.ai_generator is None:
+            return {"status": "WAITING_AI_SESSION", "decision_id": decision_id}
+        packet = json.loads(dec["situation"])
+        proposal = self.decision_engine.propose(packet, waiting_decision_id=decision_id)
+        if proposal.get("status") == "PENDING" and send_fn is not None:
+            if self.engine.current_checkpoint_hash(dec["objective_id"]) != dec["checkpoint_hash"]:
+                return {"status": "STALE_REJECTED", "decision_id": decision_id}
+            try:
+                proposal["delivery_confirmed"] = bool(send_fn(proposal["telegram_text"]))
+            except Exception:
+                proposal["delivery_confirmed"] = False
         return proposal
 
     def handle_telegram_reply(
@@ -156,19 +179,35 @@ class TelegramDecisionGateway:
                     updated.append(tid)
             return {"applied": True, "action": action, "updated_tasks": updated}
         if action == "request_approval":
-            # B5: Only authorize explicitly scoped affected_task_ids, never all tasks in objective.
+            return {"applied": True, "action": action, "reason": "approval_requested_not_granted"}
+        if action == "approve_task":
+            # Only a selected explicit approval can advance a scoped task.
             if not affected:
                 return {"applied": False, "reason": "no_affected_tasks"}
             # B5: Revalidate checkpoint before promoting tasks — refuse stale approvals.
             live_cp = self.engine.current_checkpoint_hash(objective_id)
             recorded_cp = dec.get("checkpoint_hash")
-            if recorded_cp and live_cp != recorded_cp:
+            if not recorded_cp or live_cp != recorded_cp:
                 return {"applied": False, "reason": "checkpoint_drifted", "expected": recorded_cp, "current": live_cp}
             updated = []
             for tid in affected:
                 n = self.engine.graph.get_task(objective_id, tid)
-                if n is not None and n.status == "WAITING_APPROVAL":
-                    self.engine.graph.mark_status(objective_id, tid, "APPROVED")
+                if n is None or n.status != "WAITING_APPROVAL" or n.attempts >= n.max_attempts:
+                    continue
+                cap = n.payload.get("capability")
+                if cap:
+                    spec = self.registry.get(str(cap))
+                    if not spec or not self.registry.is_available(str(cap))[0] or choice.get("required_capability") != cap:
+                        continue
+                    if n.lane != spec.lane:
+                        continue
+                elif n.payload.get("action") not in (None, "noop"):
+                    continue
+                digest = hashlib.sha256(json.dumps(n.payload, sort_keys=True).encode()).hexdigest()
+                if self.engine.graph.mark_status(objective_id, tid, "APPROVED", receipt={
+                    "approved_by_decision": decision_id, "capability": cap,
+                    "payload_sha256": digest, "approved_attempts": n.attempts,
+                }):
                     updated.append(tid)
             return {"applied": True, "action": action, "updated_tasks": updated}
         return {"applied": True, "action": action}
@@ -281,7 +320,7 @@ def chatgpt_cdp_decision_generator(
 
         prompt = (
             "BRIDGE contextual decision needed. Reply ONLY with JSON "
-            '{"situation":"...","recommendation":"...","risks":"...","recommended_id":"...","choices":[{"id":"...","label":"...","action":"continue_independent|defer_affected|use_alternative|request_approval|stop_objective|inspect_evidence|modify_instructions"}]}.\n'
+            '{"situation":"...","recommendation":"...","risks":"...","recommended_id":"...","choices":[{"id":"...","label":"...","action":"continue_independent|defer_affected|use_alternative|request_approval|approve_task|stop_objective|inspect_evidence|modify_instructions"}]}.\n'
             f"Context: {json.dumps(context_packet, separators=(',', ':'))}"
         )
 

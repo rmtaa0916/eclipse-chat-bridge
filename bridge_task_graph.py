@@ -237,8 +237,9 @@ class TaskGraph:
                     UPDATE task_nodes
                     SET status = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ?
                     WHERE objective_id = ? AND task_id = ? AND status = 'RUNNING'
+                      AND lease_expires_at < ?
                     """,
-                    (next_status, ts, objective_id, r["task_id"]),
+                    (next_status, ts, objective_id, r["task_id"], ts),
                 )
                 if updated.rowcount == 1:
                     reconciled.append(r["task_id"])

@@ -62,5 +62,61 @@ class ReleaseGuards(unittest.TestCase):
                 cdp.assert_not_called()
             self.assertEqual(len(TelegramDecisionGateway(e).journal.list_waiting_ai("o")),1)
 
+    def test_atomic_receipt_recovery_attempt_binding(self):
+        with tempfile.TemporaryDirectory() as td:
+            e=GoalEngine(Path(td)/"db")
+            e.create_objective("o","receipt")
+            e.add_milestone("o","t","task")
+            n=e.graph.claim_specific_task("o","t",worker_id="owner")
+            e.store.save_checkpoint("o","t",phase="VERIFIED_PENDING_RECEIPT",payload={"ok":True},attempt_id=None)
+            self.assertEqual(e.recover_pending_receipts("o"),[])
+            self.assertEqual(e.graph.get_task("o","t").status,"RUNNING")
+            self.assertTrue(e.store.save_checkpoint_if_owner("o","t",phase="VERIFIED_PENDING_RECEIPT",payload={"ok":True,"test":"real"},worker_id=n.worker_id,attempt_id=n.attempt_id))
+            self.assertFalse(e.store.finalize_verified_checkpoint("o","t",attempt_id="wrong",recovered=True))
+            self.assertEqual(GoalEngine(e.db_path).recover_pending_receipts("o"),["t"])
+            self.assertEqual(e.graph.get_task("o","t").status,"VERIFIED")
+            self.assertTrue(e.store.get_checkpoint("o","t")["receipt_delivered"])
+            self.assertEqual(e.store.get_memory("o","evidence")["receipt:t"]["test"],"real")
+            self.assertEqual(e.recover_pending_receipts("o"),[])
+    def test_waiting_ai_resumed_once_after_restart(self):
+        with tempfile.TemporaryDirectory() as td:
+            e=GoalEngine(Path(td)/"db")
+            e.create_objective("o","decision")
+            waiting=TelegramDecisionGateway(e).present_decision({"objective_id":"o"})
+            did=waiting["decision_id"]
+            sent=[]
+            g=TelegramDecisionGateway(GoalEngine(e.db_path),ai_generator=lambda p:{"choices":[{"id":"inspect","label":"Inspect evidence","action":"inspect_evidence"}]})
+            result=g.resume_waiting_decision(did,send_fn=lambda msg:sent.append(msg) or True)
+            self.assertEqual(result["status"],"PENDING")
+            self.assertEqual(result["decision_id"],did)
+            self.assertEqual(g.journal.list_waiting_ai(),[])
+            self.assertEqual(len(sent),1)
+            self.assertEqual(g.resume_waiting_decision(did,send_fn=lambda msg:sent.append(msg))["status"],"CONFLICT")
+            self.assertEqual(len(sent),1)
+
+    def test_request_is_not_approval_and_payload_cannot_self_approve(self):
+        from bridge_scheduler import MultiLaneScheduler
+        from bridge_capability_registry import CapabilityRegistry, CapabilitySpec
+        with tempfile.TemporaryDirectory() as td:
+            e=GoalEngine(Path(td)/"db")
+            e.create_objective("o","approval")
+            reg=CapabilityRegistry()
+            reg.register(CapabilitySpec("approval_test",lane="lightweight",requires_approval=True))
+            e.add_milestone("o","t","task",payload={"capability":"approval_test","approved":True})
+            e.graph.mark_status("o","t","WAITING_APPROVAL")
+            g=TelegramDecisionGateway(e,registry=reg,ai_generator=lambda p:{"choices":[{"id":"request","label":"Request review","action":"request_approval"}]})
+            d=g.present_decision({"objective_id":"o","task_id":"t"})
+            self.assertTrue(g.handle_telegram_reply(sender_id="1",allowed_senders={"1"},decision_id=d["decision_id"],reply_text="1",current_checkpoint_hash=e.current_checkpoint_hash("o"))["accepted"])
+            g.apply_resolved_decision("o",d["decision_id"],"request")
+            n=e.graph.get_task("o","t")
+            self.assertEqual(n.status,"WAITING_APPROVAL")
+            sch=MultiLaneScheduler(db_path=e.db_path,registry=reg)
+            self.assertFalse(sch._check_capability(n)[0])
+            g2=TelegramDecisionGateway(e,registry=reg,ai_generator=lambda p:{"choices":[{"id":"approve","label":"Approve this test task","action":"approve_task","required_capability":"approval_test"}]})
+            d2=g2.present_decision({"objective_id":"o","task_id":"t"})
+            self.assertTrue(g2.handle_telegram_reply(sender_id="1",allowed_senders={"1"},decision_id=d2["decision_id"],reply_text="1",current_checkpoint_hash=e.current_checkpoint_hash("o"))["accepted"])
+            self.assertEqual(g2.apply_resolved_decision("o",d2["decision_id"],"approve")["updated_tasks"],["t"])
+            self.assertTrue(sch._check_capability(e.graph.get_task("o","t"))[0])
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,8 @@ from __future__ import annotations
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import json
+import hashlib
 import threading
 import time
 from typing import Any, Iterable
@@ -111,17 +113,45 @@ class MultiLaneScheduler:
             return self._db_stats_conn(conn, lane, project_key, now=time.time())
 
     def _check_capability(self, node: TaskNode) -> tuple[bool, str]:
-        if self.registry is None:
-            return True, "ok"
-        cap = (node.payload or {}).get("capability")
+        payload = node.payload or {}
+        cap = payload.get("capability")
+        action = payload.get("action")
         if not cap:
+            # Legacy injected synthetic executors have no action; managed actions need a capability.
+            if action not in (None, "noop"):
+                return False, "missing_capability"
             return True, "ok"
+        if self.registry is None:
+            return False, "registry_required"
         ok, reason = self.registry.is_available(str(cap))
         if not ok:
             return False, reason
         spec = self.registry.get(str(cap))
-        if spec is not None and spec.requires_approval and not (node.payload or {}).get("approved"):
-            return False, f"approval_required:{cap}"
+        if spec is None or node.lane != spec.lane:
+            return False, "capability_lane_mismatch"
+        if spec.requires_approval:
+            receipt = node.result_receipt or {}
+            digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            if (self.db_path is None or not receipt.get("approved_by_decision")
+                or receipt.get("capability") != cap
+                or receipt.get("payload_sha256") != digest
+                or receipt.get("approved_attempts") != node.attempts):
+                return False, f"approval_required:{cap}"
+            try:
+                with closing(self._connect()) as conn:
+                    row = conn.execute(
+                        """SELECT * FROM decision_journal WHERE decision_id=? AND objective_id=?
+                           AND status='RESOLVED'""",
+                        (receipt["approved_by_decision"], node.objective_id),
+                    ).fetchone()
+                if row is None or node.task_id not in json.loads(row["affected_tasks_json"]):
+                    return False, f"approval_required:{cap}"
+                choice = next((c for c in json.loads(row["choices_json"])
+                               if c.get("id") == row["selected_choice_id"]), None)
+                if not choice or choice.get("action") != "approve_task" or choice.get("required_capability") != cap:
+                    return False, f"approval_required:{cap}"
+            except (sqlite3.Error, ValueError, TypeError, KeyError):
+                return False, f"approval_required:{cap}"
         return True, "ok"
 
     def can_schedule(self, node: TaskNode) -> tuple[bool, str]:
