@@ -29,7 +29,7 @@ class PollOwner:
             self.fd=None
 
 class Poller:
-    def __init__(self,lane,bot_id,legacy_handler):
+    def __init__(self,lane,bot_id,legacy_handler,*,agentic_handler=None):
         if type(bot_id) is not int or bot_id<=0 or not callable(legacy_handler):
             raise ValueError("verified bot identity and legacy routing required")
         self.lane=lane
@@ -37,6 +37,7 @@ class Poller:
         self.j=lane.h.j
         self.bot_id=bot_id
         self.legacy=legacy_handler
+        self.agentic_handler=agentic_handler
         self.j.db.execute("CREATE TABLE IF NOT EXISTS telegram_cursor(bot_id INTEGER PRIMARY KEY,next_offset INTEGER NOT NULL)")
     def cursor(self):
         r=self.j.db.execute("SELECT next_offset FROM telegram_cursor WHERE bot_id=?",(self.bot_id,)).fetchone()
@@ -60,29 +61,10 @@ class Poller:
         result=self.lane.handle_callback(u)
         if result=="IGNORED":result=self.custom_reply(u)
         if result=="IGNORED":
-            m=u.get("message")
-            txt=m.get("text","") if isinstance(m,dict) else ""
-            if isinstance(txt,str) and txt.startswith("DECISION ") and ":" in txt:
-                try:
-                    import os
-                    from pathlib import Path
-                    if os.environ.get("ECLIPSE_AGENTIC_RUNTIME","0")=="1":
-                        if (m.get("chat") or {}).get("id") != self.lane.h.chat_id or (m.get("from") or {}).get("id") != self.lane.h.user_id:
-                            return True  # Reject and consume unauthorized update.
-                        from bridge_goal_engine import GoalEngine
-                        from bridge_telegram_decision_gateway import TelegramDecisionGateway
-                        head,body=txt.split(":",1)
-                        dec_id=head.split(None,1)[1].strip()
-                        db=Path(os.environ.get("ECLIPSE_BRIDGE_STATE_DIR",str(Path.home()/".local/state/eclipse-chat-bridge")))/"bridge_goals.db"
-                        engine=GoalEngine(db)
-                        gw=TelegramDecisionGateway(engine)
-                        dec=gw.journal.get(dec_id)
-                        if dec:
-                            live_cp=engine.current_checkpoint_hash(dec["objective_id"])
-                            r=gw.handle_telegram_reply(sender_id=(m.get("from") or {}).get("id",""),allowed_senders={str(self.lane.h.user_id)},decision_id=dec_id,reply_text=body.strip(),current_checkpoint_hash=live_cp)
-                            return True  # A resolved or rejected decision is a consumed update.
-                except Exception:
-                    return False
+            if self.agentic_handler is not None:
+                routed=self.agentic_handler(u)
+                if routed is not None:
+                    return routed
         if result=="IGNORED":
             # The existing receiver must explicitly confirm handling or intentional ignore.
             return self.legacy(u) is True
