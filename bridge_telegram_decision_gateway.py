@@ -181,35 +181,73 @@ class TelegramDecisionGateway:
         if action == "request_approval":
             return {"applied": True, "action": action, "reason": "approval_requested_not_granted"}
         if action == "approve_task":
-            # Only a selected explicit approval can advance a scoped task.
-            if not affected:
-                return {"applied": False, "reason": "no_affected_tasks"}
-            # B5: Revalidate checkpoint before promoting tasks — refuse stale approvals.
-            live_cp = self.engine.current_checkpoint_hash(objective_id)
-            recorded_cp = dec.get("checkpoint_hash")
-            if not recorded_cp or live_cp != recorded_cp:
-                return {"applied": False, "reason": "checkpoint_drifted", "expected": recorded_cp, "current": live_cp}
-            updated = []
-            for tid in affected:
-                n = self.engine.graph.get_task(objective_id, tid)
-                if n is None or n.status != "WAITING_APPROVAL" or n.attempts >= n.max_attempts:
-                    continue
-                cap = n.payload.get("capability")
-                if cap:
-                    spec = self.registry.get(str(cap))
-                    if not spec or not self.registry.is_available(str(cap))[0] or choice.get("required_capability") != cap:
-                        continue
-                    if n.lane != spec.lane:
-                        continue
-                elif n.payload.get("action") not in (None, "noop"):
-                    continue
-                digest = hashlib.sha256(json.dumps(n.payload, sort_keys=True).encode()).hexdigest()
-                if self.engine.graph.mark_status(objective_id, tid, "APPROVED", receipt={
-                    "approved_by_decision": decision_id, "capability": cap,
-                    "payload_sha256": digest, "approved_attempts": n.attempts,
-                }):
-                    updated.append(tid)
-            return {"applied": True, "action": action, "updated_tasks": updated}
+            # Serialize validation and all promotions with task/objective writers.
+            with closing(sqlite3.connect(str(self.engine.db_path), timeout=10.0)) as conn, conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN IMMEDIATE")
+                journal = conn.execute(
+                    "SELECT * FROM decision_journal WHERE decision_id=? AND objective_id=?",
+                    (decision_id, objective_id),
+                ).fetchone()
+                if (journal is None or journal["status"] != "RESOLVED"
+                        or journal["selected_choice_id"] != selected_choice_id):
+                    return {"applied": False, "reason": "decision_not_resolved_with_choice"}
+                choice = next((c for c in json.loads(journal["choices_json"])
+                               if str(c.get("id")) == selected_choice_id), None)
+                if not choice or choice.get("action") != "approve_task":
+                    return {"applied": False, "reason": "invalid_approval_choice"}
+                affected = sorted(set(json.loads(journal["affected_tasks_json"])))
+                if not affected:
+                    return {"applied": False, "reason": "no_affected_tasks"}
+                objective = conn.execute(
+                    "SELECT status FROM objectives WHERE objective_id=?", (objective_id,)
+                ).fetchone()
+                if objective is None or objective["status"] != "ACTIVE":
+                    return {"applied": False, "reason": "objective_not_active"}
+                live_cp = self.engine.current_checkpoint_hash(objective_id, conn=conn)
+                recorded_cp = journal["checkpoint_hash"]
+                if not recorded_cp or live_cp != recorded_cp:
+                    return {"applied": False, "reason": "checkpoint_drifted",
+                            "expected": recorded_cp, "current": live_cp}
+                promotions = []
+                for tid in affected:
+                    row = conn.execute(
+                        "SELECT * FROM task_nodes WHERE objective_id=? AND task_id=?",
+                        (objective_id, tid),
+                    ).fetchone()
+                    if (row is None or row["status"] != "WAITING_APPROVAL"
+                            or row["attempts"] >= row["max_attempts"]):
+                        return {"applied": False, "reason": "task_not_approvable", "task_id": tid}
+                    payload = json.loads(row["payload_json"])
+                    cap = payload.get("capability")
+                    if cap:
+                        spec = self.registry.get(str(cap))
+                        if (not spec or not self.registry.is_available(str(cap))[0]
+                                or choice.get("required_capability") != cap
+                                or row["lane"] != spec.lane):
+                            return {"applied": False, "reason": "capability_not_approved", "task_id": tid}
+                    elif payload.get("action") not in (None, "noop"):
+                        return {"applied": False, "reason": "missing_capability", "task_id": tid}
+                    receipt = {
+                        "approved_by_decision": decision_id, "capability": cap,
+                        "payload_sha256": hashlib.sha256(
+                            json.dumps(payload, sort_keys=True).encode()
+                        ).hexdigest(),
+                        "approved_attempts": row["attempts"],
+                    }
+                    promotions.append((tid, receipt))
+                # No writes until every affected task has passed all checks.
+                for tid, receipt in promotions:
+                    cur = conn.execute(
+                        """UPDATE task_nodes SET status='APPROVED', receipt_json=?,
+                           worker_id=NULL, lease_expires_at=NULL, updated_at=?
+                           WHERE objective_id=? AND task_id=? AND status='WAITING_APPROVAL'""",
+                        (json.dumps(receipt), time.time(), objective_id, tid),
+                    )
+                    if cur.rowcount != 1:
+                        raise RuntimeError("approval_scope_changed")
+            self.engine.graph.refresh_readiness(objective_id)
+            return {"applied": True, "action": action, "updated_tasks": [tid for tid, _ in promotions]}
         return {"applied": True, "action": action}
 
 

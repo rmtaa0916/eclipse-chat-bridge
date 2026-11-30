@@ -104,17 +104,39 @@ class GoalEngine:
             "updated_at": float(row["updated_at"]),
         }
 
-    def current_checkpoint_hash(self, objective_id: str) -> str:
-        """Compute live authoritative checkpoint hash from persisted objective & task state (B4)."""
-        obj = self.get_objective(objective_id)
-        if not obj:
+    def current_checkpoint_hash(self, objective_id: str, *, conn: sqlite3.Connection | None = None) -> str:
+        """Hash one consistent persisted snapshot, including the approved task contents."""
+        if conn is None:
+            with closing(self._connect()) as owned, owned:
+                owned.execute("BEGIN")
+                return self.current_checkpoint_hash(objective_id, conn=owned)
+        obj = conn.execute(
+            "SELECT * FROM objectives WHERE objective_id = ?", (objective_id,)
+        ).fetchone()
+        if obj is None:
             raise KeyError(f"Unknown objective: {objective_id}")
+        rows = conn.execute(
+            "SELECT * FROM task_nodes WHERE objective_id = ? ORDER BY rowid ASC",
+            (objective_id,),
+        ).fetchall()
         tasks = [
-            (t.task_id, t.status, t.attempts, t.attempt_id)
-            for t in self.graph.list_tasks(objective_id)
+            {
+                "task_id": t["task_id"], "title": t["title"], "lane": t["lane"],
+                "status": t["status"], "attempts": t["attempts"],
+                "max_attempts": t["max_attempts"], "attempt_id": t["attempt_id"],
+                "dependencies": json.loads(t["depends_on_json"]),
+                "payload": json.loads(t["payload_json"]),
+                "receipt": json.loads(t["receipt_json"]) if t["receipt_json"] else None,
+            }
+            for t in rows
         ]
-        payload = {"status": obj["status"], "tasks": tasks}
-        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        payload = {
+            "objective_id": objective_id, "title": obj["title"], "status": obj["status"],
+            "version": obj["version"], "criteria": json.loads(obj["criteria_json"]),
+            "budget_max_steps": obj["budget_max_steps"], "steps_used": obj["steps_used"],
+            "tasks": tasks,
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
     def add_milestone(
         self,
