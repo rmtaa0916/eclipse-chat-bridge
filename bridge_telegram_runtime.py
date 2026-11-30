@@ -117,12 +117,14 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                 from bridge_contextual_staging import make_contextual_router
                 contextual=make_contextual_router(root,bot,chat,user,ack=agentic_ack)
                 from bridge_managed_intake import verify_staging_grant
-                allow_deps = env.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1"
-                strict_mod = env.get("ECLIPSE_AGENTIC_STRICT_MODIFY", "0") == "1"
                 grant_path = env.get("ECLIPSE_AGENTIC_STAGING_GRANT")
                 def _agentic_for_update(update):
                     # E5-F12: Refresh grant between updates while pinning grant_digest per transaction.
-                    grant = verify_staging_grant(root, grant_path=grant_path) if (allow_deps or strict_mod) else None
+                    grant = verify_staging_grant(root, grant_path=grant_path)
+                    allow_deps = (env.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1") or bool(grant and grant.get("allow_dependencies") is True)
+                    strict_mod = (env.get("ECLIPSE_AGENTIC_STRICT_MODIFY", "0") == "1") or bool(grant and grant.get("strict_modify") is True)
+                    if not (allow_deps or strict_mod):
+                        grant = None
                     router_scope = (
                         (lambda g=grant: verify_staging_grant(
                             root,
