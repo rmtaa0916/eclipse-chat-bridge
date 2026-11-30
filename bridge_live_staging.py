@@ -105,39 +105,83 @@ def prepare(root, *, send_fn=None):
             "ECLIPSE BRIDGE LIVE STAGING TEST\n"
             "1 — Approve read-only SHA-256 verification of a generated fixture.\n"
             "2 — Cancel the staging test.\n"
-            "Reply directly to THIS message with:\nDECISION "+did+": 1\n"
+            "Tap a choice, or reply directly to THIS message with:\nDECISION "+did+": 1\n"
             "or DECISION "+did+": 2\n"
             "Expires in 30 minutes. Production agentic engine remains disabled."))
     _write_new(activation,json.dumps({"schema_version":1,"decision_id":did,
         "expires_at":time.time()+TTL}).encode())
-    status=gw.outbox.deliver(did,"choices",send_fn or make_sender(root),
+    markup={"inline_keyboard":[[
+        {"text":"Approve","callback_data":"stg:"+did+":1"},
+        {"text":"Cancel","callback_data":"stg:"+did+":2"}]]}
+    status=gw.outbox.deliver(did,"choices",send_fn or make_sender(root,reply_markup=markup),
         checkpoint_current=gw._checkpoint_current)
     return {"decision_id":did,"delivery":status,"stage":"WAITING_APPROVAL"}
 
 
-def make_staging_router(root,bot,chat,user):
+def staging_candidate(update):
+    m=update.get("message")
+    c=update.get("callback_query")
+    t=m.get("text") if isinstance(m,dict) else None
+    data=c.get("data") if isinstance(c,dict) else None
+    return ((isinstance(t,str) and t.startswith("DECISION stage-")) or
+            (isinstance(data,str) and data.startswith("stg:")))
+
+
+def make_staging_router(root,bot,chat,user,*,diagnostic=None,ack=None):
     root=Path(root).absolute()
 
     def route(update):
-        message=update.get("message")
-        text=message.get("text","") if isinstance(message,dict) else ""
-        if not isinstance(text,str) or not text.startswith("DECISION stage-"):
-            return None
-        match=re.fullmatch(r"DECISION (stage-[0-9a-f]{32}):\s*([12])",text)
-        if not match:
+        if not staging_candidate(update):return None
+        callback=update.get("callback_query")
+        is_button=isinstance(callback,dict) and isinstance(callback.get("data"),str) and callback["data"].startswith("stg:")
+        result_reason="rejected"
+        def report(reason):
+            nonlocal result_reason
+            result_reason=reason
+            if diagnostic:
+                try:diagnostic(reason)
+                except Exception:pass
+        def done(reason=None):
+            if reason:report(reason)
+            if is_button and ack and isinstance(callback.get("id"),str):
+                try:ack(callback["id"],result_reason)
+                except Exception:pass
             return True
+        if is_button:
+            match=re.fullmatch(r"stg:(stage-[0-9a-f]{32}):([12])",callback["data"])
+            original=callback.get("message")
+            sender=callback.get("from")
+            if not match or not isinstance(original,dict) or not isinstance(sender,dict):
+                return done("invalid_callback")
+            # Translate authenticated callback fields only; never invent identity or receipt.
+            message={"text":"DECISION "+match.group(1)+": "+match.group(2),
+                     "from":sender,"chat":original.get("chat"),"reply_to_message":original}
+            update={"message":message}
+        else:
+            message=update.get("message")
+            match=re.fullmatch(r"DECISION (stage-[0-9a-f]{32}):\s*([12])",message["text"])
+        if not match:return done("invalid_format")
         try:
             active,stage=_activation(root)
         except (FileNotFoundError,PermissionError,ValueError,TypeError):
-            return True
+            return done("inactive_or_expired")
         except OSError:
             return False
-        if match.group(1)!=active["decision_id"] or not isinstance(message.get("reply_to_message"),dict):
-            return True
+        if match.group(1)!=active["decision_id"]:return done("wrong_decision")
+        if not isinstance(message.get("reply_to_message"),dict):return done("missing_direct_reply")
+        who,where=message.get("from"),message.get("chat")
+        if not isinstance(who,dict) or who.get("id")!=user or who.get("is_bot") is True:
+            return done("wrong_sender")
+        if not isinstance(where,dict) or where.get("id")!=chat or where.get("type")!="private":
+            return done("wrong_chat")
+        replied=message["reply_to_message"]
+        if not isinstance(replied.get("from"),dict) or replied["from"].get("id")!=bot:
+            return done("wrong_bot")
         # This local env belongs only to the isolated router, not os.environ.
         # The production watcher flag and database remain untouched.
         env={"ECLIPSE_AGENTIC_RUNTIME":"1","ECLIPSE_AGENTIC_MANIFEST":str(stage/"manifest.json")}
-        return make_reply_router(stage,bot,chat,user,env=env)(update)
+        routed=make_reply_router(stage,bot,chat,user,env=env,diagnostic=report)(update)
+        return done() if routed is True else routed
 
     return route
 

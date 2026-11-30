@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 import hashlib
+import re
 
 from bridge_decision_outbox import DecisionOutbox
 
@@ -56,7 +57,8 @@ class DecisionEngine:
                 "telegram_text": delivery["message"] if delivery else ""}
 
     def propose(self, context: dict[str, Any], *, waiting_decision_id: str | None = None,
-                source_event_id: str | None = None, queue_delivery: bool = False) -> dict[str, Any]:
+                source_event_id: str | None = None, queue_delivery: bool = False,
+                scope_guard: Callable[[], bool] | None = None) -> dict[str, Any]:
         """Request choices from the originating AI session, validate, and journal them (F16)."""
         packet = self.build_context_packet(context)
         event_decision_id = ("evt-" + hashlib.sha256(source_event_id.encode()).hexdigest()[:32]
@@ -66,6 +68,25 @@ class DecisionEngine:
             if existing is not None:
                 return existing
         raw = self.ai_generator(packet) if self.ai_generator is not None else None
+        # Never synthesize a choice menu from invalid or ambiguous AI output.
+        if isinstance(raw,dict):
+            proposed=raw.get("choices")
+            ids=set()
+            valid=isinstance(proposed,list) and 1<=len(proposed)<=8
+            for c in proposed if valid else []:
+                cid=c.get("id") if isinstance(c,dict) else None
+                label=c.get("label") if isinstance(c,dict) else None
+                if (not isinstance(cid,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",cid)
+                    or cid.casefold() in ids or not isinstance(label,str) or not label.strip()
+                    or len(label.encode("utf-16-le",errors="surrogatepass"))>240
+                    or any(0xD800<=ord(ch)<=0xDFFF for ch in label)
+                    or not self.validator.validate_choice(c)[0]
+                    or (cid.casefold()=="modify_instructions" and cid!="modify_instructions")
+                    or ((cid=="modify_instructions")!=(c.get("action")=="modify_instructions"))):
+                    valid=False;break
+                ids.add(cid.casefold())
+            if not valid:raw=None
+        else:raw=None
 
         if not raw or not raw.get("choices"):
             notice = self.format_blocker_notice(
@@ -75,11 +96,15 @@ class DecisionEngine:
             )
             def waiting_text(did: str) -> str:
                 return notice + f"\n\nDecision reference: {did}"
-            waiting_id = waiting_decision_id or self.journal.record_waiting_ai(
-                packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
-                context_packet=packet, decision_id=event_decision_id,
-                delivery_factory=waiting_text if queue_delivery else None,
-            )
+            try:
+                waiting_id = waiting_decision_id or self.journal.record_waiting_ai(
+                    packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
+                    context_packet=packet, decision_id=event_decision_id,
+                    delivery_factory=waiting_text if queue_delivery else None,
+                    scope_guard=scope_guard,
+                )
+            except PermissionError:
+                return {"status": "SCOPE_REVOKED", "decision_id": event_decision_id or "", "choices": []}
             if event_decision_id and queue_delivery and not waiting_decision_id:
                 existing = self._existing_proposal(waiting_id)
                 if existing is not None and existing["status"] != "WAITING_AI_SESSION":
@@ -110,6 +135,8 @@ class DecisionEngine:
         def choices_text(did: str) -> str:
             return message + (f"\n\nDecision ID: {did}\nReply DECISION {did}: <number> "
                               f"or DECISION {did}: Modify instructions: <text>")
+        response_origin = raw.get("_bridge_origin_uuid") if isinstance(raw, dict) else None
+        expected_origin = str(response_origin) if response_origin else None
         if waiting_decision_id:
             decision_id = waiting_decision_id
             if not self.journal.promote_waiting_ai(
@@ -118,15 +145,24 @@ class DecisionEngine:
                 choices=choices, recommended_id=recommended_id,
                 affected_task_ids=packet["affected_task_ids"],
                 delivery_text=choices_text(decision_id) if queue_delivery else None,
+                scope_guard=scope_guard,
+                expected_origin_uuid=expected_origin,
             ):
-                return {"status": "CONFLICT", "decision_id": decision_id, "choices": []}
+                status = "SCOPE_REVOKED" if (scope_guard is not None and not scope_guard()) else "CONFLICT"
+                return {"status": status, "decision_id": decision_id, "choices": []}
         else:
-            decision_id = self.journal.record_pending(
-                packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
-                situation=situation, choices=choices, recommended_id=recommended_id,
-                affected_task_ids=packet["affected_task_ids"], decision_id=event_decision_id,
-                delivery_factory=choices_text if queue_delivery else None,
-            )
+            try:
+                decision_id = self.journal.record_pending(
+                    packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
+                    situation=situation, choices=choices, recommended_id=recommended_id,
+                    affected_task_ids=packet["affected_task_ids"], decision_id=event_decision_id,
+                    delivery_factory=choices_text if queue_delivery else None,
+                    scope_guard=scope_guard,
+                    expected_origin_uuid=expected_origin,
+                )
+            except PermissionError as exc:
+                status = "CONFLICT" if str(exc) == "origin_binding_mismatch" else "SCOPE_REVOKED"
+                return {"status": status, "decision_id": event_decision_id or "", "choices": []}
             if event_decision_id and queue_delivery:
                 existing = self._existing_proposal(decision_id)
                 if existing is not None and (existing["status"] != "PENDING"
@@ -146,13 +182,19 @@ class DecisionEngine:
         }
 
     @staticmethod
+    def _bounded_text(value, units):
+        raw=str(value).encode("utf-16-le",errors="replace")
+        if len(raw)<=units*2:return raw.decode("utf-16-le")
+        return raw[:max(0,units-1)*2].decode("utf-16-le",errors="ignore")+"…"
+
+    @staticmethod
     def format_blocker_notice(*, objective_title: str, blocker: str, independent_ready_count: int) -> str:
         lines = [
             "ECLIPSE BRIDGE",
             "Blocker notice (awaiting originating AI session)",
-            f"Objective: {objective_title}",
+            f"Objective: {DecisionEngine._bounded_text(objective_title,200)}",
             "",
-            blocker,
+            DecisionEngine._bounded_text(blocker,2500),
         ]
         if independent_ready_count > 0:
             lines.append(f"Continuing {independent_ready_count} independent milestone(s) while awaiting AI guidance.")
@@ -170,13 +212,13 @@ class DecisionEngine:
         lines = [
             "ECLIPSE BRIDGE",
             "Contextual decision required",
-            f"Objective: {objective_title}",
+            f"Objective: {DecisionEngine._bounded_text(objective_title,200)}",
             "",
-            situation,
-            f"AI recommendation: {recommendation}",
+            DecisionEngine._bounded_text(situation,700),
+            f"AI recommendation: {DecisionEngine._bounded_text(recommendation,500)}",
         ]
         if risks:
-            lines.append(f"Risks: {risks}")
+            lines.append(f"Risks: {DecisionEngine._bounded_text(risks,500)}")
         lines.append("")
         for idx, c in enumerate(choices, 1):
             lines.append(f"{idx}. {c['label']}")

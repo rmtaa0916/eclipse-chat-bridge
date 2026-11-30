@@ -169,8 +169,11 @@ class AgenticWorkerPool:
             running = [n for n in self.engine.graph.list_tasks(objective_id) if n.status == "RUNNING"]
             # R3: Do not mark objective FAILED if active RUNNING workers hold the remaining budget.
             if not running:
-                self.engine._set_objective_status(objective_id, "FAILED")
-                return {"status": "FAILED", "reason": "budget_exceeded", "executed": [], **rec}
+                self.engine._set_objective_status(objective_id, "FAILED", active_only=True)
+                persisted=self.engine.get_objective(objective_id)["status"]
+                result={"status":persisted,"executed":[],**rec}
+                if persisted=="FAILED":result["reason"]="budget_exceeded"
+                return result
             return {"status": "ACTIVE_BUDGET_RESERVED", "executed": [], **rec}
 
         for n in selected[slots:]:

@@ -20,11 +20,11 @@ class InstructionInterpreter:
         self.registry = registry or CapabilityRegistry(load_defaults=True)
 
     def apply(self, objective_id: str, instruction_text: str, *,
-              conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+              conn: sqlite3.Connection | None = None, allowed_task_ids=None) -> dict[str, Any]:
         if conn is None:
             with closing(self.engine._connect()) as owned, owned:
                 owned.execute("BEGIN IMMEDIATE")
-                result = self.apply(objective_id, instruction_text, conn=owned)
+                result = self.apply(objective_id, instruction_text, conn=owned, allowed_task_ids=allowed_task_ids)
             self.engine.graph.refresh_readiness(objective_id)
             return result
 
@@ -49,9 +49,25 @@ class InstructionInterpreter:
             value_json=excluded.value_json, updated_at=excluded.updated_at""",
             (objective_id,json.dumps(constraints),now))
 
+        conn.execute("UPDATE objectives SET version=version+1,updated_at=? WHERE objective_id=?",
+                     (now,objective_id))
         applied, rejected = ["recorded_constraint"], []
-        for m in re.finditer(r"\b(?:skip|defer)\s+([a-zA-Z0-9_-]+)", text, re.IGNORECASE):
-            tid = m.group(1)
+        # Free-form prose is a proposal, not a command. Only a complete,
+        # unambiguous single-task directive can mutate task state.
+        directive=re.fullmatch(r"(skip|defer|unblock|retry|approve)\s+([a-zA-Z0-9_-]+)",text,re.IGNORECASE)
+        if directive is None:
+            # Backward-compatible, explicitly bounded additive constraint.
+            # Only deferral may carry this suffix; no additional command,
+            # negation, conditional, or approval is interpreted from prose.
+            directive=re.fullmatch(r"(skip|defer)\s+([a-zA-Z0-9_-]+)\s+and\s+keep\s+offline\s+checks",text,re.IGNORECASE)
+        if directive is None:
+            return {"objective_id":objective_id,"instruction":text,"applied":["recorded_constraint"],
+                    "rejected":["requires_review"],"constraints":constraints}
+        if allowed_task_ids is not None and directive.group(2) not in allowed_task_ids:
+            return {"objective_id":objective_id,"instruction":text,"applied":["recorded_constraint"],
+                    "rejected":["task_outside_decision_scope"],"constraints":constraints}
+        for m in ([directive] if directive.group(1).lower() in {"skip","defer"} else []):
+            tid = m.group(2)
             cur = conn.execute("""UPDATE task_nodes SET status='BLOCKED',receipt_json=?,
                 worker_id=NULL,lease_expires_at=NULL,updated_at=?
                 WHERE objective_id=? AND task_id=? AND status IN ('PENDING','READY','WAITING_APPROVAL','APPROVED')""",
@@ -59,8 +75,8 @@ class InstructionInterpreter:
             if cur.rowcount:
                 applied.append(f"deferred:{tid}")
 
-        for m in re.finditer(r"\b(?:unblock|retry|approve)\s+([a-zA-Z0-9_-]+)", text, re.IGNORECASE):
-            tid = m.group(1)
+        for m in ([directive] if directive.group(1).lower() in {"unblock","retry","approve"} else []):
+            tid = m.group(2)
             row = conn.execute("SELECT * FROM task_nodes WHERE objective_id=? AND task_id=?",
                                (objective_id,tid)).fetchone()
             if row is None or row["status"] not in {"BLOCKED","WAITING_APPROVAL"}:
