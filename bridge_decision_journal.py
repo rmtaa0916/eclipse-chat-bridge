@@ -48,6 +48,10 @@ class DecisionJournal:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(decision_journal)").fetchall()}
             if "affected_tasks_json" not in cols:
                 conn.execute("ALTER TABLE decision_journal ADD COLUMN affected_tasks_json TEXT NOT NULL DEFAULT '[]'")
+            if "renewal_count" not in cols:
+                conn.execute("ALTER TABLE decision_journal ADD COLUMN renewal_count INTEGER NOT NULL DEFAULT 0")
+            if "replaces_decision_id" not in cols:
+                conn.execute("ALTER TABLE decision_journal ADD COLUMN replaces_decision_id TEXT")
             DecisionOutbox.ensure_schema(conn)
 
     def record_pending(
@@ -223,6 +227,51 @@ class DecisionJournal:
                 return {"accepted": False, "status": "CONFLICT", "reason": "concurrent_resolution"}
             extra = on_resolved(conn, row) if on_resolved else {}
         return {"accepted": True, "status": "RESOLVED", "selected_choice_id": selected_choice_id, **extra}
+
+    def renew_expired(self, *, live_checkpoint, allowed_objectives, now=None, limit=2):
+        """Atomically retire a confirmed expired decision and issue a fresh ID.
+        Never replay an uncertain send, transfer an approval, or reuse a stale menu.
+        Two automatic renewals maximum; exhaustion remains visible to the operator.
+        """
+        clock=time.time() if now is None else now
+        if not allowed_objectives:return []
+        renewed=[]
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            marks=",".join("?" for _ in allowed_objectives)
+            rows=conn.execute(f"""SELECT d.*,b.message AS delivered_text FROM decision_journal d
+                JOIN decision_outbox b ON b.decision_id=d.decision_id AND b.stage='choices'
+                JOIN objectives o ON o.objective_id=d.objective_id
+                WHERE d.status='PENDING' AND b.status='SENT' AND b.telegram_message_id>0
+                AND b.telegram_bot_id>0 AND b.telegram_chat_id>0 AND o.status='ACTIVE'
+                AND b.next_at<=? AND d.objective_id IN ({marks})
+                ORDER BY b.next_at LIMIT ?""",
+                (clock-1800,*sorted(allowed_objectives),max(0,min(8,int(limit))))).fetchall()
+            for row in rows:
+                old=row["decision_id"];oid=row["objective_id"]
+                current=live_checkpoint(oid,conn)==row["checkpoint_hash"]
+                tasks=json.loads(row["affected_tasks_json"])
+                awaiting=bool(tasks) and all(conn.execute(
+                    "SELECT 1 FROM task_nodes WHERE objective_id=? AND task_id=? AND status='WAITING_APPROVAL'",
+                    (oid,tid)).fetchone() for tid in tasks)
+                can_renew=current and awaiting and row["renewal_count"]<2
+                new="ren-"+uuid.uuid4().hex
+                conn.execute("UPDATE decision_journal SET status=?,resolved_at=? WHERE decision_id=? AND status='PENDING'",
+                    ("EXPIRED" if current else "STALE_REJECTED",clock,old))
+                # Keep the original confirmed receipt intact for audit.
+                if not can_renew:
+                    renewed.append({"old":old,"status":"EXPIRED" if current else "STALE_REJECTED"})
+                    continue
+                conn.execute("""INSERT INTO decision_journal(decision_id,objective_id,checkpoint_hash,
+                    situation,choices_json,affected_tasks_json,recommended_id,status,created_at,renewal_count,replaces_decision_id)
+                    VALUES(?,?,?,?,?,?,?,'PENDING',?,?,?)""",
+                    (new,oid,row["checkpoint_hash"],row["situation"],row["choices_json"],
+                     row["affected_tasks_json"],row["recommended_id"],clock,row["renewal_count"]+1,old))
+                message=row["delivered_text"].replace(old,new)
+                if new not in message:message+="\nDecision ID: "+new
+                DecisionOutbox.enqueue(conn,new,"choices","Renewed expired decision (fresh approval required).\n"+message)
+                renewed.append({"old":old,"new":new,"status":"RENEWED"})
+        return renewed
 
     def list_pending(self, objective_id: str | None = None) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
