@@ -196,10 +196,13 @@ class TestMonitorAndBridgeQueue(unittest.TestCase):
                 return_value={"webSocketDebuggerUrl": "ws://fake"},
             ):
                 _LAST_TICK_TS.clear()
+                _LAST_WAKE_TS.clear()
                 r1 = continuation_tick(state_dir, driver_factory=lambda _u: driver)
                 _LAST_TICK_TS.clear()
+                _LAST_WAKE_TS.clear()
                 r2 = continuation_tick(state_dir, driver_factory=lambda _u: driver)
                 _LAST_TICK_TS.clear()
+                _LAST_WAKE_TS.clear()
                 res = continuation_tick(state_dir, driver_factory=lambda _u: driver)
 
             self.assertEqual(r1.action, "settling")
