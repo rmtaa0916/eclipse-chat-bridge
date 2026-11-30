@@ -1,5 +1,6 @@
 """Integrated live & unit tests for Agentic BRIDGE Phase 3 (P3, P5, P7, H1-H3, D07-D17)."""
 from __future__ import annotations
+from contextlib import closing
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -170,7 +171,7 @@ class AgenticPhase3Tests(unittest.TestCase):
             n1 = TaskNode("h1", "o1", "H1", "heavy", (), "READY", 0, 2, {}, None, 0.0)
             n2 = TaskNode("h2", "o2", "H2", "heavy", (), "READY", 0, 2, {}, None, 0.0)
             self.assertTrue(s1.acquire(n1, lease_ttl=1.0))
-            with s1._connect() as conn, conn:
+            with closing(s1._connect()) as conn, conn:
                 conn.execute("UPDATE scheduler_locks SET lease_expires_at = ?", (time.time() - 5.0,))
             self.assertTrue(s1.acquire(n2))  # H2 expired lock cleaned up automatically
 

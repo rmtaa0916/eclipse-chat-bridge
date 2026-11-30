@@ -1,5 +1,6 @@
 """Live demonstration and unit tests for Agentic BRIDGE Phase 1 (P1, P4, P6, P9)."""
 from __future__ import annotations
+from contextlib import closing
 
 from pathlib import Path
 import subprocess
@@ -161,7 +162,7 @@ class AgenticPhase1Tests(unittest.TestCase):
             claimed = e1.graph.claim_ready_tasks("obj-f3", limit=1, worker_id="dead-w", lease_ttl=1.0)
             self.assertEqual(len(claimed), 1)
             # Force lease expiration in the past
-            with e1.graph._connect() as conn, conn:
+            with closing(e1.graph._connect()) as conn, conn:
                 conn.execute("UPDATE task_nodes SET lease_expires_at = ? WHERE task_id = 'm1'", (time.time() - 5.0,))
 
             e2 = GoalEngine(db, memory_gate=lambda: (True, "ok", {}))
