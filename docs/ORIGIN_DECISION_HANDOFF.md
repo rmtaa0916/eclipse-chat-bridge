@@ -1,0 +1,5 @@
+# Originating-session decision handoff
+
+The managed runtime does not automatically access a browser or infer session authorization from objective memory. An explicitly approved local manifest may include an immutable `origin_conv_uuid`. The operator can supply an owner-only JSON file using `ECLIPSE_AGENTIC_ORIGIN_RESPONSE` (absolute path) containing schema_version=1, objective_id, decision_id, checkpoint_hash, origin_conv_uuid and response (validated contextual choices). All identifiers must match the waiting journal entry and locally approved manifest. A stale checkpoint or mismatched identifier fails closed. One waiting response is consumed per tick; successful promotion is durable and never replayed.
+
+This is an owner-attested manual handoff, not cryptographic attestation of the browser session or a live automatic session transport. Generate the actual decision in the originating conversation and transfer it only with the operator's authorization. Do not expose conversation IDs, local paths, or responses in public GitHub commits. No production enablement is implied.

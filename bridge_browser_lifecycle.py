@@ -3,7 +3,7 @@
 No auto cleanup, generic process termination, new browser or prompt submission.
 """
 from __future__ import annotations
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -178,7 +178,7 @@ def preview(own_request=None):
     target=binding.get('target_id','')
     if not target or any(c not in '0123456789abcdefABCDEF' for c in target): raise ProtectedSession('invalid_target_id')
     with lease(), session_lock(S3/('provider-9333-'+target+'.lock')):
-        with sqlite3.connect(QUEUE.as_uri()+'?mode=ro',uri=True,timeout=1) as con:
+        with closing(sqlite3.connect(QUEUE.as_uri()+'?mode=ro',uri=True,timeout=1)) as con:
             return _inspect(con,own_request=own_request)
 
 def cleanup(own_request=None, state=memory.STATE):

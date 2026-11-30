@@ -47,6 +47,14 @@ def write_status(root,state):
     with os.fdopen(fd,"w") as f:json.dump({"state":state,"updated_at":time.time()},f)
     os.replace(t,p)
 
+def write_route_diagnostic(root,diagnostic):
+    p=root/"telegram_route_diagnostic.json"
+    t=root/("telegram_route_diagnostic."+str(os.getpid())+".tmp")
+    fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w") as f:
+        json.dump({"observed_at":time.time(),**diagnostic},f,sort_keys=True)
+    os.replace(t,p)
+
 class ManagedPoller(Poller):
     def route(self, update):
         from bridge_correction_actions import inspect_callback
@@ -61,7 +69,7 @@ class ManagedPoller(Poller):
         for row in rows:self.lane.dispatch(row["task"],row["event"])
         return super().step(timeout)
 
-def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legacy_lock=None):
+def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legacy_lock=None,env=None):
     token,bot,chat,user=config
     @contextmanager
     def factory():
@@ -88,7 +96,64 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                             return legacy_handler(u) is True
                     # Do not advance the cursor past unrelated traffic on this shared bot.
                     return False
-                yield ManagedPoller(Lane(h,api),bot,legacy)
+                from bridge_agentic_telegram_transport import make_reply_router
+                from bridge_live_staging import make_staging_router
+                def staging_diagnostic(reason):
+                    # Only reason codes, no identifiers or message content.
+                    p=root/"telegram_staging_reason.json"
+                    t=root/("telegram_staging_reason."+str(os.getpid())+".tmp")
+                    fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+                    with os.fdopen(fd,"w") as f:json.dump({"reason":reason,"observed_at":time.time()},f)
+                    os.replace(t,p)
+                def ack(callback_id,reason):
+                    text="Decision recorded." if reason=="accepted" else "Decision already recorded." if reason=="already_resolved" else "Decision not accepted."
+                    api("answerCallbackQuery",{"callback_query_id":callback_id,"text":text})
+                staging = make_staging_router(root,bot,chat,user,diagnostic=staging_diagnostic,ack=ack)
+                def agentic_ack(callback_id,reason):
+                    messages={"accepted":"Decision recorded.","already_resolved":"Decision already recorded.",
+                        "modify_text_required":"Reply directly to this notification with Modify instructions: followed by your changes.",
+                        "rejected":"Decision not accepted."}
+                    api("answerCallbackQuery",{"callback_query_id":callback_id,"text":messages.get(reason,"Decision not accepted.")})
+                from bridge_contextual_staging import make_contextual_router
+                contextual=make_contextual_router(root,bot,chat,user,ack=agentic_ack)
+                from bridge_managed_intake import verify_staging_grant
+                grant_path = env.get("ECLIPSE_AGENTIC_STAGING_GRANT")
+                def _agentic_for_update(update):
+                    # E5-F12: Refresh grant between updates while pinning grant_digest per transaction.
+                    prod_runtime = env.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1"
+                    grant = None if prod_runtime else verify_staging_grant(root, grant_path=grant_path)
+                    allow_deps = (env.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1") or bool(grant and grant.get("allow_dependencies") is True)
+                    strict_mod = (env.get("ECLIPSE_AGENTIC_STRICT_MODIFY", "0") == "1") or bool(grant and grant.get("strict_modify") is True)
+                    if not (allow_deps or strict_mod):
+                        grant = None
+                    if prod_runtime:
+                        router_scope = (lambda: env.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1") if (allow_deps or strict_mod) else None
+                    else:
+                        router_scope = (
+                            (lambda g=grant: verify_staging_grant(
+                                root,
+                                grant_path=grant_path,
+                                expected_objective_id=g["objective_id"],
+                                expected_manifest_digest=g["manifest_digest"],
+                                expected_candidate_sha=g["candidate_sha"],
+                                expected_grant_digest=g["grant_digest"],
+                            ) is not None)
+                            if grant is not None else ((lambda: False) if (allow_deps or strict_mod) else None)
+                        )
+                    return make_reply_router(
+                        root, bot, chat, user, env=env, ack=agentic_ack,
+                        scope_guard=router_scope, allow_dependencies=allow_deps,
+                        strict_modify=strict_mod, staging_grant_path=grant_path,
+                    )(update)
+                def isolated(update):
+                    routed=staging(update)
+                    return contextual(update) if routed is None else routed
+                def route_decision(update):
+                    routed=isolated(update)
+                    return _agentic_for_update(update) if routed is None else routed
+                yield ManagedPoller(Lane(h,api),bot,legacy,agentic_handler=route_decision,
+                                     isolated_staging_handler=isolated,
+                                     diagnostic=lambda data:write_route_diagnostic(root,data))
             finally:j.close()
     return factory
 
@@ -108,7 +173,7 @@ def start_managed_telegram(stop_event,state_dir,*,env=None,api_factory=TelegramA
         report("STARTING")
         from bridge_telegram_saved_config import OLD_RECEIVER_DIR
         old_lock=OLD_RECEIVER_DIR/"poller.lock" if "BRIDGE_TELEGRAM_ENABLED" not in env else None
-        supervised_loop(stop_event,root/"telegram_receiver.lock",make_factory(root,config,api_factory,legacy_handler,legacy_lock=old_lock),report)
+        supervised_loop(stop_event,root/"telegram_receiver.lock",make_factory(root,config,api_factory,legacy_handler,legacy_lock=old_lock,env=env),report)
         if stop_event.is_set():report("STOPPED")
     thread=threading.Thread(target=worker,name="BridgeTelegramThread",daemon=True)
     thread.start()

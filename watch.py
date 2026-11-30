@@ -641,19 +641,56 @@ def main() -> int:
                         worker_tick(STATE_DIR, args.execution)
                     except Exception as exc:
                         print("Correction worker failed closed: " + type(exc).__name__, flush=True)
+                    # Autonomous ChatGPT continuation disabled in code; set BRIDGE_ALLOW_AUTONOMOUS_CONTINUE=1 to re-enable.
+                    if os.environ.get("BRIDGE_ALLOW_AUTONOMOUS_CONTINUE", "").strip() == "1":
+                        try:
+                            from bridge_chatgpt_continuation import continuation_tick
+                            tick_res = continuation_tick(STATE_DIR, queue=queue)
+                            if tick_res and tick_res.action in {
+                                "prompted",
+                                "clicked_continue",
+                                "dry_run",
+                                "stopped_complete",
+                                "stopped_max",
+                            }:
+                                print(f"[chatgpt-continue:{tick_res.action}] {tick_res.detail}", flush=True)
+                        except Exception as exc:
+                            print("Continuation tick failed closed: " + type(exc).__name__, flush=True)
                     try:
-                        from bridge_chatgpt_continuation import continuation_tick
-                        tick_res = continuation_tick(STATE_DIR, queue=queue)
-                        if tick_res and tick_res.action in {
-                            "prompted",
-                            "clicked_continue",
-                            "dry_run",
-                            "stopped_complete",
-                            "stopped_max",
-                        }:
-                            print(f"[chatgpt-continue:{tick_res.action}] {tick_res.detail}", flush=True)
+                        from bridge_managed_intake import managed_runtime_tick, verify_staging_grant
+                        prod_runtime = os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1"
+                        grant = None if prod_runtime else verify_staging_grant(STATE_DIR)
+                        allow_deps = (os.environ.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1") or bool(grant and grant.get("allow_dependencies") is True)
+                        allow_cdp = (os.environ.get("ECLIPSE_AGENTIC_ALLOW_ORIGIN_CDP", "0") == "1") or bool(grant and grant.get("allow_origin_cdp") is True)
+                        if not (allow_deps or allow_cdp):
+                            grant = None
+                        if prod_runtime:
+                            staging_scope = (lambda: os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1") if (allow_deps or allow_cdp) else None
+                        else:
+                            staging_scope = (
+                                (lambda g=grant: verify_staging_grant(
+                                    STATE_DIR,
+                                    expected_objective_id=g["objective_id"],
+                                    expected_manifest_digest=g["manifest_digest"],
+                                    expected_candidate_sha=g["candidate_sha"],
+                                    expected_grant_digest=g["grant_digest"],
+                                ) is not None)
+                                if grant is not None else ((lambda: False) if (allow_deps or allow_cdp) else None)
+                            )
+                        managed_runtime_tick(
+                            STATE_DIR,
+                            scope_guard=staging_scope,
+                            allow_dependencies=allow_deps,
+                            allow_origin_cdp=allow_cdp,
+                        )
                     except Exception as exc:
+                        print("Agentic runtime tick failed closed: " + type(exc).__name__, flush=True)
                         print("ChatGPT continuation failed closed: " + type(exc).__name__, flush=True)
+                    try:
+                        from bridge_contextual_staging import contextual_staging_tick
+                        contextual_staging_tick(STATE_DIR)
+                    except Exception as exc:
+                        print("Contextual staging tick failed closed: " + type(exc).__name__, flush=True)
                     time.sleep(0.25)
         except KeyboardInterrupt:
             stop_event.set()
