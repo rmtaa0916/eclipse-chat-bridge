@@ -57,7 +57,8 @@ class DecisionEngine:
                 "telegram_text": delivery["message"] if delivery else ""}
 
     def propose(self, context: dict[str, Any], *, waiting_decision_id: str | None = None,
-                source_event_id: str | None = None, queue_delivery: bool = False) -> dict[str, Any]:
+                source_event_id: str | None = None, queue_delivery: bool = False,
+                scope_guard: Callable[[], bool] | None = None) -> dict[str, Any]:
         """Request choices from the originating AI session, validate, and journal them (F16)."""
         packet = self.build_context_packet(context)
         event_decision_id = ("evt-" + hashlib.sha256(source_event_id.encode()).hexdigest()[:32]
@@ -95,11 +96,15 @@ class DecisionEngine:
             )
             def waiting_text(did: str) -> str:
                 return notice + f"\n\nDecision reference: {did}"
-            waiting_id = waiting_decision_id or self.journal.record_waiting_ai(
-                packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
-                context_packet=packet, decision_id=event_decision_id,
-                delivery_factory=waiting_text if queue_delivery else None,
-            )
+            try:
+                waiting_id = waiting_decision_id or self.journal.record_waiting_ai(
+                    packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
+                    context_packet=packet, decision_id=event_decision_id,
+                    delivery_factory=waiting_text if queue_delivery else None,
+                    scope_guard=scope_guard,
+                )
+            except PermissionError:
+                return {"status": "SCOPE_REVOKED", "decision_id": event_decision_id or "", "choices": []}
             if event_decision_id and queue_delivery and not waiting_decision_id:
                 existing = self._existing_proposal(waiting_id)
                 if existing is not None and existing["status"] != "WAITING_AI_SESSION":
@@ -130,6 +135,8 @@ class DecisionEngine:
         def choices_text(did: str) -> str:
             return message + (f"\n\nDecision ID: {did}\nReply DECISION {did}: <number> "
                               f"or DECISION {did}: Modify instructions: <text>")
+        response_origin = raw.get("_bridge_origin_uuid") if isinstance(raw, dict) else None
+        expected_origin = str(response_origin) if response_origin else None
         if waiting_decision_id:
             decision_id = waiting_decision_id
             if not self.journal.promote_waiting_ai(
@@ -138,15 +145,24 @@ class DecisionEngine:
                 choices=choices, recommended_id=recommended_id,
                 affected_task_ids=packet["affected_task_ids"],
                 delivery_text=choices_text(decision_id) if queue_delivery else None,
+                scope_guard=scope_guard,
+                expected_origin_uuid=expected_origin,
             ):
-                return {"status": "CONFLICT", "decision_id": decision_id, "choices": []}
+                status = "SCOPE_REVOKED" if (scope_guard is not None and not scope_guard()) else "CONFLICT"
+                return {"status": status, "decision_id": decision_id, "choices": []}
         else:
-            decision_id = self.journal.record_pending(
-                packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
-                situation=situation, choices=choices, recommended_id=recommended_id,
-                affected_task_ids=packet["affected_task_ids"], decision_id=event_decision_id,
-                delivery_factory=choices_text if queue_delivery else None,
-            )
+            try:
+                decision_id = self.journal.record_pending(
+                    packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
+                    situation=situation, choices=choices, recommended_id=recommended_id,
+                    affected_task_ids=packet["affected_task_ids"], decision_id=event_decision_id,
+                    delivery_factory=choices_text if queue_delivery else None,
+                    scope_guard=scope_guard,
+                    expected_origin_uuid=expected_origin,
+                )
+            except PermissionError as exc:
+                status = "CONFLICT" if str(exc) == "origin_binding_mismatch" else "SCOPE_REVOKED"
+                return {"status": status, "decision_id": event_decision_id or "", "choices": []}
             if event_decision_id and queue_delivery:
                 existing = self._existing_proposal(decision_id)
                 if existing is not None and (existing["status"] != "PENDING"

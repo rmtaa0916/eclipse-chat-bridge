@@ -82,7 +82,8 @@ def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None, sco
     return send
 
 
-def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, ack=None, scope_guard=None):
+def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, ack=None, scope_guard=None,
+                      allow_dependencies=False, strict_modify=False, staging_grant_path=None):
     """Return None for unrelated traffic, True for handled/rejected decisions.
 
     False means transient failure: the existing poller must not advance its cursor.
@@ -110,7 +111,9 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
         direct_modify=isinstance(text,str) and text.lower().startswith("modify instructions:") and isinstance(m.get("reply_to_message"),dict)
         if not isinstance(text,str) or (not text.startswith("DECISION ") and not direct_modify):
             return None
-        if env.get("ECLIPSE_AGENTIC_RUNTIME", "0") != "1":
+        from bridge_managed_intake import _read_manifest, _validate, matches_existing_plan, verify_staging_grant
+        grant = verify_staging_grant(root, grant_path=staging_grant_path or env.get("ECLIPSE_AGENTIC_STAGING_GRANT"))
+        if env.get("ECLIPSE_AGENTIC_RUNTIME", "0") != "1" and grant is None:
             if button:answer("rejected");return True
             return None
         if chat <= 0 or user != chat:
@@ -120,7 +123,7 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
                 or who.get("id") != user or who.get("is_bot") is True
                 or where.get("id") != chat or where.get("type") != "private"):
             answer("rejected");return True
-        source = env.get("ECLIPSE_AGENTIC_MANIFEST")
+        source = env.get("ECLIPSE_AGENTIC_MANIFEST") or (grant.get("manifest_path") if grant else None)
         db = root / "bridge_goals.db"
         if not source or not db.is_file():answer("rejected");return True
         if direct_modify:
@@ -138,11 +141,18 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
             match = re.fullmatch(r"DECISION ([A-Za-z0-9_-]{1,80}):\s*(.{1,4096})", text, re.DOTALL)
             if match is None:answer("rejected");return True
             did,body=match.groups()
-        from bridge_managed_intake import _read_manifest, _validate, matches_existing_plan
         from bridge_goal_engine import GoalEngine
         from bridge_telegram_decision_gateway import TelegramDecisionGateway
         try:
-            plans = _validate(_read_manifest(Path(source)))
+            if allow_dependencies and scope_guard is None and grant is None:
+                answer("rejected");return True
+            plans = _validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
+            if grant is not None and env.get("ECLIPSE_AGENTIC_RUNTIME", "0") != "1":
+                oid_g = grant["objective_id"]
+                if oid_g not in plans or plans[oid_g]["digest"] != grant["manifest_digest"]:
+                    answer("rejected");return True
+                # E5-F02: Restrict router strictly to the granted objective + manifest digest.
+                plans = {oid_g: plans[oid_g]}
         except (FileNotFoundError, PermissionError, ValueError, TypeError):
             answer("rejected");return True
         except OSError:
@@ -188,10 +198,29 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
                         return False
                 # Re-read scope before resolution to reject locally revoked manifests.
                 try:
-                    fresh = _validate(_read_manifest(Path(source)))
+                    fresh = _validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
                 except (OSError, ValueError, TypeError):
                     return False
-                return fresh.get(oid) == plan and (scope_guard is None or scope_guard())
+                if strict_modify and body.strip().lower().startswith("modify instructions:"):
+                    if (not allow_dependencies or scope_guard is None
+                            or not isinstance(replied, dict)
+                            or body.strip().lower() != "modify instructions: approve gate"
+                            or json.loads(row["affected_tasks_json"]) != ["gate"]):
+                        return False
+                    gate=conn.execute("SELECT status,attempts FROM task_nodes WHERE objective_id=? AND task_id='gate'",(oid,)).fetchone()
+                    if not gate or gate["status"]!="WAITING_APPROVAL" or gate["attempts"]!=0:
+                        return False
+                grant_ok = True
+                if grant is not None and env.get("ECLIPSE_AGENTIC_RUNTIME", "0") != "1":
+                    grant_ok = verify_staging_grant(
+                        root,
+                        grant_path=staging_grant_path or env.get("ECLIPSE_AGENTIC_STAGING_GRANT"),
+                        expected_objective_id=grant["objective_id"],
+                        expected_manifest_digest=grant["manifest_digest"],
+                        expected_candidate_sha=grant["candidate_sha"],
+                        expected_grant_digest=grant["grant_digest"],
+                    ) is not None
+                return grant_ok and fresh.get(oid) == plan and (scope_guard is None or scope_guard())
 
             if button:
                 idx=int(body)-1
@@ -207,7 +236,7 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, 
             outcome=gw.handle_telegram_reply(sender_id=user, allowed_senders={user},
                 decision_id=did, reply_text=body,
                 current_checkpoint_hash=engine.current_checkpoint_hash(dec["objective_id"]),
-                authorize=authorize)
+                authorize=authorize,strict_modify=strict_modify)
             answer("accepted" if outcome.get("accepted") is True else "already_resolved" if outcome.get("reason")=="already_resolved" else "rejected")
             if diagnostic is not None:
                 reason=outcome.get("reason")

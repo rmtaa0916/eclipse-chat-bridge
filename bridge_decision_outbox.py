@@ -70,11 +70,14 @@ class DecisionOutbox:
 
     def deliver(self, decision_id: str, stage: str, send_fn: Callable[[str], Any],
                 *, now: float | None = None,
-                checkpoint_current: Callable[[str, str], bool] | None = None) -> str:
+                checkpoint_current: Callable[[str, str], bool] | None = None,
+                scope_guard: Callable[[], bool] | None = None) -> str:
         clock = time.time() if now is None else now
         token = uuid.uuid4().hex
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                return "SCOPE_REVOKED"
             row = conn.execute("SELECT * FROM decision_outbox WHERE decision_id=? AND stage=?",
                                (decision_id, stage)).fetchone()
             if row is None:
@@ -141,9 +144,10 @@ class DecisionOutbox:
     def retry_due(self, send_fn: Callable[[str], Any], *, limit: int = 2,
                   now: float | None = None,
                   checkpoint_current: Callable[[str, str], bool] | None = None,
-                  allowed_objectives: frozenset[str] | None = None) -> list[dict[str, str]]:
+                  allowed_objectives: frozenset[str] | None = None,
+                  scope_guard: Callable[[], bool] | None = None) -> list[dict[str, str]]:
         clock = time.time() if now is None else now
-        if allowed_objectives is not None and not allowed_objectives:
+        if (allowed_objectives is not None and not allowed_objectives) or (scope_guard is not None and not scope_guard()):
             return []
         where = "((b.status IN ('PENDING','RETRY') AND b.next_at<=?) OR (b.status='SENDING' AND b.lease_until<=?))"
         params = [clock, clock]
@@ -158,5 +162,6 @@ class DecisionOutbox:
                 (*params, max(0, min(int(limit), 8)))).fetchall()
         return [{"decision_id": r["decision_id"], "stage": r["stage"],
                  "status": self.deliver(r["decision_id"], r["stage"], send_fn,
-                                        now=now, checkpoint_current=checkpoint_current)}
+                                        now=now, checkpoint_current=checkpoint_current,
+                                        scope_guard=scope_guard)}
                 for r in rows]

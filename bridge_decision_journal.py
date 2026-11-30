@@ -57,6 +57,31 @@ class DecisionJournal:
                 selected_choice_id TEXT NOT NULL, outcome TEXT NOT NULL, created_at REAL NOT NULL)""")
             DecisionOutbox.ensure_schema(conn)
 
+    @staticmethod
+    def _origin_binding_valid(
+        conn: sqlite3.Connection,
+        objective_id: str,
+        expected_origin_uuid: str | None,
+    ) -> bool:
+        """Verify expected_origin_uuid inside the caller's BEGIN IMMEDIATE transaction."""
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='working_memory'").fetchone():
+            return True
+        rebind_row = conn.execute(
+            "SELECT value_json FROM working_memory WHERE objective_id=? AND category='objective' AND mem_key='origin_session_rebind'",
+            (objective_id,),
+        ).fetchone()
+        if rebind_row is not None:
+            rebind_data = json.loads(rebind_row[0])
+            return bool(expected_origin_uuid and expected_origin_uuid == rebind_data.get("to_conv_uuid"))
+        if expected_origin_uuid is not None:
+            orig_row = conn.execute(
+                "SELECT value_json FROM working_memory WHERE objective_id=? AND category='objective' AND mem_key='origin_conv_uuid'",
+                (objective_id,),
+            ).fetchone()
+            if orig_row is not None and json.loads(orig_row[0]) != expected_origin_uuid:
+                return False
+        return True
+
     def record_pending(
         self,
         objective_id: str,
@@ -68,10 +93,17 @@ class DecisionJournal:
         affected_task_ids: list[str] | tuple[str, ...] = (),
         decision_id: str | None = None,
         delivery_factory: Callable[[str], str] | None = None,
+        scope_guard: Callable[[], bool] | None = None,
+        expected_origin_uuid: str | None = None,
     ) -> str:
         decision_id = decision_id or f"dec-{uuid.uuid4().hex[:10]}"
         now = time.time()
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                raise PermissionError("contextual_scope_revoked")
+            if not self._origin_binding_valid(conn, objective_id, expected_origin_uuid):
+                raise PermissionError("origin_binding_mismatch")
             cur = conn.execute(
                 """
                 INSERT INTO decision_journal (
@@ -122,11 +154,15 @@ class DecisionJournal:
         context_packet: dict[str, Any],
         decision_id: str | None = None,
         delivery_factory: Callable[[str], str] | None = None,
+        scope_guard: Callable[[], bool] | None = None,
     ) -> str:
-        """Persist pending decision context when originating AI session is unavailable (I2)."""
+        """Persist pending decision context when originating AI session is unavailable (I2, E5-F03)."""
         decision_id = decision_id or f"wait-{uuid.uuid4().hex[:10]}"
         now = time.time()
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                raise PermissionError("contextual_scope_revoked")
             cur = conn.execute(
                 """
                 INSERT INTO decision_journal (
@@ -167,9 +203,16 @@ class DecisionJournal:
         situation: str, choices: list[dict[str, Any]], recommended_id: str,
         affected_task_ids: list[str],
         delivery_text: str | None = None,
+        scope_guard: Callable[[], bool] | None = None,
+        expected_origin_uuid: str | None = None,
     ) -> bool:
         """Materialize an authorized AI response exactly once on the existing waiting record."""
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                return False
+            if not self._origin_binding_valid(conn, objective_id, expected_origin_uuid):
+                return False
             cur = conn.execute(
                 """UPDATE decision_journal SET situation=?, choices_json=?, affected_tasks_json=?,
                           recommended_id=?, status='PENDING'
@@ -233,7 +276,7 @@ class DecisionJournal:
             extra = on_resolved(conn, row) if on_resolved else {}
         return {"accepted": True, "status": "RESOLVED", "selected_choice_id": selected_choice_id, **extra}
 
-    def renew_expired(self, *, live_checkpoint, allowed_objectives, now=None, limit=2):
+    def renew_expired(self, *, live_checkpoint, allowed_objectives, now=None, limit=2, scope_guard=None):
         """Atomically retire a confirmed expired decision and issue a fresh ID.
         Never replay an uncertain send, transfer an approval, or reuse a stale menu.
         Two automatic renewals maximum; exhaustion remains visible to the operator.
@@ -243,6 +286,8 @@ class DecisionJournal:
         renewed=[]
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                return []
             marks=",".join("?" for _ in allowed_objectives)
             rows=conn.execute(f"""SELECT d.*,b.message AS delivered_text FROM decision_journal d
                 JOIN decision_outbox b ON b.decision_id=d.decision_id AND b.stage='choices'
@@ -282,7 +327,7 @@ class DecisionJournal:
                 renewed.append({"old":old,"new":new,"status":"RENEWED"})
         return renewed
 
-    def refresh_stale_context(self, *, live_checkpoint, allowed_objectives, limit=2):
+    def refresh_stale_context(self, *, live_checkpoint, allowed_objectives, limit=2, scope_guard=None):
         """Retire stale decision context; request fresh AI guidance without copying choices.
         Only authorized active objectives with still-waiting affected tasks qualify.
         Preserve all delivery receipts; never replay a possibly delivered message.
@@ -291,6 +336,8 @@ class DecisionJournal:
         results=[]
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                return []
             marks=",".join("?" for _ in allowed_objectives)
             rows=conn.execute(f"""SELECT d.* FROM decision_journal d JOIN objectives o
                 ON o.objective_id=d.objective_id
