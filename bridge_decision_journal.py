@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
+
+from bridge_decision_outbox import DecisionOutbox
 
 
 class DecisionJournal:
@@ -46,6 +48,7 @@ class DecisionJournal:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(decision_journal)").fetchall()}
             if "affected_tasks_json" not in cols:
                 conn.execute("ALTER TABLE decision_journal ADD COLUMN affected_tasks_json TEXT NOT NULL DEFAULT '[]'")
+            DecisionOutbox.ensure_schema(conn)
 
     def record_pending(
         self,
@@ -56,15 +59,18 @@ class DecisionJournal:
         choices: list[dict[str, Any]],
         recommended_id: str,
         affected_task_ids: list[str] | tuple[str, ...] = (),
+        decision_id: str | None = None,
+        delivery_factory: Callable[[str], str] | None = None,
     ) -> str:
-        decision_id = f"dec-{uuid.uuid4().hex[:10]}"
+        decision_id = decision_id or f"dec-{uuid.uuid4().hex[:10]}"
         now = time.time()
         with closing(self._connect()) as conn, conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO decision_journal (
                     decision_id, objective_id, checkpoint_hash, situation, choices_json, affected_tasks_json, recommended_id, status, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                ON CONFLICT(decision_id) DO NOTHING
                 """,
                 (
                     decision_id,
@@ -77,6 +83,8 @@ class DecisionJournal:
                     now,
                 ),
             )
+            if cur.rowcount == 1 and delivery_factory is not None:
+                DecisionOutbox.enqueue(conn, decision_id, "choices", delivery_factory(decision_id))
         return decision_id
 
     def get(self, decision_id: str) -> dict[str, Any] | None:
@@ -105,19 +113,24 @@ class DecisionJournal:
         *,
         checkpoint_hash: str,
         context_packet: dict[str, Any],
+        decision_id: str | None = None,
+        delivery_factory: Callable[[str], str] | None = None,
     ) -> str:
         """Persist pending decision context when originating AI session is unavailable (I2)."""
-        decision_id = f"wait-{uuid.uuid4().hex[:10]}"
+        decision_id = decision_id or f"wait-{uuid.uuid4().hex[:10]}"
         now = time.time()
         with closing(self._connect()) as conn, conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO decision_journal (
                     decision_id, objective_id, checkpoint_hash, situation, choices_json, recommended_id, status, created_at
                 ) VALUES (?, ?, ?, ?, ?, '', 'WAITING_AI_SESSION', ?)
+                ON CONFLICT(decision_id) DO NOTHING
                 """,
                 (decision_id, objective_id, checkpoint_hash, json.dumps(context_packet), "[]", now),
             )
+            if cur.rowcount == 1 and delivery_factory is not None:
+                DecisionOutbox.enqueue(conn, decision_id, "waiting", delivery_factory(decision_id))
         return decision_id
 
     def list_waiting_ai(self, objective_id: str | None = None) -> list[dict[str, Any]]:
@@ -146,6 +159,7 @@ class DecisionJournal:
         self, decision_id: str, *, objective_id: str, checkpoint_hash: str,
         situation: str, choices: list[dict[str, Any]], recommended_id: str,
         affected_task_ids: list[str],
+        delivery_text: str | None = None,
     ) -> bool:
         """Materialize an authorized AI response exactly once on the existing waiting record."""
         with closing(self._connect()) as conn, conn:
@@ -157,6 +171,12 @@ class DecisionJournal:
                 (situation, json.dumps(choices), json.dumps(affected_task_ids), recommended_id,
                  decision_id, objective_id, checkpoint_hash),
             )
+            if cur.rowcount == 1:
+                conn.execute("""UPDATE decision_outbox SET status='CANCELLED', last_reason='decision_promoted'
+                                WHERE decision_id=? AND stage='waiting' AND status IN ('PENDING','RETRY')""",
+                             (decision_id,))
+                if delivery_text is not None:
+                    DecisionOutbox.enqueue(conn, decision_id, "choices", delivery_text)
         return cur.rowcount == 1
 
     def resolve(
