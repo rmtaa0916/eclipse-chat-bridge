@@ -660,6 +660,11 @@ def main() -> int:
                     except Exception as exc:
                         print("Agentic runtime tick failed closed: " + type(exc).__name__, flush=True)
                         print("ChatGPT continuation failed closed: " + type(exc).__name__, flush=True)
+                    try:
+                        from bridge_contextual_staging import contextual_staging_tick
+                        contextual_staging_tick(STATE_DIR)
+                    except Exception as exc:
+                        print("Contextual staging tick failed closed: " + type(exc).__name__, flush=True)
                     time.sleep(0.25)
         except KeyboardInterrupt:
             stop_event.set()

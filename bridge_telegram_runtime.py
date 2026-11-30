@@ -114,12 +114,17 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                         "modify_text_required":"Reply directly to this notification with Modify instructions: followed by your changes.",
                         "rejected":"Decision not accepted."}
                     api("answerCallbackQuery",{"callback_query_id":callback_id,"text":messages.get(reason,"Decision not accepted.")})
+                from bridge_contextual_staging import make_contextual_router
+                contextual=make_contextual_router(root,bot,chat,user,ack=agentic_ack)
                 agentic = make_reply_router(root,bot,chat,user,env=env,ack=agentic_ack)
+                def isolated(update):
+                    routed=staging(update)
+                    return contextual(update) if routed is None else routed
                 def route_decision(update):
-                    routed = staging(update)
+                    routed=isolated(update)
                     return agentic(update) if routed is None else routed
                 yield ManagedPoller(Lane(h,api),bot,legacy,agentic_handler=route_decision,
-                                     isolated_staging_handler=staging,
+                                     isolated_staging_handler=isolated,
                                      diagnostic=lambda data:write_route_diagnostic(root,data))
             finally:j.close()
     return factory

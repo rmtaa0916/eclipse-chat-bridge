@@ -80,8 +80,9 @@ class Poller:
         # control update or reorder production decisions. Staging is isolated.
         if self.agentic_handler is None or not self._plain_legacy_message(head):return
         from bridge_live_staging import staging_candidate
+        from bridge_contextual_staging import contextual_candidate
         for u in later:
-            if staging_candidate(u) and self.isolated_staging_handler is not None:continue
+            if (staging_candidate(u) or contextual_candidate(u)) and self.isolated_staging_handler is not None:continue
             if self._plain_legacy_message(u):continue
             if not self._agentic_candidate(u):break
             n=u["update_id"]
@@ -146,8 +147,10 @@ class Poller:
                 # bounded batch without acknowledging any later update.
                 # Do not reorder staging decisions if one itself is pending.
                 from bridge_live_staging import staging_candidate
-                head_stage=staging_candidate(u)
-                candidates=[v for v in ordered[i+1:] if staging_candidate(v)]
+                from bridge_contextual_staging import contextual_candidate
+                def isolated_candidate(v):return staging_candidate(v) or contextual_candidate(v)
+                head_stage=isolated_candidate(u)
+                candidates=[v for v in ordered[i+1:] if isolated_candidate(v)]
                 handled=pending=ignored=0
                 if self.isolated_staging_handler is not None and not head_stage:
                     for later in candidates:
