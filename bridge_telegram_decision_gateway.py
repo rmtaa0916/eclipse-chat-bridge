@@ -520,13 +520,19 @@ def agentic_runtime_tick(
         ]
     if allowed_objectives is not None:
         active_objs = [oid for oid in active_objs if oid in allowed_objectives]
+    # Apply already-journaled decisions before independent work can drift
+    # their checkpoints. The event journal still owns recovery and dedupe.
+    scope=sorted(active_objs)
+    dispatched=[eid for oid in scope for eid in bus.dispatch_pending(
+        objective_id=oid,limit=3,isolate_failures=True,only_topics={"decision.resolved"})]
     for obj_id in active_objs:
-        dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, effective_executor)})
+        if engine.get_objective(obj_id)["status"]=="ACTIVE":
+            dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, effective_executor)})
 
     if allowed_objectives is None:
-        dispatched = bus.dispatch_pending(limit=25, isolate_failures=True)
+        dispatched += bus.dispatch_pending(limit=25, isolate_failures=True)
     else:
-        dispatched = [eid for oid in sorted(allowed_objectives)
+        dispatched += [eid for oid in sorted(allowed_objectives)
                       for eid in bus.dispatch_pending(objective_id=oid, limit=3, isolate_failures=True)]
     resumed = []
     if waiting_response_provider is not None:

@@ -94,14 +94,15 @@ class EventBus:
             (event_id,dedupe_key,objective_id,topic,json.dumps(payload),time.time()))
         return event_id if cur.rowcount == 1 else None
 
-    def dispatch_pending(self, *, objective_id: str | None = None, limit: int = 50, lease_ttl: float = 30.0, isolate_failures: bool = False) -> list[str]:
+    def dispatch_pending(self, *, objective_id: str | None = None, limit: int = 50, lease_ttl: float = 30.0, isolate_failures: bool = False, only_topics=None) -> list[str]:
         """Claim each event just before use; ACK only its own unexpired lease.
 
         Delivery remains at least once. Handlers with external effects must
         independently deduplicate or reconcile uncertain outcomes.
         """
         dispatched: list[str] = []
-        topics = sorted(topic for topic, handlers in self._handlers.items() if handlers)
+        topics = sorted(topic for topic, handlers in self._handlers.items() if handlers
+                        and (only_topics is None or topic in only_topics))
         if not topics:
             return dispatched
         eligible = "(status='PENDING' OR (status='LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at<?))"
