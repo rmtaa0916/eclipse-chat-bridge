@@ -88,12 +88,20 @@ def verify_staging_grant(
         return None
     if grant.get("revoked") is not False:
         return None
+    def _finite_ts(val: Any) -> bool:
+        if not isinstance(val, (int, float)) or isinstance(val, bool):
+            return False
+        try:
+            return math.isfinite(val)
+        except OverflowError:
+            return False
+
     iat = grant.get("issued_at")
     exp = grant.get("expires_at")
     now_ts = time.time()
     if (
-        not isinstance(iat, (int, float)) or isinstance(iat, bool) or not math.isfinite(iat)
-        or not isinstance(exp, (int, float)) or isinstance(exp, bool) or not math.isfinite(exp)
+        not _finite_ts(iat)
+        or not _finite_ts(exp)
         or iat > now_ts + 5.0
         or exp <= now_ts or exp <= iat or (exp - iat) > MAX_STAGING_GRANT_TTL_SEC
     ):
@@ -224,13 +232,15 @@ def matches_existing_plan(conn, oid, plan):
         for row in rows)
 
 
-def _admit(engine: GoalEngine, plans):
+def _admit(engine: GoalEngine, plans, *, scope_guard=None):
     """Atomically create each objective with its full immutable approved task set."""
     from bridge_event_bus import EventBus
     bus = EventBus(engine.db_path)
     accepted = {}
     with closing(engine._connect()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
+        if scope_guard is not None and not scope_guard():
+            raise PermissionError("contextual_scope_revoked")
         for oid, plan in plans.items():
             criteria = [f"receipt:{tid}" for tid in sorted(plan["tasks"])]
             obj = conn.execute("SELECT * FROM objectives WHERE objective_id=?", (oid,)).fetchone()
@@ -317,7 +327,10 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
             return {"enabled": True, "blocked": "staging_grant_manifest_mismatch"}
         plans = {oid: plans[oid]}
     engine = GoalEngine(Path(state_dir)/"bridge_goals.db")
-    accepted = _admit(engine, plans)
+    try:
+        accepted = _admit(engine, plans, scope_guard=scope_guard)
+    except PermissionError:
+        return {"enabled": True, "blocked": "contextual_scope_revoked"}
     executor = build_scoped_executor({oid: Path(p["root"]) for oid, p in accepted.items()})
 
     def fresh_plan(oid):
