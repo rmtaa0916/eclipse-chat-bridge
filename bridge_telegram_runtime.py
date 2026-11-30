@@ -89,8 +89,13 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                     # Do not advance the cursor past unrelated traffic on this shared bot.
                     return False
                 from bridge_agentic_telegram_transport import make_reply_router
+                from bridge_live_staging import make_staging_router
+                staging = make_staging_router(root,bot,chat,user)
                 agentic = make_reply_router(root,bot,chat,user,env=env)
-                yield ManagedPoller(Lane(h,api),bot,legacy,agentic_handler=agentic)
+                def route_decision(update):
+                    routed = staging(update)
+                    return agentic(update) if routed is None else routed
+                yield ManagedPoller(Lane(h,api),bot,legacy,agentic_handler=route_decision)
             finally:j.close()
     return factory
 
