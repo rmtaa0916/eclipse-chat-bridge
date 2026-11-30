@@ -292,19 +292,23 @@ class GoalEngine:
             "verification": final_ver,
         }
 
-    def _set_objective_status(self, objective_id: str, status: str) -> None:
+    def _set_objective_status(self, objective_id: str, status: str, *, active_only: bool = False) -> None:
         with closing(self._connect()) as conn, conn:
+            where=" AND status='ACTIVE'" if active_only else ""
             conn.execute(
-                "UPDATE objectives SET status = ?, updated_at = ? WHERE objective_id = ?",
+                "UPDATE objectives SET status = ?, updated_at = ? WHERE objective_id = ?"+where,
                 (status, time.time(), objective_id),
             )
 
     def _evaluate_completion(self, objective_id: str) -> VerificationResult | None:
+        current=self.get_objective(objective_id)
+        if not current or current["status"]!="ACTIVE":
+            return None
         nodes = self.graph.list_tasks(objective_id)
         if not nodes:
             return None
         if any(n.status == "FAILED" for n in nodes):
-            self._set_objective_status(objective_id, "FAILED")
+            self._set_objective_status(objective_id, "FAILED", active_only=True)
             return None
         if not all(n.status in {"VERIFIED", "SUPERSEDED"} for n in nodes):
             return None
@@ -313,5 +317,5 @@ class GoalEngine:
         obj = self.get_objective(objective_id)
         evidence = self.store.get_memory(objective_id, "evidence")
         ver = self.verifier.verify_objective(obj["acceptance_criteria"], evidence)
-        self._set_objective_status(objective_id, "VERIFIED" if ver.passed else "VERIFICATION_FAILED")
+        self._set_objective_status(objective_id, "VERIFIED" if ver.passed else "VERIFICATION_FAILED", active_only=True)
         return ver

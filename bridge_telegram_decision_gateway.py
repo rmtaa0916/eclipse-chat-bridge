@@ -183,7 +183,7 @@ class TelegramDecisionGateway:
         action = str(choice.get("action") or "")
         affected = set(dec.get("affected_task_ids") or [])
         if action == "stop_objective":
-            self.engine._set_objective_status(objective_id, "STOPPED")
+            self.engine._set_objective_status(objective_id, "STOPPED", active_only=True)
             return {"applied": True, "action": action}
         if action == "defer_affected":
             if not affected:
