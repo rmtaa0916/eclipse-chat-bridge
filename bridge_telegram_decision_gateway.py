@@ -106,6 +106,7 @@ class TelegramDecisionGateway:
         decision_id: str,
         reply_text: str,
         current_checkpoint_hash: str,
+        authorize: Callable[[sqlite3.Connection, sqlite3.Row], bool] | None = None,
     ) -> dict[str, Any]:
         """Strictly validate sender, decision, choice membership, checkpoint, and instructions (F17)."""
         allowed = {str(s) for s in allowed_senders}
@@ -159,7 +160,7 @@ class TelegramDecisionGateway:
             current_checkpoint_hash=current_checkpoint_hash,
             custom_instruction=custom_instruction,
             live_checkpoint=lambda oid, conn: self.engine.current_checkpoint_hash(oid, conn=conn),
-            on_resolved=persist_resolution,
+            on_resolved=persist_resolution, authorize=authorize,
         )
         if res.get("accepted") and selected_id == "modify_instructions":
             self.engine.graph.refresh_readiness(dec["objective_id"])

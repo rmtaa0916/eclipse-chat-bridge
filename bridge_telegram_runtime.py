@@ -61,7 +61,7 @@ class ManagedPoller(Poller):
         for row in rows:self.lane.dispatch(row["task"],row["event"])
         return super().step(timeout)
 
-def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legacy_lock=None):
+def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legacy_lock=None,env=None):
     token,bot,chat,user=config
     @contextmanager
     def factory():
@@ -88,7 +88,9 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                             return legacy_handler(u) is True
                     # Do not advance the cursor past unrelated traffic on this shared bot.
                     return False
-                yield ManagedPoller(Lane(h,api),bot,legacy)
+                from bridge_agentic_telegram_transport import make_reply_router
+                agentic = make_reply_router(root,bot,chat,user,env=env)
+                yield ManagedPoller(Lane(h,api),bot,legacy,agentic_handler=agentic)
             finally:j.close()
     return factory
 
@@ -108,7 +110,7 @@ def start_managed_telegram(stop_event,state_dir,*,env=None,api_factory=TelegramA
         report("STARTING")
         from bridge_telegram_saved_config import OLD_RECEIVER_DIR
         old_lock=OLD_RECEIVER_DIR/"poller.lock" if "BRIDGE_TELEGRAM_ENABLED" not in env else None
-        supervised_loop(stop_event,root/"telegram_receiver.lock",make_factory(root,config,api_factory,legacy_handler,legacy_lock=old_lock),report)
+        supervised_loop(stop_event,root/"telegram_receiver.lock",make_factory(root,config,api_factory,legacy_handler,legacy_lock=old_lock,env=env),report)
         if stop_event.is_set():report("STOPPED")
     thread=threading.Thread(target=worker,name="BridgeTelegramThread",daemon=True)
     thread.start()

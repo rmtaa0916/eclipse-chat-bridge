@@ -188,6 +188,7 @@ class DecisionJournal:
         custom_instruction: str | None = None,
         live_checkpoint: Callable[[str, sqlite3.Connection], str] | None = None,
         on_resolved: Callable[[sqlite3.Connection, sqlite3.Row], dict[str, Any]] | None = None,
+        authorize: Callable[[sqlite3.Connection, sqlite3.Row], bool] | None = None,
     ) -> dict[str, Any]:
         """Resolve a pending decision iff checkpoint_hash still matches current state (D16)."""
         now = time.time()
@@ -198,6 +199,8 @@ class DecisionJournal:
                 raise KeyError(f"Unknown decision: {decision_id}")
             if row["status"] != "PENDING":
                 return {"accepted": False, "status": row["status"], "reason": "already_resolved"}
+            if authorize is not None and not authorize(conn, row):
+                return {"accepted": False, "reason": "decision_scope_or_delivery_unverified"}
             presented_ids = {str(c.get("id")) for c in json.loads(row["choices_json"])}
             if selected_choice_id not in presented_ids:
                 return {"accepted": False, "status": "INVALID_CHOICE", "reason": "choice_not_presented"}

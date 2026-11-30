@@ -97,6 +97,26 @@ def _validate(data):
     return plans
 
 
+def matches_existing_plan(conn, oid, plan):
+    """Read current immutable objective/task scope inside the caller's transaction."""
+    criteria = [f"receipt:{tid}" for tid in sorted(plan["tasks"])]
+    obj = conn.execute("SELECT * FROM objectives WHERE objective_id=?", (oid,)).fetchone()
+    stored = conn.execute("""SELECT value_json FROM working_memory
+        WHERE objective_id=? AND category='objective' AND mem_key='managed_manifest_digest'""",
+        (oid,)).fetchone()
+    if (obj is None or stored is None or json.loads(stored[0]) != plan["digest"]
+            or obj["title"] != plan["title"] or json.loads(obj["criteria_json"]) != criteria
+            or obj["budget_max_steps"] != len(criteria)*2):
+        return False
+    rows = conn.execute("SELECT * FROM task_nodes WHERE objective_id=?", (oid,)).fetchall()
+    return len(rows) == len(plan["tasks"]) and all(
+        row["task_id"] in plan["tasks"] and row["lane"] == "read_only"
+        and row["title"] == row["task_id"] and row["max_attempts"] == 2
+        and json.loads(row["depends_on_json"]) == []
+        and json.loads(row["payload_json"]) == plan["tasks"][row["task_id"]]
+        for row in rows)
+
+
 def _admit(engine: GoalEngine, plans):
     """Atomically create each objective with its full immutable approved task set."""
     accepted = {}
@@ -124,22 +144,7 @@ def _admit(engine: GoalEngine, plans):
                     conn.execute("""INSERT INTO working_memory
                         (objective_id,category,mem_key,value_json,updated_at)
                         VALUES(?,'objective',?,?,?)""", (oid, key, json.dumps(value), now))
-            else:
-                stored = conn.execute("""SELECT value_json FROM working_memory
-                    WHERE objective_id=? AND category='objective' AND mem_key='managed_manifest_digest'""",
-                    (oid,)).fetchone()
-                if (stored is None or json.loads(stored[0]) != plan["digest"]
-                        or obj["title"] != plan["title"] or json.loads(obj["criteria_json"]) != criteria
-                        or obj["budget_max_steps"] != len(criteria)*2):
-                    continue
-            rows = conn.execute("SELECT * FROM task_nodes WHERE objective_id=?", (oid,)).fetchall()
-            if len(rows) != len(plan["tasks"]):
-                continue
-            if not all(row["task_id"] in plan["tasks"] and row["lane"] == "read_only"
-                       and row["title"] == row["task_id"] and row["max_attempts"] == 2
-                       and json.loads(row["depends_on_json"]) == []
-                       and json.loads(row["payload_json"]) == plan["tasks"][row["task_id"]]
-                       for row in rows):
+            if not matches_existing_plan(conn, oid, plan):
                 continue
             accepted[oid] = plan
     return accepted
@@ -202,6 +207,9 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
         return raw
 
     from bridge_telegram_decision_gateway import agentic_runtime_tick
+    if send_fn is None:
+        from bridge_agentic_telegram_transport import make_sender
+        send_fn = make_sender(state_dir)
     result = agentic_runtime_tick(state_dir, enabled=True, min_interval_sec=0,
         executor=dispatch, allowed_objectives=frozenset(accepted), send_fn=send_fn,
         waiting_response_provider=response_provider)

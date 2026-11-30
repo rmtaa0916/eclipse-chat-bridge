@@ -40,9 +40,16 @@ class DecisionOutbox:
                 lease_until REAL,
                 claim_token TEXT,
                 last_reason TEXT,
+                telegram_bot_id INTEGER,
+                telegram_chat_id INTEGER,
+                telegram_message_id INTEGER,
                 PRIMARY KEY (decision_id, stage)
             )
         """)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(decision_outbox)")}
+        for col in ("telegram_bot_id", "telegram_chat_id", "telegram_message_id"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE decision_outbox ADD COLUMN {col} INTEGER")
         conn.execute("""CREATE INDEX IF NOT EXISTS decision_outbox_due
                         ON decision_outbox(status, next_at)""")
 
@@ -106,7 +113,10 @@ class DecisionOutbox:
         except Exception:
             outcome = None
         completed = time.time() if now is None else now
-        if outcome is True:
+        receipt = (outcome if isinstance(outcome, dict) and outcome.get("ok") is True
+                   and all(type(outcome.get(k)) is int and outcome[k] > 0
+                           for k in ("bot_id", "chat_id", "message_id")) else None)
+        if outcome is True or receipt is not None:
             status, reason, next_at = "SENT", "confirmed", completed
         elif outcome is False and attempts <= len(self.BACKOFF):
             status, reason, next_at = "RETRY", "definitely_not_sent", completed + self.BACKOFF[attempts-1]
@@ -116,9 +126,14 @@ class DecisionOutbox:
             status, reason, next_at = "UNCERTAIN", "delivery_not_confirmed", completed
         with closing(self._connect()) as conn, conn:
             cur = conn.execute("""UPDATE decision_outbox SET status=?,next_at=?,last_reason=?,
-                                  lease_until=NULL,claim_token=NULL
+                                  lease_until=NULL,claim_token=NULL,
+                                  telegram_bot_id=?,telegram_chat_id=?,telegram_message_id=?
                                   WHERE decision_id=? AND stage=? AND status='SENDING' AND claim_token=?""",
-                               (status, next_at, reason, decision_id, stage, token))
+                               (status, next_at, reason,
+                                receipt["bot_id"] if receipt else None,
+                                receipt["chat_id"] if receipt else None,
+                                receipt["message_id"] if receipt else None,
+                                decision_id, stage, token))
             if cur.rowcount != 1:
                 return "UNCERTAIN"
         return status
