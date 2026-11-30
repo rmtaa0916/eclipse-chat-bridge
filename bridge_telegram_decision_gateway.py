@@ -429,8 +429,8 @@ def register_default_handlers(
                 source_event_id=ev["event_id"],
                 scope_guard=scope_guard,
             )
-            if result.get("status") == "SCOPE_REVOKED":
-                raise PermissionError("contextual_scope_revoked")
+            if result.get("status") in {"SCOPE_REVOKED", "CONFLICT"}:
+                raise PermissionError(f"decision_required_{result['status'].lower()}")
             # B3: Persist delivery failure for downstream retry/alerting.
             if not result.get("delivery_confirmed", True):
                 bus.publish(

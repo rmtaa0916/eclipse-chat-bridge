@@ -583,6 +583,29 @@ class Phase5E5HardeningTests(unittest.TestCase):
             self.assertEqual(gw.journal.list_pending("o-init-reb"), [])
             self.assertIsNone(DecisionOutbox(db).get(res["decision_id"], "choices"))
 
+            # Verify CONFLICT during EventBus dispatch also keeps decision.required recoverable
+            from bridge_telegram_decision_gateway import register_default_handlers
+            bus2 = EventBus(db)
+            gw2 = TelegramDecisionGateway(engine, bus=bus2, ai_generator=lambda _p: {
+                "_bridge_origin_uuid": ORIG_UUID,  # stale after rebind above
+                "situation": "Stale",
+                "recommendation": "Stop",
+                "recommended_id": "stop",
+                "choices": [{"id": "stop", "label": "Stop", "action": "stop_objective"}],
+            })
+            register_default_handlers(engine, gw2.registry, bus2, gw2, send_fn=lambda _t: True)
+            eid = bus2.publish(
+                "decision.required",
+                {"task_id": "t1", "reason": "conflict_test", "detail": "Should stay recoverable"},
+                objective_id="o-init-reb",
+                dedupe_key="init:conflict:1",
+            )
+            bus2.dispatch_pending(objective_id="o-init-reb", isolate_failures=True)
+            with closing(engine._connect()) as conn:
+                row = conn.execute("SELECT status FROM bridge_events WHERE event_id=?", (eid,)).fetchone()
+                self.assertIsNotNone(row)
+                self.assertNotEqual(row[0], "ACKED")
+
 
 if __name__ == "__main__":
     unittest.main()
