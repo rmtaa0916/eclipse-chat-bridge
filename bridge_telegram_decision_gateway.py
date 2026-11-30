@@ -9,6 +9,8 @@ from pathlib import Path
 import sqlite3
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
+from uuid import UUID
 
 from bridge_capability_registry import CapabilityRegistry
 from bridge_decision_engine import DecisionEngine
@@ -352,6 +354,20 @@ def register_default_handlers(
     bus.subscribe("decision.resolved", _on_decision_resolved)
 
 
+def _matches_origin_tab(tab: dict[str, Any], conv_uuid: str) -> bool:
+    """An exact conversation on the expected HTTPS origin, never a substring."""
+    try:
+        canonical = str(UUID(conv_uuid))
+        if canonical != conv_uuid:
+            return False
+        parsed = urlsplit(str(tab.get("url") or ""))
+        return (tab.get("type") == "page" and parsed.scheme == "https"
+                and parsed.netloc == "chatgpt.com"
+                and parsed.path in (f"/c/{canonical}", f"/c/{canonical}/"))
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 def chatgpt_cdp_decision_generator(
     context_packet: dict[str, Any],
     *,
@@ -359,8 +375,9 @@ def chatgpt_cdp_decision_generator(
     cdp_http_url: str = "http://127.0.0.1:9222",
 ) -> dict[str, Any] | None:
     """Ask the authorized originating ChatGPT session over CDP for contextual JSON choices (I2, B2)."""
-    target_uuid = str(conv_uuid or context_packet.get("origin_conv_uuid") or "")
-    if not target_uuid:
+    # Only the explicitly authorized caller may specify the origin binding.
+    target_uuid = str(conv_uuid or "")
+    if not target_uuid or context_packet.get("origin_conv_uuid") != target_uuid:
         return None
     try:
         import requests
@@ -368,9 +385,10 @@ def chatgpt_cdp_decision_generator(
         from bridge_device_lifecycle import execute_with_device
 
         tabs = requests.get(f"{cdp_http_url}/json/list", timeout=2.0).json()
-        tab = next((t for t in tabs if target_uuid in (t.get("url") or "")), None)
-        if not tab:
+        matching = [t for t in tabs if _matches_origin_tab(t, target_uuid)]
+        if len(matching) != 1:
             return None
+        tab = matching[0]
         ws_url = tab.get("webSocketDebuggerUrl")
         if not ws_url:
             return None
@@ -384,8 +402,9 @@ def chatgpt_cdp_decision_generator(
         def _ask() -> dict[str, Any] | None:
             # B2: Re-verify tab is still present and authorized before submitting.
             recheck = requests.get(f"{cdp_http_url}/json/list", timeout=2.0).json()
-            live = next((t for t in recheck if target_uuid in (t.get("url") or "")), None)
-            if not live or live.get("webSocketDebuggerUrl") != ws_url:
+            matching = [t for t in recheck if _matches_origin_tab(t, target_uuid)]
+            live = matching[0] if len(matching) == 1 else None
+            if not live or live.get("id") != tab.get("id") or live.get("webSocketDebuggerUrl") != ws_url:
                 return None  # Session no longer authorized
             cdp = CDPClient(ws_url)
             try:
@@ -457,6 +476,7 @@ def agentic_runtime_tick(
     min_interval_sec: float = 5.0,
     ai_generator: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     executor: Callable[[Any], dict[str, Any]] | None = None,
+    authorized_roots: dict[str, Path] | None = None,
     send_fn: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Feature-flagged, throttled watcher tick with objective dispatch & registered handlers (B1-B3, I1, I6)."""
@@ -470,7 +490,7 @@ def agentic_runtime_tick(
         return {"enabled": True, "throttled": True}
     _LAST_TICK_BY_DIR[key] = now
 
-    from bridge_worker_pool import AgenticWorkerPool, default_managed_executor
+    from bridge_worker_pool import AgenticWorkerPool, build_scoped_executor
 
     db_path = Path(state_dir) / "bridge_goals.db"
     engine = GoalEngine(db_path)
@@ -484,7 +504,7 @@ def agentic_runtime_tick(
 
     dispatched_cycles: list[dict[str, Any]] = []
     # B1: Use provided executor or fall back to safe default_managed_executor.
-    effective_executor = executor if executor is not None else default_managed_executor
+    effective_executor = executor if executor is not None else build_scoped_executor(authorized_roots or {})
     pool = AgenticWorkerPool(engine, scheduler=MultiLaneScheduler(db_path=db_path, registry=registry), registry=registry)
     with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
         active_objs = [
