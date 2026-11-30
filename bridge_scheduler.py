@@ -56,34 +56,57 @@ class MultiLaneScheduler:
                     lane TEXT NOT NULL,
                     project_key TEXT NOT NULL DEFAULT '',
                     reserved_kib INTEGER NOT NULL DEFAULT 0,
+                    lease_expires_at REAL,
                     updated_at REAL NOT NULL
                 )
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(scheduler_locks)").fetchall()}
+            if "lease_expires_at" not in cols:
+                conn.execute("ALTER TABLE scheduler_locks ADD COLUMN lease_expires_at REAL")
 
     @staticmethod
     def _lock_key(node: TaskNode) -> str:
         return f"{node.objective_id}:{node.task_id}"
 
-    def _db_stats(self, lane: str, project_key: str) -> tuple[int, bool, int]:
-        with closing(self._connect()) as conn:
-            active = conn.execute(
-                "SELECT COUNT(*) FROM scheduler_locks WHERE lane = ?",
-                (lane,),
-            ).fetchone()[0]
-            proj_locked = False
-            if project_key:
-                proj_locked = (
-                    conn.execute(
-                        "SELECT 1 FROM scheduler_locks WHERE project_key = ? LIMIT 1",
-                        (project_key,),
-                    ).fetchone()
-                    is not None
-                )
-            total_reserved = conn.execute(
-                "SELECT COALESCE(SUM(reserved_kib), 0) FROM scheduler_locks"
-            ).fetchone()[0]
+    def reconcile_expired_locks(self, *, now: float | None = None) -> int:
+        """Remove expired scheduler locks left behind by crashed processes (H2)."""
+        if self.db_path is None:
+            return 0
+        ts = time.time() if now is None else now
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                "DELETE FROM scheduler_locks WHERE lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+                (ts,),
+            )
+            return int(cur.rowcount)
+
+    def _db_stats_conn(self, conn: sqlite3.Connection, lane: str, project_key: str, *, now: float) -> tuple[int, bool, int]:
+        conn.execute(
+            "DELETE FROM scheduler_locks WHERE lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+            (now,),
+        )
+        active = conn.execute(
+            "SELECT COUNT(*) FROM scheduler_locks WHERE lane = ?",
+            (lane,),
+        ).fetchone()[0]
+        proj_locked = False
+        if project_key:
+            proj_locked = (
+                conn.execute(
+                    "SELECT 1 FROM scheduler_locks WHERE project_key = ? LIMIT 1",
+                    (project_key,),
+                ).fetchone()
+                is not None
+            )
+        total_reserved = conn.execute(
+            "SELECT COALESCE(SUM(reserved_kib), 0) FROM scheduler_locks"
+        ).fetchone()[0]
         return int(active), proj_locked, int(total_reserved)
+
+    def _db_stats(self, lane: str, project_key: str) -> tuple[int, bool, int]:
+        with closing(self._connect()) as conn, conn:
+            return self._db_stats_conn(conn, lane, project_key, now=time.time())
 
     def can_schedule(self, node: TaskNode) -> tuple[bool, str]:
         lane = node.lane or "lightweight"
@@ -108,40 +131,56 @@ class MultiLaneScheduler:
             return False, f"governor_cap:{lane}"
         return True, "ok"
 
-    def acquire(self, node: TaskNode) -> bool:
+    def acquire(self, node: TaskNode, *, lease_ttl: float = 60.0) -> bool:
         lane = node.lane or "lightweight"
         project_key = str((node.payload or {}).get("project_lock") or "")
         lock_key = self._lock_key(node)
         est_kib = LANE_MIN_MEM_KIB.get(lane, 256 * 1024)
+        now = time.time()
+        expires = now + max(1.0, float(lease_ttl))
         with self._lock:
-            extra_reserved = 0
             if self.db_path is not None:
-                active, proj_locked, total_reserved = self._db_stats(lane, project_key)
-                extra_reserved = max(0, total_reserved - self.governor.reserved_kib())
+                # H1 + H2: Atomic BEGIN IMMEDIATE check + reservation insert with lease expiry.
+                conn = self._connect()
+                conn.isolation_level = None
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    active, proj_locked, total_reserved = self._db_stats_conn(conn, lane, project_key, now=now)
+                    extra_reserved = max(0, total_reserved - self.governor.reserved_kib())
+                    dec = self.governor.evaluate(lane, extra_reserved_kib=extra_reserved)
+                    ceiling = min(self.lane_ceilings.get(lane, 1), dec.recommended_slots)
+                    if not dec.allowed or active >= ceiling or proj_locked:
+                        conn.execute("ROLLBACK")
+                        return False
+                    cur = conn.execute(
+                        """
+                        INSERT INTO scheduler_locks (lock_key, lane, project_key, reserved_kib, lease_expires_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(lock_key) DO NOTHING
+                        """,
+                        (lock_key, lane, project_key, est_kib, expires, now),
+                    )
+                    if cur.rowcount != 1:
+                        conn.execute("ROLLBACK")
+                        return False
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn.close()
             else:
                 active = self._active_by_lane.get(lane, 0)
                 proj_locked = bool(project_key and project_key in self._project_locks)
-
-            dec = self.governor.evaluate(lane, extra_reserved_kib=extra_reserved)
-            if not dec.allowed:
-                return False
-            ceiling = min(self.lane_ceilings.get(lane, 1), dec.recommended_slots)
-            if active >= ceiling or proj_locked:
-                return False
-
-            if self.db_path is not None:
-                with closing(self._connect()) as conn, conn:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO scheduler_locks (lock_key, lane, project_key, reserved_kib, updated_at)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(lock_key) DO NOTHING
-                        """,
-                        (lock_key, lane, project_key, est_kib, time.time()),
-                    )
-                    if cur.rowcount != 1:
-                        return False
-            else:
+                dec = self.governor.evaluate(lane)
+                if not dec.allowed:
+                    return False
+                ceiling = min(self.lane_ceilings.get(lane, 1), dec.recommended_slots)
+                if active >= ceiling or proj_locked:
+                    return False
                 self._active_by_lane[lane] = active + 1
                 if project_key:
                     self._project_locks.add(project_key)

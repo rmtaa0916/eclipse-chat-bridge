@@ -1,0 +1,140 @@
+"""Persistent decision journal with checkpoint-bound staleness protection (D16, D17)."""
+from __future__ import annotations
+
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any
+import uuid
+
+
+class DecisionJournal:
+    """Stores pending and resolved contextual decisions tied to checkpoint state."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS decision_journal (
+                    decision_id TEXT PRIMARY KEY,
+                    objective_id TEXT NOT NULL,
+                    checkpoint_hash TEXT NOT NULL,
+                    situation TEXT NOT NULL,
+                    choices_json TEXT NOT NULL,
+                    recommended_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    selected_choice_id TEXT,
+                    custom_instruction TEXT,
+                    created_at REAL NOT NULL,
+                    resolved_at REAL
+                )
+                """
+            )
+
+    def record_pending(
+        self,
+        objective_id: str,
+        *,
+        checkpoint_hash: str,
+        situation: str,
+        choices: list[dict[str, Any]],
+        recommended_id: str,
+    ) -> str:
+        decision_id = f"dec-{uuid.uuid4().hex[:10]}"
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO decision_journal (
+                    decision_id, objective_id, checkpoint_hash, situation, choices_json, recommended_id, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                """,
+                (decision_id, objective_id, checkpoint_hash, situation, json.dumps(choices), recommended_id, now),
+            )
+        return decision_id
+
+    def get(self, decision_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM decision_journal WHERE decision_id = ?", (decision_id,)).fetchone()
+        if not row:
+            return None
+        return {
+            "decision_id": row["decision_id"],
+            "objective_id": row["objective_id"],
+            "checkpoint_hash": row["checkpoint_hash"],
+            "situation": row["situation"],
+            "choices": json.loads(row["choices_json"]),
+            "recommended_id": row["recommended_id"],
+            "status": row["status"],
+            "selected_choice_id": row["selected_choice_id"],
+            "custom_instruction": row["custom_instruction"],
+            "created_at": float(row["created_at"]),
+            "resolved_at": row["resolved_at"],
+        }
+
+    def resolve(
+        self,
+        decision_id: str,
+        *,
+        selected_choice_id: str,
+        current_checkpoint_hash: str,
+        custom_instruction: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a pending decision iff checkpoint_hash still matches current state (D16)."""
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute("SELECT * FROM decision_journal WHERE decision_id = ?", (decision_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Unknown decision: {decision_id}")
+            if row["status"] != "PENDING":
+                return {"accepted": False, "status": row["status"], "reason": "already_resolved"}
+            if row["checkpoint_hash"] != current_checkpoint_hash:
+                conn.execute(
+                    "UPDATE decision_journal SET status = 'STALE_REJECTED', resolved_at = ? WHERE decision_id = ? AND status = 'PENDING'",
+                    (now, decision_id),
+                )
+                return {"accepted": False, "status": "STALE_REJECTED", "reason": "checkpoint_changed"}
+            conn.execute(
+                """
+                UPDATE decision_journal
+                SET status = 'RESOLVED', selected_choice_id = ?, custom_instruction = ?, resolved_at = ?
+                WHERE decision_id = ? AND status = 'PENDING'
+                """,
+                (selected_choice_id, custom_instruction, now, decision_id),
+            )
+        return {"accepted": True, "status": "RESOLVED", "selected_choice_id": selected_choice_id}
+
+    def list_pending(self, objective_id: str | None = None) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            if objective_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM decision_journal WHERE objective_id = ? AND status = 'PENDING' ORDER BY created_at ASC",
+                    (objective_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM decision_journal WHERE status = 'PENDING' ORDER BY created_at ASC"
+                ).fetchall()
+        return [
+            {
+                "decision_id": r["decision_id"],
+                "objective_id": r["objective_id"],
+                "checkpoint_hash": r["checkpoint_hash"],
+                "situation": r["situation"],
+                "choices": json.loads(r["choices_json"]),
+                "recommended_id": r["recommended_id"],
+            }
+            for r in rows
+        ]

@@ -138,6 +138,63 @@ class CheckpointStore:
             )
         return cur.rowcount == 1
 
+    def save_checkpoint_if_owner(
+        self,
+        objective_id: str,
+        task_id: str,
+        *,
+        phase: str,
+        payload: dict[str, Any],
+        worker_id: str | None,
+        attempt_id: str | None,
+        receipt_delivered: bool = False,
+    ) -> bool:
+        """Transactionally verify task ownership and persist checkpoint in one SQLite txn (H3)."""
+        if not worker_id or not attempt_id:
+            return False
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        now = time.time()
+        conn = self._connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT 1 FROM task_nodes
+                WHERE objective_id = ? AND task_id = ? AND status = 'RUNNING'
+                  AND worker_id = ? AND attempt_id = ?
+                """,
+                (objective_id, task_id, worker_id, attempt_id),
+            ).fetchone()
+            if not row:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                """
+                INSERT INTO checkpoints (
+                    objective_id, task_id, phase, artifact_hash, receipt_delivered, payload_json, attempt_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(objective_id, task_id) DO UPDATE SET
+                    phase = excluded.phase,
+                    artifact_hash = excluded.artifact_hash,
+                    receipt_delivered = excluded.receipt_delivered,
+                    payload_json = excluded.payload_json,
+                    attempt_id = excluded.attempt_id,
+                    updated_at = excluded.updated_at
+                """,
+                (objective_id, task_id, phase, digest, 1 if receipt_delivered else 0, json.dumps(payload), attempt_id, now),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
     def mark_receipt_delivered(self, objective_id: str, task_id: str) -> None:
         now = time.time()
         with closing(self._connect()) as conn, conn:

@@ -123,44 +123,34 @@ class AgenticWorkerPool:
                 out = executor(node)
                 stop_ev.set()
                 hb.join(timeout=1.0)
-                # F9: Verify ownership before writing any checkpoint or evidence.
-                if not self.engine.graph.verify_ownership(
-                    objective_id,
-                    node.task_id,
-                    worker_id=node.worker_id,
-                    attempt_id=node.attempt_id,
-                ):
-                    return node.task_id
-
-                self.engine.store.save_checkpoint(
+                # H3: Transactional ownership verification + checkpoint persistence.
+                if not self.engine.store.save_checkpoint_if_owner(
                     objective_id,
                     node.task_id,
                     phase="EXECUTED",
                     payload=out,
-                    receipt_delivered=False,
+                    worker_id=node.worker_id,
                     attempt_id=node.attempt_id,
-                )
+                    receipt_delivered=False,
+                ):
+                    return node.task_id
+
                 check_fn = (task_checks or {}).get(node.task_id)
                 ver = self.engine.verifier.verify_task_output(node.task_id, out, acceptance_check=check_fn)
                 if ver.passed:
                     receipt = {"ok": True, "output": out, "evidence": ver.evidence_summary}
-                    if not self.engine.graph.verify_ownership(
-                        objective_id,
-                        node.task_id,
-                        worker_id=node.worker_id,
-                        attempt_id=node.attempt_id,
-                    ):
-                        if node.attempt_id:
-                            self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
-                        return node.task_id
-                    self.engine.store.save_checkpoint(
+                    if not self.engine.store.save_checkpoint_if_owner(
                         objective_id,
                         node.task_id,
                         phase="VERIFIED_PENDING_RECEIPT",
                         payload=receipt,
-                        receipt_delivered=False,
+                        worker_id=node.worker_id,
                         attempt_id=node.attempt_id,
-                    )
+                        receipt_delivered=False,
+                    ):
+                        if node.attempt_id:
+                            self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
+                        return node.task_id
                     # R1: Ownership-checked status transition
                     updated = self.engine.graph.mark_status(
                         objective_id,
@@ -176,23 +166,18 @@ class AgenticWorkerPool:
                     elif node.attempt_id:
                         self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
                 else:
-                    if not self.engine.graph.verify_ownership(
-                        objective_id,
-                        node.task_id,
-                        worker_id=node.worker_id,
-                        attempt_id=node.attempt_id,
-                    ):
-                        if node.attempt_id:
-                            self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
-                        return node.task_id
-                    self.engine.store.save_checkpoint(
+                    if not self.engine.store.save_checkpoint_if_owner(
                         objective_id,
                         node.task_id,
                         phase="VERIFICATION_FAILED",
                         payload=out,
-                        receipt_delivered=False,
+                        worker_id=node.worker_id,
                         attempt_id=node.attempt_id,
-                    )
+                        receipt_delivered=False,
+                    ):
+                        if node.attempt_id:
+                            self.engine.store.invalidate_checkpoint(objective_id, node.task_id, attempt_id=node.attempt_id)
+                        return node.task_id
                     next_status = "FAILED" if node.attempts >= node.max_attempts else "READY"
                     self.engine.graph.mark_status(
                         objective_id,
