@@ -11,7 +11,9 @@ class InstructionSafety(unittest.TestCase):
    before=engine.graph.get_task("o","t").status
    i=InstructionInterpreter(engine)
    for text in ["Do not defer t","Maybe skip t if needed","defer t and approve x"]:
+    cp=engine.current_checkpoint_hash("o")
     self.assertIn("requires_review",i.apply("o",text)["rejected"])
     self.assertEqual(engine.graph.get_task("o","t").status,before)
+    self.assertNotEqual(engine.current_checkpoint_hash("o"),cp)
    self.assertIn("deferred:t",i.apply("o","defer t")["applied"])
    self.assertEqual(engine.graph.get_task("o","t").status,"BLOCKED")

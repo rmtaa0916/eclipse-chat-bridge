@@ -49,6 +49,8 @@ class InstructionInterpreter:
             value_json=excluded.value_json, updated_at=excluded.updated_at""",
             (objective_id,json.dumps(constraints),now))
 
+        conn.execute("UPDATE objectives SET version=version+1,updated_at=? WHERE objective_id=?",
+                     (now,objective_id))
         applied, rejected = ["recorded_constraint"], []
         # Free-form prose is a proposal, not a command. Only a complete,
         # unambiguous single-task directive can mutate task state.

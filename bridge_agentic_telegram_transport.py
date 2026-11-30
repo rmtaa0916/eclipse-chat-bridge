@@ -63,6 +63,9 @@ def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None):
             payload={"chat_id":chat,"text":message}
             markup=reply_markup if reply_markup is not None else _inline_markup(Path(state_dir).absolute(),message)
             if markup is not None:payload["reply_markup"]=markup
+        except Exception:
+            return False
+        try:
             res = api("sendMessage", payload)
             sent = res.get("result", {})
             mid = sent.get("message_id")
