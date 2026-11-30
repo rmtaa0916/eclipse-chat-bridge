@@ -99,6 +99,11 @@ class TelegramDecisionGateway:
         if self.decision_engine.ai_generator is None:
             return {"status": "WAITING_AI_SESSION", "decision_id": decision_id}
         packet = json.loads(dec["situation"])
+        rebind_mem = self.engine.store.get_memory(dec["objective_id"], "objective").get("origin_session_rebind")
+        if isinstance(rebind_mem, dict):
+            # Bind the resumed packet to the rebound session and pass through to propose();
+            # pre-rebind AI responses stamped with from_conv_uuid or pre-rebind timestamps are rejected.
+            packet = {**packet, "origin_conv_uuid": rebind_mem.get("to_conv_uuid")}
         proposal = self.decision_engine.propose(
             packet, waiting_decision_id=decision_id, queue_delivery=send_fn is not None,
             scope_guard=scope_guard,
@@ -480,6 +485,8 @@ def authorize_origin_rebind(
     with closing(engine._connect()) as conn, conn:
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
+        if not scope_guard():
+            return {"rebound": False, "reason": "scope_guard_revoked"}
         obj = conn.execute("SELECT status FROM objectives WHERE objective_id = ?", (objective_id,)).fetchone()
         if not obj or obj["status"] != "ACTIVE":
             return {"rebound": False, "reason": "objective_not_active"}
@@ -622,6 +629,8 @@ def chatgpt_cdp_decision_generator(
             cdp = CDPClient(ws_url)
             try:
                 before = cdp.get_dom_state()
+                if scope_guard is not None and not scope_guard():
+                    return None
                 if not cdp.submit_prompt(prompt):
                     return None
                 deadline = time.time() + 60.0
@@ -778,6 +787,13 @@ def agentic_runtime_tick(
             response = waiting_response_provider(waiting)
             if response is None:
                 continue
+            rebind_mem = engine.store.get_memory(waiting["objective_id"], "objective").get("origin_session_rebind")
+            if isinstance(rebind_mem, dict):
+                if (
+                    (response.get("origin_conv_uuid") is not None and response.get("origin_conv_uuid") != rebind_mem.get("to_conv_uuid"))
+                    or (response.get("generated_at") is not None and float(response["generated_at"]) < float(rebind_mem.get("authorized_at") or 0.0))
+                ):
+                    continue
             # Provider supplied by the trusted operator. Only one response per tick.
             bound = TelegramDecisionGateway(engine, registry=registry, bus=bus,
                                             ai_generator=lambda _packet: response)

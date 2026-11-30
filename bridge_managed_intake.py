@@ -90,10 +90,12 @@ def verify_staging_grant(
         return None
     iat = grant.get("issued_at")
     exp = grant.get("expires_at")
+    now_ts = time.time()
     if (
         not isinstance(iat, (int, float)) or isinstance(iat, bool) or not math.isfinite(iat)
         or not isinstance(exp, (int, float)) or isinstance(exp, bool) or not math.isfinite(exp)
-        or exp <= time.time() or exp <= iat or (exp - iat) > MAX_STAGING_GRANT_TTL_SEC
+        or iat > now_ts + 5.0
+        or exp <= now_ts or exp <= iat or (exp - iat) > MAX_STAGING_GRANT_TTL_SEC
     ):
         return None
     oid = grant.get("objective_id")
@@ -279,8 +281,9 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
     source = manifest_path or os.environ.get("ECLIPSE_AGENTIC_MANIFEST") or (grant.get("manifest_path") if grant else None)
     if not source:
         return {"enabled": True, "blocked": "local_manifest_required"}
-    if scope_guard is None and grant is not None:
-        scope_guard = lambda: verify_staging_grant(
+    if grant is not None:
+        caller_guard = scope_guard
+        grant_guard = lambda: verify_staging_grant(
             state_dir,
             grant_path=staging_grant_path,
             expected_objective_id=grant["objective_id"],
@@ -288,6 +291,7 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
             expected_candidate_sha=grant["candidate_sha"],
             expected_grant_digest=grant["grant_digest"],
         ) is not None
+        scope_guard = (lambda: grant_guard() and caller_guard()) if caller_guard is not None else grant_guard
     if scope_guard is not None and not scope_guard():
         return {"enabled":True,"blocked":"contextual_scope_revoked"}
     if allow_dependencies and scope_guard is None:
@@ -441,7 +445,7 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
 
     if send_fn is None:
         from bridge_agentic_telegram_transport import make_sender
-        send_fn = make_sender(state_dir)
+        send_fn = make_sender(state_dir, scope_guard=scope_guard)
     result = agentic_runtime_tick(state_dir, enabled=True, min_interval_sec=0,
         ai_generator=auto_origin_generator if allow_origin_cdp else None,
         executor=dispatch, allowed_objectives=frozenset(accepted), send_fn=send_fn,

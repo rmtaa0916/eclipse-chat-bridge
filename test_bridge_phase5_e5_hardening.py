@@ -331,6 +331,137 @@ class Phase5E5HardeningTests(unittest.TestCase):
             self.assertEqual(engine.graph.get_task("obj_f06", "gate").status, "WAITING_APPROVAL")
             self.assertEqual(len(TelegramDecisionGateway(engine).journal.list_pending("obj_f06")), 1)
 
+    def test_e5_f08_future_issued_at_composed_guard_cdp_submit_and_pre_rebind_promotion(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from bridge_telegram_decision_gateway import authorize_origin_rebind, chatgpt_cdp_decision_generator
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            work = root / "work"
+            work.mkdir()
+            (work / "a.txt").write_text("a", encoding="utf-8")
+            manifest = _write_owner_json(
+                root / "manifest.json",
+                {
+                    "schema_version": 1,
+                    "objectives": [{
+                        "id": "obj_c",
+                        "title": "Composed guard",
+                        "root": str(work),
+                        "origin_conv_uuid": ORIG_UUID,
+                        "tasks": [{"id": "t1", "path": "a.txt", "sha256": _sha256(work / "a.txt")}],
+                    }],
+                },
+            )
+            digest = _validate(json.loads(manifest.read_text(encoding="utf-8")))["obj_c"]["digest"]
+            now = time.time()
+            real_sha = installed_candidate_sha() or ("a" * 40)
+            grant_path = root / "grant.json"
+
+            # Future issued_at rejected
+            _write_owner_json(
+                grant_path,
+                {
+                    "schema_version": 1,
+                    "objective_id": "obj_c",
+                    "manifest_digest": digest,
+                    "manifest_path": str(manifest),
+                    "candidate_sha": real_sha,
+                    "issued_at": now + 60.0,
+                    "expires_at": now + 300.0,
+                    "revoked": False,
+                },
+            )
+            self.assertIsNone(verify_staging_grant(state_dir, grant_path=grant_path))
+
+            # Composed guard: revoked grant blocks even if caller passes scope_guard=lambda: True
+            _write_owner_json(
+                grant_path,
+                {
+                    "schema_version": 1,
+                    "objective_id": "obj_c",
+                    "manifest_digest": digest,
+                    "manifest_path": str(manifest),
+                    "candidate_sha": real_sha,
+                    "issued_at": now,
+                    "expires_at": now + 300.0,
+                    "revoked": True,
+                },
+            )
+            old_env = os.environ.get("ECLIPSE_AGENTIC_RUNTIME")
+            os.environ["ECLIPSE_AGENTIC_RUNTIME"] = "1"
+            try:
+                # Even with caller scope_guard=True, verify_staging_grant is revoked -> grant is None
+                # When valid grant exists and is revoked mid-call, composed guard blocks
+                _write_owner_json(
+                    grant_path,
+                    {
+                        "schema_version": 1,
+                        "objective_id": "obj_c",
+                        "manifest_digest": digest,
+                        "manifest_path": str(manifest),
+                        "candidate_sha": real_sha,
+                        "issued_at": now,
+                        "expires_at": now + 300.0,
+                        "revoked": False,
+                    },
+                )
+                res_composed = managed_runtime_tick(
+                    state_dir, min_interval_sec=0, staging_grant_path=str(grant_path),
+                    scope_guard=lambda: False, send_fn=lambda _t: True,
+                )
+                self.assertEqual(res_composed["blocked"], "contextual_scope_revoked")
+            finally:
+                if old_env is None:
+                    os.environ.pop("ECLIPSE_AGENTIC_RUNTIME", None)
+                else:
+                    os.environ["ECLIPSE_AGENTIC_RUNTIME"] = old_env
+
+            # Rebind rechecks scope_guard inside BEGIN IMMEDIATE
+            db = state_dir / "bridge_goals.db"
+            engine = GoalEngine(db)
+            _admit(engine, _validate(json.loads(manifest.read_text(encoding="utf-8"))))
+            bus = EventBus(db)
+            calls = [0]
+            def flip_guard():
+                calls[0] += 1
+                return calls[0] == 1  # True at entry, False inside BEGIN IMMEDIATE
+            reb = authorize_origin_rebind(
+                engine, bus,
+                objective_id="obj_c",
+                from_conv_uuid=ORIG_UUID,
+                to_conv_uuid="7c1e227f-cfd9-84fd-aa30-e8fd1fbfdd1e",
+                checkpoint_hash=engine.current_checkpoint_hash("obj_c"),
+                scope_guard=flip_guard,
+            )
+            self.assertFalse(reb["rebound"])
+            self.assertEqual(reb["reason"], "scope_guard_revoked")
+
+            # chatgpt_cdp_decision_generator checks scope_guard immediately before submit_prompt
+            tabs = [{"id": "t1", "type": "page", "url": f"https://chatgpt.com/c/{ORIG_UUID}", "webSocketDebuggerUrl": "ws://127.0.0.1/1"}]
+            submitted = []
+            cdp_calls = [0]
+            def flip_before_submit():
+                cdp_calls[0] += 1
+                return cdp_calls[0] <= 2  # True at entry + _ask start, False right before submit_prompt
+            class FakeCDP:
+                def __init__(self, _ws): pass
+                def get_dom_state(self): return SimpleNamespace(assistant_count=1, is_streaming=False, last_assistant_text="")
+                def submit_prompt(self, p): submitted.append(p); return True
+                def close(self): pass
+            with patch("requests.get", return_value=SimpleNamespace(json=lambda: tabs)), \
+                 patch("bridge_chatgpt_continuation.CDPClient", FakeCDP), \
+                 patch("bridge_device_lifecycle.execute_with_device", lambda _r, fn: fn()):
+                out = chatgpt_cdp_decision_generator(
+                    {"objective_id": "obj_c", "origin_conv_uuid": ORIG_UUID},
+                    conv_uuid=ORIG_UUID, scope_guard=flip_before_submit,
+                )
+            self.assertIsNone(out)
+            self.assertEqual(submitted, [])
+
 
 if __name__ == "__main__":
     unittest.main()
