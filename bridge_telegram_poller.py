@@ -98,10 +98,7 @@ class Poller:
                 # expiring staging approval can be journaled from this SAME
                 # bounded batch without acknowledging any later update.
                 # Do not reorder staging decisions if one itself is pending.
-                def staging_candidate(v):
-                    m=v.get("message")
-                    txt=m.get("text") if isinstance(m,dict) else None
-                    return isinstance(txt,str) and txt.startswith("DECISION stage-")
+                from bridge_live_staging import staging_candidate
                 head_stage=staging_candidate(u)
                 candidates=[v for v in ordered[i+1:] if staging_candidate(v)]
                 handled=pending=ignored=0

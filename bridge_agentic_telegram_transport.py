@@ -11,7 +11,7 @@ import re
 import time
 
 
-def make_sender(state_dir, *, env=None, api_factory=None):
+def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None):
     env = os.environ if env is None else env
 
     def send(message):
@@ -37,7 +37,9 @@ def make_sender(state_dir, *, env=None, api_factory=None):
             # No send has been attempted, so retry is safe.
             return False
         try:
-            res = api("sendMessage", {"chat_id": chat, "text": message})
+            payload={"chat_id":chat,"text":message}
+            if reply_markup is not None:payload["reply_markup"]=reply_markup
+            res = api("sendMessage", payload)
             sent = res.get("result", {})
             mid = sent.get("message_id")
             if (res.get("ok") is True and sent.get("chat", {}).get("id") == chat
@@ -52,7 +54,7 @@ def make_sender(state_dir, *, env=None, api_factory=None):
     return send
 
 
-def make_reply_router(state_dir, bot, chat, user, *, env=None):
+def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None):
     """Return None for unrelated traffic, True for handled/rejected decisions.
 
     False means transient failure: the existing poller must not advance its cursor.
@@ -137,10 +139,18 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None):
                     return False
                 return fresh.get(oid) == plan
 
-            gw.handle_telegram_reply(sender_id=user, allowed_senders={user},
+            outcome=gw.handle_telegram_reply(sender_id=user, allowed_senders={user},
                 decision_id=did, reply_text=body,
                 current_checkpoint_hash=engine.current_checkpoint_hash(dec["objective_id"]),
                 authorize=authorize)
+            if diagnostic is not None:
+                reason=outcome.get("reason")
+                known={"unauthorized_sender","unknown_decision","invalid_choice_selection",
+                       "empty_modify_instruction","instruction_too_long","already_resolved",
+                       "decision_scope_or_delivery_unverified","choice_not_presented",
+                       "checkpoint_changed","concurrent_resolution"}
+                diagnostic("accepted" if outcome.get("accepted") is True else
+                           reason if reason in known else "rejected")
             return True
         except Exception:
             return False

@@ -133,6 +133,48 @@ class LiveStagingTests(unittest.TestCase):
         self.assertEqual(poller.step(0),"ROUTE_PENDING")
         self.assertEqual(poller.cursor(),1)
 
+    def button(self,choice=1,user=42,mid=99):
+        return {"update_id":1,"callback_query":{"id":"test",
+            "data":"stg:"+self.did+":"+str(choice),"from":{"id":user,"is_bot":False},
+            "message":{"message_id":mid,"chat":{"id":42,"type":"private"},
+                       "from":{"id":123,"is_bot":True}}}}
+
+    def test_button_identity_and_exact_receipt(self):
+        reasons=[];acks=[]
+        route=make_staging_router(self.root,123,42,42,diagnostic=reasons.append,
+                                  ack=lambda cid,reason:acks.append(reason))
+        self.assertTrue(route(self.button(user=7)))
+        self.assertEqual(reasons[-1],"wrong_sender")
+        self.assertTrue(route(self.button(mid=88)))
+        self.assertEqual(reasons[-1],"decision_scope_or_delivery_unverified")
+        self.assertEqual(status(self.root)["decision_status"],"PENDING")
+        self.assertTrue(route(self.button()))
+        self.assertEqual(reasons[-1],"accepted")
+        self.assertEqual(finish(self.root)["attempts"],1)
+        self.assertTrue(route(self.button()))
+        self.assertEqual(acks[-1],"already_resolved")
+        self.assertEqual(finish(self.root)["attempts"],1)
+
+    def test_button_behind_pending_legacy(self):
+        journal=Journal(self.root/"button-poll.db")
+        self.addCleanup(journal.close)
+        b=self.button();b["update_id"]=11
+        lane=SimpleNamespace(api=lambda m,p:{"ok":True,"result":[
+            {"update_id":10,"message":{"text":"legacy"}},b]},
+            h=SimpleNamespace(j=journal),handle_callback=lambda u:"IGNORED")
+        poller=Poller(lane,123,lambda u:False,agentic_handler=self.route,
+                      isolated_staging_handler=self.route)
+        poller.advance(10)
+        self.assertEqual(poller.step(0),"ROUTE_PENDING")
+        self.assertEqual(poller.cursor(),10)
+        self.assertEqual(status(self.root)["decision_status"],"RESOLVED")
+
+    def test_expired_button_rejected(self):
+        p=self.root/"agentic_staging.json"
+        data=json.loads(p.read_text());data["expires_at"]=time.time()-1;p.write_text(json.dumps(data))
+        self.assertTrue(self.route(self.button()))
+        self.assertEqual(status(self.root)["decision_status"],"PENDING")
+
     def test_second_prepare_refuses_duplicate(self):
         with self.assertRaises(FileExistsError):
             prepare(self.root,send_fn=lambda _:self.fail("duplicate send"))

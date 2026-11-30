@@ -98,7 +98,17 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                     return False
                 from bridge_agentic_telegram_transport import make_reply_router
                 from bridge_live_staging import make_staging_router
-                staging = make_staging_router(root,bot,chat,user)
+                def staging_diagnostic(reason):
+                    # Only reason codes, no identifiers or message content.
+                    p=root/"telegram_staging_reason.json"
+                    t=root/("telegram_staging_reason."+str(os.getpid())+".tmp")
+                    fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+                    with os.fdopen(fd,"w") as f:json.dump({"reason":reason,"observed_at":time.time()},f)
+                    os.replace(t,p)
+                def ack(callback_id,reason):
+                    text="Decision recorded." if reason=="accepted" else "Decision already recorded." if reason=="already_resolved" else "Decision not accepted."
+                    api("answerCallbackQuery",{"callback_query_id":callback_id,"text":text})
+                staging = make_staging_router(root,bot,chat,user,diagnostic=staging_diagnostic,ack=ack)
                 agentic = make_reply_router(root,bot,chat,user,env=env)
                 def route_decision(update):
                     routed = staging(update)
