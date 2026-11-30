@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from typing import Any, Callable
+import hashlib
+
+from bridge_decision_outbox import DecisionOutbox
 
 from bridge_decision_journal import DecisionJournal
 from bridge_decision_validator import DecisionValidator
@@ -42,30 +45,52 @@ class DecisionEngine:
             "evidence": context.get("evidence") or {},
         }
 
-    def propose(self, context: dict[str, Any], *, waiting_decision_id: str | None = None) -> dict[str, Any]:
+    def _existing_proposal(self, decision_id: str) -> dict[str, Any] | None:
+        dec = self.journal.get(decision_id)
+        if dec is None:
+            return None
+        stage = "waiting" if dec["status"] == "WAITING_AI_SESSION" else "choices"
+        delivery = DecisionOutbox(self.journal.db_path).get(decision_id, stage)
+        return {"status": dec["status"], "source": "journal_recovery",
+                "decision_id": decision_id, "choices": dec["choices"],
+                "telegram_text": delivery["message"] if delivery else ""}
+
+    def propose(self, context: dict[str, Any], *, waiting_decision_id: str | None = None,
+                source_event_id: str | None = None, queue_delivery: bool = False) -> dict[str, Any]:
         """Request choices from the originating AI session, validate, and journal them (F16)."""
         packet = self.build_context_packet(context)
+        event_decision_id = ("evt-" + hashlib.sha256(source_event_id.encode()).hexdigest()[:32]
+                             if source_event_id else None)
+        if event_decision_id and not waiting_decision_id:
+            existing = self._existing_proposal(event_decision_id)
+            if existing is not None:
+                return existing
         raw = self.ai_generator(packet) if self.ai_generator is not None else None
 
         if not raw or not raw.get("choices"):
-            # F16 + I2: Persist pending context durably and never present fake AI menus.
-            waiting_id = waiting_decision_id or self.journal.record_waiting_ai(
-                packet["objective_id"],
-                checkpoint_hash=packet["checkpoint_hash"],
-                context_packet=packet,
-            )
             notice = self.format_blocker_notice(
                 objective_title=packet["objective_title"],
                 blocker=packet["blocker"] or f"Issue: {packet['issue_type']}",
                 independent_ready_count=packet["independent_ready_count"],
             )
+            def waiting_text(did: str) -> str:
+                return notice + f"\n\nDecision reference: {did}"
+            waiting_id = waiting_decision_id or self.journal.record_waiting_ai(
+                packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
+                context_packet=packet, decision_id=event_decision_id,
+                delivery_factory=waiting_text if queue_delivery else None,
+            )
+            if event_decision_id and queue_delivery and not waiting_decision_id:
+                existing = self._existing_proposal(waiting_id)
+                if existing is not None and existing["status"] != "WAITING_AI_SESSION":
+                    return existing
             return {
                 "status": "WAITING_AI_SESSION",
                 "source": "ai_unavailable",
                 "decision_id": waiting_id,
                 "context_packet": packet,
                 "choices": [],
-                "telegram_text": notice,
+                "telegram_text": waiting_text(waiting_id),
             }
 
         choices = [c for c in raw.get("choices", []) if self.validator.validate_choice(c)[0]]
@@ -78,6 +103,13 @@ class DecisionEngine:
         risks = str(raw.get("risks") or "")
         if recommended_id not in {str(c["id"]) for c in choices}:
             recommended_id = str(choices[0]["id"])
+        message = self.format_telegram_message(
+            objective_title=packet["objective_title"], situation=situation,
+            recommendation=recommendation, risks=risks, choices=choices,
+        )
+        def choices_text(did: str) -> str:
+            return message + (f"\n\nDecision ID: {did}\nReply DECISION {did}: <number> "
+                              f"or DECISION {did}: Modify instructions: <text>")
         if waiting_decision_id:
             decision_id = waiting_decision_id
             if not self.journal.promote_waiting_ai(
@@ -85,22 +117,21 @@ class DecisionEngine:
                 checkpoint_hash=packet["checkpoint_hash"], situation=situation,
                 choices=choices, recommended_id=recommended_id,
                 affected_task_ids=packet["affected_task_ids"],
+                delivery_text=choices_text(decision_id) if queue_delivery else None,
             ):
                 return {"status": "CONFLICT", "decision_id": decision_id, "choices": []}
         else:
             decision_id = self.journal.record_pending(
                 packet["objective_id"], checkpoint_hash=packet["checkpoint_hash"],
                 situation=situation, choices=choices, recommended_id=recommended_id,
-                affected_task_ids=packet["affected_task_ids"],
+                affected_task_ids=packet["affected_task_ids"], decision_id=event_decision_id,
+                delivery_factory=choices_text if queue_delivery else None,
             )
-        telegram_text = self.format_telegram_message(
-            objective_title=packet["objective_title"],
-            situation=situation,
-            recommendation=recommendation,
-            risks=risks,
-            choices=choices,
-        )
-        telegram_text += f"\n\nDecision ID: {decision_id}\nReply DECISION {decision_id}: <number> or DECISION {decision_id}: Modify instructions: <text>"
+            if event_decision_id and queue_delivery:
+                existing = self._existing_proposal(decision_id)
+                if existing is not None and (existing["status"] != "PENDING"
+                        or existing["telegram_text"] != choices_text(decision_id)):
+                    return existing
         return {
             "status": "PENDING",
             "source": "ai",
@@ -111,7 +142,7 @@ class DecisionEngine:
             "risks": risks,
             "recommended_id": recommended_id,
             "choices": choices,
-            "telegram_text": telegram_text,
+            "telegram_text": choices_text(decision_id),
         }
 
     @staticmethod
