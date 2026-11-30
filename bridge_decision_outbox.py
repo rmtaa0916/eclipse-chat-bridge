@@ -1,0 +1,139 @@
+"""Durable, bounded delivery of agentic decision notifications.
+
+Telegram does not offer an idempotency key for sendMessage. A lost response or
+expired sending lease is therefore UNCERTAIN, not an instruction to send again.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Callable
+import uuid
+
+
+class DecisionOutbox:
+    BACKOFF = (30, 120, 300)
+    SEND_LEASE_SEC = 30
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        with closing(self._connect()) as conn, conn:
+            self.ensure_schema(conn)
+
+    def _connect(self):
+        conn = sqlite3.connect(str(self.db_path), timeout=10)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    @staticmethod
+    def ensure_schema(conn):
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS decision_outbox (
+                decision_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                message TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_at REAL NOT NULL,
+                lease_until REAL,
+                claim_token TEXT,
+                last_reason TEXT,
+                PRIMARY KEY (decision_id, stage)
+            )
+        """)
+        conn.execute("""CREATE INDEX IF NOT EXISTS decision_outbox_due
+                        ON decision_outbox(status, next_at)""")
+
+    @staticmethod
+    def enqueue(conn, decision_id: str, stage: str, message: str):
+        if stage not in {"waiting", "choices"} or not message:
+            raise ValueError("invalid decision delivery")
+        conn.execute("""
+            INSERT INTO decision_outbox(decision_id,stage,message,next_at)
+            VALUES(?,?,?,?) ON CONFLICT(decision_id,stage) DO NOTHING
+        """, (decision_id, stage, message, time.time()))
+
+    def get(self, decision_id: str, stage: str):
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM decision_outbox WHERE decision_id=? AND stage=?",
+                               (decision_id, stage)).fetchone()
+        return dict(row) if row else None
+
+    def deliver(self, decision_id: str, stage: str, send_fn: Callable[[str], Any],
+                *, now: float | None = None,
+                checkpoint_current: Callable[[str, str], bool] | None = None) -> str:
+        clock = time.time() if now is None else now
+        token = uuid.uuid4().hex
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM decision_outbox WHERE decision_id=? AND stage=?",
+                               (decision_id, stage)).fetchone()
+            if row is None:
+                return "MISSING"
+            status = row["status"]
+            if status == "SENDING":
+                if row["lease_until"] is not None and row["lease_until"] <= clock:
+                    conn.execute("""UPDATE decision_outbox SET status='UNCERTAIN',
+                                    last_reason='sending_lease_expired'
+                                    WHERE decision_id=? AND stage=? AND status='SENDING'""",
+                                 (decision_id, stage))
+                    return "UNCERTAIN"
+                return status
+            if status not in {"PENDING", "RETRY"} or row["next_at"] > clock:
+                return status
+            dec = conn.execute("""SELECT d.status,d.objective_id,d.checkpoint_hash,o.status AS objective_status
+                                  FROM decision_journal d LEFT JOIN objectives o
+                                  ON o.objective_id=d.objective_id WHERE d.decision_id=?""",
+                               (decision_id,)).fetchone()
+            expected = "WAITING_AI_SESSION" if stage == "waiting" else "PENDING"
+            stale = (dec is None or dec["status"] != expected or dec["objective_status"] != "ACTIVE")
+            if not stale and checkpoint_current is not None:
+                stale = not checkpoint_current(dec["objective_id"], dec["checkpoint_hash"])
+            if stale:
+                conn.execute("""UPDATE decision_outbox SET status='CANCELLED',
+                                last_reason='decision_no_longer_current'
+                                WHERE decision_id=? AND stage=?""", (decision_id, stage))
+                return "CANCELLED"
+            attempts = row["attempts"] + 1
+            conn.execute("""UPDATE decision_outbox SET status='SENDING',attempts=?,
+                            lease_until=?,claim_token=? WHERE decision_id=? AND stage=?""",
+                         (attempts, clock + self.SEND_LEASE_SEC, token, decision_id, stage))
+            message = row["message"]
+        try:
+            outcome = send_fn(message)
+        except Exception:
+            outcome = None
+        completed = time.time() if now is None else now
+        if outcome is True:
+            status, reason, next_at = "SENT", "confirmed", completed
+        elif outcome is False and attempts <= len(self.BACKOFF):
+            status, reason, next_at = "RETRY", "definitely_not_sent", completed + self.BACKOFF[attempts-1]
+        elif outcome is False:
+            status, reason, next_at = "EXHAUSTED", "retry_budget_exhausted", completed
+        else:
+            status, reason, next_at = "UNCERTAIN", "delivery_not_confirmed", completed
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute("""UPDATE decision_outbox SET status=?,next_at=?,last_reason=?,
+                                  lease_until=NULL,claim_token=NULL
+                                  WHERE decision_id=? AND stage=? AND status='SENDING' AND claim_token=?""",
+                               (status, next_at, reason, decision_id, stage, token))
+            if cur.rowcount != 1:
+                return "UNCERTAIN"
+        return status
+
+    def retry_due(self, send_fn: Callable[[str], Any], *, limit: int = 2,
+                  now: float | None = None,
+                  checkpoint_current: Callable[[str, str], bool] | None = None) -> list[dict[str, str]]:
+        clock = time.time() if now is None else now
+        with closing(self._connect()) as conn:
+            rows = conn.execute("""SELECT decision_id,stage FROM decision_outbox
+                                   WHERE (status IN ('PENDING','RETRY') AND next_at<=?)
+                                      OR (status='SENDING' AND lease_until<=?)
+                                   ORDER BY next_at LIMIT ?""",
+                                (clock, clock, max(0, min(int(limit), 8)))).fetchall()
+        return [{"decision_id": r["decision_id"], "stage": r["stage"],
+                 "status": self.deliver(r["decision_id"], r["stage"], send_fn,
+                                        now=now, checkpoint_current=checkpoint_current)}
+                for r in rows]
