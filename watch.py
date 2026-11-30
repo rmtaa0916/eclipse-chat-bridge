@@ -653,6 +653,12 @@ def main() -> int:
                         }:
                             print(f"[chatgpt-continue:{tick_res.action}] {tick_res.detail}", flush=True)
                     except Exception as exc:
+                        print("Continuation tick failed closed: " + type(exc).__name__, flush=True)
+                    try:
+                        from bridge_telegram_decision_gateway import agentic_runtime_tick
+                        agentic_runtime_tick(STATE_DIR)
+                    except Exception as exc:
+                        print("Agentic runtime tick failed closed: " + type(exc).__name__, flush=True)
                         print("ChatGPT continuation failed closed: " + type(exc).__name__, flush=True)
                     time.sleep(0.25)
         except KeyboardInterrupt:

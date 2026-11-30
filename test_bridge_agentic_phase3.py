@@ -65,7 +65,29 @@ class AgenticPhase3Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "goals.db"
             reg = CapabilityRegistry(load_defaults=True)
-            dec_engine = DecisionEngine(DecisionValidator(reg), DecisionJournal(db))
+
+            def fake_chatgpt(pkt: dict) -> dict:
+                if pkt["issue_type"] == "missing_capability":
+                    return {
+                        "situation": f"Missing {pkt['missing_capability']}",
+                        "recommendation": "Use unittest_runner",
+                        "recommended_id": "use_alt",
+                        "choices": [
+                            {"id": "use_alt", "label": "Switch to unittest_runner", "action": "use_alternative", "required_capability": "unittest_runner"},
+                            {"id": "modify_instructions", "label": "Modify instructions", "action": "modify_instructions"},
+                        ],
+                    }
+                return {
+                    "situation": f"Expired {pkt['task_id']}",
+                    "recommendation": "Inspect workspace evidence",
+                    "recommended_id": "inspect_first",
+                    "choices": [
+                        {"id": "inspect_first", "label": "Inspect workspace evidence", "action": "inspect_evidence"},
+                        {"id": "modify_instructions", "label": "Modify instructions", "action": "modify_instructions"},
+                    ],
+                }
+
+            dec_engine = DecisionEngine(DecisionValidator(reg), DecisionJournal(db), ai_generator=fake_chatgpt)
 
             d_cap = dec_engine.propose({
                 "objective_id": "obj-d09",

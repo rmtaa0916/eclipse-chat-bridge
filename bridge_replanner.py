@@ -74,7 +74,12 @@ class Replanner:
                         payload={**node.payload, "capability": alt_spec.name, "fallback_for": failed_task_id, "idempotent": alt_spec.idempotent},
                     )
                 self._rewire_dependents(objective_id, failed_task_id, alt_task_id)
-                self.engine.graph.mark_status(objective_id, failed_task_id, "BLOCKED", receipt={"replaced_by": alt_task_id, "reason": reason})
+                self.engine.graph.mark_status(
+                    objective_id,
+                    failed_task_id,
+                    "SUPERSEDED",
+                    receipt={"superseded_by": alt_task_id, "reason": reason},
+                )
                 self.engine.graph.refresh_readiness(objective_id)
                 if self.bus is not None:
                     self.bus.publish(

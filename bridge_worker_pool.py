@@ -109,6 +109,8 @@ class AgenticWorkerPool:
                 )
                 if not ok:
                     break
+                # H2: Renew scheduler_locks lease alongside task lease heartbeat.
+                self.scheduler.renew_lock(node, lease_ttl=self.lease_ttl)
 
         def _run_one(node: TaskNode) -> str:
             stop_ev = threading.Event()

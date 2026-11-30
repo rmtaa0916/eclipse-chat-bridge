@@ -100,13 +100,16 @@ class DecisionJournal:
                 raise KeyError(f"Unknown decision: {decision_id}")
             if row["status"] != "PENDING":
                 return {"accepted": False, "status": row["status"], "reason": "already_resolved"}
+            presented_ids = {str(c.get("id")) for c in json.loads(row["choices_json"])}
+            if selected_choice_id not in presented_ids:
+                return {"accepted": False, "status": "INVALID_CHOICE", "reason": "choice_not_presented"}
             if row["checkpoint_hash"] != current_checkpoint_hash:
                 conn.execute(
                     "UPDATE decision_journal SET status = 'STALE_REJECTED', resolved_at = ? WHERE decision_id = ? AND status = 'PENDING'",
                     (now, decision_id),
                 )
                 return {"accepted": False, "status": "STALE_REJECTED", "reason": "checkpoint_changed"}
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE decision_journal
                 SET status = 'RESOLVED', selected_choice_id = ?, custom_instruction = ?, resolved_at = ?
@@ -114,6 +117,8 @@ class DecisionJournal:
                 """,
                 (selected_choice_id, custom_instruction, now, decision_id),
             )
+            if cur.rowcount != 1:
+                return {"accepted": False, "status": "CONFLICT", "reason": "concurrent_resolution"}
         return {"accepted": True, "status": "RESOLVED", "selected_choice_id": selected_choice_id}
 
     def list_pending(self, objective_id: str | None = None) -> list[dict[str, Any]]:

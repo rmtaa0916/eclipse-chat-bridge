@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Iterable
+from typing import Any, Iterable
 
 from bridge_resource_governor import LANE_MIN_MEM_KIB, ResourceGovernor
 from bridge_task_graph import TaskNode
@@ -30,10 +30,12 @@ class MultiLaneScheduler:
         governor: ResourceGovernor | None = None,
         lane_ceilings: dict[str, int] | None = None,
         db_path: Path | None = None,
+        registry: Any | None = None,
     ) -> None:
         self.governor = governor or ResourceGovernor()
         self.lane_ceilings = dict(lane_ceilings or DEFAULT_LANE_CEILINGS)
         self.db_path = Path(db_path) if db_path is not None else None
+        self.registry = registry
         self._lock = threading.Lock()
         self._active_by_lane: dict[str, int] = {}
         self._project_locks: set[str] = set()
@@ -108,7 +110,24 @@ class MultiLaneScheduler:
         with closing(self._connect()) as conn, conn:
             return self._db_stats_conn(conn, lane, project_key, now=time.time())
 
+    def _check_capability(self, node: TaskNode) -> tuple[bool, str]:
+        if self.registry is None:
+            return True, "ok"
+        cap = (node.payload or {}).get("capability")
+        if not cap:
+            return True, "ok"
+        ok, reason = self.registry.is_available(str(cap))
+        if not ok:
+            return False, reason
+        spec = self.registry.get(str(cap))
+        if spec is not None and spec.requires_approval and not (node.payload or {}).get("approved"):
+            return False, f"approval_required:{cap}"
+        return True, "ok"
+
     def can_schedule(self, node: TaskNode) -> tuple[bool, str]:
+        cap_ok, cap_reason = self._check_capability(node)
+        if not cap_ok:
+            return False, cap_reason
         lane = node.lane or "lightweight"
         project_key = str((node.payload or {}).get("project_lock") or "")
         extra_reserved = 0
@@ -132,6 +151,9 @@ class MultiLaneScheduler:
         return True, "ok"
 
     def acquire(self, node: TaskNode, *, lease_ttl: float = 60.0) -> bool:
+        cap_ok, _ = self._check_capability(node)
+        if not cap_ok:
+            return False
         lane = node.lane or "lightweight"
         project_key = str((node.payload or {}).get("project_lock") or "")
         lock_key = self._lock_key(node)
@@ -186,6 +208,20 @@ class MultiLaneScheduler:
                     self._project_locks.add(project_key)
             self.governor.reserve(lock_key, lane)
             return True
+
+    def renew_lock(self, node: TaskNode, *, lease_ttl: float = 60.0) -> bool:
+        """Extend scheduler_locks lease alongside worker heartbeat (H2)."""
+        if self.db_path is None:
+            return True
+        now = time.time()
+        expires = now + max(1.0, float(lease_ttl))
+        lock_key = self._lock_key(node)
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                "UPDATE scheduler_locks SET lease_expires_at = ?, updated_at = ? WHERE lock_key = ?",
+                (expires, now, lock_key),
+            )
+            return cur.rowcount == 1
 
     def release(self, node: TaskNode) -> None:
         lane = node.lane or "lightweight"

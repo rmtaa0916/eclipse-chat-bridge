@@ -218,6 +218,7 @@ class CheckpointStore:
             "artifact_hash": row["artifact_hash"],
             "receipt_delivered": bool(row["receipt_delivered"]),
             "payload": json.loads(row["payload_json"]),
+            "attempt_id": row["attempt_id"],
             "updated_at": float(row["updated_at"]),
         }
 

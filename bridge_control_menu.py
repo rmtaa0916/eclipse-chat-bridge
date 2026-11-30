@@ -400,6 +400,11 @@ class Menu:
         self.show(memory.recovery_readiness())
         self.pause()
 
+    def agentic_status(self):
+        from bridge_telegram_decision_gateway import build_agentic_status_snapshot
+        self.show(build_agentic_status_snapshot(STATE / "bridge_goals.db"))
+        self.pause()
+
     def storage_info(self):
         stat = os.statvfs(ROOT)
         self.show({"free_GiB": round(stat.f_bavail*stat.f_frsize/2**30, 3)})

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import importlib.util
+from pathlib import Path
 import shutil
 from typing import Any, Callable
 
@@ -42,15 +44,15 @@ class CapabilityRegistry:
 
     def register_defaults(self) -> None:
         defaults = [
-            CapabilitySpec("read_file", lane="read_only", side_effects=False, idempotent=True, estimated_mem_kib=64 * 1024),
-            CapabilitySpec("search_code", lane="read_only", side_effects=False, idempotent=True, estimated_mem_kib=64 * 1024, probe=lambda: shutil.which("rg") is not None or True),
-            CapabilitySpec("unittest_runner", lane="verification", side_effects=False, idempotent=True, estimated_mem_kib=256 * 1024),
-            CapabilitySpec("pytest_runner", lane="verification", side_effects=False, idempotent=True, estimated_mem_kib=256 * 1024, alternatives=("unittest_runner",)),
-            CapabilitySpec("ecl_check", lane="verification", side_effects=False, idempotent=True, estimated_mem_kib=64 * 1024),
-            CapabilitySpec("git_commit", lane="lightweight", side_effects=True, idempotent=False, estimated_mem_kib=128 * 1024),
-            CapabilitySpec("git_push", lane="delivery", side_effects=True, idempotent=False, requires_approval=False, estimated_mem_kib=128 * 1024),
-            CapabilitySpec("cdp_chatgpt", lane="device", side_effects=True, idempotent=False, estimated_mem_kib=256 * 1024),
-            CapabilitySpec("telegram_notify", lane="delivery", side_effects=True, idempotent=True, estimated_mem_kib=64 * 1024),
+            CapabilitySpec("read_file", lane="read_only", side_effects=False, idempotent=True, estimated_mem_kib=64 * 1024, probe=lambda: True),
+            CapabilitySpec("search_code", lane="read_only", side_effects=False, idempotent=True, estimated_mem_kib=64 * 1024, probe=lambda: shutil.which("rg") is not None or shutil.which("grep") is not None),
+            CapabilitySpec("unittest_runner", lane="verification", side_effects=False, idempotent=True, estimated_mem_kib=256 * 1024, probe=lambda: importlib.util.find_spec("unittest") is not None),
+            CapabilitySpec("pytest_runner", lane="verification", side_effects=False, idempotent=True, estimated_mem_kib=256 * 1024, alternatives=("unittest_runner",), probe=lambda: importlib.util.find_spec("pytest") is not None),
+            CapabilitySpec("ecl_check", lane="verification", side_effects=False, idempotent=True, estimated_mem_kib=64 * 1024, probe=lambda: Path("/usr/local/bin/ECL").exists()),
+            CapabilitySpec("git_commit", lane="lightweight", side_effects=True, idempotent=False, estimated_mem_kib=128 * 1024, probe=lambda: shutil.which("git") is not None),
+            CapabilitySpec("git_push", lane="delivery", side_effects=True, idempotent=False, requires_approval=False, estimated_mem_kib=128 * 1024, probe=lambda: shutil.which("git") is not None),
+            CapabilitySpec("cdp_chatgpt", lane="device", side_effects=True, idempotent=False, estimated_mem_kib=256 * 1024, probe=lambda: importlib.util.find_spec("websocket") is not None),
+            CapabilitySpec("telegram_notify", lane="delivery", side_effects=True, idempotent=True, estimated_mem_kib=64 * 1024, probe=lambda: importlib.util.find_spec("requests") is not None),
         ]
         for spec in defaults:
             self.register(spec)

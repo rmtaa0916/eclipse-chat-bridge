@@ -16,6 +16,7 @@ VALID_TASK_STATUSES = frozenset({
     "WAITING_APPROVAL",
     "FAILED",
     "BLOCKED",
+    "SUPERSEDED",
     "VERIFIED",
 })
 
@@ -193,7 +194,7 @@ class TaskGraph:
                 if node.status != "PENDING":
                     continue
                 if all(
-                    (dep in by_id and by_id[dep].status == "VERIFIED")
+                    (dep in by_id and by_id[dep].status in {"VERIFIED", "SUPERSEDED"})
                     for dep in node.depends_on
                 ):
                     conn.execute(

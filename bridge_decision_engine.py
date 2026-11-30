@@ -1,4 +1,4 @@
-"""AI-generated contextual Telegram decision engine (D09)."""
+"""Originating-AI-session contextual decision engine (F16, D09)."""
 from __future__ import annotations
 
 from typing import Any, Callable
@@ -8,104 +8,106 @@ from bridge_decision_validator import DecisionValidator
 
 
 class DecisionEngine:
-    """Generates context-specific decision alternatives with Modify instructions always available."""
+    """Requests contextual choices from the originating AI session and validates/persists them."""
 
     def __init__(
         self,
         validator: DecisionValidator,
         journal: DecisionJournal,
         *,
-        ai_generator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        ai_generator: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     ) -> None:
         self.validator = validator
         self.journal = journal
         self.ai_generator = ai_generator
 
+    @staticmethod
+    def build_context_packet(context: dict[str, Any]) -> dict[str, Any]:
+        """Build structured context for the originating ChatGPT session (F16)."""
+        return {
+            "objective_id": str(context["objective_id"]),
+            "objective_title": str(context.get("objective_title") or context["objective_id"]),
+            "checkpoint_hash": str(context.get("checkpoint_hash") or "init"),
+            "issue_type": str(context.get("issue_type") or "blocked_task"),
+            "blocker": str(context.get("situation") or context.get("blocker") or ""),
+            "task_id": context.get("task_id"),
+            "missing_capability": context.get("missing_capability"),
+            "alternative_capability": context.get("alternative_capability"),
+            "independent_ready_count": int(context.get("independent_ready_count") or 0),
+            "completed_milestones": list(context.get("completed_milestones") or []),
+            "available_capabilities": list(context.get("available_capabilities") or []),
+            "constraints": list(context.get("constraints") or []),
+            "evidence": context.get("evidence") or {},
+        }
+
     def propose(self, context: dict[str, Any]) -> dict[str, Any]:
-        """Generate, validate, and journal a contextual decision."""
-        if self.ai_generator is not None:
-            raw = self.ai_generator(context)
-        else:
-            raw = self._synthesize_contextual(context)
+        """Request choices from the originating AI session, validate, and journal them (F16)."""
+        packet = self.build_context_packet(context)
+        raw = self.ai_generator(packet) if self.ai_generator is not None else None
+
+        if not raw or not raw.get("choices"):
+            # F16: Never present predefined menus as AI recommendations when ChatGPT is unavailable.
+            notice = self.format_blocker_notice(
+                objective_title=packet["objective_title"],
+                blocker=packet["blocker"] or f"Issue: {packet['issue_type']}",
+                independent_ready_count=packet["independent_ready_count"],
+            )
+            return {
+                "status": "WAITING_AI_SESSION",
+                "source": "ai_unavailable",
+                "decision_id": None,
+                "context_packet": packet,
+                "choices": [],
+                "telegram_text": notice,
+            }
 
         choices = [c for c in raw.get("choices", []) if self.validator.validate_choice(c)[0]]
         if not any(c.get("action") == "modify_instructions" for c in choices):
             choices.append({"id": "modify_instructions", "label": "Modify instructions", "action": "modify_instructions"})
 
         recommended_id = str(raw.get("recommended_id") or choices[0]["id"])
+        situation = str(raw.get("situation") or packet["blocker"] or "Decision required.")
+        recommendation = str(raw.get("recommendation") or "")
+        risks = str(raw.get("risks") or "")
         decision_id = self.journal.record_pending(
-            str(context["objective_id"]),
-            checkpoint_hash=str(context.get("checkpoint_hash") or "init"),
-            situation=str(raw.get("situation") or context.get("situation") or "Decision required."),
+            packet["objective_id"],
+            checkpoint_hash=packet["checkpoint_hash"],
+            situation=situation,
             choices=choices,
             recommended_id=recommended_id,
         )
         telegram_text = self.format_telegram_message(
-            objective_title=str(context.get("objective_title") or context["objective_id"]),
-            situation=str(raw.get("situation") or context.get("situation") or ""),
-            recommendation=str(raw.get("recommendation") or ""),
+            objective_title=packet["objective_title"],
+            situation=situation,
+            recommendation=recommendation,
+            risks=risks,
             choices=choices,
         )
         return {
+            "status": "PENDING",
+            "source": "ai",
             "decision_id": decision_id,
-            "situation": raw.get("situation"),
-            "recommendation": raw.get("recommendation"),
+            "context_packet": packet,
+            "situation": situation,
+            "recommendation": recommendation,
+            "risks": risks,
             "recommended_id": recommended_id,
             "choices": choices,
             "telegram_text": telegram_text,
         }
 
-    def _synthesize_contextual(self, ctx: dict[str, Any]) -> dict[str, Any]:
-        issue_type = str(ctx.get("issue_type") or "blocked_task")
-        independent_count = int(ctx.get("independent_ready_count") or 0)
-        alt_cap = ctx.get("alternative_capability")
-        missing_cap = ctx.get("missing_capability")
-
-        choices: list[dict[str, Any]] = []
-        if issue_type == "missing_capability":
-            situation = f"Required capability '{missing_cap}' is unavailable."
-            if independent_count > 0:
-                situation += f" {independent_count} independent milestone(s) remain executable."
-                choices.append({
-                    "id": "continue_defer",
-                    "label": "Continue unaffected milestones and defer verification",
-                    "action": "continue_independent",
-                })
-            if alt_cap:
-                choices.append({
-                    "id": "use_alternative",
-                    "label": f"Evaluate available alternative ({alt_cap})",
-                    "action": "use_alternative",
-                    "required_capability": alt_cap,
-                })
-            choices.append({
-                "id": "request_install",
-                "label": f"Request approval to enable {missing_cap}",
-                "action": "request_approval",
-                "required_capability": missing_cap,
-                "requests_approval": True,
-            })
-            rec_id = choices[0]["id"]
-            rec_text = choices[0]["label"]
-        elif issue_type == "ambiguous_expiry":
-            situation = f"Task '{ctx.get('task_id')}' expired with possible side effects."
-            choices.extend([
-                {"id": "inspect_first", "label": "Inspect workspace evidence before retrying", "action": "inspect_evidence"},
-                {"id": "skip_task", "label": "Defer affected task and continue safe work", "action": "defer_affected"},
-            ])
-            rec_id = "inspect_first"
-            rec_text = "Inspect workspace evidence before authorizing replay."
-        else:
-            situation = str(ctx.get("situation") or "Execution requires contextual guidance.")
-            choices.extend([
-                {"id": "continue_safe", "label": "Continue unaffected milestones", "action": "continue_independent"},
-                {"id": "stop_obj", "label": "Pause objective for manual review", "action": "stop_objective"},
-            ])
-            rec_id = choices[0]["id"]
-            rec_text = choices[0]["label"]
-
-        choices.append({"id": "modify_instructions", "label": "Modify instructions", "action": "modify_instructions"})
-        return {"situation": situation, "recommendation": rec_text, "recommended_id": rec_id, "choices": choices}
+    @staticmethod
+    def format_blocker_notice(*, objective_title: str, blocker: str, independent_ready_count: int) -> str:
+        lines = [
+            "ECLIPSE BRIDGE",
+            "Blocker notice (awaiting originating AI session)",
+            f"Objective: {objective_title}",
+            "",
+            blocker,
+        ]
+        if independent_ready_count > 0:
+            lines.append(f"Continuing {independent_ready_count} independent milestone(s) while awaiting AI guidance.")
+        return "\n".join(lines)
 
     @staticmethod
     def format_telegram_message(
@@ -114,6 +116,7 @@ class DecisionEngine:
         situation: str,
         recommendation: str,
         choices: list[dict[str, Any]],
+        risks: str = "",
     ) -> str:
         lines = [
             "ECLIPSE BRIDGE",
@@ -122,8 +125,10 @@ class DecisionEngine:
             "",
             situation,
             f"AI recommendation: {recommendation}",
-            "",
         ]
+        if risks:
+            lines.append(f"Risks: {risks}")
+        lines.append("")
         for idx, c in enumerate(choices, 1):
             lines.append(f"{idx}. {c['label']}")
         return "\n".join(lines)

@@ -1,4 +1,4 @@
-"""Durable SQLite-backed event bus with deduplication and replay protection (P7, D15)."""
+"""Durable SQLite-backed event bus with recoverable leases and deduplication (P7, F13, D15)."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -12,7 +12,7 @@ import uuid
 
 
 class EventBus:
-    """Persistent internal event bus with idempotent publish and exactly-once dispatch."""
+    """Persistent internal event bus with idempotent publish and recoverable lease dispatch."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -36,11 +36,15 @@ class EventBus:
                     topic TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'PENDING',
+                    lease_expires_at REAL,
                     created_at REAL NOT NULL,
                     acked_at REAL
                 )
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(bridge_events)").fetchall()}
+            if "lease_expires_at" not in cols:
+                conn.execute("ALTER TABLE bridge_events ADD COLUMN lease_expires_at REAL")
 
     def subscribe(self, topic: str, handler: Callable[[dict[str, Any]], None]) -> None:
         self._handlers[topic].append(handler)
@@ -76,27 +80,29 @@ class EventBus:
                 return None
         return event_id
 
-    def dispatch_pending(self, *, objective_id: str | None = None, limit: int = 50) -> list[str]:
-        """Claim and acknowledge pending events atomically before invoking subscribers (D15)."""
+    def dispatch_pending(self, *, objective_id: str | None = None, limit: int = 50, lease_ttl: float = 30.0) -> list[str]:
+        """Lease pending/expired events, invoke handlers, and ACK only after success (F13)."""
         dispatched: list[str] = []
         now = time.time()
+        expires = now + max(0.05, float(lease_ttl))
         with closing(self._connect()) as conn, conn:
+            eligible_where = "(status = 'PENDING' OR (status = 'LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?))"
             if objective_id is not None:
                 rows = conn.execute(
-                    "SELECT * FROM bridge_events WHERE objective_id = ? AND status = 'PENDING' ORDER BY rowid ASC LIMIT ?",
-                    (objective_id, max(1, int(limit))),
+                    f"SELECT * FROM bridge_events WHERE objective_id = ? AND {eligible_where} ORDER BY rowid ASC LIMIT ?",
+                    (objective_id, now, max(1, int(limit))),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM bridge_events WHERE status = 'PENDING' ORDER BY rowid ASC LIMIT ?",
-                    (max(1, int(limit)),),
+                    f"SELECT * FROM bridge_events WHERE {eligible_where} ORDER BY rowid ASC LIMIT ?",
+                    (now, max(1, int(limit))),
                 ).fetchall()
 
             claimed_events: list[dict[str, Any]] = []
             for r in rows:
                 cur = conn.execute(
-                    "UPDATE bridge_events SET status = 'ACKED', acked_at = ? WHERE event_id = ? AND status = 'PENDING'",
-                    (now, r["event_id"]),
+                    f"UPDATE bridge_events SET status = 'LEASED', lease_expires_at = ? WHERE event_id = ? AND {eligible_where}",
+                    (expires, r["event_id"], now),
                 )
                 if cur.rowcount == 1:
                     claimed_events.append(
@@ -112,6 +118,11 @@ class EventBus:
         for ev in claimed_events:
             for handler in self._handlers.get(ev["topic"], ()):
                 handler(ev)
+            with closing(self._connect()) as conn, conn:
+                conn.execute(
+                    "UPDATE bridge_events SET status = 'ACKED', acked_at = ?, lease_expires_at = NULL WHERE event_id = ? AND status = 'LEASED'",
+                    (time.time(), ev["event_id"]),
+                )
             dispatched.append(ev["event_id"])
         return dispatched
 

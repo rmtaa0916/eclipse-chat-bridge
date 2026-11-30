@@ -125,10 +125,16 @@ class GoalEngine:
         )
 
     def recover_pending_receipts(self, objective_id: str) -> list[str]:
-        """Reconcile only VERIFIED_PENDING_RECEIPT checkpoints whose receipt was lost (F1 & P9)."""
+        """Reconcile only VERIFIED_PENDING_RECEIPT checkpoints whose receipt was lost and attempt matches (F1, P9, H3)."""
         recovered: list[str] = []
         for cp in self.store.list_pending_receipts(objective_id):
             task_id = cp["task_id"]
+            node = self.graph.get_task(objective_id, task_id)
+            cp_full = self.store.get_checkpoint(objective_id, task_id)
+            cp_attempt = (cp_full or {}).get("attempt_id")
+            if node is not None and cp_attempt and node.attempt_id and cp_attempt != node.attempt_id:
+                # H3: Skip stale checkpoint from an older attempt.
+                continue
             receipt = {"ok": True, "recovered": True, "artifact_hash": cp["artifact_hash"], **cp["payload"]}
             self.graph.mark_status(objective_id, task_id, "VERIFIED", receipt=receipt)
             self.store.mark_receipt_delivered(objective_id, task_id)
@@ -256,7 +262,9 @@ class GoalEngine:
         if any(n.status == "FAILED" for n in nodes):
             self._set_objective_status(objective_id, "FAILED")
             return None
-        if not all(n.status == "VERIFIED" for n in nodes):
+        if not all(n.status in {"VERIFIED", "SUPERSEDED"} for n in nodes):
+            return None
+        if not any(n.status == "VERIFIED" for n in nodes):
             return None
         obj = self.get_objective(objective_id)
         evidence = self.store.get_memory(objective_id, "evidence")
