@@ -540,6 +540,49 @@ class Phase5E5HardeningTests(unittest.TestCase):
                 self.assertIsNotNone(row)
                 self.assertNotEqual(row[0], "ACKED")
 
+    def test_e5_f10_initial_record_pending_rebind_provenance_rejected(self) -> None:
+        from bridge_telegram_decision_gateway import authorize_origin_rebind
+        new_uuid = "7c1e227f-cfd9-84fd-aa30-e8fd1fbfdd1e"
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "bridge_goals.db"
+            engine = GoalEngine(db)
+            bus = EventBus(db)
+            engine.create_objective("o-init-reb", "Initial record_pending rebind race")
+            engine.store.put_memory("o-init-reb", "objective", "origin_conv_uuid", ORIG_UUID)
+            engine.add_milestone("o-init-reb", "t1", "Task 1", lane="read_only")
+            engine.graph.mark_status("o-init-reb", "t1", "WAITING_APPROVAL")
+            cp = engine.current_checkpoint_hash("o-init-reb")
+
+            sent: list[str] = []
+
+            def racing_initial_ai(_packet):
+                authorize_origin_rebind(
+                    engine, bus,
+                    objective_id="o-init-reb",
+                    from_conv_uuid=ORIG_UUID,
+                    to_conv_uuid=new_uuid,
+                    checkpoint_hash=cp,
+                    scope_guard=lambda: True,
+                )
+                return {
+                    "_bridge_origin_uuid": ORIG_UUID,
+                    "situation": "Pre-rebind initial reply",
+                    "recommendation": "Stop",
+                    "recommended_id": "stop",
+                    "choices": [{"id": "stop", "label": "Stop", "action": "stop_objective"}],
+                }
+
+            gw = TelegramDecisionGateway(engine, bus=bus, ai_generator=racing_initial_ai)
+            res = gw.present_decision(
+                {"objective_id": "o-init-reb", "task_id": "t1", "situation": "Initial AI"},
+                send_fn=lambda txt: (sent.append(txt), True)[1],
+                source_event_id="evt-init-reb",
+            )
+            self.assertEqual(res["status"], "CONFLICT")
+            self.assertEqual(sent, [])
+            self.assertEqual(gw.journal.list_pending("o-init-reb"), [])
+            self.assertIsNone(DecisionOutbox(db).get(res["decision_id"], "choices"))
+
 
 if __name__ == "__main__":
     unittest.main()

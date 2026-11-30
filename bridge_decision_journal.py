@@ -57,6 +57,31 @@ class DecisionJournal:
                 selected_choice_id TEXT NOT NULL, outcome TEXT NOT NULL, created_at REAL NOT NULL)""")
             DecisionOutbox.ensure_schema(conn)
 
+    @staticmethod
+    def _origin_binding_valid(
+        conn: sqlite3.Connection,
+        objective_id: str,
+        expected_origin_uuid: str | None,
+    ) -> bool:
+        """Verify expected_origin_uuid inside the caller's BEGIN IMMEDIATE transaction."""
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='working_memory'").fetchone():
+            return True
+        rebind_row = conn.execute(
+            "SELECT value_json FROM working_memory WHERE objective_id=? AND category='objective' AND mem_key='origin_session_rebind'",
+            (objective_id,),
+        ).fetchone()
+        if rebind_row is not None:
+            rebind_data = json.loads(rebind_row[0])
+            return bool(expected_origin_uuid and expected_origin_uuid == rebind_data.get("to_conv_uuid"))
+        if expected_origin_uuid is not None:
+            orig_row = conn.execute(
+                "SELECT value_json FROM working_memory WHERE objective_id=? AND category='objective' AND mem_key='origin_conv_uuid'",
+                (objective_id,),
+            ).fetchone()
+            if orig_row is not None and json.loads(orig_row[0]) != expected_origin_uuid:
+                return False
+        return True
+
     def record_pending(
         self,
         objective_id: str,
@@ -69,6 +94,7 @@ class DecisionJournal:
         decision_id: str | None = None,
         delivery_factory: Callable[[str], str] | None = None,
         scope_guard: Callable[[], bool] | None = None,
+        expected_origin_uuid: str | None = None,
     ) -> str:
         decision_id = decision_id or f"dec-{uuid.uuid4().hex[:10]}"
         now = time.time()
@@ -76,6 +102,8 @@ class DecisionJournal:
             conn.execute("BEGIN IMMEDIATE")
             if scope_guard is not None and not scope_guard():
                 raise PermissionError("contextual_scope_revoked")
+            if not self._origin_binding_valid(conn, objective_id, expected_origin_uuid):
+                raise PermissionError("origin_binding_mismatch")
             cur = conn.execute(
                 """
                 INSERT INTO decision_journal (
@@ -183,21 +211,8 @@ class DecisionJournal:
             conn.execute("BEGIN IMMEDIATE")
             if scope_guard is not None and not scope_guard():
                 return False
-            rebind_row = conn.execute(
-                "SELECT value_json FROM working_memory WHERE objective_id=? AND category='objective' AND mem_key='origin_session_rebind'",
-                (objective_id,),
-            ).fetchone()
-            if rebind_row is not None:
-                rebind_data = json.loads(rebind_row[0])
-                if not expected_origin_uuid or expected_origin_uuid != rebind_data.get("to_conv_uuid"):
-                    return False
-            elif expected_origin_uuid is not None:
-                orig_row = conn.execute(
-                    "SELECT value_json FROM working_memory WHERE objective_id=? AND category='objective' AND mem_key='origin_conv_uuid'",
-                    (objective_id,),
-                ).fetchone()
-                if orig_row is not None and json.loads(orig_row[0]) != expected_origin_uuid:
-                    return False
+            if not self._origin_binding_valid(conn, objective_id, expected_origin_uuid):
+                return False
             cur = conn.execute(
                 """UPDATE decision_journal SET situation=?, choices_json=?, affected_tasks_json=?,
                           recommended_id=?, status='PENDING'

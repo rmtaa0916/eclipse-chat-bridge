@@ -135,9 +135,10 @@ class DecisionEngine:
         def choices_text(did: str) -> str:
             return message + (f"\n\nDecision ID: {did}\nReply DECISION {did}: <number> "
                               f"or DECISION {did}: Modify instructions: <text>")
+        response_origin = raw.get("_bridge_origin_uuid") if isinstance(raw, dict) else None
+        expected_origin = str(response_origin) if response_origin else None
         if waiting_decision_id:
             decision_id = waiting_decision_id
-            response_origin = raw.get("_bridge_origin_uuid") if isinstance(raw, dict) else None
             if not self.journal.promote_waiting_ai(
                 decision_id, objective_id=packet["objective_id"],
                 checkpoint_hash=packet["checkpoint_hash"], situation=situation,
@@ -145,7 +146,7 @@ class DecisionEngine:
                 affected_task_ids=packet["affected_task_ids"],
                 delivery_text=choices_text(decision_id) if queue_delivery else None,
                 scope_guard=scope_guard,
-                expected_origin_uuid=str(response_origin) if response_origin else None,
+                expected_origin_uuid=expected_origin,
             ):
                 status = "SCOPE_REVOKED" if (scope_guard is not None and not scope_guard()) else "CONFLICT"
                 return {"status": status, "decision_id": decision_id, "choices": []}
@@ -157,9 +158,11 @@ class DecisionEngine:
                     affected_task_ids=packet["affected_task_ids"], decision_id=event_decision_id,
                     delivery_factory=choices_text if queue_delivery else None,
                     scope_guard=scope_guard,
+                    expected_origin_uuid=expected_origin,
                 )
-            except PermissionError:
-                return {"status": "SCOPE_REVOKED", "decision_id": event_decision_id or "", "choices": []}
+            except PermissionError as exc:
+                status = "CONFLICT" if str(exc) == "origin_binding_mismatch" else "SCOPE_REVOKED"
+                return {"status": status, "decision_id": event_decision_id or "", "choices": []}
             if event_decision_id and queue_delivery:
                 existing = self._existing_proposal(decision_id)
                 if existing is not None and (existing["status"] != "PENDING"
