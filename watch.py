@@ -390,6 +390,13 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
                     enqueued_count += 1
                 elif status == 'REJECTED':
                     print(f'Refused changed request with reused ID: {req_id}', flush=True)
+            try:
+                from bridge_status_panel import process_status_panel
+                process_status_panel(client, doc_id, doc_payload, queue)
+            except Exception as status_exc:
+                print("Status panel deferred: "+type(status_exc).__name__, file=sys.stderr, flush=True)
+                last_revisions.pop(doc_id, None)
+                continue
             # Commit only the revision of a fully parsed and enqueued snapshot.
             if isinstance(doc_payload, dict) and doc_payload.get('revisionId'):
                 last_revisions[doc_id] = doc_payload['revisionId']
@@ -561,6 +568,18 @@ def main() -> int:
         def poller_loop():
             poller_client = GoogleDocsClient()
             while not stop_event.is_set():
+                # Shared persistent recovery; no provider prompts or task replay.
+                try:
+                    from bridge_gemini_recovery import recovery_tick
+                    recovery_tick(STATE_DIR, args.execution, stop_event)
+                except Exception as exc:
+                    print("Gemini recovery failed closed: " + type(exc).__name__, flush=True)
+                # Bounded browser telemetry; no page cleanup or device power actions.
+                try:
+                    from bridge_memory_resources import watcher_tick
+                    watcher_tick()
+                except Exception:
+                    pass
                 try:
                     poll_docs_and_enqueue(poller_client, doc_ids, queue, last_revisions)
                 except Exception as p_exc:
@@ -569,6 +588,12 @@ def main() -> int:
 
         poller_thread = threading.Thread(target=poller_loop, name="BridgePollerThread", daemon=True)
         poller_thread.start()
+        telegram_thread = None
+        try:
+            from bridge_telegram_runtime import start_from_watcher
+            telegram_thread = start_from_watcher(stop_event, STATE_DIR)
+        except Exception as exc:
+            print("Telegram startup failed closed: " + type(exc).__name__, flush=True)
 
         try:
             while not stop_event.is_set():
@@ -582,6 +607,38 @@ def main() -> int:
                     housekeeping_enabled=args.housekeeping,
                 )
                 if not ran:
+                    try:
+                        from bridge_diagnostic_lanes import run_diagnostic_lanes
+                        run_diagnostic_lanes(STATE_DIR, queue=queue)
+                    except Exception as exc:
+                        print("Diagnostic lanes failed closed: " + type(exc).__name__, flush=True)
+                    mem_allowed, mem_reason = True, "ok"
+                    try:
+                        from bridge_memory_resources import can_admit_run
+                        mem_allowed, mem_reason, _ = can_admit_run()
+                    except Exception:
+                        mem_allowed, mem_reason = False, "memory_check_error"
+                    if not mem_allowed:
+                        print(f"[memory-gate:deferred] {mem_reason}", flush=True)
+                    else:
+                        try:
+                            from bridge_correction_worker import worker_tick
+                            worker_tick(STATE_DIR, args.execution)
+                        except Exception as exc:
+                            print("Correction worker failed closed: " + type(exc).__name__, flush=True)
+                        try:
+                            from bridge_chatgpt_continuation import continuation_tick
+                            tick_res = continuation_tick(STATE_DIR, queue=queue)
+                            if tick_res and tick_res.action in {
+                                "prompted",
+                                "clicked_continue",
+                                "dry_run",
+                                "stopped_complete",
+                                "stopped_max",
+                            }:
+                                print(f"[chatgpt-continue:{tick_res.action}] {tick_res.detail}", flush=True)
+                        except Exception as exc:
+                            print("ChatGPT continuation failed closed: " + type(exc).__name__, flush=True)
                     time.sleep(0.25)
         except KeyboardInterrupt:
             stop_event.set()
@@ -589,6 +646,8 @@ def main() -> int:
             return 0
         finally:
             stop_event.set()
+            if telegram_thread is not None:
+                telegram_thread.join(timeout=16)
     return 0
 
 

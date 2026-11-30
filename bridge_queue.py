@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from contextlib import contextmanager, closing
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -37,14 +38,24 @@ class BridgeQueue:
             timeout=30.0,
             isolation_level=None,  # autocommit / manual control
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    @contextmanager
+    def _connection_scope(self):
+        with closing(self._get_connection()) as conn:
+            with conn:
+                yield conn
 
     def _init_db(self) -> None:
-        with self._get_connection() as conn:
+        with self._connection_scope() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS queue (
                     id TEXT PRIMARY KEY,
@@ -127,13 +138,13 @@ class BridgeQueue:
             conn.close()
 
     def authentication_attempted(self, request_id):
-        with self._get_connection() as conn:
+        with self._connection_scope() as conn:
             return conn.execute("SELECT 1 FROM authentication_wait WHERE request_id=?", (request_id,)).fetchone() is not None
 
     def defer_authentication(self, request_id, user_id):
         if user_id is not None and (not isinstance(user_id, str) or not user_id.isdecimal()):
             user_id = None
-        with self._get_connection() as conn:
+        with self._connection_scope() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute("SELECT status FROM queue WHERE id=?", (request_id,)).fetchone()
@@ -153,7 +164,7 @@ class BridgeQueue:
         if backend is None and now - getattr(self, "_last_auth_check", -10) < 5:
             return 0
         self._last_auth_check = now
-        with self._get_connection() as conn:
+        with self._connection_scope() as conn:
             users = [r[0] for r in conn.execute("SELECT DISTINCT a.user_id FROM authentication_wait a JOIN queue q ON a.request_id=q.id WHERE q.status='WAITING_AUTH' AND a.user_id IS NOT NULL")]
         if not users:
             return 0
@@ -166,7 +177,7 @@ class BridgeQueue:
                 user = backend.current_user()
                 if user not in users or backend.screen_unlocked(user) is not True:
                     return 0
-                with self._get_connection() as conn:
+                with self._connection_scope() as conn:
                     cur = conn.execute("UPDATE queue SET status='QUEUED', error_msg=NULL WHERE status='WAITING_AUTH' AND id IN (SELECT request_id FROM authentication_wait WHERE user_id=?)", (user,))
                     return cur.rowcount
         except Exception:

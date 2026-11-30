@@ -21,9 +21,10 @@ class DeviceNotReady(RuntimeError):
     pass
 
 class AuthenticationPending(DeviceNotReady):
-    def __init__(self, reason, user_id=None):
+    def __init__(self, reason, user_id=None, *, diagnostic_code=None):
         super().__init__(reason)
         self.user_id = user_id
+        self.diagnostic_code = diagnostic_code
 
 
 
@@ -301,11 +302,13 @@ def execute_with_device(request, execute, *, backend=None, lease_path=None,
                           "restoration": restoration})
             except Exception:
                 pass  # Telemetry must never change execution semantics.
+    diagnostic_code = "LEASE_UNAVAILABLE"
     emit("WAITING_LEASE")
     try:
         with device_lease(lease_path):
             held = True
             emit("CHECKING")
+            diagnostic_code = "READINESS_UNAVAILABLE"
             initial = backend.state()
             state = initial
             woke = False
@@ -318,7 +321,9 @@ def execute_with_device(request, execute, *, backend=None, lease_path=None,
                         except DeviceNotReady:
                             pass
                     emit("WAKING")
+                    diagnostic_code = "WAKE_FAILED"
                     backend.wake()
+                    diagnostic_code = "READINESS_UNAVAILABLE"
                     woke = True
                     for _ in range(5):
                         state = backend.state()
@@ -326,6 +331,7 @@ def execute_with_device(request, execute, *, backend=None, lease_path=None,
                             break
                         sleep(0.5)
                 if not state.awake:
+                    diagnostic_code = "WAKE_TIMEOUT"
                     raise DeviceNotReady("Screen did not wake")
                 if auto_restore and woke:
                     try:
@@ -334,6 +340,7 @@ def execute_with_device(request, execute, *, backend=None, lease_path=None,
                             restoration = "PENDING"
                     except DeviceNotReady:
                         pass
+                diagnostic_code = "AUTH_VERIFICATION_FAILED"
                 if need == "authenticated" and state.authenticated is None:
                     probe = getattr(backend, "authentication_status", None)
                     if callable(probe):
@@ -352,7 +359,7 @@ def execute_with_device(request, execute, *, backend=None, lease_path=None,
                         if not ready:
                             if user is None or authentication_attempted or not callable(auth):
                                 emit("WAITING_AUTHENTICATION")
-                                raise AuthenticationPending("Authentication required; task preserved", user)
+                                raise AuthenticationPending("Authentication required; task preserved", user, diagnostic_code="AUTH_REQUIRED")
                             emit("AUTHENTICATING")
                             try:
                                 auth_result = auth()
@@ -370,12 +377,13 @@ def execute_with_device(request, execute, *, backend=None, lease_path=None,
                                 ready = False
                             if not ready:
                                 emit("WAITING_AUTHENTICATION")
-                                raise AuthenticationPending("Authentication failed or timed out; task preserved", user)
+                                raise AuthenticationPending("Authentication failed or timed out; task preserved", user, diagnostic_code="AUTH_FAILED")
                         if not backend.state().awake or confirm(user) is not True:
-                            raise AuthenticationPending("Authentication changed; task preserved", user)
+                            raise AuthenticationPending("Authentication changed; task preserved", user, diagnostic_code="AUTH_VERIFICATION_FAILED")
                         state = DeviceState(True, True)
                     elif state.authenticated is not True:
-                        raise AuthenticationPending("Authentication readiness is not confirmed")
+                        raise AuthenticationPending("Authentication readiness is not confirmed", diagnostic_code="AUTH_VERIFICATION_FAILED")
+                diagnostic_code = "EXECUTION_READINESS_FAILED"
                 emit("EXECUTING")
                 return execute()
             finally:
@@ -393,7 +401,7 @@ def execute_with_device(request, execute, *, backend=None, lease_path=None,
         held = False
         if need == "authenticated":
             emit("WAITING_AUTHENTICATION")
-            raise AuthenticationPending("Device readiness unavailable; task preserved") from None
+            raise AuthenticationPending("Device readiness unavailable; task preserved", diagnostic_code=diagnostic_code) from None
         emit("BLOCKED")
         raise
     except Exception:
