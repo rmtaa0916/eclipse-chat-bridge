@@ -401,9 +401,11 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
         bound_packet = {**packet, "origin_conv_uuid": auth_uuid}
         gen = cdp_generator or chatgpt_cdp_decision_generator
         out = gen(bound_packet, conv_uuid=auth_uuid, scope_guard=scope_guard)
-        if not scope_guard():
+        if not scope_guard() or not isinstance(out, dict):
             return None
-        return out
+        if out.get("_bridge_origin_uuid") not in (None, auth_uuid):
+            return None
+        return {**out, "_bridge_origin_uuid": auth_uuid}
 
     # A local owner explicitly supplies a response from the authorized session,
     # or enables opt-in automatic originating-session CDP transport with scope_guard.
@@ -441,7 +443,7 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
                 or not 1 <= len(raw["choices"]) <= 8
                 or not all(isinstance(c, dict) for c in raw["choices"])):
             return None
-        return raw
+        return {**raw, "_bridge_origin_uuid": auth_uuid}
 
     if send_fn is None:
         from bridge_agentic_telegram_transport import make_sender

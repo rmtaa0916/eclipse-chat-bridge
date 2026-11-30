@@ -176,12 +176,28 @@ class DecisionJournal:
         affected_task_ids: list[str],
         delivery_text: str | None = None,
         scope_guard: Callable[[], bool] | None = None,
+        expected_origin_uuid: str | None = None,
     ) -> bool:
         """Materialize an authorized AI response exactly once on the existing waiting record."""
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             if scope_guard is not None and not scope_guard():
                 return False
+            rebind_row = conn.execute(
+                "SELECT value_json FROM working_memory WHERE objective_id=? AND category='objective' AND mem_key='origin_session_rebind'",
+                (objective_id,),
+            ).fetchone()
+            if rebind_row is not None:
+                rebind_data = json.loads(rebind_row[0])
+                if not expected_origin_uuid or expected_origin_uuid != rebind_data.get("to_conv_uuid"):
+                    return False
+            elif expected_origin_uuid is not None:
+                orig_row = conn.execute(
+                    "SELECT value_json FROM working_memory WHERE objective_id=? AND category='objective' AND mem_key='origin_conv_uuid'",
+                    (objective_id,),
+                ).fetchone()
+                if orig_row is not None and json.loads(orig_row[0]) != expected_origin_uuid:
+                    return False
             cur = conn.execute(
                 """UPDATE decision_journal SET situation=?, choices_json=?, affected_tasks_json=?,
                           recommended_id=?, status='PENDING'

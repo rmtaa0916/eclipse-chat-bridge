@@ -462,6 +462,84 @@ class Phase5E5HardeningTests(unittest.TestCase):
             self.assertIsNone(out)
             self.assertEqual(submitted, [])
 
+    def test_e5_f09_transactional_session_provenance_and_recoverable_revoked_event(self) -> None:
+        from bridge_telegram_decision_gateway import authorize_origin_rebind, register_default_handlers
+        new_uuid = "7c1e227f-cfd9-84fd-aa30-e8fd1fbfdd1e"
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "bridge_goals.db"
+            engine = GoalEngine(db)
+            bus = EventBus(db)
+            engine.create_objective("o-prov", "Provenance test")
+            engine.store.put_memory("o-prov", "objective", "origin_conv_uuid", ORIG_UUID)
+            engine.add_milestone("o-prov", "t1", "Task 1", lane="read_only")
+            engine.graph.mark_status("o-prov", "t1", "WAITING_APPROVAL")
+
+            gw_init = TelegramDecisionGateway(engine, bus=bus, ai_generator=None)
+            waiting = gw_init.present_decision({"objective_id": "o-prov", "task_id": "t1", "situation": "Need AI"})
+            did = waiting["decision_id"]
+            cp = engine.current_checkpoint_hash("o-prov")
+
+            # 1) Rebind between response retrieval and promote_waiting_ai -> rejected atomically
+            def racing_rebind_ai(_packet):
+                authorize_origin_rebind(
+                    engine, bus,
+                    objective_id="o-prov",
+                    from_conv_uuid=ORIG_UUID,
+                    to_conv_uuid=new_uuid,
+                    checkpoint_hash=cp,
+                    scope_guard=lambda: True,
+                )
+                return {
+                    "_bridge_origin_uuid": ORIG_UUID,
+                    "situation": "Pre-rebind reply",
+                    "recommendation": "Stop",
+                    "recommended_id": "stop",
+                    "choices": [{"id": "stop", "label": "Stop", "action": "stop_objective"}],
+                }
+
+            res_race = TelegramDecisionGateway(engine, bus=bus, ai_generator=racing_rebind_ai).resume_waiting_decision(did)
+            self.assertEqual(res_race["status"], "CONFLICT")
+            self.assertEqual(gw_init.journal.get(did)["status"], "WAITING_AI_SESSION")
+
+            # 2) Old-session response WITHOUT provenance after rebind -> rejected atomically
+            no_prov_ai = lambda _p: {
+                "situation": "No provenance",
+                "recommendation": "Stop",
+                "recommended_id": "stop",
+                "choices": [{"id": "stop", "label": "Stop", "action": "stop_objective"}],
+            }
+            res_no_prov = TelegramDecisionGateway(engine, bus=bus, ai_generator=no_prov_ai).resume_waiting_decision(did)
+            self.assertEqual(res_no_prov["status"], "CONFLICT")
+            self.assertEqual(gw_init.journal.get(did)["status"], "WAITING_AI_SESSION")
+
+            # 3) Newly authorized session response (_bridge_origin_uuid == new_uuid) -> accepted
+            new_prov_ai = lambda _p: {
+                "_bridge_origin_uuid": new_uuid,
+                "situation": "Authorized rebound reply",
+                "recommendation": "Stop",
+                "recommended_id": "stop",
+                "choices": [{"id": "stop", "label": "Stop", "action": "stop_objective"}],
+            }
+            res_ok = TelegramDecisionGateway(engine, bus=bus, ai_generator=new_prov_ai).resume_waiting_decision(did)
+            self.assertEqual(res_ok["status"], "PENDING")
+            self.assertEqual(gw_init.journal.get(did)["status"], "PENDING")
+
+            # 4) Revoked decision.required event remains recoverable (not silently ACKed)
+            bus2 = EventBus(db)
+            gw2 = TelegramDecisionGateway(engine, bus=bus2, ai_generator=None)
+            register_default_handlers(engine, gw2.registry, bus2, gw2, send_fn=lambda _t: True, scope_guard=lambda: False)
+            eid = bus2.publish(
+                "decision.required",
+                {"task_id": "t1", "reason": "revoked_test", "detail": "Should stay recoverable"},
+                objective_id="o-prov",
+                dedupe_key="prov:revoked",
+            )
+            bus2.dispatch_pending(objective_id="o-prov", isolate_failures=True)
+            with closing(engine._connect()) as conn:
+                row = conn.execute("SELECT status FROM bridge_events WHERE event_id=?", (eid,)).fetchone()
+                self.assertIsNotNone(row)
+                self.assertNotEqual(row[0], "ACKED")
+
 
 if __name__ == "__main__":
     unittest.main()

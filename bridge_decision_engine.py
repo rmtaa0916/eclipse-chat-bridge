@@ -137,6 +137,7 @@ class DecisionEngine:
                               f"or DECISION {did}: Modify instructions: <text>")
         if waiting_decision_id:
             decision_id = waiting_decision_id
+            response_origin = raw.get("_bridge_origin_uuid") if isinstance(raw, dict) else None
             if not self.journal.promote_waiting_ai(
                 decision_id, objective_id=packet["objective_id"],
                 checkpoint_hash=packet["checkpoint_hash"], situation=situation,
@@ -144,6 +145,7 @@ class DecisionEngine:
                 affected_task_ids=packet["affected_task_ids"],
                 delivery_text=choices_text(decision_id) if queue_delivery else None,
                 scope_guard=scope_guard,
+                expected_origin_uuid=str(response_origin) if response_origin else None,
             ):
                 status = "SCOPE_REVOKED" if (scope_guard is not None and not scope_guard()) else "CONFLICT"
                 return {"status": status, "decision_id": decision_id, "choices": []}

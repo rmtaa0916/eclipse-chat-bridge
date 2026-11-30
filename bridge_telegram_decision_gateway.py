@@ -429,6 +429,8 @@ def register_default_handlers(
                 source_event_id=ev["event_id"],
                 scope_guard=scope_guard,
             )
+            if result.get("status") == "SCOPE_REVOKED":
+                raise PermissionError("contextual_scope_revoked")
             # B3: Persist delivery failure for downstream retry/alerting.
             if not result.get("delivery_confirmed", True):
                 bus.publish(
@@ -646,7 +648,7 @@ def chatgpt_cdp_decision_generator(
                             parsed = json.loads(txt[start : end + 1])
                             # P2: Correlate response provenance to this exact decision request.
                             if parsed.get("request_nonce") == request_nonce:
-                                return parsed
+                                return {**parsed, "_bridge_origin_uuid": target_uuid}
                 return None
             finally:
                 cdp.close()
@@ -787,18 +789,13 @@ def agentic_runtime_tick(
             response = waiting_response_provider(waiting)
             if response is None:
                 continue
-            rebind_mem = engine.store.get_memory(waiting["objective_id"], "objective").get("origin_session_rebind")
-            if isinstance(rebind_mem, dict):
-                if (
-                    (response.get("origin_conv_uuid") is not None and response.get("origin_conv_uuid") != rebind_mem.get("to_conv_uuid"))
-                    or (response.get("generated_at") is not None and float(response["generated_at"]) < float(rebind_mem.get("authorized_at") or 0.0))
-                ):
-                    continue
             # Provider supplied by the trusted operator. Only one response per tick.
             bound = TelegramDecisionGateway(engine, registry=registry, bus=bus,
                                             ai_generator=lambda _packet: response)
-            resumed.append(bound.resume_waiting_decision(
-                waiting["decision_id"], send_fn=send_fn or send_telegram_notification, scope_guard=scope_guard))
+            promoted = bound.resume_waiting_decision(
+                waiting["decision_id"], send_fn=send_fn or send_telegram_notification, scope_guard=scope_guard)
+            if promoted.get("status") == "PENDING":
+                resumed.append(promoted)
             break
     renewed_decisions=gateway.journal.renew_expired(
         live_checkpoint=lambda oid,c:engine.current_checkpoint_hash(oid,conn=c),
