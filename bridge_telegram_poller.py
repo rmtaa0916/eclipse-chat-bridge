@@ -42,12 +42,56 @@ class Poller:
         self.diagnostic=diagnostic
         self._last_pending_diagnostic=None
         self.j.db.execute("CREATE TABLE IF NOT EXISTS telegram_cursor(bot_id INTEGER PRIMARY KEY,next_offset INTEGER NOT NULL)")
+        self.j.db.execute("""CREATE TABLE IF NOT EXISTS telegram_deferred_agentic(
+            bot_id INTEGER NOT NULL,update_id INTEGER NOT NULL,
+            PRIMARY KEY(bot_id,update_id))""")
     def cursor(self):
         r=self.j.db.execute("SELECT next_offset FROM telegram_cursor WHERE bot_id=?",(self.bot_id,)).fetchone()
         return r[0] if r else 0
     def advance(self,n):
         with self.j.tx():
             self.j.db.execute("INSERT INTO telegram_cursor VALUES(?,?) ON CONFLICT(bot_id) DO UPDATE SET next_offset=MAX(next_offset,excluded.next_offset)",(self.bot_id,n))
+            self.j.db.execute("DELETE FROM telegram_deferred_agentic WHERE bot_id=? AND update_id<?",(self.bot_id,n))
+    @staticmethod
+    def _agentic_candidate(u):
+        c=u.get("callback_query")
+        if isinstance(c,dict):
+            data=c.get("data")
+            return isinstance(data,str) and data.startswith("agd:")
+        m=u.get("message")
+        text=m.get("text") if isinstance(m,dict) else None
+        return isinstance(text,str) and (
+            (text.startswith("DECISION ") and not text.startswith("DECISION stage-"))
+            or (text.lower().startswith("modify instructions:") and isinstance(m.get("reply_to_message"),dict)))
+
+    @staticmethod
+    def _plain_legacy_message(u):
+        m=u.get("message")
+        text=m.get("text") if isinstance(m,dict) else None
+        return isinstance(text,str) and not text.lower().startswith(
+            ("decision ","bridge instruction:","modify instructions:","/"))
+
+    def _deferred_done(self,n):
+        return self.j.db.execute("SELECT 1 FROM telegram_deferred_agentic WHERE bot_id=? AND update_id=?",(self.bot_id,n)).fetchone() is not None
+
+    def _scan_agentic(self,head,later):
+        # Only the existing poller may journal a receipt-bound production decision.
+        # Never acknowledge past the pending legacy head; do not bypass a
+        # control update or reorder production decisions. Staging is isolated.
+        if self.agentic_handler is None or not self._plain_legacy_message(head):return
+        from bridge_live_staging import staging_candidate
+        for u in later:
+            if staging_candidate(u) and self.isolated_staging_handler is not None:continue
+            if self._plain_legacy_message(u):continue
+            if not self._agentic_candidate(u):break
+            n=u["update_id"]
+            if self._deferred_done(n):continue
+            if self.agentic_handler(u) is not True:break
+            with self.j.tx():
+                self.j.db.execute("INSERT OR IGNORE INTO telegram_deferred_agentic VALUES(?,?)",(self.bot_id,n))
+            # Bound new work per poll; durable journal prevents callback replay.
+            break
+
     def custom_reply(self,u):
         m=u.get("message")
         if not isinstance(m,dict):return "IGNORED"
@@ -93,6 +137,9 @@ class Poller:
         for i,u in enumerate(ordered):
             n=u["update_id"]
             if n<self.cursor():continue
+            if self._deferred_done(n):
+                self.advance(n+1)
+                continue
             if not self.route(u):
                 # A pending legacy update must retain its cursor. An independent,
                 # expiring staging approval can be journaled from this SAME
@@ -121,6 +168,7 @@ class Poller:
                         self.diagnostic(diagnostic)
                         self._last_pending_diagnostic=diagnostic
                     except Exception:pass # diagnostics must not affect routing or cursor
+                self._scan_agentic(u,ordered[i+1:])
                 return "ROUTE_PENDING"
             self.advance(n+1)
         self._last_pending_diagnostic=None
