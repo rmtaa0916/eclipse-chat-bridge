@@ -109,7 +109,12 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                     text="Decision recorded." if reason=="accepted" else "Decision already recorded." if reason=="already_resolved" else "Decision not accepted."
                     api("answerCallbackQuery",{"callback_query_id":callback_id,"text":text})
                 staging = make_staging_router(root,bot,chat,user,diagnostic=staging_diagnostic,ack=ack)
-                agentic = make_reply_router(root,bot,chat,user,env=env)
+                def agentic_ack(callback_id,reason):
+                    messages={"accepted":"Decision recorded.","already_resolved":"Decision already recorded.",
+                        "modify_text_required":"Reply directly to this notification with Modify instructions: followed by your changes.",
+                        "rejected":"Decision not accepted."}
+                    api("answerCallbackQuery",{"callback_query_id":callback_id,"text":messages.get(reason,"Decision not accepted.")})
+                agentic = make_reply_router(root,bot,chat,user,env=env,ack=agentic_ack)
                 def route_decision(update):
                     routed = staging(update)
                     return agentic(update) if routed is None else routed

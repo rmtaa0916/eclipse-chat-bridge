@@ -6,9 +6,32 @@ Only confirmed messages to the configured private chat authorize replies.
 from __future__ import annotations
 
 import os
+import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import re
 import time
+
+
+def _inline_markup(root,message):
+    db=Path(root)/"bridge_goals.db"
+    if not db.is_file():return None
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=3)) as c:
+        c.row_factory=sqlite3.Row
+        rows=c.execute("""SELECT d.decision_id,d.choices_json,d.recommended_id
+            FROM decision_outbox b JOIN decision_journal d USING(decision_id)
+            WHERE b.message=? AND b.stage='choices' AND b.status='SENDING'
+            AND d.status='PENDING'""",(message,)).fetchall()
+    if len(rows)!=1:return None
+    row=rows[0];did=row["decision_id"];choices=json.loads(row["choices_json"])
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",did) or not 1<=len(choices)<=9:return None
+    buttons=[]
+    for i,choice in enumerate(choices,1):
+        label=str(choice["label"])[:60]
+        if choice["id"]==row["recommended_id"]:label="Recommended: "+label
+        buttons.append([{"text":label,"callback_data":f"agd:{did}:{i}"}])
+    return {"inline_keyboard":buttons}
 
 
 def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None):
@@ -38,7 +61,8 @@ def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None):
             return False
         try:
             payload={"chat_id":chat,"text":message}
-            if reply_markup is not None:payload["reply_markup"]=reply_markup
+            markup=reply_markup if reply_markup is not None else _inline_markup(Path(state_dir).absolute(),message)
+            if markup is not None:payload["reply_markup"]=markup
             res = api("sendMessage", payload)
             sent = res.get("result", {})
             mid = sent.get("message_id")
@@ -54,7 +78,7 @@ def make_sender(state_dir, *, env=None, api_factory=None, reply_markup=None):
     return send
 
 
-def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None):
+def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None, ack=None):
     """Return None for unrelated traffic, True for handled/rejected decisions.
 
     False means transient failure: the existing poller must not advance its cursor.
@@ -65,8 +89,22 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None):
 
     def route(update):
         m = update.get("message")
+        callback=update.get("callback_query")
+        button=isinstance(callback,dict) and isinstance(callback.get("data"),str) and callback["data"].startswith("agd:")
+        def answer(reason):
+            if button and ack and isinstance(callback.get("id"),str):
+                try:ack(callback["id"],reason)
+                except Exception:pass
+        if button:
+            match=re.fullmatch(r"agd:([A-Za-z0-9_-]{1,48}):([1-9])",callback["data"])
+            original=callback.get("message")
+            if not match or not isinstance(original,dict):return True
+            m={"text":"DECISION "+match.group(1)+": "+match.group(2),
+               "from":callback.get("from"),"chat":original.get("chat"),
+               "reply_to_message":original}
         text = m.get("text", "") if isinstance(m, dict) else ""
-        if not isinstance(text, str) or not text.startswith("DECISION "):
+        direct_modify=isinstance(text,str) and text.lower().startswith("modify instructions:") and isinstance(m.get("reply_to_message"),dict)
+        if not isinstance(text,str) or (not text.startswith("DECISION ") and not direct_modify):
             return None
         if env.get("ECLIPSE_AGENTIC_RUNTIME", "0") != "1":
             return None
@@ -77,14 +115,24 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None):
                 or who.get("id") != user or who.get("is_bot") is True
                 or where.get("id") != chat or where.get("type") != "private"):
             return True
-        match = re.fullmatch(r"DECISION ([A-Za-z0-9_-]{1,80}):\s*(.{1,4096})", text, re.DOTALL)
-        if match is None:
-            return True
-        did, body = match.groups()
         source = env.get("ECLIPSE_AGENTIC_MANIFEST")
         db = root / "bridge_goals.db"
-        if not source or not db.is_file():
-            return True
+        if not source or not db.is_file():return True
+        if direct_modify:
+            replied=m["reply_to_message"]
+            try:
+                with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=3)) as c:
+                    rows=c.execute("""SELECT decision_id FROM decision_outbox
+                        WHERE stage='choices' AND status='SENT' AND telegram_bot_id=?
+                        AND telegram_chat_id=? AND telegram_message_id=?""",
+                        (bot,chat,replied.get("message_id"))).fetchall()
+                if len(rows)!=1:return True
+                did,body=rows[0][0],text
+            except sqlite3.Error:return False
+        else:
+            match = re.fullmatch(r"DECISION ([A-Za-z0-9_-]{1,80}):\s*(.{1,4096})", text, re.DOTALL)
+            if match is None:return True
+            did,body=match.groups()
         from bridge_managed_intake import _read_manifest, _validate, matches_existing_plan
         from bridge_goal_engine import GoalEngine
         from bridge_telegram_decision_gateway import TelegramDecisionGateway
@@ -109,7 +157,7 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None):
                 active = conn.execute("SELECT status FROM objectives WHERE objective_id=?", (oid,)).fetchone()
                 if not active or active[0] != "ACTIVE":
                     return False
-                receipt = conn.execute("""SELECT telegram_message_id FROM decision_outbox
+                receipt = conn.execute("""SELECT telegram_message_id,next_at FROM decision_outbox
                     WHERE decision_id=? AND stage='choices' AND status='SENT'
                       AND telegram_bot_id=? AND telegram_chat_id=?""",(did,bot,chat)).fetchone()
                 if receipt is None:
@@ -125,6 +173,7 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None):
                     return False
                 if type(receipt[0]) is not int or receipt[0] <= 0:
                     return False
+                if not 0<=time.time()-receipt[1]<=1800:return False
                 # If the user replies directly to a message, it must be the exact notification.
                 replied = m.get("reply_to_message")
                 if replied is not None:
@@ -139,10 +188,22 @@ def make_reply_router(state_dir, bot, chat, user, *, env=None, diagnostic=None):
                     return False
                 return fresh.get(oid) == plan
 
+            if button:
+                idx=int(body)-1
+                if not 0<=idx<len(dec["choices"]):answer("rejected");return True
+                if dec["choices"][idx].get("action")=="modify_instructions":
+                    with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=3)) as c:
+                        c.row_factory=sqlite3.Row;c.execute("BEGIN")
+                        row=c.execute("SELECT * FROM decision_journal WHERE decision_id=?",(did,)).fetchone()
+                        valid=(row is not None and row["status"]=="PENDING" and authorize(c,row)
+                            and row["checkpoint_hash"]==engine.current_checkpoint_hash(row["objective_id"],conn=c))
+                    answer("modify_text_required" if valid else "rejected")
+                    return True
             outcome=gw.handle_telegram_reply(sender_id=user, allowed_senders={user},
                 decision_id=did, reply_text=body,
                 current_checkpoint_hash=engine.current_checkpoint_hash(dec["objective_id"]),
                 authorize=authorize)
+            answer("accepted" if outcome.get("accepted") is True else "already_resolved" if outcome.get("reason")=="already_resolved" else "rejected")
             if diagnostic is not None:
                 reason=outcome.get("reason")
                 known={"unauthorized_sender","unknown_decision","invalid_choice_selection",
