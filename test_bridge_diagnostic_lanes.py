@@ -99,9 +99,11 @@ class MemoryGateAndLanesTests(unittest.TestCase):
                 return True
 
         with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "chatgpt_continuation_config.json"
+            cfg_path.write_text("{bad json", encoding="utf-8")
             state_path = Path(td) / "chatgpt_continuation_state.json"
             drv = DummyDriver()
-            mon = BridgeChatGPTContinuationMonitor(drv, state_path=state_path, settle_polls=1)
+            mon = BridgeChatGPTContinuationMonitor(drv, stop_marker="TEST_MARKER", state_path=state_path, settle_polls=1)
             res = mon.step()
             self.assertEqual(res.action, "stopped_by_user")
             self.assertEqual(drv.clicks, 0)

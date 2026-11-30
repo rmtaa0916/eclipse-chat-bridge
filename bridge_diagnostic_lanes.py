@@ -75,7 +75,7 @@ def continuation_lane(state_dir: Path | None = None) -> dict[str, Any]:
     """Read ChatGPT continuation state without waking the device."""
     if state_dir is None:
         return {"status": "unavailable"}
-    cfg_path = Path(state_dir) / "chatgpt_continuation.json"
+    cfg_path = Path(state_dir) / "chatgpt_continuation_config.json"
     if not cfg_path.exists():
         return {"status": "unconfigured", "enabled": False}
     try:
