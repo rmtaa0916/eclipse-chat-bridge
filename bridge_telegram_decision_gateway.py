@@ -646,13 +646,23 @@ def chatgpt_cdp_decision_generator(
                     )
                     if changed and not st.is_streaming and st.last_assistant_text:
                         txt = st.last_assistant_text
-                        if "ChatGPT said:" in txt:
-                            txt = txt.rsplit("ChatGPT said:", 1)[-1]
-                        start, end = txt.find("{"), txt.rfind("}")
-                        if start != -1 and end > start:
-                            parsed = json.loads(txt[start : end + 1])
-                            # P2: Correlate response provenance to this exact decision request.
-                            if parsed.get("request_nonce") == request_nonce:
+                        candidates = [txt.rsplit("ChatGPT said:", 1)[-1], txt] if "ChatGPT said:" in txt else [txt]
+                        decoder = json.JSONDecoder()
+                        parsed = None
+                        for cand in candidates:
+                            idx = cand.find("{")
+                            while idx != -1:
+                                try:
+                                    obj, _ = decoder.raw_decode(cand, idx)
+                                    if isinstance(obj, dict) and obj.get("request_nonce") == request_nonce:
+                                        parsed = obj
+                                        break
+                                except json.JSONDecodeError:
+                                    pass
+                                idx = cand.find("{", idx + 1)
+                            if parsed is not None:
+                                break
+                        if parsed is not None:
                                 return {**parsed, "_bridge_origin_uuid": target_uuid}
                 return None
             finally:

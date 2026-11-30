@@ -120,22 +120,26 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                 grant_path = env.get("ECLIPSE_AGENTIC_STAGING_GRANT")
                 def _agentic_for_update(update):
                     # E5-F12: Refresh grant between updates while pinning grant_digest per transaction.
-                    grant = verify_staging_grant(root, grant_path=grant_path)
+                    prod_runtime = env.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1"
+                    grant = None if prod_runtime else verify_staging_grant(root, grant_path=grant_path)
                     allow_deps = (env.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1") or bool(grant and grant.get("allow_dependencies") is True)
                     strict_mod = (env.get("ECLIPSE_AGENTIC_STRICT_MODIFY", "0") == "1") or bool(grant and grant.get("strict_modify") is True)
                     if not (allow_deps or strict_mod):
                         grant = None
-                    router_scope = (
-                        (lambda g=grant: verify_staging_grant(
-                            root,
-                            grant_path=grant_path,
-                            expected_objective_id=g["objective_id"],
-                            expected_manifest_digest=g["manifest_digest"],
-                            expected_candidate_sha=g["candidate_sha"],
-                            expected_grant_digest=g["grant_digest"],
-                        ) is not None)
-                        if grant is not None else ((lambda: False) if (allow_deps or strict_mod) else None)
-                    )
+                    if prod_runtime:
+                        router_scope = (lambda: env.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1") if (allow_deps or strict_mod) else None
+                    else:
+                        router_scope = (
+                            (lambda g=grant: verify_staging_grant(
+                                root,
+                                grant_path=grant_path,
+                                expected_objective_id=g["objective_id"],
+                                expected_manifest_digest=g["manifest_digest"],
+                                expected_candidate_sha=g["candidate_sha"],
+                                expected_grant_digest=g["grant_digest"],
+                            ) is not None)
+                            if grant is not None else ((lambda: False) if (allow_deps or strict_mod) else None)
+                        )
                     return make_reply_router(
                         root, bot, chat, user, env=env, ack=agentic_ack,
                         scope_guard=router_scope, allow_dependencies=allow_deps,
