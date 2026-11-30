@@ -1,0 +1,69 @@
+"""Staging route tests; fake API only, not live acceptance."""
+import json
+from pathlib import Path
+import tempfile
+import time
+import unittest
+
+from bridge_live_staging import prepare,status,finish,make_staging_router
+
+class LiveStagingTests(unittest.TestCase):
+    def setUp(self):
+        td=tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root=Path(td.name)
+        self.sent=[]
+        def send(text):
+            self.sent.append(text)
+            return {"ok":True,"bot_id":123,"chat_id":42,"message_id":99}
+        self.prepared=prepare(self.root,send_fn=send)
+        self.did=self.prepared["decision_id"]
+        self.route=make_staging_router(self.root,123,42,42)
+
+    def update(self,choice=1,user=42,mid=99,direct=True):
+        msg={"text":f"DECISION {self.did}: {choice}","chat":{"id":42,"type":"private"},
+             "from":{"id":user,"is_bot":False}}
+        if direct:
+            msg["reply_to_message"]={"message_id":mid,"from":{"id":123}}
+        return {"update_id":1,"message":msg}
+
+    def test_isolated_approval_and_verification_no_replay(self):
+        self.assertEqual(self.prepared["delivery"],"SENT")
+        self.assertEqual(finish(self.root)["status"],"WAITING_FOR_CONFIRMED_REPLY")
+        self.assertTrue(self.route(self.update()))
+        self.assertEqual(status(self.root)["decision_status"],"RESOLVED")
+        result=finish(self.root)
+        self.assertEqual(result["objective_status"],"VERIFIED")
+        self.assertEqual(result["attempts"],1)
+        self.assertTrue(self.route(self.update()))
+        self.assertEqual(finish(self.root)["attempts"],1)
+        self.assertFalse((self.root/"bridge_goals.db").exists())
+        self.assertEqual(len(self.sent),1)
+
+    def test_wrong_sender_wrong_message_and_no_direct_reply(self):
+        for u in (self.update(user=7),self.update(mid=88),self.update(direct=False)):
+            self.assertTrue(self.route(u))
+            self.assertEqual(status(self.root)["decision_status"],"PENDING")
+        self.assertIsNone(self.route({"message":{"text":"DECISION dec-other: 1"}}))
+
+    def test_cancel_never_executes(self):
+        self.assertTrue(self.route(self.update(choice=2)))
+        self.assertEqual(finish(self.root)["objective_status"],"STOPPED")
+        self.assertEqual(status(self.root)["attempts"],0)
+
+    def test_expiry_prevents_reply_and_execution(self):
+        p=self.root/"agentic_staging.json"
+        data=json.loads(p.read_text())
+        data["expires_at"]=time.time()-1
+        p.write_text(json.dumps(data))
+        self.assertTrue(self.route(self.update()))
+        self.assertEqual(status(self.root)["decision_status"],"PENDING")
+        with self.assertRaises(ValueError):
+            finish(self.root)
+
+    def test_second_prepare_refuses_duplicate(self):
+        with self.assertRaises(FileExistsError):
+            prepare(self.root,send_fn=lambda _:self.fail("duplicate send"))
+
+if __name__=="__main__":
+    unittest.main()
