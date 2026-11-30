@@ -35,6 +35,7 @@ class TaskNode:
     updated_at: float
     worker_id: str | None = None
     lease_expires_at: float | None = None
+    attempt_id: str | None = None
 
 
 class TaskGraph:
@@ -67,6 +68,7 @@ class TaskGraph:
                     receipt_json TEXT,
                     worker_id TEXT,
                     lease_expires_at REAL,
+                    attempt_id TEXT,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (objective_id, task_id)
                 )
@@ -158,6 +160,7 @@ class TaskGraph:
             updated_at=float(row["updated_at"]),
             worker_id=row["worker_id"],
             lease_expires_at=row["lease_expires_at"],
+            attempt_id=row["attempt_id"],
         )
 
     def list_tasks(self, objective_id: str) -> list[TaskNode]:
@@ -243,13 +246,14 @@ class TaskGraph:
             for row in rows:
                 if len(claimed) >= max(1, int(limit)):
                     break
+                attempt_id = f"{worker_id}:{row['task_id']}:{int(row['attempts']) + 1}:{int(now * 1000)}"
                 updated = conn.execute(
                     """
                     UPDATE task_nodes
-                    SET status = 'RUNNING', attempts = attempts + 1, worker_id = ?, lease_expires_at = ?, updated_at = ?
+                    SET status = 'RUNNING', attempts = attempts + 1, worker_id = ?, lease_expires_at = ?, attempt_id = ?, updated_at = ?
                     WHERE objective_id = ? AND task_id = ? AND status = 'READY'
                     """,
-                    (worker_id, expires, now, objective_id, row["task_id"]),
+                    (worker_id, expires, attempt_id, now, objective_id, row["task_id"]),
                 )
                 if updated.rowcount == 1:
                     refreshed = conn.execute(
@@ -260,6 +264,30 @@ class TaskGraph:
                         claimed.append(self._row_to_node(refreshed))
         return claimed
 
+    def renew_lease(
+        self,
+        objective_id: str,
+        task_id: str,
+        *,
+        worker_id: str,
+        attempt_id: str,
+        lease_ttl: float = 60.0,
+    ) -> bool:
+        """Extend lease_expires_at only if worker_id and attempt_id still own the RUNNING task (R1)."""
+        now = time.time()
+        expires = now + max(1.0, float(lease_ttl))
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                """
+                UPDATE task_nodes
+                SET lease_expires_at = ?, updated_at = ?
+                WHERE objective_id = ? AND task_id = ? AND status = 'RUNNING'
+                  AND worker_id = ? AND attempt_id = ?
+                """,
+                (expires, now, objective_id, task_id, worker_id, attempt_id),
+            )
+        return cur.rowcount == 1
+
     def mark_status(
         self,
         objective_id: str,
@@ -267,20 +295,31 @@ class TaskGraph:
         status: str,
         *,
         receipt: dict[str, Any] | None = None,
-    ) -> None:
+        expected_worker_id: str | None = None,
+        expected_attempt_id: str | None = None,
+    ) -> bool:
         if status not in VALID_TASK_STATUSES:
             raise ValueError(f"Unsupported task status: {status}")
         now = time.time()
         receipt_json = json.dumps(receipt) if receipt is not None else None
+        where = "objective_id = ? AND task_id = ?"
+        params: list[Any] = []
+        if expected_worker_id is not None:
+            where += " AND worker_id = ?"
+            params.append(expected_worker_id)
+        if expected_attempt_id is not None:
+            where += " AND attempt_id = ?"
+            params.append(expected_attempt_id)
         with closing(self._connect()) as conn, conn:
             if receipt is not None:
-                conn.execute(
-                    "UPDATE task_nodes SET status = ?, receipt_json = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ? WHERE objective_id = ? AND task_id = ?",
-                    (status, receipt_json, now, objective_id, task_id),
+                cur = conn.execute(
+                    f"UPDATE task_nodes SET status = ?, receipt_json = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ? WHERE {where}",
+                    (status, receipt_json, now, objective_id, task_id, *params),
                 )
             else:
-                conn.execute(
-                    "UPDATE task_nodes SET status = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ? WHERE objective_id = ? AND task_id = ?",
-                    (status, now, objective_id, task_id),
+                cur = conn.execute(
+                    f"UPDATE task_nodes SET status = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ? WHERE {where}",
+                    (status, now, objective_id, task_id, *params),
                 )
         self.refresh_readiness(objective_id)
+        return cur.rowcount == 1
