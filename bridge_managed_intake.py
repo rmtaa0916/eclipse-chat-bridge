@@ -108,6 +108,11 @@ def matches_existing_plan(conn, oid, plan):
             or obj["title"] != plan["title"] or json.loads(obj["criteria_json"]) != criteria
             or obj["budget_max_steps"] != len(criteria)*2):
         return False
+    # Stored session identity must agree with the locally authorized plan.
+    origin=conn.execute("""SELECT value_json FROM working_memory WHERE objective_id=?
+        AND category='objective' AND mem_key='origin_conv_uuid'""",(oid,)).fetchone()
+    if (json.loads(origin[0]) if origin else None)!=plan.get("origin_conv_uuid"):
+        return False
     rows = conn.execute("SELECT * FROM task_nodes WHERE objective_id=?", (oid,)).fetchall()
     return len(rows) == len(plan["tasks"]) and all(
         row["task_id"] in plan["tasks"] and row["lane"] == "read_only"
@@ -187,7 +192,7 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
             return None
         try:
             envelope = _read_manifest(Path(response_source))
-        except FileNotFoundError:
+        except (OSError,ValueError,TypeError):
             return None
         if not isinstance(envelope, dict) or set(envelope) != {
                 "schema_version","objective_id","decision_id","checkpoint_hash","origin_conv_uuid","response"}:
