@@ -159,7 +159,7 @@ class MultiLaneScheduler:
         lock_key = self._lock_key(node)
         est_kib = LANE_MIN_MEM_KIB.get(lane, 256 * 1024)
         now = time.time()
-        expires = now + max(1.0, float(lease_ttl))
+        expires = now + max(0.05, float(lease_ttl))
         with self._lock:
             if self.db_path is not None:
                 # H1 + H2: Atomic BEGIN IMMEDIATE check + reservation insert with lease expiry.
@@ -214,7 +214,7 @@ class MultiLaneScheduler:
         if self.db_path is None:
             return True
         now = time.time()
-        expires = now + max(1.0, float(lease_ttl))
+        expires = now + max(0.05, float(lease_ttl))
         lock_key = self._lock_key(node)
         with closing(self._connect()) as conn, conn:
             cur = conn.execute(

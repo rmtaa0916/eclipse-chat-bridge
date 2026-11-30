@@ -60,6 +60,26 @@ class Poller:
         result=self.lane.handle_callback(u)
         if result=="IGNORED":result=self.custom_reply(u)
         if result=="IGNORED":
+            m=u.get("message")
+            txt=m.get("text","") if isinstance(m,dict) else ""
+            if isinstance(txt,str) and txt.startswith("DECISION ") and ":" in txt:
+                try:
+                    import os
+                    from pathlib import Path
+                    if os.environ.get("ECLIPSE_AGENTIC_RUNTIME","0")=="1":
+                        from bridge_goal_engine import GoalEngine
+                        from bridge_telegram_decision_gateway import TelegramDecisionGateway
+                        head,body=txt.split(":",1)
+                        dec_id=head.split(None,1)[1].strip()
+                        db=Path(os.environ.get("ECLIPSE_BRIDGE_STATE_DIR",str(Path.home()/".local/state/eclipse-chat-bridge")))/"bridge_goals.db"
+                        gw=TelegramDecisionGateway(GoalEngine(db))
+                        dec=gw.journal.get(dec_id)
+                        if dec:
+                            r=gw.handle_telegram_reply(sender_id=(m.get("from") or {}).get("id",""),allowed_senders={str(self.lane.h.user_id)},decision_id=dec_id,reply_text=body.strip(),current_checkpoint_hash=dec["checkpoint_hash"])
+                            return bool(r.get("accepted"))
+                except Exception:
+                    return False
+        if result=="IGNORED":
             # The existing receiver must explicitly confirm handling or intentional ignore.
             return self.legacy(u) is True
         if result not in ("RECORDED","REJECTED","CUSTOM_TEXT_REQUIRED"):

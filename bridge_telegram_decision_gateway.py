@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any, Callable
 
 from bridge_capability_registry import CapabilityRegistry
@@ -112,6 +113,125 @@ class TelegramDecisionGateway:
         )
         return res
 
+    def apply_resolved_decision(self, objective_id: str, decision_id: str, selected_choice_id: str) -> dict[str, Any]:
+        """Execute validated side-effects for a resolved Telegram choice (I3)."""
+        dec = self.journal.get(decision_id)
+        if dec is None:
+            return {"applied": False, "reason": "unknown_decision"}
+        choice = next((c for c in dec["choices"] if str(c.get("id")) == selected_choice_id), None)
+        if choice is None:
+            return {"applied": False, "reason": "unknown_choice"}
+        action = str(choice.get("action") or "")
+        if action == "stop_objective":
+            self.engine._set_objective_status(objective_id, "STOPPED")
+            return {"applied": True, "action": action}
+        if action == "defer_affected":
+            for n in self.engine.graph.list_tasks(objective_id):
+                if n.status == "WAITING_APPROVAL":
+                    self.engine.graph.mark_status(objective_id, n.task_id, "BLOCKED", receipt={"deferred_by_decision": decision_id})
+            return {"applied": True, "action": action}
+        if action == "request_approval":
+            for n in self.engine.graph.list_tasks(objective_id):
+                if n.status == "WAITING_APPROVAL":
+                    self.engine.graph.mark_status(objective_id, n.task_id, "READY")
+            return {"applied": True, "action": action}
+        return {"applied": True, "action": action}
+
+
+def register_default_handlers(
+    engine: GoalEngine,
+    registry: CapabilityRegistry,
+    bus: EventBus,
+    gateway: TelegramDecisionGateway,
+) -> None:
+    """Register coordinator, replanner, and decision-resolution subscribers on EventBus (I1, I3)."""
+    from bridge_replanner import Replanner
+
+    replanner = Replanner(engine, registry, bus=bus)
+
+    def _on_task_failed(ev: dict[str, Any]) -> None:
+        p = ev.get("payload") or {}
+        tid = p.get("task_id")
+        if tid and ev.get("objective_id"):
+            replanner.replan_on_failure(
+                ev["objective_id"],
+                str(tid),
+                reason=str(p.get("reason") or "task_failed"),
+                required_capability=p.get("required_capability"),
+                evidence=p.get("evidence"),
+            )
+
+    def _on_decision_resolved(ev: dict[str, Any]) -> None:
+        p = ev.get("payload") or {}
+        if ev.get("objective_id") and p.get("decision_id") and p.get("selected_choice_id"):
+            gateway.apply_resolved_decision(
+                ev["objective_id"],
+                str(p["decision_id"]),
+                str(p["selected_choice_id"]),
+            )
+
+    def _on_decision_required(ev: dict[str, Any]) -> None:
+        p = ev.get("payload") or {}
+        if ev.get("objective_id"):
+            gateway.present_decision({
+                "objective_id": ev["objective_id"],
+                "task_id": p.get("task_id"),
+                "issue_type": str(p.get("reason") or "blocked_task"),
+                "situation": str(p.get("detail") or p.get("reason") or "Intervention required."),
+                "missing_capability": p.get("capability"),
+            })
+
+    bus.subscribe("task.failed", _on_task_failed)
+    bus.subscribe("decision.required", _on_decision_required)
+    bus.subscribe("decision.resolved", _on_decision_resolved)
+
+
+def chatgpt_cdp_decision_generator(
+    context_packet: dict[str, Any],
+    *,
+    conv_uuid: str = "6b0cd1b0-c4e4-83ec-b2bf-ff4f0cad256e",
+    cdp_http_url: str = "http://127.0.0.1:9222",
+) -> dict[str, Any] | None:
+    """Ask the originating ChatGPT session over CDP for contextual JSON choices (I2)."""
+    try:
+        import requests
+        from bridge_chatgpt_continuation import CDPClient
+        from bridge_device_lifecycle import execute_with_device
+
+        tabs = requests.get(f"{cdp_http_url}/json/list", timeout=2.0).json()
+        tab = next((t for t in tabs if conv_uuid in (t.get("url") or "")), None)
+        if not tab:
+            return None
+
+        prompt = (
+            "BRIDGE contextual decision needed. Reply ONLY with JSON "
+            '{"situation":"...","recommendation":"...","risks":"...","recommended_id":"...","choices":[{"id":"...","label":"...","action":"continue_independent|defer_affected|use_alternative|request_approval|stop_objective|inspect_evidence|modify_instructions"}]}.\n'
+            f"Context: {json.dumps(context_packet, separators=(',', ':'))}"
+        )
+
+        def _ask() -> dict[str, Any] | None:
+            cdp = CDPClient(tab["webSocketDebuggerUrl"])
+            try:
+                before = cdp.get_dom_state()
+                if not cdp.submit_prompt(prompt):
+                    return None
+                deadline = time.time() + 60.0
+                while time.time() < deadline:
+                    time.sleep(2.0)
+                    st = cdp.get_dom_state()
+                    if st.assistant_count > before.assistant_count and not st.is_streaming and st.last_assistant_text:
+                        txt = st.last_assistant_text
+                        start, end = txt.find("{"), txt.rfind("}")
+                        if start != -1 and end > start:
+                            return json.loads(txt[start : end + 1])
+                return None
+            finally:
+                cdp.close()
+
+        return execute_with_device({"request_id": "bridge-decision-ai", "device_requirement": "background"}, _ask)
+    except Exception:
+        return None
+
 
 def build_agentic_status_snapshot(db_path: Path) -> dict[str, Any]:
     """Read persisted agentic objectives, task counts, and pending decisions for Control Center (P10)."""
@@ -149,20 +269,45 @@ def build_agentic_status_snapshot(db_path: Path) -> dict[str, Any]:
     }
 
 
-def agentic_runtime_tick(state_dir: Path, *, enabled: bool | None = None) -> dict[str, Any]:
-    """Feature-flagged managed watcher tick for agentic event dispatch and lock reconciliation."""
+_LAST_TICK_BY_DIR: dict[str, float] = {}
+_LAST_SNAPSHOT_BY_DIR: dict[str, str] = {}
+
+
+def agentic_runtime_tick(
+    state_dir: Path,
+    *,
+    enabled: bool | None = None,
+    min_interval_sec: float = 5.0,
+    ai_generator: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """Feature-flagged, throttled watcher tick with registered EventBus handlers (I1, I3, I6)."""
     is_enabled = (os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1") if enabled is None else bool(enabled)
     if not is_enabled:
         return {"enabled": False}
 
+    key = str(state_dir)
+    now = time.monotonic()
+    if min_interval_sec > 0 and (now - _LAST_TICK_BY_DIR.get(key, -1e9)) < min_interval_sec:
+        return {"enabled": True, "throttled": True}
+    _LAST_TICK_BY_DIR[key] = now
+
     db_path = Path(state_dir) / "bridge_goals.db"
+    engine = GoalEngine(db_path)
+    registry = CapabilityRegistry(load_defaults=True)
     bus = EventBus(db_path)
+    gateway = TelegramDecisionGateway(engine, registry=registry, bus=bus, ai_generator=ai_generator)
+    register_default_handlers(engine, registry, bus, gateway)
+
     dispatched = bus.dispatch_pending(limit=25)
     cleaned_locks = MultiLaneScheduler(db_path=db_path).reconcile_expired_locks()
     snapshot = build_agentic_status_snapshot(db_path)
-    (Path(state_dir) / "agentic_status.json").write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
+    serialized = json.dumps(snapshot, indent=2, sort_keys=True)
+    if _LAST_SNAPSHOT_BY_DIR.get(key) != serialized:
+        _LAST_SNAPSHOT_BY_DIR[key] = serialized
+        (Path(state_dir) / "agentic_status.json").write_text(serialized, encoding="utf-8")
     return {
         "enabled": True,
+        "throttled": False,
         "dispatched_events": len(dispatched),
         "cleaned_locks": cleaned_locks,
         "snapshot": snapshot,

@@ -100,6 +100,9 @@ class EventBus:
 
             claimed_events: list[dict[str, Any]] = []
             for r in rows:
+                # I1: Leave events PENDING if no subscriber is registered for their topic.
+                if not self._handlers.get(r["topic"]):
+                    continue
                 cur = conn.execute(
                     f"UPDATE bridge_events SET status = 'LEASED', lease_expires_at = ? WHERE event_id = ? AND {eligible_where}",
                     (expires, r["event_id"], now),

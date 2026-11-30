@@ -46,7 +46,12 @@ class DecisionEngine:
         raw = self.ai_generator(packet) if self.ai_generator is not None else None
 
         if not raw or not raw.get("choices"):
-            # F16: Never present predefined menus as AI recommendations when ChatGPT is unavailable.
+            # F16 + I2: Persist pending context durably and never present fake AI menus.
+            waiting_id = self.journal.record_waiting_ai(
+                packet["objective_id"],
+                checkpoint_hash=packet["checkpoint_hash"],
+                context_packet=packet,
+            )
             notice = self.format_blocker_notice(
                 objective_title=packet["objective_title"],
                 blocker=packet["blocker"] or f"Issue: {packet['issue_type']}",
@@ -55,7 +60,7 @@ class DecisionEngine:
             return {
                 "status": "WAITING_AI_SESSION",
                 "source": "ai_unavailable",
-                "decision_id": None,
+                "decision_id": waiting_id,
                 "context_packet": packet,
                 "choices": [],
                 "telegram_text": notice,

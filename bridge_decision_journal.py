@@ -84,6 +84,49 @@ class DecisionJournal:
             "resolved_at": row["resolved_at"],
         }
 
+    def record_waiting_ai(
+        self,
+        objective_id: str,
+        *,
+        checkpoint_hash: str,
+        context_packet: dict[str, Any],
+    ) -> str:
+        """Persist pending decision context when originating AI session is unavailable (I2)."""
+        decision_id = f"wait-{uuid.uuid4().hex[:10]}"
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO decision_journal (
+                    decision_id, objective_id, checkpoint_hash, situation, choices_json, recommended_id, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, '', 'WAITING_AI_SESSION', ?)
+                """,
+                (decision_id, objective_id, checkpoint_hash, json.dumps(context_packet), "[]", now),
+            )
+        return decision_id
+
+    def list_waiting_ai(self, objective_id: str | None = None) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            if objective_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM decision_journal WHERE objective_id = ? AND status = 'WAITING_AI_SESSION' ORDER BY created_at ASC",
+                    (objective_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM decision_journal WHERE status = 'WAITING_AI_SESSION' ORDER BY created_at ASC"
+                ).fetchall()
+        return [
+            {
+                "decision_id": r["decision_id"],
+                "objective_id": r["objective_id"],
+                "checkpoint_hash": r["checkpoint_hash"],
+                "context_packet": json.loads(r["situation"]),
+                "created_at": float(r["created_at"]),
+            }
+            for r in rows
+        ]
+
     def resolve(
         self,
         decision_id: str,
