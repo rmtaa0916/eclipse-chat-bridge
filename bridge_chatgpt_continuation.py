@@ -1145,7 +1145,8 @@ def continuation_tick(
 
     key = str(state_dir)
     now = time.monotonic()
-    if (now - _LAST_TICK_TS.get(key, 0.0)) < max(0.5, cfg.poll_interval):
+    last_tick = _LAST_TICK_TS.get(key)
+    if last_tick is not None and (now - last_tick) < max(0.5, cfg.poll_interval):
         return None
     _LAST_TICK_TS[key] = now
 
@@ -1221,7 +1222,8 @@ def continuation_tick(
                         pass
 
                     # 2. Enforce asleep_poll_interval cooldown before waking the display.
-                    if (now - _LAST_WAKE_TS.get(key, 0.0)) < max(5.0, cfg.asleep_poll_interval):
+                    last_wake = _LAST_WAKE_TS.get(key)
+                    if last_wake is not None and (now - last_wake) < max(5.0, cfg.asleep_poll_interval):
                         return None
                     _LAST_WAKE_TS[key] = now
 

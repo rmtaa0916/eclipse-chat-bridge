@@ -119,7 +119,7 @@ class MenuTests(unittest.TestCase):
 class NativeMenuTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
-  source=Path('/data/data/com.termux/files/usr/bin/BRIDGE') if STAGE==PRODUCTION else STAGE/'BRIDGE'
+  source=Path('/data/data/com.termux/files/usr/bin/BRIDGE') if (STAGE==PRODUCTION and Path('/data/data/com.termux/files/usr/bin/BRIDGE').exists()) else STAGE/'bin/BRIDGE-managed'
   g=runpy.run_path(str(source),run_name='native_menu_test');self.g=g['_lc_managed_main'].__globals__
   self.g['_LC_DEFAULT']=True;self.g['_LC_ROOT']=str(Path(self.tmp.name)/'usr')
   self.g['_lc_os']=types.SimpleNamespace(environ={})
@@ -160,12 +160,12 @@ class EntryPointTests(unittest.TestCase):
   self.assertEqual(argv[1],str(Path(m.__file__).resolve().parent/"bridge_ui.py"))
   self.assertNotIn("proot-distro"," ".join(argv))
  def test_legacy_menu_routes_to_managed_adapter(self):
-  source=PRODUCTION/"bin/eclipse-bridge" if STAGE==PRODUCTION else STAGE/"eclipse-bridge"
+  source=PRODUCTION/"bin/eclipse-bridge" if STAGE==PRODUCTION else STAGE/"bin/eclipse-bridge"
   text=source.read_text()
   body=text.split("cmd_menu() {",1)[1].split("\n}",1)[0]
   self.assertIn('bridge_control_menu.py" --managed',body)
  def test_native_menu_alias_uses_full_ui(self):
-  source=Path("/data/data/com.termux/files/usr/bin/BRIDGE") if STAGE==PRODUCTION else STAGE/"BRIDGE"
+  source=Path("/data/data/com.termux/files/usr/bin/BRIDGE") if (STAGE==PRODUCTION and Path("/data/data/com.termux/files/usr/bin/BRIDGE").exists()) else STAGE/"bin/BRIDGE-managed"
   ns=runpy.run_path(str(source),run_name="menu_alias_test");g=ns["main"].__globals__
   call=Mock(return_value=0);g["subprocess"]=types.SimpleNamespace(call=call)
   g["ensure_started"]=Mock(return_value=True)
