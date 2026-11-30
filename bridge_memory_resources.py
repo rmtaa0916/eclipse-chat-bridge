@@ -10,6 +10,7 @@ import time
 import urllib.request
 import shlex
 import threading
+import importlib
 
 ENGINE = Path('/root/projects/chat-run-docs')
 STATE = Path.home() / '.local/state/eclipse-chat-bridge/memory'
@@ -20,6 +21,49 @@ DEFAULT_MIN_AVAILABLE_KIB = int(os.environ.get('BRIDGE_MIN_MEM_AVAILABLE_MIB', '
 DEFAULT_MAX_BROWSER_RSS_KIB = int(os.environ.get('BRIDGE_MAX_BROWSER_RSS_MIB', '1536')) * 1024
 _WORKER_LOCK = threading.Lock()
 _NEXT_CHECK = 0.0
+_ADMIT_LOCK = threading.Lock()
+_ADMIT_CACHE: dict[tuple[int, int, str, int], tuple[float, tuple[bool, str, dict]]] = {}
+
+COMPANION_CONTRACTS = {
+    'cleanup': ('eclipse_browser_retention_policy', 'eclipse_device_lease',
+                'eclipse_collaboration_transport'),
+    'recovery': ('eclipse_memory_advisory',),
+}
+
+def companion_status(feature):
+    """Check optional companion files without importing code or contacting a device."""
+    required = COMPANION_CONTRACTS[feature]
+    missing = []
+    for name in required:
+        try:
+            present = (ENGINE/(name+'.py')).is_file()
+        except OSError:
+            present = False
+        if not present: missing.append(name)
+    return {'feature': feature, 'available': not missing,
+            'engine_root': str(ENGINE), 'missing_modules': missing}
+
+def recovery_readiness():
+    """Observe an optional admission service; never create a browser or admit work."""
+    capability = companion_status('recovery')
+    result = {'new_task_admission': 'UNKNOWN', 'automatic_browser_restart': False,
+              'companion': capability,
+              'recovery': 'Use the existing profile and binding. Do not replay unanswered prompts.',
+              'memory_gate': 'Only ALLOW_NEW_WORK admits new tasks.'}
+    if not capability['available']:
+        result['reason'] = 'Companion memory admission is unavailable; no new task is authorized.'
+        return result
+    try:
+        if str(ENGINE) not in sys.path: sys.path.insert(0, str(ENGINE))
+        advisory = importlib.import_module('eclipse_memory_advisory')
+        admission = advisory.advise(advisory.sample())
+        if admission not in {'ALLOW_NEW_WORK', 'DEFER_NEW_WORK', 'UNKNOWN'}:
+            raise ValueError('Unsupported admission response')
+        result['new_task_admission'] = admission
+    except Exception as error:
+        result['companion']['available'] = False
+        result['reason'] = 'Companion memory admission unavailable ('+type(error).__name__+'); no new task is authorized.'
+    return result
 
 def quantities(text):
     result = {}
@@ -146,10 +190,6 @@ def sample_once(state=STATE, proc=Path('/proc'), label='manual'):
         return _append(state,record)
     finally:
         os.close(fd)
-
-_ADMIT_LOCK = threading.Lock()
-_ADMIT_CACHE: dict[tuple[int, int, str, int], tuple[float, tuple[bool, str, dict]]] = {}
-
 
 def can_admit_run(min_available_kib=DEFAULT_MIN_AVAILABLE_KIB, max_browser_rss_kib=DEFAULT_MAX_BROWSER_RSS_KIB, proc=Path('/proc'), port=9333, cache_ttl=10.0):
     """Return (allowed, reason, metrics) gating runs on available system/browser memory."""

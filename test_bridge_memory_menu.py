@@ -23,4 +23,11 @@ class MemoryMenuTests(unittest.TestCase):
   fake=types.SimpleNamespace(status_only=Mock(return_value={"eligible":True}),cleanup=Mock(return_value={"verified":True}))
   with patch.dict("sys.modules",{"bridge_browser_lifecycle":fake}):m.memory_cleanup()
   fake.cleanup.assert_called_once_with()
+
+ def test_missing_companion_readiness_is_displayed_without_exception(self):
+  m=self.menu();result={"new_task_admission":"UNKNOWN","automatic_browser_restart":False}
+  fake=types.SimpleNamespace(recovery_readiness=Mock(return_value=result))
+  with patch.dict("sys.modules",{"bridge_memory_resources":fake}):m.memory_recovery()
+  m.show.assert_called_once_with(result)
+
 if __name__=="__main__":unittest.main()

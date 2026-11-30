@@ -8,10 +8,22 @@ import importlib
 import os
 import re
 import sys
+from pathlib import Path
 
-_FORBIDDEN=re.compile(r'(^|[\s/])(?:adb|input|am|termux-wake-lock|termux-wake-unlock|termux-brightness|termux-dialog)(?=$|[\s;])')
+_PRODUCTION_MEMORY = Path.home()/'.local/state/eclipse-chat-bridge/memory'
+
+_FORBIDDEN=re.compile(r'(^|[\s/])(?:adb|input|am|termux-wake-lock|termux-wake-unlock|termux-brightness|termux-dialog|termux-api|chromium|chromium-browser|google-chrome|chrome)(?=$|[\s;])')
 
 def audit(event,args):
+    if event in {'open','os.mkdir','os.rename','os.remove','os.rmdir'}:
+        paths=args[:2] if event=='os.rename' else args[:1]
+        writing=event!='open' or any(c in (args[1] or '') for c in 'wax+') or bool(args[2] & (os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND))
+        if writing:
+            for value in paths:
+                if isinstance(value,(str,bytes,os.PathLike)):
+                    path=Path(os.fsdecode(value)).absolute()
+                    if path==_PRODUCTION_MEMORY or _PRODUCTION_MEMORY in path.parents:
+                        raise PermissionError('OFFLINE_DEVICE_BOUNDARY: production telemetry state write forbidden')
     if event in {'subprocess.Popen','os.system','os.exec','os.posix_spawn'}:
         def flatten(value):
             if isinstance(value,(list,tuple)):return ' '.join(flatten(v) for v in value)
@@ -30,5 +42,13 @@ def forbid_lifecycle(*args,**kwargs):
 def pytest_configure(config):
     sys.addaudithook(audit)
     lifecycle=importlib.import_module('bridge_device_lifecycle')
-    lifecycle.screen_auth_enabled=lambda:False
-    lifecycle.execute_with_device=forbid_lifecycle
+    original=lifecycle.screen_auth_enabled
+    production_home=Path.home()
+    # Ignore inherited production opt-in in this child only. Tests may still
+    # exercise explicit env/path fixtures and fake backends normally.
+    os.environ.pop('ECLIPSE_BRIDGE_SCREEN_AUTH',None)
+    def isolated_screen_auth(path=None,environ=None):
+        if path is None and environ is None and Path.home()==production_home and 'ECLIPSE_BRIDGE_SCREEN_AUTH' not in os.environ:
+            return False
+        return original(path,environ)
+    lifecycle.screen_auth_enabled=isolated_screen_auth

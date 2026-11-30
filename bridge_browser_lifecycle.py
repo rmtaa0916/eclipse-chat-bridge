@@ -70,10 +70,18 @@ def guard_live(evidence, view, reply, marker, expected_url):
     return True
 
 def _imports():
+    capability = memory.companion_status('cleanup')
+    if not capability['available']:
+        raise ProtectedSession('Cleanup unavailable: missing companion modules '+', '.join(capability['missing_modules'])+'. Memory telemetry remains available.')
     if str(memory.ENGINE) not in sys.path: sys.path.insert(0,str(memory.ENGINE))
-    from eclipse_browser_retention_policy import RetentionEvidence, eligible_for_review
-    from eclipse_device_lease import device_lease
-    from eclipse_collaboration_transport import CDP, BrowserProviders, http_json
+    try:
+        from eclipse_browser_retention_policy import RetentionEvidence, eligible_for_review
+        from eclipse_device_lease import device_lease
+        from eclipse_collaboration_transport import CDP, BrowserProviders, http_json
+        if not all(callable(value) for value in (RetentionEvidence, eligible_for_review, device_lease, CDP, BrowserProviders, http_json)):
+            raise TypeError('Unsupported cleanup contract')
+    except Exception as error:
+        raise ProtectedSession('Cleanup unavailable: companion contract error ('+type(error).__name__+'). Memory telemetry remains available.') from error
     return RetentionEvidence,eligible_for_review,device_lease,CDP,BrowserProviders,http_json
 
 def read_receipt(con):

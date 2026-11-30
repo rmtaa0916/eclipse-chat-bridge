@@ -397,17 +397,7 @@ class Menu:
 
     def memory_recovery(self):
         import bridge_memory_resources as memory
-        if str(memory.ENGINE) not in sys.path:
-            sys.path.insert(0, str(memory.ENGINE))
-        from eclipse_memory_advisory import sample, advise
-        try:
-            admission = advise(sample())
-        except (OSError, ValueError):
-            admission = "UNKNOWN"
-        self.show({"new_task_admission": admission,
-                   "automatic_browser_restart": False,
-                   "recovery": "Use the existing profile and binding. Do not replay unanswered prompts.",
-                   "memory_gate": "Only ALLOW_NEW_WORK admits new tasks."})
+        self.show(memory.recovery_readiness())
         self.pause()
 
     def storage_info(self):

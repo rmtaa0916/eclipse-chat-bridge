@@ -6,11 +6,16 @@ from pathlib import Path, PurePosixPath
 import re
 
 REQUIRED = frozenset({
+    'bridge_control_menu.py', 'bridge_status_panel.py', 'bin/BRIDGE-managed',
+    'docs/BRIDGE_CONTROL_CENTER.md',
     'watch.py', 'bridge.py', 'bridge_queue.py', 'bridge_supervisor.py',
     'bridge_housekeeping_auto.py', 'bridge_doc_sync.py', 'bridge_deployment.py',
     'bridge_presentation.py', 'bridge_ui_state.py',
     'bridge_receipt_recovery.py', 'bridge_ui.py', 'latest_response_slot.py',
     'docs/BRIDGE_CHATGPT.md', 'docs/BRIDGE_GEMINI.md', 'docs/BRIDGE_DOC_SYNC.md',
+    'bridge_device_lifecycle.py', 'bridge_screen_auth.py', 'bridge_archive_compression.py',
+    'context_snapshot.py', 'result_reader.py', 'priority_discovery.py', 'gemini_protocol.py', 'housekeeping.py',
+    'docs/SCREEN_AUTH_INTEGRATION.md',
 })
 
 

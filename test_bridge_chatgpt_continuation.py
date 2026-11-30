@@ -136,6 +136,7 @@ class TestMonitorAndBridgeQueue(unittest.TestCase):
     def test_defers_while_bridge_queue_busy_then_prompts_and_completes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
+            (tmp_dir / "chatgpt_continuation_config.json").write_text('{"enabled": true}\n', encoding="utf-8")
             queue = BridgeQueue(tmp_dir / "bridge_queue.db")
             req_id = "req-1"
             status_code, _ = queue.enqueue_request(
