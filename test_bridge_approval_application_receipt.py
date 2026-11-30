@@ -18,7 +18,10 @@ class ApprovalReceiptTests(unittest.TestCase):
    first=g.apply_resolved_decision("o",did,"a");self.assertTrue(first["applied"])
    self.assertIn(e.graph.get_task("o","gate").status,{"READY","APPROVED"})
    restarted=TelegramDecisionGateway(GoalEngine(root/"bridge_goals.db"))
-   self.assertEqual(restarted.apply_resolved_decision("o",did,"a"),first)
+   replay=restarted.apply_resolved_decision("o",did,"a")
+   self.assertFalse(replay["applied"])
+   self.assertEqual(replay["reason"],"already_applied")
+   self.assertEqual(replay["application_receipt"],first)
    with closing(e._connect()) as c:
     self.assertEqual(c.execute("SELECT COUNT(*) FROM decision_application_receipts").fetchone()[0],1)
    seen=[]

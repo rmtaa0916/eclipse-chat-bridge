@@ -77,6 +77,9 @@ class AtomicApprovalTests(unittest.TestCase):
                 lambda _: self.gateway.apply_resolved_decision("o", did, "approve"),
                 range(2)))
         self.assertEqual(sum(bool(r["applied"]) for r in results), 1)
+        replay=next(r for r in results if not r["applied"])
+        self.assertEqual(replay["reason"],"already_applied")
+        self.assertEqual(replay["application_receipt"],next(r for r in results if r["applied"]))
         task = self.engine.graph.get_task("o", "a")
         self.assertEqual(task.status, "READY")
         self.assertEqual(task.result_receipt["approved_by_decision"], did)

@@ -223,7 +223,8 @@ class TelegramDecisionGateway:
                 if prior:
                     if prior[0]!=objective_id or prior[1]!=selected_choice_id:
                         return {"applied":False,"reason":"application_receipt_mismatch"}
-                    return json.loads(prior[2])
+                    return {"applied":False,"reason":"already_applied",
+                            "application_receipt":json.loads(prior[2])}
                 affected = sorted(set(json.loads(journal["affected_tasks_json"])))
                 if not affected:
                     return {"applied": False, "reason": "no_affected_tasks"}
