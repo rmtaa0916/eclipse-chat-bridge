@@ -49,8 +49,11 @@ class TelegramDecisionGateway:
         *,
         send_fn: Callable[[str], Any] | None = None,
         source_event_id: str | None = None,
+        scope_guard: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Generate choices via originating AI session (or send blocker notice if unavailable) and deliver."""
+        if scope_guard is not None and not scope_guard():
+            return {"status": "SCOPE_REVOKED", "decision_id": "", "choices": []}
         enriched = dict(context)
         obj_id = str(enriched["objective_id"])
         if not enriched.get("checkpoint_hash"):
@@ -61,6 +64,7 @@ class TelegramDecisionGateway:
                 enriched["origin_conv_uuid"] = obj_mem["origin_conv_uuid"]
         proposal = self.decision_engine.propose(
             enriched, source_event_id=source_event_id, queue_delivery=send_fn is not None,
+            scope_guard=scope_guard,
         )
         if send_fn is not None and proposal.get("status") in {"PENDING", "WAITING_AI_SESSION"}:
             stage = "waiting" if proposal["status"] == "WAITING_AI_SESSION" else "choices"
@@ -96,6 +100,7 @@ class TelegramDecisionGateway:
         packet = json.loads(dec["situation"])
         proposal = self.decision_engine.propose(
             packet, waiting_decision_id=decision_id, queue_delivery=send_fn is not None,
+            scope_guard=scope_guard,
         )
         if scope_guard is not None and not scope_guard():
             return {"status": "SCOPE_REVOKED", "decision_id": decision_id}
@@ -415,6 +420,7 @@ def register_default_handlers(
                 },
                 send_fn=outbound_send,
                 source_event_id=ev["event_id"],
+                scope_guard=scope_guard,
             )
             # B3: Persist delivery failure for downstream retry/alerting.
             if not result.get("delivery_confirmed", True):

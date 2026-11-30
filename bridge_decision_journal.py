@@ -68,10 +68,14 @@ class DecisionJournal:
         affected_task_ids: list[str] | tuple[str, ...] = (),
         decision_id: str | None = None,
         delivery_factory: Callable[[str], str] | None = None,
+        scope_guard: Callable[[], bool] | None = None,
     ) -> str:
         decision_id = decision_id or f"dec-{uuid.uuid4().hex[:10]}"
         now = time.time()
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                raise PermissionError("contextual_scope_revoked")
             cur = conn.execute(
                 """
                 INSERT INTO decision_journal (
@@ -167,9 +171,13 @@ class DecisionJournal:
         situation: str, choices: list[dict[str, Any]], recommended_id: str,
         affected_task_ids: list[str],
         delivery_text: str | None = None,
+        scope_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Materialize an authorized AI response exactly once on the existing waiting record."""
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if scope_guard is not None and not scope_guard():
+                return False
             cur = conn.execute(
                 """UPDATE decision_journal SET situation=?, choices_json=?, affected_tasks_json=?,
                           recommended_id=?, status='PENDING'
