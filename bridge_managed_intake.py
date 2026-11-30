@@ -179,7 +179,8 @@ def _admit(engine: GoalEngine, plans):
 
 def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
                          min_interval_sec=5.0, send_fn=None, response_path=None, scope_guard=None,
-                         allow_dependencies=False):
+                         allow_dependencies=False, allow_origin_cdp=False, rebind_path=None,
+                         cdp_generator=None):
     """Watcher entry point; fail closed when local operator configuration is absent."""
     active = os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1" if enabled is None else bool(enabled)
     if not active:
@@ -196,6 +197,8 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
         return {"enabled":True,"blocked":"contextual_scope_revoked"}
     if allow_dependencies and scope_guard is None:
         return {"enabled":True,"blocked":"explicit_dag_scope_required"}
+    if allow_origin_cdp and scope_guard is None:
+        return {"enabled": True, "blocked": "explicit_origin_cdp_scope_required"}
     plans = _validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
     engine = GoalEngine(Path(state_dir)/"bridge_goals.db")
     accepted = _admit(engine, plans)
@@ -253,14 +256,64 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
                 "pid":os.getpid(),"thread":threading.get_native_id(),"attempt_id":node.attempt_id}}
         return result
 
-    # A local owner explicitly supplies a response from the authorized session.
-    # No automatic browser access and no inference of session authority from DB memory.
+    from bridge_telegram_decision_gateway import (
+        agentic_runtime_tick,
+        chatgpt_cdp_decision_generator,
+        resolve_authorized_origin_uuid,
+    )
+
+    rebind_source = rebind_path or os.environ.get("ECLIPSE_AGENTIC_ORIGIN_REBIND")
+
+    def _load_rebind_grant(oid):
+        if not rebind_source:
+            return None
+        try:
+            grant = _read_manifest(Path(rebind_source))
+        except (OSError, ValueError, TypeError):
+            return None
+        if not isinstance(grant, dict) or grant.get("schema_version") != 1 or grant.get("objective_id") != oid:
+            return None
+        return grant
+
+    def auto_origin_generator(packet):
+        if not allow_origin_cdp or scope_guard is None or not scope_guard():
+            return None
+        oid = str(packet.get("objective_id") or "")
+        plan = fresh_plan(oid)
+        if not plan or not plan.get("origin_conv_uuid"):
+            return None
+        if engine.current_checkpoint_hash(oid) != packet.get("checkpoint_hash"):
+            return None
+        auth_uuid = resolve_authorized_origin_uuid(
+            engine,
+            oid,
+            manifest_origin_uuid=plan["origin_conv_uuid"],
+            rebind_grant=_load_rebind_grant(oid),
+            scope_guard=scope_guard,
+        )
+        if not auth_uuid:
+            return None
+        bound_packet = {**packet, "origin_conv_uuid": auth_uuid}
+        gen = cdp_generator or chatgpt_cdp_decision_generator
+        return gen(bound_packet, conv_uuid=auth_uuid, scope_guard=scope_guard)
+
+    # A local owner explicitly supplies a response from the authorized session,
+    # or enables opt-in automatic originating-session CDP transport with scope_guard.
     response_source = response_path or os.environ.get("ECLIPSE_AGENTIC_ORIGIN_RESPONSE")
     def response_provider(waiting):
         if not response_source:
-            return None
+            return auto_origin_generator(waiting["context_packet"]) if allow_origin_cdp else None
         plan = fresh_plan(waiting["objective_id"])
         if not plan or not plan.get("origin_conv_uuid"):
+            return None
+        auth_uuid = resolve_authorized_origin_uuid(
+            engine,
+            waiting["objective_id"],
+            manifest_origin_uuid=plan["origin_conv_uuid"],
+            rebind_grant=_load_rebind_grant(waiting["objective_id"]),
+            scope_guard=scope_guard,
+        )
+        if not auth_uuid:
             return None
         try:
             envelope = _read_manifest(Path(response_source))
@@ -273,8 +326,7 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
                 or envelope["objective_id"] != waiting["objective_id"]
                 or envelope["decision_id"] != waiting["decision_id"]
                 or envelope["checkpoint_hash"] != waiting["checkpoint_hash"]
-                or envelope["origin_conv_uuid"] != plan["origin_conv_uuid"]
-                or waiting["context_packet"].get("origin_conv_uuid") != plan["origin_conv_uuid"]):
+                or envelope["origin_conv_uuid"] != auth_uuid):
             return None
         raw = envelope["response"]
         if (not isinstance(raw, dict) or not isinstance(raw.get("choices"), list)
@@ -283,11 +335,11 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
             return None
         return raw
 
-    from bridge_telegram_decision_gateway import agentic_runtime_tick
     if send_fn is None:
         from bridge_agentic_telegram_transport import make_sender
         send_fn = make_sender(state_dir)
     result = agentic_runtime_tick(state_dir, enabled=True, min_interval_sec=0,
+        ai_generator=auto_origin_generator if allow_origin_cdp else None,
         executor=dispatch, allowed_objectives=frozenset(accepted), send_fn=send_fn,
         waiting_response_provider=response_provider,scope_guard=scope_guard,
         max_workers=2 if allow_dependencies else 4)

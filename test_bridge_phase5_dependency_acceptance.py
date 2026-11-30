@@ -216,6 +216,18 @@ class Phase5DependencyAcceptanceTests(unittest.TestCase):
             self.assertEqual(gw.journal.get(did)["status"], "PENDING")
             self.assertEqual(engine.graph.get_task("obj_mod", "gate").status, "WAITING_APPROVAL")
 
+            # Non-reply "Modify instructions: approve gate" must NOT bypass reply-to-notification guard
+            non_reply_update = {
+                "message": {
+                    "text": "Modify instructions: approve gate",
+                    "from": {"id": 999, "is_bot": False},
+                    "chat": {"id": 999, "type": "private"},
+                }
+            }
+            self.assertIsNone(router(non_reply_update))
+            self.assertEqual(gw.journal.get(did)["status"], "PENDING")
+            self.assertEqual(engine.graph.get_task("obj_mod", "gate").status, "WAITING_APPROVAL")
+
             # Valid narrow directive transitions gate and records atomic receipt
             ok_update = {
                 "message": {

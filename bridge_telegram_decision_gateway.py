@@ -436,14 +436,138 @@ def _matches_origin_tab(tab: dict[str, Any], conv_uuid: str) -> bool:
         return False
 
 
+def authorize_origin_rebind(
+    engine: GoalEngine,
+    bus: EventBus,
+    *,
+    objective_id: str,
+    from_conv_uuid: str,
+    to_conv_uuid: str,
+    checkpoint_hash: str,
+    reason: str = "origin_session_unavailable",
+    expected_manifest_origin: str | None = None,
+    scope_guard: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Explicitly rebind an objective's originating ChatGPT session with checkpoint & audit fencing (AT14)."""
+    if scope_guard is None or not scope_guard():
+        return {"rebound": False, "reason": "scope_guard_required_or_revoked"}
+    try:
+        from_canon = str(UUID(str(from_conv_uuid)))
+        to_canon = str(UUID(str(to_conv_uuid)))
+    except (ValueError, TypeError):
+        return {"rebound": False, "reason": "invalid_conv_uuid"}
+    if from_canon != from_conv_uuid or to_canon != to_conv_uuid or from_canon == to_canon:
+        return {"rebound": False, "reason": "invalid_rebind_pair"}
+    if expected_manifest_origin is not None and expected_manifest_origin != from_canon:
+        return {"rebound": False, "reason": "manifest_origin_mismatch"}
+
+    with closing(engine._connect()) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        obj = conn.execute("SELECT status FROM objectives WHERE objective_id = ?", (objective_id,)).fetchone()
+        if not obj or obj["status"] != "ACTIVE":
+            return {"rebound": False, "reason": "objective_not_active"}
+        orig_row = conn.execute(
+            "SELECT value_json FROM working_memory WHERE objective_id = ? AND category = 'objective' AND mem_key = 'origin_conv_uuid'",
+            (objective_id,),
+        ).fetchone()
+        if not orig_row or json.loads(orig_row[0]) != from_canon:
+            return {"rebound": False, "reason": "origin_uuid_mismatch"}
+        live_cp = engine.current_checkpoint_hash(objective_id, conn=conn)
+        if not checkpoint_hash or live_cp != checkpoint_hash:
+            return {"rebound": False, "reason": "checkpoint_mismatch", "current_checkpoint_hash": live_cp}
+
+        now = time.time()
+        record = {
+            "objective_id": objective_id,
+            "from_conv_uuid": from_canon,
+            "to_conv_uuid": to_canon,
+            "checkpoint_hash": live_cp,
+            "reason": str(reason or "origin_session_unavailable")[:200],
+            "authorized_at": now,
+        }
+        record["rebind_digest"] = hashlib.sha256(
+            json.dumps(
+                {k: record[k] for k in ("objective_id", "from_conv_uuid", "to_conv_uuid", "checkpoint_hash", "reason")},
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        conn.execute(
+            """INSERT INTO working_memory (objective_id, category, mem_key, value_json, updated_at)
+               VALUES (?, 'objective', 'origin_session_rebind', ?, ?)
+               ON CONFLICT(objective_id, category, mem_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at""",
+            (objective_id, json.dumps(record), now),
+        )
+        bus.publish_in_transaction(
+            conn,
+            "session.rebound",
+            {"from_conv_uuid": from_canon, "to_conv_uuid": to_canon, "checkpoint_hash": live_cp, "rebind_digest": record["rebind_digest"]},
+            objective_id=objective_id,
+            dedupe_key=f"rebind:{objective_id}:{record['rebind_digest']}",
+        )
+    return {"rebound": True, **record}
+
+
+def resolve_authorized_origin_uuid(
+    engine: GoalEngine,
+    objective_id: str,
+    *,
+    manifest_origin_uuid: str | None,
+    rebind_grant: dict[str, Any] | None = None,
+    scope_guard: Callable[[], bool] | None = None,
+) -> str | None:
+    """Resolve the currently authorized originating ChatGPT session UUID, or None (AT05, AT14)."""
+    if scope_guard is not None and not scope_guard():
+        return None
+    if not manifest_origin_uuid:
+        return None
+    try:
+        if str(UUID(str(manifest_origin_uuid))) != manifest_origin_uuid:
+            return None
+    except (ValueError, TypeError):
+        return None
+
+    with closing(engine._connect()) as conn:
+        orig_row = conn.execute(
+            "SELECT value_json FROM working_memory WHERE objective_id = ? AND category = 'objective' AND mem_key = 'origin_conv_uuid'",
+            (objective_id,),
+        ).fetchone()
+        if not orig_row or json.loads(orig_row[0]) != manifest_origin_uuid:
+            return None
+        if rebind_grant is None:
+            return manifest_origin_uuid
+
+        rebind_row = conn.execute(
+            "SELECT value_json FROM working_memory WHERE objective_id = ? AND category = 'objective' AND mem_key = 'origin_session_rebind'",
+            (objective_id,),
+        ).fetchone()
+        if not rebind_row:
+            return None
+        stored = json.loads(rebind_row[0])
+        live_cp = engine.current_checkpoint_hash(objective_id, conn=conn)
+        if (
+            rebind_grant.get("objective_id") != objective_id
+            or rebind_grant.get("from_conv_uuid") != manifest_origin_uuid
+            or rebind_grant.get("to_conv_uuid") != stored.get("to_conv_uuid")
+            or rebind_grant.get("checkpoint_hash") != live_cp
+            or stored.get("checkpoint_hash") != live_cp
+            or stored.get("from_conv_uuid") != manifest_origin_uuid
+        ):
+            return None
+        return str(stored["to_conv_uuid"])
+
+
 def chatgpt_cdp_decision_generator(
     context_packet: dict[str, Any],
     *,
     conv_uuid: str | None = None,
     cdp_http_url: str = "http://127.0.0.1:9222",
+    scope_guard: Callable[[], bool] | None = None,
 ) -> dict[str, Any] | None:
-    """Ask the authorized originating ChatGPT session over CDP for contextual JSON choices (I2, B2)."""
+    """Ask the authorized originating ChatGPT session over CDP for contextual JSON choices (I2, B2, AT04)."""
     # Only the explicitly authorized caller may specify the origin binding.
+    if scope_guard is not None and not scope_guard():
+        return None
     target_uuid = str(conv_uuid or "")
     if not target_uuid or context_packet.get("origin_conv_uuid") != target_uuid:
         return None
@@ -468,7 +592,9 @@ def chatgpt_cdp_decision_generator(
         )
 
         def _ask() -> dict[str, Any] | None:
-            # B2: Re-verify tab is still present and authorized before submitting.
+            # B2 + AT05: Re-verify tab and scope authorization before submitting.
+            if scope_guard is not None and not scope_guard():
+                return None
             recheck = requests.get(f"{cdp_http_url}/json/list", timeout=2.0).json()
             matching = [t for t in recheck if _matches_origin_tab(t, target_uuid)]
             live = matching[0] if len(matching) == 1 else None
@@ -482,6 +608,8 @@ def chatgpt_cdp_decision_generator(
                 deadline = time.time() + 60.0
                 while time.time() < deadline:
                     time.sleep(2.0)
+                    if scope_guard is not None and not scope_guard():
+                        return None
                     st = cdp.get_dom_state()
                     if st.assistant_count > before.assistant_count and not st.is_streaming and st.last_assistant_text:
                         txt = st.last_assistant_text
