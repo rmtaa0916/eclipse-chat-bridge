@@ -9,8 +9,11 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from eclipse_gemini_recovery import RecoveryGate, RecoveryDeferred, atomic_json, guard_step
-import eclipse_gemini_headless_guard as guard
+try:
+    from eclipse_gemini_recovery import RecoveryGate, RecoveryDeferred, atomic_json, guard_step
+    import eclipse_gemini_headless_guard as guard
+except ImportError as exc:
+    raise unittest.SkipTest(f"External ECLIPSE companion unavailable: {exc}")
 import bridge_gemini_recovery as bridge
 from correction_journal import Journal
 from escalation_handoff import Handoff
