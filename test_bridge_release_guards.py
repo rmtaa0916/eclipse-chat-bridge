@@ -118,5 +118,39 @@ class ReleaseGuards(unittest.TestCase):
             self.assertEqual(g2.apply_resolved_decision("o",d2["decision_id"],"approve")["updated_tasks"],["t"])
             self.assertTrue(sch._check_capability(e.graph.get_task("o","t"))[0])
 
+    def test_expired_scheduler_owner_cannot_renew_or_release_replacement(self):
+        import sqlite3
+        import time
+        from bridge_scheduler import MultiLaneScheduler
+        from bridge_resource_governor import ResourceGovernor
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td)/"db"
+            engine = GoalEngine(db)
+            engine.create_objective("o","fencing")
+            engine.add_milestone("o","t","task",lane="read_only")
+            def governor():
+                return ResourceGovernor(
+                    admit_fn=lambda **kw: (True, "ok", {"mem_available_kib": 4000000}),
+                    load_fn=lambda: (0, 0, 0))
+            a = MultiLaneScheduler(db_path=db, governor=governor())
+            b = MultiLaneScheduler(db_path=db, governor=governor())
+            old = engine.graph.get_task("o","t")
+            fresh = engine.graph.get_task("o","t")
+            self.assertTrue(a.acquire(old))
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE scheduler_locks SET lease_expires_at=?", (time.time()-1,))
+            self.assertFalse(a.renew_lock(old))
+            self.assertTrue(b.acquire(fresh))
+            self.assertFalse(a.renew_lock(old))
+            a.release(old)
+            with sqlite3.connect(db) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM scheduler_locks").fetchone()[0],1)
+            self.assertTrue(b.renew_lock(fresh))
+            b.release(fresh)
+            with sqlite3.connect(db) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM scheduler_locks").fetchone()[0],0)
+            self.assertEqual(a.governor.reserved_kib(),0)
+            self.assertEqual(b.governor.reserved_kib(),0)
+
 if __name__ == "__main__":
     unittest.main()
