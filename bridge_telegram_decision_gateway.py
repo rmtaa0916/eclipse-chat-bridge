@@ -13,6 +13,7 @@ from typing import Any, Callable
 from bridge_capability_registry import CapabilityRegistry
 from bridge_decision_engine import DecisionEngine
 from bridge_decision_journal import DecisionJournal
+from bridge_decision_outbox import DecisionOutbox
 from bridge_decision_validator import DecisionValidator
 from bridge_event_bus import EventBus
 from bridge_goal_engine import GoalEngine
@@ -35,6 +36,7 @@ class TelegramDecisionGateway:
         self.registry = registry or CapabilityRegistry(load_defaults=True)
         self.bus = bus or EventBus(engine.db_path)
         self.journal = DecisionJournal(engine.db_path)
+        self.outbox = DecisionOutbox(engine.db_path)
         self.validator = DecisionValidator(self.registry)
         self.decision_engine = DecisionEngine(self.validator, self.journal, ai_generator=ai_generator)
         self.interpreter = InstructionInterpreter(self.engine, registry=self.registry)
@@ -44,6 +46,7 @@ class TelegramDecisionGateway:
         context: dict[str, Any],
         *,
         send_fn: Callable[[str], Any] | None = None,
+        source_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Generate choices via originating AI session (or send blocker notice if unavailable) and deliver."""
         enriched = dict(context)
@@ -54,15 +57,22 @@ class TelegramDecisionGateway:
             obj_mem = self.engine.store.get_memory(obj_id, "objective")
             if obj_mem.get("origin_conv_uuid"):
                 enriched["origin_conv_uuid"] = obj_mem["origin_conv_uuid"]
-        proposal = self.decision_engine.propose(enriched)
-        if send_fn is not None:
-            # B3: Track delivery outcome; never silently drop failures.
-            try:
-                delivered = send_fn(proposal["telegram_text"])
-            except Exception:
-                delivered = False
-            proposal["delivery_confirmed"] = bool(delivered)
+        proposal = self.decision_engine.propose(
+            enriched, source_event_id=source_event_id, queue_delivery=send_fn is not None,
+        )
+        if send_fn is not None and proposal.get("status") in {"PENDING", "WAITING_AI_SESSION"}:
+            stage = "waiting" if proposal["status"] == "WAITING_AI_SESSION" else "choices"
+            status = self.outbox.deliver(proposal["decision_id"], stage, send_fn,
+                checkpoint_current=self._checkpoint_current if source_event_id else None)
+            proposal["delivery_status"] = status
+            proposal["delivery_confirmed"] = status == "SENT"
         return proposal
+
+    def _checkpoint_current(self, objective_id: str, checkpoint_hash: str) -> bool:
+        try:
+            return self.engine.current_checkpoint_hash(objective_id) == checkpoint_hash
+        except KeyError:
+            return False
 
     def resume_waiting_decision(
         self, decision_id: str, *, send_fn: Callable[[str], Any] | None = None,
@@ -76,14 +86,14 @@ class TelegramDecisionGateway:
         if self.decision_engine.ai_generator is None:
             return {"status": "WAITING_AI_SESSION", "decision_id": decision_id}
         packet = json.loads(dec["situation"])
-        proposal = self.decision_engine.propose(packet, waiting_decision_id=decision_id)
+        proposal = self.decision_engine.propose(
+            packet, waiting_decision_id=decision_id, queue_delivery=send_fn is not None,
+        )
         if proposal.get("status") == "PENDING" and send_fn is not None:
-            if self.engine.current_checkpoint_hash(dec["objective_id"]) != dec["checkpoint_hash"]:
-                return {"status": "STALE_REJECTED", "decision_id": decision_id}
-            try:
-                proposal["delivery_confirmed"] = bool(send_fn(proposal["telegram_text"]))
-            except Exception:
-                proposal["delivery_confirmed"] = False
+            status = self.outbox.deliver(decision_id, "choices", send_fn,
+                                         checkpoint_current=self._checkpoint_current)
+            proposal["delivery_status"] = status
+            proposal["delivery_confirmed"] = status == "SENT"
         return proposal
 
     def handle_telegram_reply(
@@ -213,8 +223,8 @@ class TelegramDecisionGateway:
         return {"applied": True, "action": action}
 
 
-def send_telegram_notification(text: str) -> bool:
-    """Deliver outbound decision/blocker message via configured Telegram Bot API (B3)."""
+def send_telegram_notification(text: str) -> bool | None:
+    """True = confirmed; False = known unsent; None = ambiguous, do not replay."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("ECLIPSE_TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("ECLIPSE_TELEGRAM_CHAT_ID")
     if not token or not chat_id:
@@ -226,9 +236,17 @@ def send_telegram_notification(text: str) -> bool:
             json={"chat_id": chat_id, "text": text},
             timeout=5.0,
         )
-        return resp.ok
-    except Exception:
+        body = resp.json()
+        if resp.ok and isinstance(body, dict) and body.get("ok") is True:
+            return True
+        if (400 <= resp.status_code < 500 and resp.status_code != 429
+                and isinstance(body, dict) and body.get("ok") is False):
+            return False
+        return None  # Includes throttling, server failures, malformed or ambiguous replies.
+    except ImportError:
         return False
+    except Exception:
+        return None
 
 
 def register_default_handlers(
@@ -280,6 +298,7 @@ def register_default_handlers(
                     "missing_capability": p.get("capability"),
                 },
                 send_fn=outbound_send,
+                source_event_id=ev["event_id"],
             )
             # B3: Persist delivery failure for downstream retry/alerting.
             if not result.get("delivery_confirmed", True):
@@ -438,6 +457,10 @@ def agentic_runtime_tick(
         dispatched_cycles.append({"objective_id": obj_id, **pool.run_cycle(obj_id, effective_executor)})
 
     dispatched = bus.dispatch_pending(limit=25)
+    delivery_recovery = gateway.outbox.retry_due(
+        send_fn or send_telegram_notification, limit=2,
+        checkpoint_current=gateway._checkpoint_current,
+    )
     cleaned_locks = MultiLaneScheduler(db_path=db_path).reconcile_expired_locks()
     snapshot = build_agentic_status_snapshot(db_path)
     serialized = json.dumps(snapshot, indent=2, sort_keys=True)
@@ -449,6 +472,7 @@ def agentic_runtime_tick(
         "throttled": False,
         "dispatched_cycles": dispatched_cycles,
         "dispatched_events": len(dispatched),
+        "delivery_recovery": delivery_recovery,
         "cleaned_locks": cleaned_locks,
         "snapshot": snapshot,
     }
