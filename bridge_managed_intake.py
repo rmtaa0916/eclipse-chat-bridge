@@ -48,6 +48,45 @@ def _read_manifest(path: Path):
         os.close(fd)
 
 
+def verify_staging_grant(
+    state_dir: Path,
+    *,
+    grant_path: Path | str | None = None,
+    expected_objective_id: str | None = None,
+    expected_manifest_digest: str | None = None,
+    expected_candidate_sha: str | None = None,
+) -> dict[str, Any] | None:
+    """Validate an owner-only, expiring, objective-specific staging grant (E5, keeps ECLIPSE_AGENTIC_RUNTIME=0)."""
+    raw_path = grant_path or os.environ.get("ECLIPSE_AGENTIC_STAGING_GRANT") or (Path(state_dir) / "agentic_staging_grant.json")
+    try:
+        grant = _read_manifest(Path(raw_path))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(grant, dict) or grant.get("schema_version") != 1:
+        return None
+    if grant.get("revoked") is not False:
+        return None
+    exp = grant.get("expires_at")
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp <= time.time():
+        return None
+    oid = grant.get("objective_id")
+    digest = grant.get("manifest_digest")
+    sha = grant.get("candidate_sha")
+    if not isinstance(oid, str) or not _ID.fullmatch(oid):
+        return None
+    if not isinstance(digest, str) or not _HASH.fullmatch(digest):
+        return None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+        return None
+    if expected_objective_id is not None and oid != expected_objective_id:
+        return None
+    if expected_manifest_digest is not None and digest != expected_manifest_digest:
+        return None
+    if expected_candidate_sha is not None and sha != expected_candidate_sha:
+        return None
+    return grant
+
+
 def _validate(data, *, allow_dependencies=False):
     # V1 remains unchanged, including its digest. V2 is a separately opted-in
     # isolated read-only DAG profile; the ordinary runtime does not accept it.
@@ -77,8 +116,10 @@ def _validate(data, *, allow_dependencies=False):
             raise ValueError("invalid_task_count")
         spec = {}
         dependencies = {}
+        initial_statuses = {}
         for task in tasks:
-            if not isinstance(task, dict) or set(task) != ({"id", "path", "sha256", "depends_on"} if dag else {"id", "path", "sha256"}):
+            allowed_keys = {"id", "path", "sha256", "depends_on"} if dag else {"id", "path", "sha256"}
+            if not isinstance(task, dict) or not allowed_keys <= set(task) or not set(task) <= (allowed_keys | ({"initial_status"} if dag else set())):
                 raise ValueError("invalid_task")
             tid, relative, digest = task["id"], task["path"], task["sha256"]
             if not isinstance(tid, str) or not _ID.fullmatch(tid) or tid in spec:
@@ -98,6 +139,10 @@ def _validate(data, *, allow_dependencies=False):
                         or len(set(deps))!=len(deps) or tid in deps):
                     raise ValueError("invalid_dependencies")
                 dependencies[tid]=sorted(deps)
+                if "initial_status" in task:
+                    if task["initial_status"] != "WAITING_APPROVAL" or deps:
+                        raise ValueError("invalid_initial_status")
+                    initial_statuses[tid] = "WAITING_APPROVAL"
         plan = {"title": title, "root": str(root), "tasks": spec}
         if dag:
             if any(d not in spec for deps in dependencies.values() for d in deps):
@@ -108,6 +153,8 @@ def _validate(data, *, allow_dependencies=False):
                 if not ready:raise ValueError("dependency_cycle")
                 complete.update(ready);remaining.difference_update(ready)
             plan["dependencies"]=dependencies
+            if initial_statuses:
+                plan["initial_statuses"] = initial_statuses
         if "origin_conv_uuid" in obj:
             origin = obj["origin_conv_uuid"]
             if not isinstance(origin, str) or str(UUID(origin)) != origin:
@@ -158,11 +205,14 @@ def _admit(engine: GoalEngine, plans):
                     VALUES(?,?,?,'ACTIVE',?,0,1,?)""",
                     (oid, plan["title"], json.dumps(criteria), len(criteria)*2, now))
                 for tid, payload in plan["tasks"].items():
+                    init_status = plan.get("initial_statuses", {}).get(tid) or (
+                        "PENDING" if plan.get("dependencies", {}).get(tid) else "READY"
+                    )
                     conn.execute("""INSERT INTO task_nodes
                         (task_id,objective_id,title,lane,depends_on_json,status,attempts,max_attempts,payload_json,updated_at)
                         VALUES(?,?,?,'read_only',?,?,0,2,?,?)""",
                         (tid, oid, tid, json.dumps(plan.get("dependencies",{}).get(tid,[])),
-                         "PENDING" if plan.get("dependencies",{}).get(tid) else "READY",json.dumps(payload),now))
+                         init_status, json.dumps(payload), now))
                 memory = [("title", plan["title"]), ("acceptance_criteria", criteria),
                           ("managed_manifest_digest", plan["digest"])]
                 if "origin_conv_uuid" in plan:
@@ -180,9 +230,13 @@ def _admit(engine: GoalEngine, plans):
 def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
                          min_interval_sec=5.0, send_fn=None, response_path=None, scope_guard=None,
                          allow_dependencies=False, allow_origin_cdp=False, rebind_path=None,
-                         cdp_generator=None):
+                         cdp_generator=None, staging_grant_path=None):
     """Watcher entry point; fail closed when local operator configuration is absent."""
-    active = os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1" if enabled is None else bool(enabled)
+    grant = verify_staging_grant(state_dir, grant_path=staging_grant_path)
+    active = (
+        (os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1" or grant is not None)
+        if enabled is None else bool(enabled)
+    )
     if not active:
         return {"enabled": False}
     key = str(Path(state_dir).absolute())
@@ -190,9 +244,17 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
     if min_interval_sec > 0 and now - _LAST_CHECK.get(key, -1e9) < min_interval_sec:
         return {"enabled": True, "throttled": True}
     _LAST_CHECK[key] = now
-    source = manifest_path or os.environ.get("ECLIPSE_AGENTIC_MANIFEST")
+    source = manifest_path or os.environ.get("ECLIPSE_AGENTIC_MANIFEST") or (grant.get("manifest_path") if grant else None)
     if not source:
         return {"enabled": True, "blocked": "local_manifest_required"}
+    if scope_guard is None and grant is not None:
+        scope_guard = lambda: verify_staging_grant(
+            state_dir,
+            grant_path=staging_grant_path,
+            expected_objective_id=grant["objective_id"],
+            expected_manifest_digest=grant["manifest_digest"],
+            expected_candidate_sha=grant["candidate_sha"],
+        ) is not None
     if scope_guard is not None and not scope_guard():
         return {"enabled":True,"blocked":"contextual_scope_revoked"}
     if allow_dependencies and scope_guard is None:
@@ -200,6 +262,12 @@ def managed_runtime_tick(state_dir: Path, *, enabled=None, manifest_path=None,
     if allow_origin_cdp and scope_guard is None:
         return {"enabled": True, "blocked": "explicit_origin_cdp_scope_required"}
     plans = _validate(_read_manifest(Path(source)),allow_dependencies=allow_dependencies)
+    if grant is not None and os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") != "1":
+        # Scoped staging grant authorizes ONLY the exact granted objective_id + manifest_digest.
+        oid = grant["objective_id"]
+        if oid not in plans or plans[oid]["digest"] != grant["manifest_digest"]:
+            return {"enabled": True, "blocked": "staging_grant_manifest_mismatch"}
+        plans = {oid: plans[oid]}
     engine = GoalEngine(Path(state_dir)/"bridge_goals.db")
     accepted = _admit(engine, plans)
     executor = build_scoped_executor({oid: Path(p["root"]) for oid, p in accepted.items()})

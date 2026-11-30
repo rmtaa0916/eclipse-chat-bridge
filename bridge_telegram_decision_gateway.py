@@ -600,9 +600,11 @@ def chatgpt_cdp_decision_generator(
         if not ws_url:
             return None
 
+        import uuid
+        request_nonce = uuid.uuid4().hex[:12]
         prompt = (
             "BRIDGE contextual decision needed. Reply ONLY with JSON "
-            '{"situation":"...","recommendation":"...","risks":"...","recommended_id":"...","choices":[{"id":"...","label":"...","action":"continue_independent|defer_affected|use_alternative|request_approval|approve_task|stop_objective|inspect_evidence|modify_instructions"}]}.\n'
+            f'{{"request_nonce":"{request_nonce}","situation":"...","recommendation":"...","risks":"...","recommended_id":"...","choices":[{{"id":"...","label":"...","action":"continue_independent|defer_affected|use_alternative|request_approval|approve_task|stop_objective|inspect_evidence|modify_instructions"}}]}}.\n'
             f"Context: {json.dumps(context_packet, separators=(',', ':'))}"
         )
 
@@ -630,7 +632,10 @@ def chatgpt_cdp_decision_generator(
                         txt = st.last_assistant_text
                         start, end = txt.find("{"), txt.rfind("}")
                         if start != -1 and end > start:
-                            return json.loads(txt[start : end + 1])
+                            parsed = json.loads(txt[start : end + 1])
+                            # P2: Correlate response provenance to this exact decision request.
+                            if parsed.get("request_nonce") == request_nonce:
+                                return parsed
                 return None
             finally:
                 cdp.close()

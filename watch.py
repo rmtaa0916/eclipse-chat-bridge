@@ -657,11 +657,11 @@ def main() -> int:
                         except Exception as exc:
                             print("Continuation tick failed closed: " + type(exc).__name__, flush=True)
                     try:
-                        from bridge_managed_intake import managed_runtime_tick
+                        from bridge_managed_intake import managed_runtime_tick, verify_staging_grant
                         allow_deps = os.environ.get("ECLIPSE_AGENTIC_ALLOW_DEPENDENCIES", "0") == "1"
                         allow_cdp = os.environ.get("ECLIPSE_AGENTIC_ALLOW_ORIGIN_CDP", "0") == "1"
                         staging_scope = (
-                            (lambda: os.environ.get("ECLIPSE_AGENTIC_RUNTIME", "0") == "1")
+                            (lambda: verify_staging_grant(STATE_DIR) is not None)
                             if (allow_deps or allow_cdp) else None
                         )
                         managed_runtime_tick(

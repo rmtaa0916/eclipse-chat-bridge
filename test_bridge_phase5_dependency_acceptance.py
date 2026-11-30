@@ -260,6 +260,132 @@ class Phase5DependencyAcceptanceTests(unittest.TestCase):
                 self.assertIsNotNone(rec)
                 self.assertEqual(rec[0], "modify_instructions")
 
+    def test_e5_expiring_staging_grant_and_atomic_waiting_approval_gate(self) -> None:
+        from bridge_managed_intake import _validate, verify_staging_grant
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            work = root / "work"
+            work.mkdir()
+            (work / "g.txt").write_text("gate", encoding="utf-8")
+            (work / "a.txt").write_text("after", encoding="utf-8")
+
+            manifest = _write_owner_json(
+                root / "manifest.json",
+                {
+                    "schema_version": 2,
+                    "objectives": [
+                        {
+                            "id": "obj_e5",
+                            "title": "Atomic E5 gate",
+                            "root": str(work),
+                            "tasks": [
+                                {"id": "gate", "path": "g.txt", "sha256": _sha256(work / "g.txt"), "depends_on": [], "initial_status": "WAITING_APPROVAL"},
+                                {"id": "after", "path": "a.txt", "sha256": _sha256(work / "a.txt"), "depends_on": ["gate"]},
+                            ],
+                        }
+                    ],
+                },
+            )
+            digest = _validate(json.loads(manifest.read_text(encoding="utf-8")), allow_dependencies=True)["obj_e5"]["digest"]
+            grant_path = root / "grant.json"
+
+            # Expired grant keeps managed_runtime_tick disabled when ECLIPSE_AGENTIC_RUNTIME=0
+            _write_owner_json(
+                grant_path,
+                {
+                    "schema_version": 1,
+                    "objective_id": "obj_e5",
+                    "manifest_digest": digest,
+                    "manifest_path": str(manifest),
+                    "candidate_sha": "ef549a0",
+                    "expires_at": time.time() - 10,
+                    "revoked": False,
+                },
+            )
+            self.assertIsNone(verify_staging_grant(state_dir, grant_path=grant_path))
+            old_env = os.environ.get("ECLIPSE_AGENTIC_RUNTIME")
+            os.environ["ECLIPSE_AGENTIC_RUNTIME"] = "0"
+            try:
+                res_exp = managed_runtime_tick(
+                    state_dir, min_interval_sec=0, allow_dependencies=True, staging_grant_path=str(grant_path),
+                )
+                self.assertEqual(res_exp, {"enabled": False})
+
+                # Valid grant activates ONLY obj_e5 and admits gate atomically as WAITING_APPROVAL
+                _write_owner_json(
+                    grant_path,
+                    {
+                        "schema_version": 1,
+                        "objective_id": "obj_e5",
+                        "manifest_digest": digest,
+                        "manifest_path": str(manifest),
+                        "candidate_sha": "ef549a0",
+                        "expires_at": time.time() + 300,
+                        "revoked": False,
+                    },
+                )
+                res_ok = managed_runtime_tick(
+                    state_dir, min_interval_sec=0, allow_dependencies=True,
+                    staging_grant_path=str(grant_path), send_fn=lambda _t: True,
+                )
+                self.assertTrue(res_ok["enabled"])
+                self.assertEqual(res_ok["dispatched_cycles"][0]["executed"], [])
+                engine = GoalEngine(state_dir / "bridge_goals.db")
+                self.assertEqual(engine.graph.get_task("obj_e5", "gate").status, "WAITING_APPROVAL")
+                self.assertEqual(engine.graph.get_task("obj_e5", "after").status, "PENDING")
+            finally:
+                if old_env is None:
+                    os.environ.pop("ECLIPSE_AGENTIC_RUNTIME", None)
+                else:
+                    os.environ["ECLIPSE_AGENTIC_RUNTIME"] = old_env
+
+    def test_e5_cdp_request_nonce_provenance_correlation(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from bridge_telegram_decision_gateway import chatgpt_cdp_decision_generator
+
+        orig = "6b0d116e-bec8-83ec-992f-d7ec0eafcc0d"
+        tabs = [{"id": "t1", "type": "page", "url": f"https://chatgpt.com/c/{orig}", "webSocketDebuggerUrl": "ws://127.0.0.1/1"}]
+        submitted: list[str] = []
+
+        class FakeCDP:
+            def __init__(self, _ws):
+                self.calls = 0
+
+            def get_dom_state(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return SimpleNamespace(assistant_count=1, is_streaming=False, last_assistant_text="old")
+                if self.calls == 2:
+                    # First reply has wrong nonce -> must be ignored
+                    return SimpleNamespace(assistant_count=2, is_streaming=False, last_assistant_text='{"request_nonce":"wrong","choices":[]}')
+                # Extract exact nonce from submitted prompt
+                marker = '"request_nonce":"'
+                idx = submitted[0].find(marker) + len(marker)
+                nonce = submitted[0][idx : idx + 12]
+                return SimpleNamespace(
+                    assistant_count=2,
+                    is_streaming=False,
+                    last_assistant_text=json.dumps({"request_nonce": nonce, "choices": [{"id": "stop", "label": "Stop", "action": "stop_objective"}]}),
+                )
+
+            def submit_prompt(self, prompt):
+                submitted.append(prompt)
+                return True
+
+            def close(self):
+                pass
+
+        with patch("requests.get", return_value=SimpleNamespace(json=lambda: tabs)), \
+             patch("bridge_chatgpt_continuation.CDPClient", FakeCDP), \
+             patch("bridge_device_lifecycle.execute_with_device", lambda _req, fn: fn()), \
+             patch("time.sleep"):
+            out = chatgpt_cdp_decision_generator({"objective_id": "o1", "origin_conv_uuid": orig}, conv_uuid=orig)
+        self.assertIsNotNone(out)
+        self.assertEqual(out["choices"][0]["id"], "stop")
+
 
 if __name__ == "__main__":
     unittest.main()
