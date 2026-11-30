@@ -29,7 +29,7 @@ class PollOwner:
             self.fd=None
 
 class Poller:
-    def __init__(self,lane,bot_id,legacy_handler,*,agentic_handler=None,isolated_staging_handler=None):
+    def __init__(self,lane,bot_id,legacy_handler,*,agentic_handler=None,isolated_staging_handler=None,diagnostic=None):
         if type(bot_id) is not int or bot_id<=0 or not callable(legacy_handler):
             raise ValueError("verified bot identity and legacy routing required")
         self.lane=lane
@@ -39,6 +39,8 @@ class Poller:
         self.legacy=legacy_handler
         self.agentic_handler=agentic_handler
         self.isolated_staging_handler=isolated_staging_handler
+        self.diagnostic=diagnostic
+        self._last_pending_diagnostic=None
         self.j.db.execute("CREATE TABLE IF NOT EXISTS telegram_cursor(bot_id INTEGER PRIMARY KEY,next_offset INTEGER NOT NULL)")
     def cursor(self):
         r=self.j.db.execute("SELECT next_offset FROM telegram_cursor WHERE bot_id=?",(self.bot_id,)).fetchone()
@@ -100,13 +102,31 @@ class Poller:
                     m=v.get("message")
                     txt=m.get("text") if isinstance(m,dict) else None
                     return isinstance(txt,str) and txt.startswith("DECISION stage-")
-                if self.isolated_staging_handler is not None and not staging_candidate(u):
-                    for later in ordered[i+1:]:
-                        if staging_candidate(later):
-                            if self.isolated_staging_handler(later) is False:
-                                break
+                head_stage=staging_candidate(u)
+                candidates=[v for v in ordered[i+1:] if staging_candidate(v)]
+                handled=pending=ignored=0
+                if self.isolated_staging_handler is not None and not head_stage:
+                    for later in candidates:
+                        routed=self.isolated_staging_handler(later)
+                        if routed is False:
+                            pending+=1
+                            break
+                        if routed is True:handled+=1
+                        else:ignored+=1
+                # Counts and booleans only. Never store message text, sender IDs,
+                # message IDs, update IDs, or credentials in this diagnostic.
+                diagnostic={"batch_size":len(ordered),"head_stage_candidate":head_stage,
+                    "later_stage_candidates":len(candidates),"later_stage_handled":handled,
+                    "later_stage_pending":pending,"later_stage_ignored":ignored,
+                    "scan_skipped":head_stage or self.isolated_staging_handler is None}
+                if self.diagnostic is not None and diagnostic!=self._last_pending_diagnostic:
+                    try:
+                        self.diagnostic(diagnostic)
+                        self._last_pending_diagnostic=diagnostic
+                    except Exception:pass # diagnostics must not affect routing or cursor
                 return "ROUTE_PENDING"
             self.advance(n+1)
+        self._last_pending_diagnostic=None
         return "OK"
 
 def supervised_loop(stop_event,owner_path,factory,status=lambda x:None):

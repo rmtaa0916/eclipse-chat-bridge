@@ -73,6 +73,7 @@ class LiveStagingTests(unittest.TestCase):
         reply["update_id"]=11
         other={"update_id":12,"message":{"text":"unrelated"}}
         legacy_calls=[]
+        diagnostics=[]
         def api(method,payload):
             self.assertEqual(method,"getUpdates")
             self.assertEqual(payload["offset"],10)
@@ -80,7 +81,7 @@ class LiveStagingTests(unittest.TestCase):
         lane=SimpleNamespace(api=api,h=SimpleNamespace(j=journal),
                              handle_callback=lambda u:"IGNORED")
         poller=Poller(lane,123,lambda u:legacy_calls.append(u["update_id"]) or False,
-                      agentic_handler=self.route,isolated_staging_handler=self.route)
+                      agentic_handler=self.route,isolated_staging_handler=self.route,diagnostic=diagnostics.append)
         poller.advance(10)
         self.assertEqual(poller.step(0),"ROUTE_PENDING")
         self.assertEqual(poller.cursor(),10)
@@ -90,6 +91,9 @@ class LiveStagingTests(unittest.TestCase):
         self.assertEqual(poller.cursor(),10)
         self.assertEqual(finish(self.root)["attempts"],1)
         self.assertEqual(legacy_calls,[10,10])
+        self.assertEqual(diagnostics,[{"batch_size":3,"head_stage_candidate":False,
+            "later_stage_candidates":1,"later_stage_handled":1,"later_stage_pending":0,
+            "later_stage_ignored":0,"scan_skipped":False}])
 
     def test_pending_staging_head_does_not_reorder_staging(self):
         journal=Journal(self.root/"poll.db")
@@ -99,18 +103,35 @@ class LiveStagingTests(unittest.TestCase):
         second=self.update(choice=2)
         second["update_id"]=11
         seen=[]
+        diagnostics=[]
         def isolated(u):
             seen.append(u["update_id"])
             return False
         lane=SimpleNamespace(api=lambda method,payload:{"ok":True,"result":[first,second]},
                              h=SimpleNamespace(j=journal),handle_callback=lambda u:"IGNORED")
         poller=Poller(lane,123,lambda u:False,agentic_handler=isolated,
-                      isolated_staging_handler=isolated)
+                      isolated_staging_handler=isolated,diagnostic=diagnostics.append)
         poller.advance(10)
         self.assertEqual(poller.step(0),"ROUTE_PENDING")
         self.assertEqual(seen,[10])
+        self.assertEqual(diagnostics,[{"batch_size":2,"head_stage_candidate":True,
+            "later_stage_candidates":1,"later_stage_handled":0,"later_stage_pending":0,
+            "later_stage_ignored":0,"scan_skipped":True}])
         self.assertEqual(poller.cursor(),10)
         self.assertEqual(status(self.root)["decision_status"],"PENDING")
+
+    def test_diagnostic_failure_does_not_advance_pending_cursor(self):
+        journal=Journal(self.root/"poll-failure.db")
+        self.addCleanup(journal.close)
+        lane=SimpleNamespace(api=lambda method,payload:{"ok":True,"result":[self.update()]},
+                             h=SimpleNamespace(j=journal),handle_callback=lambda u:"IGNORED")
+        def broken(_):
+            raise OSError("diagnostic unavailable")
+        poller=Poller(lane,123,lambda u:False,agentic_handler=lambda u:False,
+                      diagnostic=broken)
+        poller.advance(1)
+        self.assertEqual(poller.step(0),"ROUTE_PENDING")
+        self.assertEqual(poller.cursor(),1)
 
     def test_second_prepare_refuses_duplicate(self):
         with self.assertRaises(FileExistsError):

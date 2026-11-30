@@ -47,6 +47,14 @@ def write_status(root,state):
     with os.fdopen(fd,"w") as f:json.dump({"state":state,"updated_at":time.time()},f)
     os.replace(t,p)
 
+def write_route_diagnostic(root,diagnostic):
+    p=root/"telegram_route_diagnostic.json"
+    t=root/("telegram_route_diagnostic."+str(os.getpid())+".tmp")
+    fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w") as f:
+        json.dump({"observed_at":time.time(),**diagnostic},f,sort_keys=True)
+    os.replace(t,p)
+
 class ManagedPoller(Poller):
     def route(self, update):
         from bridge_correction_actions import inspect_callback
@@ -96,7 +104,8 @@ def make_factory(root,config,api_factory=TelegramAPI,legacy_handler=None,*,legac
                     routed = staging(update)
                     return agentic(update) if routed is None else routed
                 yield ManagedPoller(Lane(h,api),bot,legacy,agentic_handler=route_decision,
-                                     isolated_staging_handler=staging)
+                                     isolated_staging_handler=staging,
+                                     diagnostic=lambda data:write_route_diagnostic(root,data))
             finally:j.close()
     return factory
 
