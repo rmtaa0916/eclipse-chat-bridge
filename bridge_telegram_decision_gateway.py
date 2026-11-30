@@ -460,6 +460,11 @@ def build_agentic_status_snapshot(db_path: Path) -> dict[str, Any]:
         pending_decisions = 0
         if "decision_journal" in tables:
             pending_decisions = int(conn.execute("SELECT COUNT(*) FROM decision_journal WHERE status = 'PENDING'").fetchone()[0])
+        waiting_ai=0
+        exhausted=0
+        if "decision_journal" in tables:
+            waiting_ai=int(conn.execute("SELECT COUNT(*) FROM decision_journal WHERE status='WAITING_AI_SESSION'").fetchone()[0])
+            exhausted=int(conn.execute("SELECT COUNT(*) FROM decision_journal WHERE status='RECOVERY_EXHAUSTED'").fetchone()[0])
         pending_events = 0
         if "bridge_events" in tables:
             pending_events = int(conn.execute("SELECT COUNT(*) FROM bridge_events WHERE status != 'ACKED'").fetchone()[0])
@@ -467,6 +472,8 @@ def build_agentic_status_snapshot(db_path: Path) -> dict[str, Any]:
         "objectives": objectives,
         "pending_decisions": pending_decisions,
         "pending_events": pending_events,
+        "waiting_ai_decisions": waiting_ai,
+        "recovery_exhausted": exhausted,
     }
 
 
@@ -534,6 +541,9 @@ def agentic_runtime_tick(
     else:
         dispatched += [eid for oid in sorted(allowed_objectives)
                       for eid in bus.dispatch_pending(objective_id=oid, limit=3, isolate_failures=True)]
+    refreshed_contexts=gateway.journal.refresh_stale_context(
+        live_checkpoint=lambda oid,c:engine.current_checkpoint_hash(oid,conn=c),
+        allowed_objectives=allowed_objectives)
     resumed = []
     if waiting_response_provider is not None:
         for waiting in gateway.journal.list_waiting_ai():
@@ -570,6 +580,7 @@ def agentic_runtime_tick(
         "dispatched_events": len(dispatched),
         "delivery_recovery": delivery_recovery,
         "renewed_decisions": renewed_decisions,
+        "refreshed_contexts": refreshed_contexts,
         "resumed_decisions": [r.get("decision_id") for r in resumed],
         "cleaned_locks": cleaned_locks,
         "snapshot": snapshot,

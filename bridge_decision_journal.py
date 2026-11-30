@@ -273,6 +273,68 @@ class DecisionJournal:
                 renewed.append({"old":old,"new":new,"status":"RENEWED"})
         return renewed
 
+    def refresh_stale_context(self, *, live_checkpoint, allowed_objectives, limit=2):
+        """Retire stale decision context; request fresh AI guidance without copying choices.
+        Only authorized active objectives with still-waiting affected tasks qualify.
+        Preserve all delivery receipts; never replay a possibly delivered message.
+        """
+        if not allowed_objectives:return []
+        results=[]
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            marks=",".join("?" for _ in allowed_objectives)
+            rows=conn.execute(f"""SELECT d.* FROM decision_journal d JOIN objectives o
+                ON o.objective_id=d.objective_id
+                WHERE d.status IN ('WAITING_AI_SESSION','PENDING','STALE_REJECTED')
+                AND o.status='ACTIVE' AND d.objective_id IN ({marks})
+                AND NOT EXISTS(SELECT 1 FROM decision_journal n WHERE n.replaces_decision_id=d.decision_id)
+                AND NOT EXISTS(SELECT 1 FROM decision_outbox b WHERE b.decision_id=d.decision_id
+                    AND b.status IN ('SENDING','UNCERTAIN'))
+                ORDER BY d.created_at""",tuple(sorted(allowed_objectives))).fetchall()
+            for row in rows:
+                if len(results)>=max(0,min(8,int(limit))):break
+                oid=row["objective_id"];old=row["decision_id"]
+                cp=live_checkpoint(oid,conn)
+                if cp==row["checkpoint_hash"]:continue
+                tasks=json.loads(row["affected_tasks_json"])
+                if row["status"]=="WAITING_AI_SESSION":
+                    packet=json.loads(row["situation"])
+                    tasks=packet.get("affected_task_ids") or []
+                if not isinstance(tasks,list) or not tasks:continue
+                tasks=sorted(set(str(t) for t in tasks))
+                if not all(conn.execute("SELECT 1 FROM task_nodes WHERE objective_id=? AND task_id=? AND status='WAITING_APPROVAL'",(oid,t)).fetchone() for t in tasks):continue
+                origin=conn.execute("""SELECT value_json FROM working_memory WHERE objective_id=?
+                    AND category='objective' AND mem_key='origin_conv_uuid'""",(oid,)).fetchone()
+                if not origin:continue
+                from uuid import UUID
+                try:
+                    binding=json.loads(origin[0])
+                    if not isinstance(binding,str) or str(UUID(binding))!=binding:continue
+                except (TypeError,ValueError):continue
+                now=time.time()
+                conn.execute("UPDATE decision_journal SET status='STALE_REJECTED',resolved_at=? WHERE decision_id=?",(now,old))
+                conn.execute("""UPDATE decision_outbox SET status='CANCELLED',last_reason='checkpoint_changed'
+                    WHERE decision_id=? AND status IN ('PENDING','RETRY')""",(old,))
+                if row["renewal_count"]>=2:
+                    # Persistent explicit terminal marker prevents repeated recovery scans.
+                    conn.execute("UPDATE decision_journal SET status='RECOVERY_EXHAUSTED' WHERE decision_id=?",(old,))
+                    results.append({"old":old,"status":"RECOVERY_EXHAUSTED"})
+                    continue
+                new="ctx-"+uuid.uuid4().hex
+                title=conn.execute("SELECT title FROM objectives WHERE objective_id=?",(oid,)).fetchone()[0]
+                fresh={"objective_id":oid,"checkpoint_hash":cp,"origin_conv_uuid":binding,
+                    "objective_title":title,"issue_type":"checkpoint_changed",
+                    "blocker":"Objective changed while awaiting a decision. Review current state and generate fresh choices.",
+                    "affected_task_ids":tasks,"task_id":tasks[0]}
+                conn.execute("""INSERT INTO decision_journal(decision_id,objective_id,checkpoint_hash,situation,
+                    choices_json,affected_tasks_json,recommended_id,status,created_at,renewal_count,replaces_decision_id)
+                    VALUES(?,?,?,?,?,?,'','WAITING_AI_SESSION',?,?,?)""",
+                    (new,oid,cp,json.dumps(fresh),"[]",json.dumps(tasks),now,row["renewal_count"]+1,old))
+                # No stale AI-generated menu, no automatic approval, no new outbound
+                # notification until a fresh authorized response is supplied.
+                results.append({"old":old,"new":new,"status":"WAITING_AI_SESSION"})
+        return results
+
     def list_pending(self, objective_id: str | None = None) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
             if objective_id is not None:
