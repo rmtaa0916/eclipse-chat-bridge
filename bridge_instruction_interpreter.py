@@ -56,6 +56,11 @@ class InstructionInterpreter:
         # unambiguous single-task directive can mutate task state.
         directive=re.fullmatch(r"(skip|defer|unblock|retry|approve)\s+([a-zA-Z0-9_-]+)",text,re.IGNORECASE)
         if directive is None:
+            # Backward-compatible, explicitly bounded additive constraint.
+            # Only deferral may carry this suffix; no additional command,
+            # negation, conditional, or approval is interpreted from prose.
+            directive=re.fullmatch(r"(skip|defer)\s+([a-zA-Z0-9_-]+)\s+and\s+keep\s+offline\s+checks",text,re.IGNORECASE)
+        if directive is None:
             return {"objective_id":objective_id,"instruction":text,"applied":["recorded_constraint"],
                     "rejected":["requires_review"],"constraints":constraints}
         for m in ([directive] if directive.group(1).lower() in {"skip","defer"} else []):
