@@ -45,3 +45,45 @@ Run the isolated mocked tests:
 
 Rollback: leave or delete the pilot checkout; no production configuration
 changes are made. Unpair Google Messages on your phone if no longer needed.
+
+
+## Mandatory headless resource acceptance gates (not yet implemented)
+
+The status-only probe does not create a browser, background process, log or profile.
+Do not enable a headless provider until all of the following are implemented and
+verified on the tablet. Proposed conservative pilot budgets (not measurements):
+
+- One isolated provider lease, one owned browser instance and one Messages page.
+  No additional permanent watcher, background inbox polling, crash restart loop
+  or concurrent launch. Start only for a user request, close after 60 seconds
+  idle, and impose a 120-second request deadline and a bounded shutdown.
+- Require at least 2 GiB MemAvailable and 10 GiB free disk before starting.
+  Reuse the existing BRIDGE companion admission contract; UNKNOWN or
+  DEFER_NEW_WORK means no launch. Never restart or kill another provider.
+- Browser process-tree RAM budget 768 MiB, dedicated profile budget 512 MiB.
+  These must be enforced via a verified OS-level mechanism (for example
+  delegated cgroup memory accounting/limit and a real filesystem quota or
+  bounded dedicated filesystem), not just Chromium flags or sampled RSS.
+  If PRoot/Android cannot enforce both, do not launch the production provider.
+  Sample the owned tree during operation as supplemental telemetry only.
+- Keep cache inside the dedicated profile budget. Disable optional tracing,
+  screenshots, HAR, verbose browser logging, crash dumps and message archives.
+  Discard browser stdout/stderr by default. Do not retain message bodies,
+  auth tokens, HTML dumps, or URLs with conversation identifiers.
+- Reuse existing bounded telemetry where possible; otherwise use at most two
+  512 KiB rotated diagnostic files (1 MiB total), with bounded records and
+  no logging while idle. Also bound BRIDGE receipts and prevent accumulation
+  of per-request raw files for this provider. Never copy message content to
+  shared Docs receipts or the clipboard.
+- At a resource threshold, refuse new work, close only the owned browser
+  gracefully, then terminate the owned process group if necessary. Preserve
+  the locally paired profile; never remove cookies, credentials, active
+  sessions or unrelated ECLIPSE data automatically. No recovery loop.
+- Test cold start, warm paired-profile reuse, idle shutdown, low-memory
+  refusal, full-profile refusal, log rotation, crash cleanup, repeated
+  requests and failure to obtain reliable measurements/limits. Verify zero
+  lingering owned browser processes after shutdown and bounded disk growth.
+  Confirm no production watcher changes or service interruption.
+
+The current status-only pilot remains separate from this future provider;
+these requirements are not an implemented runtime resource guarantee.
