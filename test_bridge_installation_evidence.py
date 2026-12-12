@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from bridge_installation_evidence import collect_clasp_stage
+from bridge_installation_evidence import collect_clasp_stage, review_permitted_stage_sources
 from bridge_installation_preflight import compare_preflight
 
 
@@ -76,6 +76,42 @@ class StageEvidenceTests(unittest.TestCase):
 
     def test_file_size_bound(self):
         (self.root / "large.gs").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+        with self.assertRaises(ValueError):
+            self.collect()
+
+
+    def test_partial_review_excludes_protected_contents(self):
+        from unittest.mock import patch
+        (self.root / "credentials.js").write_text("fixture only")
+        original_open = os.open
+        def guarded_open(path, *args, **kwargs):
+            if Path(path).name == "credentials.js":
+                self.fail("protected file was opened")
+            return original_open(path, *args, **kwargs)
+        with patch("bridge_installation_evidence.os.open", side_effect=guarded_open):
+            result = review_permitted_stage_sources(self.root)
+        self.assertEqual(result["excluded_protected_source_count"], 1)
+        self.assertNotIn("credentials.js", result["permitted_file_hashes"])
+        self.assertFalse(result["complete_source_verified"])
+        self.assertFalse(result["write_authorized"])
+
+    def test_partial_evidence_not_accepted_as_full(self):
+        result = review_permitted_stage_sources(self.root)
+        with self.assertRaises(ValueError):
+            compare_preflight("clasp", result, result)
+
+    def test_partial_still_rejects_unknown_file(self):
+        (self.root / "notes.txt").write_text("fixture")
+        with self.assertRaises(ValueError):
+            review_permitted_stage_sources(self.root)
+
+    def test_partial_still_rejects_protected_symlink(self):
+        (self.root / "credentials.js").symlink_to(self.root / "main.gs")
+        with self.assertRaises(ValueError):
+            review_permitted_stage_sources(self.root)
+
+    def test_strict_still_rejects_protected_source(self):
+        (self.root / "credentials.js").write_text("fixture")
         with self.assertRaises(ValueError):
             self.collect()
 
