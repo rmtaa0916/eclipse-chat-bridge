@@ -18,7 +18,7 @@ class InstallationWorker:
             raise ValueError("INSTALLATION_POLL_INTERVAL_INVALID")
         if backend is not None and not all(callable(getattr(backend, name, None)) for name in (
                 "resolve_plan", "verified_grant", "request_owner_decision",
-                "execute_step", "verify_step")):
+                "execute_step", "verify_step", "resource_keys")):
             raise TypeError("INSTALLATION_BACKEND_INTERFACE_INVALID")
         self._intake = intake
         self._backend = backend
@@ -36,7 +36,7 @@ class InstallationWorker:
                 row = conn.execute(
                     """SELECT plan_id FROM installation_packages
                     WHERE status IN ('WAITING_TRUSTED_BACKEND', 'READY')
-                       OR (status = 'WAITING_APPROVAL' AND updated_at <= ?)
+                       OR (status IN ('WAITING_APPROVAL','WAITING_RESOURCE') AND updated_at <= ?)
                     ORDER BY updated_at, plan_id LIMIT 1""",
                     (self._intake.clock() - self._approval_poll_seconds,),
                 ).fetchone()

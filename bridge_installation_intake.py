@@ -25,6 +25,8 @@ _OPERATIONS = frozenset({
     "git_fetch", "patch_text", "write_text", "clasp_push", "clasp_run",
     "render_deploy", "verify", "restore",
 })
+_RESOURCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
+_MAX_RESOURCES = 64
 _MAX_STEPS = 16
 _MAX_TTL = 3600
 _TERMINAL = frozenset({"VERIFIED", "RECONCILIATION_REQUIRED", "PLAN_REJECTED"})
@@ -107,10 +109,14 @@ class InstallationBackend(Protocol):
     True only for exact plan/step/attempt, successful verification, and any
     required restoration. The broker does not trust a subprocess exit code.
     The backend owns target adapters, deadlines, and recovery authorization.
+    resource_keys resolves all package targets to canonical resource identities,
+    including aliases and shared dependencies. Never derive these from untrusted
+    request data. All workers must use the same database and resource namespace.
     """
     def resolve_plan(self, plan_id: str) -> dict | None: ...
     def verified_grant(self, plan: dict, digest: str) -> GrantEvidence | None: ...
     def request_owner_decision(self, plan: dict, digest: str) -> None: ...
+    def resource_keys(self, plan: dict) -> tuple[str, ...]: ...
     def execute_step(self, plan: dict, step: dict, grant: GrantEvidence,
                      attempt_id: str, guard) -> str: ...
     def verify_step(self, plan: dict, step: dict, attempt_id: str,
@@ -133,6 +139,10 @@ class InstallationIntake:
                 plan_id TEXT NOT NULL, step_index INTEGER NOT NULL,
                 attempt_id TEXT NOT NULL UNIQUE, receipt_ref TEXT NOT NULL,
                 PRIMARY KEY(plan_id, step_index)
+            )""")
+            c.execute("""CREATE TABLE IF NOT EXISTS installation_resource_holds (
+                resource_key TEXT PRIMARY KEY, plan_id TEXT NOT NULL,
+                digest TEXT NOT NULL, acquired_at REAL NOT NULL
             )""")
 
     def _connect(self):
@@ -202,6 +212,21 @@ class InstallationIntake:
             return None
         return g
 
+    def _resources(self, backend, plan):
+        keys = backend.resource_keys(json.loads(_canonical(plan)))
+        if (not isinstance(keys, (list, tuple)) or not 1 <= len(keys) <= _MAX_RESOURCES
+                or not all(_match(_RESOURCE, k) for k in keys)
+                or len(set(keys)) != len(keys)):
+            raise ValueError("INSTALLATION_RESOURCE_BINDING_INVALID")
+        return tuple(sorted(keys))
+
+    def _held(self, c, pid, digest):
+        rows = c.execute("""SELECT resource_key,digest FROM installation_resource_holds
+                            WHERE plan_id=? ORDER BY resource_key""", (pid,)).fetchall()
+        if any(r["digest"] != digest for r in rows):
+            raise ValueError("INSTALLATION_RESOURCE_DIGEST_MISMATCH")
+        return tuple(r["resource_key"] for r in rows)
+
     def advance(self, pid, backend: InstallationBackend | None = None):
         """One step per trusted worker tick. No automatic retry of uncertain writes.
 
@@ -218,7 +243,7 @@ class InstallationIntake:
         if backend is None:
             return self._public(row)
         prior = row["status"]
-        if prior not in ("WAITING_TRUSTED_BACKEND", "WAITING_APPROVAL", "READY"):
+        if prior not in ("WAITING_TRUSTED_BACKEND", "WAITING_APPROVAL", "WAITING_RESOURCE", "READY"):
             return self._public(row)
         digest, checkpoint, index = row["digest"], row["checkpoint"], row["step_index"]
         try:
@@ -228,6 +253,7 @@ class InstallationIntake:
             if not 0 <= index < len(plan["steps"]):
                 raise ValueError("INSTALLATION_STEP_STATE_INVALID")
             grant = self._grant(backend, plan, digest)
+            resources = self._resources(backend, plan)
         except Exception:
             return self._state(pid, prior, "RECONCILIATION_REQUIRED" if index else "PLAN_REJECTED")
         if grant is None:
@@ -250,6 +276,31 @@ class InstallationIntake:
             if (current["status"] != prior or current["step_index"] != index
                     or current["grant_id"] != row["grant_id"]):
                 return self._public(current)
+            # All package resources are held together, across step boundaries.
+            # Legacy interrupted packages without holds block new claims.
+            legacy = c.execute("""SELECT 1 FROM installation_packages p
+                WHERE p.plan_id<>? AND p.status IN ('RUNNING','READY','RECONCILIATION_REQUIRED')
+                  AND p.grant_id IS NOT NULL AND NOT EXISTS
+                    (SELECT 1 FROM installation_resource_holds h WHERE h.plan_id=p.plan_id)
+                LIMIT 1""", (pid,)).fetchone()
+            held = self._held(c, pid, digest)
+            if (index or current["grant_id"] is not None or held) and held != resources:
+                c.execute("""UPDATE installation_packages SET status='RECONCILIATION_REQUIRED',
+                             updated_at=? WHERE plan_id=?""", (self.clock(), pid))
+                return self._public(self._row(c, pid))
+            placeholders = ",".join("?" for _ in resources)
+            conflict = c.execute(
+                "SELECT 1 FROM installation_resource_holds WHERE plan_id<>? "
+                "AND resource_key IN (" + placeholders + ") LIMIT 1",
+                (pid, *resources)).fetchone()
+            if conflict or legacy:
+                c.execute("""UPDATE installation_packages SET status='WAITING_RESOURCE',
+                             updated_at=? WHERE plan_id=?""", (self.clock(), pid))
+                return self._public(self._row(c, pid))
+            if not held:
+                c.executemany("""INSERT INTO installation_resource_holds
+                    (resource_key,plan_id,digest,acquired_at) VALUES(?,?,?,?)""",
+                    [(k, pid, digest, self.clock()) for k in resources])
             c.execute("""UPDATE installation_packages SET status='RUNNING',
                 grant_id=?,attempt_id=?,updated_at=? WHERE plan_id=?""",
                 (grant.grant_id, attempt, self.clock(), pid))
@@ -260,9 +311,12 @@ class InstallationIntake:
             try:
                 fresh = _validate_plan(backend.resolve_plan(pid), pid, digest, checkpoint)
                 current_grant = self._grant(backend, fresh, digest)
+                fresh_resources = self._resources(backend, fresh)
                 with closing(self._connect()) as c:
                     active = self._row(c, pid)
-                return (current_grant == grant and active is not None
+                    held = self._held(c, pid, digest)
+                return (current_grant == grant and fresh_resources == resources == held
+                        and active is not None
                         and active["status"] == "RUNNING" and active["attempt_id"] == attempt
                         and active["step_index"] == index and self.clock() < plan["expires_at"])
             except Exception:
@@ -290,10 +344,18 @@ class InstallationIntake:
             c.execute("""INSERT INTO installation_step_receipts
                 (plan_id,step_index,attempt_id,receipt_ref) VALUES(?,?,?,?)""",
                 (pid, index, attempt, receipt))
+            if self._held(c, pid, digest) != resources:
+                c.execute("""UPDATE installation_packages SET status='RECONCILIATION_REQUIRED',
+                             updated_at=? WHERE plan_id=?""", (self.clock(), pid))
+                return self._public(self._row(c, pid))
+            final = index+1 == len(plan["steps"])
             c.execute("""UPDATE installation_packages SET status=?,step_index=?,
                 receipt_ref=?,updated_at=? WHERE plan_id=?""",
-                ("VERIFIED" if index+1 == len(plan["steps"]) else "READY",
+                ("VERIFIED" if final else "READY",
                  index+1, receipt, self.clock(), pid))
+            if final:
+                c.execute("DELETE FROM installation_resource_holds WHERE plan_id=? AND digest=?",
+                          (pid, digest))
             return self._public(self._row(c, pid))
 
     def reconcile_interrupted(self, pid):

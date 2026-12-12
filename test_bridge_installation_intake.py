@@ -32,6 +32,9 @@ class Backend:
         return copy.deepcopy(self.plan)
     def verified_grant(self, p, digest):
         return self.grant
+    def resource_keys(self, p):
+        # Fixture-only canonical target namespace.
+        return tuple(sorted({"fixture:"+s["target_ref"] for s in p["steps"]}))
     def request_owner_decision(self, p, digest):
         self.decisions.add(digest)
     def execute_step(self, p, s, grant, attempt, guard):
