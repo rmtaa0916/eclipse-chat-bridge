@@ -45,10 +45,10 @@ def plan_digest(plan):
 
 
 def _validate_plan(plan, plan_id, digest, checkpoint):
-    if not isinstance(plan, dict) or set(plan) != {
-        "version", "plan_id", "checkpoint", "candidate_commit",
-        "baseline_sha256", "expires_at", "steps",
-    }:
+    required = {"version", "plan_id", "checkpoint", "candidate_commit",
+                "baseline_sha256", "expires_at", "steps"}
+    if (not isinstance(plan, dict) or not required <= set(plan)
+            or not set(plan) <= required | {"depends_on"}):
         raise ValueError("INSTALLATION_PLAN_SCHEMA_INVALID")
     if (type(plan["version"]) is not int or plan["version"] != 2
             or plan["plan_id"] != plan_id or plan["checkpoint"] != checkpoint
@@ -56,6 +56,11 @@ def _validate_plan(plan, plan_id, digest, checkpoint):
             or not _match(_HASH, plan["baseline_sha256"])
             or type(plan["expires_at"]) is not int):
         raise ValueError("INSTALLATION_PLAN_IDENTITY_INVALID")
+    deps = plan.get("depends_on", {})
+    if (not isinstance(deps, dict) or len(deps) > 16
+            or any(not _match(_ID, k) or k == plan_id or not _match(_HASH, v)
+                   for k, v in deps.items())):
+        raise ValueError("INSTALLATION_DEPENDENCY_INVALID")
     steps = plan["steps"]
     if not isinstance(steps, list) or not 1 <= len(steps) <= _MAX_STEPS:
         raise ValueError("INSTALLATION_STEP_COUNT_INVALID")
@@ -227,6 +232,13 @@ class InstallationIntake:
             raise ValueError("INSTALLATION_RESOURCE_DIGEST_MISMATCH")
         return tuple(r["resource_key"] for r in rows)
 
+    def _dependencies_verified(self, c, plan):
+        for pid, digest in plan.get("depends_on", {}).items():
+            row = self._row(c, pid)
+            if row is None or row["digest"] != digest or row["status"] != "VERIFIED":
+                return False
+        return True
+
     def advance(self, pid, backend: InstallationBackend | None = None):
         """One step per trusted worker tick. No automatic retry of uncertain writes.
 
@@ -243,7 +255,7 @@ class InstallationIntake:
         if backend is None:
             return self._public(row)
         prior = row["status"]
-        if prior not in ("WAITING_TRUSTED_BACKEND", "WAITING_APPROVAL", "WAITING_RESOURCE", "READY"):
+        if prior not in ("WAITING_TRUSTED_BACKEND", "WAITING_APPROVAL", "WAITING_RESOURCE", "WAITING_DEPENDENCY", "READY"):
             return self._public(row)
         digest, checkpoint, index = row["digest"], row["checkpoint"], row["step_index"]
         try:
@@ -276,6 +288,11 @@ class InstallationIntake:
             if (current["status"] != prior or current["step_index"] != index
                     or current["grant_id"] != row["grant_id"]):
                 return self._public(current)
+            if not self._dependencies_verified(c, plan):
+                status = "RECONCILIATION_REQUIRED" if index or current["grant_id"] else "WAITING_DEPENDENCY"
+                c.execute("UPDATE installation_packages SET status=?,updated_at=? WHERE plan_id=?",
+                          (status, self.clock(), pid))
+                return self._public(self._row(c, pid))
             # All package resources are held together, across step boundaries.
             # Legacy interrupted packages without holds block new claims.
             legacy = c.execute("""SELECT 1 FROM installation_packages p
@@ -315,7 +332,8 @@ class InstallationIntake:
                 with closing(self._connect()) as c:
                     active = self._row(c, pid)
                     held = self._held(c, pid, digest)
-                return (current_grant == grant and fresh_resources == resources == held
+                    deps_verified = self._dependencies_verified(c, fresh)
+                return (deps_verified and current_grant == grant and fresh_resources == resources == held
                         and active is not None
                         and active["status"] == "RUNNING" and active["attempt_id"] == attempt
                         and active["step_index"] == index and self.clock() < plan["expires_at"])
@@ -344,7 +362,7 @@ class InstallationIntake:
             c.execute("""INSERT INTO installation_step_receipts
                 (plan_id,step_index,attempt_id,receipt_ref) VALUES(?,?,?,?)""",
                 (pid, index, attempt, receipt))
-            if self._held(c, pid, digest) != resources:
+            if self._held(c, pid, digest) != resources or not self._dependencies_verified(c, plan):
                 c.execute("""UPDATE installation_packages SET status='RECONCILIATION_REQUIRED',
                              updated_at=? WHERE plan_id=?""", (self.clock(), pid))
                 return self._public(self._row(c, pid))
