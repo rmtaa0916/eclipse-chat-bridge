@@ -559,6 +559,21 @@ class Menu:
         self.show(disable_session(STATE))
         self.pause()
 
+    def candidate_review(self):
+        from bridge_candidate_review import review_plan
+        self.show({"status": "REVIEW_ONLY", "instruction": "Paste one JSON metadata object; no content, credentials, approval tokens or commands. This does not submit or install anything.",
+                   "required": ["repository","candidate_commit","baseline_commit","checkpoint","files","test_scope"],
+                   "file_fields":["path","operation","before_sha256","after_sha256"],
+                   "test_scope_fields":["test_id","timeout_seconds","restore_required"]})
+        raw = self.ask("Candidate metadata JSON (blank to cancel): ").strip()
+        if not raw:
+            return
+        try:
+            self.show(review_plan(raw))
+        except ValueError as exc:
+            self.show({"status":"REVIEW_REJECTED","reason":str(exc)})
+        self.pause()
+
     def run(self):
         root = [
           ("Live dashboard", self.monitor),
@@ -599,7 +614,8 @@ class Menu:
               ("Provider document links", self.links),
               ("Foreground watcher (managed-service guard)", lambda:self.advanced("run")),
               ("Single poll (managed-service guard)", lambda:self.advanced("once")),
-              ("Supervisor control (service-only guard)", lambda:self.advanced("supervise"))])),
+              ("Supervisor control (service-only guard)", lambda:self.advanced("supervise")),
+              ("Candidate installation review (no execution)", self.candidate_review)])),
         ]
         while True:
             try:
