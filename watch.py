@@ -200,6 +200,9 @@ def run_script(request: Dict[str, Any], cwd: Path, directory: Path) -> Dict[str,
 
 def execute(request: Dict[str, Any], result_dir: Path) -> Dict[str, Any]:
     op = request.get('action')
+    if op in ('installation_submit', 'installation_status'):
+        from bridge_installation_intake import handle_installation_request
+        return handle_installation_request(request, STATE_DIR)
     if op == 'context_snapshot':
         return save_context_snapshot(request, result_dir, ROOT, CORE)
     if op == 'read_result':
