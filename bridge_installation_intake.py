@@ -27,6 +27,8 @@ _OPERATIONS = frozenset({
 })
 _RESOURCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 _MAX_RESOURCES = 64
+# Fixed reviewed runtime limit, not a request-controlled setting.
+_GLOBAL_RUNNING_LIMIT = 2
 _MAX_STEPS = 16
 _MAX_TTL = 3600
 _TERMINAL = frozenset({"VERIFIED", "RECONCILIATION_REQUIRED", "PLAN_REJECTED"})
@@ -255,7 +257,7 @@ class InstallationIntake:
         if backend is None:
             return self._public(row)
         prior = row["status"]
-        if prior not in ("WAITING_TRUSTED_BACKEND", "WAITING_APPROVAL", "WAITING_RESOURCE", "WAITING_DEPENDENCY", "READY"):
+        if prior not in ("WAITING_TRUSTED_BACKEND", "WAITING_APPROVAL", "WAITING_RESOURCE", "WAITING_DEPENDENCY", "WAITING_CAPACITY", "READY"):
             return self._public(row)
         digest, checkpoint, index = row["digest"], row["checkpoint"], row["step_index"]
         try:
@@ -312,6 +314,15 @@ class InstallationIntake:
                 (pid, *resources)).fetchone()
             if conflict or legacy:
                 c.execute("""UPDATE installation_packages SET status='WAITING_RESOURCE',
+                             updated_at=? WHERE plan_id=?""", (self.clock(), pid))
+                return self._public(self._row(c, pid))
+            # A RUNNING row is the durable execution slot. Counting and claiming
+            # happen under the same write transaction across all workers using
+            # this database. Interrupted RUNNING rows keep their slot until
+            # the existing trusted recovery procedure confirms the worker stopped.
+            running = c.execute("SELECT COUNT(*) FROM installation_packages WHERE status='RUNNING'").fetchone()[0]
+            if running >= _GLOBAL_RUNNING_LIMIT:
+                c.execute("""UPDATE installation_packages SET status='WAITING_CAPACITY',
                              updated_at=? WHERE plan_id=?""", (self.clock(), pid))
                 return self._public(self._row(c, pid))
             if not held:

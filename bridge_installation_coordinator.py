@@ -58,7 +58,7 @@ class PackageCoordinator:
                 running.append(pid)
             elif state in ("RECONCILIATION_REQUIRED","PLAN_REJECTED"):
                 blocked.add(pid)
-            elif state in ("WAITING_APPROVAL","WAITING_RESOURCE","WAITING_DEPENDENCY"):
+            elif state in ("WAITING_APPROVAL","WAITING_RESOURCE","WAITING_DEPENDENCY","WAITING_CAPACITY"):
                 if row["updated_at"] > self.intake.clock()-self.poll_seconds:
                     blocked.add(pid)
             elif state not in ("WAITING_TRUSTED_BACKEND","READY"):

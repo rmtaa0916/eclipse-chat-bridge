@@ -36,7 +36,7 @@ class InstallationWorker:
                 row = conn.execute(
                     """SELECT plan_id FROM installation_packages
                     WHERE status IN ('WAITING_TRUSTED_BACKEND', 'READY')
-                       OR (status IN ('WAITING_APPROVAL','WAITING_RESOURCE','WAITING_DEPENDENCY') AND updated_at <= ?)
+                       OR (status IN ('WAITING_APPROVAL','WAITING_RESOURCE','WAITING_DEPENDENCY','WAITING_CAPACITY') AND updated_at <= ?)
                     ORDER BY updated_at, plan_id LIMIT 1""",
                     (self._intake.clock() - self._approval_poll_seconds,),
                 ).fetchone()
