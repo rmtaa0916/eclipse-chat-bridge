@@ -178,16 +178,33 @@ def maintain(client,doc_id,state_path,*,apply=False,max_blocks=30):
     state = normalize_failed_for_housekeeping(state, base.parent / 'bridge_queue.db', base.parent / 'results')
     doc=client.get_doc(doc_id)
     patch,summary=prepare(doc,state,base.parent/"results",max_blocks=max_blocks)
+    # Journal compaction shares the same backup and revision-protected batch.
+    from bridge_housekeeping_journal import plan_journal
+    journal, journal_info = plan_journal(
+        doc, base.parent / "bridge_queue.db", base.parent / "results",
+        keep=5, limit=max(0,max_blocks-summary["removed_planned"]))
+    ranges = [(x["deleteContentRange"]["range"]["startIndex"],
+               x["deleteContentRange"]["range"]["endIndex"]) for x in patch["requests"]]
+    for a,b in journal:
+        if any(a < hi and b > lo for lo,hi in ranges):
+            raise ValueError("Overlapping journal cleanup range")
+        ranges.append((a,b))
+    patch["requests"] = [
+        {"deleteContentRange":{"range":{"startIndex":a,"endIndex":b}}}
+        for a,b in sorted(ranges,reverse=True)]
+    summary["journal"] = journal_info
     summary["status"]="DRY_RUN"
     if not apply or not patch["requests"]:return summary
     archive=Path(__file__).parent/"backups"
     archive.mkdir(exist_ok=True)
     name="bridge_auto_pre_"+time.strftime("%Y%m%d_%H%M%S",time.gmtime())+"_"+str(os.getpid())+".json"
     dest=archive/name
-    with dest.open("x") as f:json.dump({"document_id":doc_id,"document":doc},f,ensure_ascii=False)
-    os.chmod(dest,0o600)
-    if json.loads(dest.read_text())["document"]["revisionId"]!=doc["revisionId"]:
-        raise RuntimeError("Backup verification failed")
+    original = json.dumps({"document_id":doc_id,"document":doc},ensure_ascii=False).encode("utf-8")
+    fd = os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,"wb") as f:
+        f.write(original); f.flush(); os.fsync(f.fileno())
+    if dest.read_bytes()!=original:
+        raise RuntimeError("Full backup verification failed")
     token=client.token_mgr.get_access_token()
     request=urllib.request.Request("https://docs.googleapis.com/v1/documents/"+doc_id+":batchUpdate",
         data=json.dumps(patch).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
