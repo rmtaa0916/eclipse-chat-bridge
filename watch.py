@@ -364,6 +364,25 @@ def _resolve_monitored_doc_ids(specified_doc_id: str, gemini_doc_id: str = "") -
     return doc_ids
 
 
+# Local queue observation cache; it does not hold document bodies or credentials.
+_status_observations = {}
+STATUS_REFRESH_INTERVAL = 30.0
+
+def _local_status_signature(queue, doc_id, batch):
+    from bridge_status_panel import snapshot
+    return [snapshot(queue, doc_id, q, 0) for q in batch]
+
+def _status_refresh_due(queue, doc_id):
+    cached = _status_observations.get(doc_id)
+    if not cached:
+        return False
+    batch, previous, checked = cached
+    now = time.monotonic()
+    if not batch or now-checked < STATUS_REFRESH_INTERVAL:
+        return False
+    _status_observations[doc_id] = (batch, previous, now)
+    return _local_status_signature(queue, doc_id, batch) != previous
+
 def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, last_revisions: Dict[str, str]) -> int:
     """Fetch documents, parse requests for both protocols, and enqueue into SQLite."""
     enqueued_count = 0
@@ -375,8 +394,9 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
             revision = meta.get('revisionId') if isinstance(meta, dict) else None
             last_rev = last_revisions.get(doc_id)
             if revision is not None and last_rev is not None and revision == last_rev:
-                docs_cooldown.success()
-                continue
+                if not _status_refresh_due(queue, doc_id):
+                    docs_cooldown.success()
+                    continue
 
             doc_payload = client.get_doc(doc_id)
 
@@ -401,8 +421,13 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
                 elif status == 'REJECTED':
                     print(f'Refused changed request with reused ID: {req_id}', flush=True)
             try:
-                from bridge_status_panel import process_status_panel
+                from bridge_status_panel import (process_status_panel, span, queries,
+                                                  REQUEST_START, REQUEST_END)
+                qspan = span(text, REQUEST_START, REQUEST_END)
+                batch = queries(text[qspan[0]:qspan[1]].strip()) if qspan else []
+                before = _local_status_signature(queue, doc_id, batch)
                 process_status_panel(client, doc_id, doc_payload, queue)
+                _status_observations[doc_id] = (batch, before, time.monotonic())
             except Exception as status_exc:
                 docs_cooldown.fail(status_exc)
                 print("Status panel deferred: "+type(status_exc).__name__, file=sys.stderr, flush=True)
