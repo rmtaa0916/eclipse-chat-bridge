@@ -62,5 +62,29 @@ class Tests(unittest.TestCase):
       plan,info=prepare(doc(s),state,root)
       self.assertEqual(self.apply(s,plan),"Intro\n"+"".join(blocks[1:]))
       self.assertEqual(info["request_blocks"],1)
+class AcknowledgedStateTests(unittest.TestCase):
+ def test_exact_receipt_and_active_query_protection(self):
+    import sqlite3
+    from bridge_housekeeping_auto import acknowledged_state
+    from bridge_status_panel import REQUEST_START,REQUEST_END
+    with tempfile.TemporaryDirectory() as d:
+      root=Path(d);db=root/"queue.db";c=sqlite3.connect(db)
+      c.execute("create table queue(id,status,completed_at,doc_synced,sha256,doc_id,result)")
+      state={}
+      result={"status":"completed","action":"run","result":{"exit_code":0}}
+      for i in range(5):
+        ident=f"test_{i:08d}";state[ident]={"status":"completed","sha256":"a"*64}
+        c.execute("insert into queue values(?,?,?,?,?,?,?)",(ident,"COMPLETED",1,0 if i==1 else 1,"b"*64 if i==2 else "a"*64,"doc1",json.dumps(result)))
+        (root/(ident+".json")).write_text(json.dumps({"status":"completed"} if i==3 else result))
+      c.commit();c.close()
+      query={"id":"query_12345678","action":"request_status","request_id":"test_00000004"}
+      dct=doc(REQUEST_START+"\n"+json.dumps([query])+"\n"+REQUEST_END+"\n")
+      dct["documentId"]="doc1"
+      self.assertEqual(set(acknowledged_state(dct,state,db,root)),{"test_00000000"})
+      invalid=doc(REQUEST_START+"\n[]]\n"+REQUEST_END+"\n")
+      invalid["documentId"]="doc1"
+      with self.assertRaises(ValueError):
+        acknowledged_state(invalid,state,db,root)
+
 if __name__=="__main__":unittest.main()
 
