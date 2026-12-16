@@ -42,6 +42,7 @@ def publish(expected,read,compare_append,limit=3,max_total=262144):
 
 
 import sqlite3,time,urllib.request,urllib.error
+from bridge_docs_cooldown import docs_cooldown
 from pathlib import Path
 from latest_response_slot import _runs
 DOC_ID='1N_TYeHUTexHaU2eiZ40hMWsaNNl-GaZJ-6H1MxHPPYM'
@@ -73,9 +74,9 @@ class DocsJournal:
             with c.opener.open(req,timeout=15) as resp:
                 return isinstance(json.loads(resp.read()),dict)
         except urllib.error.HTTPError as e:
-            if e.code in (400,409,412,429,500,502,503,504):return False
+            if e.code in (400,409,412):return False
             raise
-        except (urllib.error.URLError,TimeoutError):return False
+        except (urllib.error.URLError,TimeoutError):raise
 def load_candidate(db,results_dir,request_id=None):
     with closing(sqlite3.connect(Path(db).as_uri()+'?mode=ro',uri=True,timeout=2)) as c:
         sql="select id,status,result,completed_at,doc_id,doc_synced from queue where doc_id=? and doc_synced=0 and status in ('COMPLETED','FAILED')"
@@ -104,7 +105,12 @@ def recover(client,db,results_dir,request_id=None):
     return 'SYNCED' if mark_verified(db,row) else 'STATE_CHANGED'
 def recover_one(client,state_path,results_dir):
     global _last
-    if time.monotonic()-_last<60:return
+    if time.monotonic()-_last<60 or docs_cooldown.remaining():return
     _last=time.monotonic()
-    outcome=recover(client,Path(state_path).parent/'bridge_queue.db',results_dir)
+    try:
+        outcome=recover(client,Path(state_path).parent/'bridge_queue.db',results_dir)
+        if outcome=='SYNCED': docs_cooldown.success()
+    except Exception as exc:
+        docs_cooldown.fail(exc)
+        raise
     if outcome not in ('NO_ELIGIBLE','SYNCED'):print('receipt recovery:',outcome,flush=True)
