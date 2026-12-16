@@ -2,7 +2,6 @@
 
 No retry loops, alternate identities, credential access or API calls here.
 """
-import datetime
 import email.utils
 import threading
 import time
@@ -28,8 +27,11 @@ class Cooldown:
             exc = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
         http = next((x for x in chain if isinstance(x,urllib.error.HTTPError)), None)
         quota = http is not None and http.code == 429
-        transient = quota or any(isinstance(x,(TimeoutError,urllib.error.URLError,ConnectionError)) for x in chain)
-        if not transient and not (http is not None and http.code in (500,502,503,504)):
+        if http is not None:
+            transient = quota or http.code in (500,502,503,504)
+        else:
+            transient = any(isinstance(x,(TimeoutError,urllib.error.URLError,ConnectionError)) for x in chain)
+        if not transient:
             return False
         retry = 0.0
         if http is not None and http.headers:
