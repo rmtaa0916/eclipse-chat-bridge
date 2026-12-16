@@ -478,11 +478,15 @@ def execute_next_queued_task(
     save_json(results_dir / (req_id + '.json'), result)
 
     synced = False
-    if not no_sync_doc:
-        if protocol == 'gemini':
-            synced = sync_gemini_response_to_doc(client, source_doc, req_id, result)
-        else:
-            synced = sync_response_to_doc(client, source_doc, req_id, result)
+    if not no_sync_doc and not docs_cooldown.remaining():
+        try:
+            if protocol == 'gemini':
+                synced = sync_gemini_response_to_doc(client, source_doc, req_id, result)
+            else:
+                synced = sync_response_to_doc(client, source_doc, req_id, result)
+        except Exception as exc:
+            docs_cooldown.fail(exc)
+            print("Result sync deferred: "+type(exc).__name__,file=sys.stderr,flush=True)
 
         if synced and housekeeping_enabled and not docs_cooldown.remaining():
             try:
