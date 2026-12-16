@@ -85,11 +85,16 @@ def build_patch(doc,doc_id,queue):
     batch=queries(raw)
     previous=json.loads(text[rspan[0]:rspan[1]].strip())
     if not isinstance(previous,dict):raise ValueError("Invalid status reply panel")
-    if previous.get("queries")==batch:return None
     revision=doc.get("revisionId")
     if not isinstance(revision,str) or not revision:raise ValueError("Missing revision")
     now=time.time()
     result={"queries":batch,"replies":[snapshot(queue,doc_id,q,now) for q in batch]}
+    def without_time(rows):
+        if not isinstance(rows,list) or not all(isinstance(x,dict) for x in rows):
+            return None
+        return [{k:v for k,v in x.items() if k!="observed_at"} for x in rows]
+    if previous.get("queries")==batch and without_time(previous.get("replies"))==without_time(result["replies"]):
+        return None
     body="\n"+json.dumps(result,ensure_ascii=True,separators=(",",":"))+"\n"
     if len(body)>16384:raise ValueError("Status reply too large")
     covered=[row for row in runs if row[1]>rspan[0] and row[0]<rspan[1]]
