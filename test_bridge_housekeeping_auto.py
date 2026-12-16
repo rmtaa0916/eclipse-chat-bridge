@@ -5,6 +5,22 @@ from housekeeping import A,B
 def doc(s):
     return {"revisionId":"r1","body":{"content":[{"sectionBreak":{},"endIndex":1},{"paragraph":{"elements":[{"startIndex":1,"endIndex":1+len(s.encode('utf-16-le'))//2,"textRun":{"content":s}}]}}]}}
 class Tests(unittest.TestCase):
+ def test_acknowledged_request_inside_managed_header_is_preserved(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root=Path(directory);state={};blocks=[]
+      for i in range(8):
+        q={"id":f"test_{i:08d}","action":"list_files"}
+        state[q["id"]]={"status":"completed","sha256":hashlib.sha256(json.dumps(q,sort_keys=True).encode()).hexdigest()}
+        (root/(q["id"]+".json")).write_text(json.dumps({"status":"completed"}))
+        blocks.append(A+"\n"+json.dumps(q)+"\n"+B+"\n")
+      header="[BRIDGE MANAGED INSTRUCTIONS START V1]\n"+"".join(blocks[:2])+"[BRIDGE MANAGED INSTRUCTIONS END V1]\n"
+      original=header+"".join(blocks[2:])
+      plan,info=prepare(doc(original),state,root,max_blocks=1)
+      self.assertEqual(info["request_blocks"],1)
+      self.assertEqual(self.apply(original,plan),header+"".join(blocks[3:]))
+      (root/"test_00000002.json").write_text("[]")
+      self.assertFalse(prepare(doc(original),state,root,max_blocks=1)[0]["requests"])
+
  def test_keep_last_five(self):
     with tempfile.TemporaryDirectory() as d:
       root=Path(d);state={};s="Intro\n"
@@ -62,5 +78,29 @@ class Tests(unittest.TestCase):
       plan,info=prepare(doc(s),state,root)
       self.assertEqual(self.apply(s,plan),"Intro\n"+"".join(blocks[1:]))
       self.assertEqual(info["request_blocks"],1)
+class AcknowledgedStateTests(unittest.TestCase):
+ def test_exact_receipt_and_active_query_protection(self):
+    import sqlite3
+    from bridge_housekeeping_auto import acknowledged_state
+    from bridge_status_panel import REQUEST_START,REQUEST_END
+    with tempfile.TemporaryDirectory() as d:
+      root=Path(d);db=root/"queue.db";c=sqlite3.connect(db)
+      c.execute("create table queue(id,status,completed_at,doc_synced,sha256,doc_id,result)")
+      state={}
+      result={"status":"completed","action":"run","result":{"exit_code":0}}
+      for i in range(5):
+        ident=f"test_{i:08d}";state[ident]={"status":"completed","sha256":"a"*64}
+        c.execute("insert into queue values(?,?,?,?,?,?,?)",(ident,"COMPLETED",1,0 if i==1 else 1,"b"*64 if i==2 else "a"*64,"doc1",json.dumps(result)))
+        (root/(ident+".json")).write_text(json.dumps({"status":"completed"} if i==3 else result))
+      c.commit();c.close()
+      query={"id":"query_12345678","action":"request_status","request_id":"test_00000004"}
+      dct=doc(REQUEST_START+"\n"+json.dumps([query])+"\n"+REQUEST_END+"\n")
+      dct["documentId"]="doc1"
+      self.assertEqual(set(acknowledged_state(dct,state,db,root)),{"test_00000000"})
+      invalid=doc(REQUEST_START+"\n[]]\n"+REQUEST_END+"\n")
+      invalid["documentId"]="doc1"
+      with self.assertRaises(ValueError):
+        acknowledged_state(invalid,state,db,root)
+
 if __name__=="__main__":unittest.main()
 

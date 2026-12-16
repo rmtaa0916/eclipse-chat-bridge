@@ -35,8 +35,29 @@ PAIRS = {
     "<<<ECLIPSE_GEMINI_RESPONSE_V1>>>": "<<<END_ECLIPSE_GEMINI_RESPONSE_V1>>>",
     "<<<ECLIPSE_DIAGNOSTIC_SECTION_V1>>>": "<<<END_ECLIPSE_DIAGNOSTIC_SECTION_V1>>>",
     "[BRIDGE MANAGED INSTRUCTIONS START V1]": "[BRIDGE MANAGED INSTRUCTIONS END V1]",
+    "<<<ECLIPSE_STATUS_QUERIES_V1>>>": "<<<END_ECLIPSE_STATUS_QUERIES_V1>>>",
+    "<<<ECLIPSE_STATUS_REPLIES_V1>>>": "<<<END_ECLIPSE_STATUS_REPLIES_V1>>>",
 }
 RECEIPT = "<<<ECLIPSE_BRIDGE_RECOVERY_RECEIPT_V1>>> "
+
+def top_level_history(text, runs):
+    """Return exact history spans outside every managed protocol section."""
+    stack, spans, offset = [], set(), 0
+    ends = set(PAIRS.values())
+    for line in text.splitlines(keepends=True):
+        marker = line.rstrip('\r\n')
+        if marker in PAIRS:
+            stack.append((PAIRS[marker], offset))
+        elif marker in ends:
+            if not stack or stack[-1][0] != marker:
+                return set()
+            _, start = stack.pop()
+            if not stack and marker in (housekeeping.B, RESPONSE_END):
+                spans.add((housekeeping.pos_at(runs, start),
+                           housekeeping.pos_at(runs, offset + len(marker))))
+        offset += len(line)
+    return set() if stack else spans
+
 
 def whitespace_candidates(text):
     lines = text.splitlines(keepends=True)
@@ -81,13 +102,17 @@ def whitespace_candidates(text):
 
 def prepare(doc,state,receipts,keep=5,max_blocks=30):
     text,runs=housekeeping.flatten(doc)
-    request_payload,request_info=housekeeping.plan(doc,state,receipts,keep=keep,limit=max_blocks)
+    history = top_level_history(text, runs)
+    request_payload,_=housekeeping.plan(doc,state,receipts,keep=keep,limit=max_blocks,allowed_ranges=history)
     selections=[(x["deleteContentRange"]["range"]["startIndex"],
                  x["deleteContentRange"]["range"]["endIndex"],"request")
                 for x in request_payload["requests"]]
     if len(selections)<max_blocks:
         for a,b,ident in response_candidates(text,state,receipts,keep):
-            selections.append((housekeeping.pos_at(runs,a),housekeeping.pos_at(runs,b),"response"))
+            lo,hi = housekeeping.pos_at(runs,a),housekeeping.pos_at(runs,b)
+            if (lo,hi) not in history:
+                continue
+            selections.append((lo,hi,"response"))
             if len(selections)>=max_blocks:break
     # Validate contiguous UTF-16 indexing before mapping any deletions.
     expected=1
@@ -172,22 +197,75 @@ def normalize_failed_for_housekeeping(state, db_path, receipts):
             result[ident] = dict(rec, status='error')
     return result
 
+def acknowledged_state(doc,state,db_path,receipts):
+    """Only exact, synchronized terminal receipts may authorize ordinary pruning."""
+    from bridge_status_panel import span,queries,REQUEST_START,REQUEST_END
+    import sqlite3
+    from contextlib import closing
+    text,_=housekeeping.flatten(doc)
+    qspan=span(text,REQUEST_START,REQUEST_END)
+    protected={q["request_id"] for q in queries(text[qspan[0]:qspan[1]].strip())
+               if q["action"]=="request_status"} if qspan else set()
+    db_path,receipts=Path(db_path),Path(receipts)
+    if not db_path.is_file() or db_path.is_symlink():
+        return {}
+    out={}
+    with closing(sqlite3.connect(db_path.resolve().as_uri()+"?mode=ro",uri=True,timeout=3)) as conn:
+        for ident,rec in state.items():
+            if ident in protected or not isinstance(rec,dict):
+                continue
+            if not isinstance(ident,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{7,63}",ident):
+                continue
+            if rec.get("status") not in ("completed","error"):
+                continue
+            row=conn.execute("SELECT status,completed_at,doc_synced,sha256,doc_id,result FROM queue WHERE id=?",(ident,)).fetchone()
+            if not row or row[0]!=("COMPLETED" if rec["status"]=="completed" else "FAILED") or row[1] is None or row[2]!=1 or row[3]!=rec.get("sha256") or row[4]!=doc.get("documentId"):
+                continue
+            f=receipts/(ident+".json")
+            if f.is_symlink() or not f.is_file():
+                continue
+            try:
+                saved=json.loads(f.read_text()); expected=json.loads(row[5])
+                if isinstance(expected,dict) and expected.get("status")==rec["status"] and saved==expected:
+                    out[ident]=rec
+            except (OSError,ValueError,TypeError):
+                continue
+    return out
+
 def maintain(client,doc_id,state_path,*,apply=False,max_blocks=30):
     base=Path(state_path)
     state=json.loads(base.read_text())
     state = normalize_failed_for_housekeeping(state, base.parent / 'bridge_queue.db', base.parent / 'results')
     doc=client.get_doc(doc_id)
+    state=acknowledged_state(doc,state,base.parent/"bridge_queue.db",base.parent/"results")
     patch,summary=prepare(doc,state,base.parent/"results",max_blocks=max_blocks)
+    # Journal compaction shares the same backup and revision-protected batch.
+    from bridge_housekeeping_journal import plan_journal
+    journal, journal_info = plan_journal(
+        doc, base.parent / "bridge_queue.db", base.parent / "results",
+        keep=5, limit=max(0,max_blocks-summary["removed_planned"]))
+    ranges = [(x["deleteContentRange"]["range"]["startIndex"],
+               x["deleteContentRange"]["range"]["endIndex"]) for x in patch["requests"]]
+    for a,b in journal:
+        if any(a < hi and b > lo for lo,hi in ranges):
+            raise ValueError("Overlapping journal cleanup range")
+        ranges.append((a,b))
+    patch["requests"] = [
+        {"deleteContentRange":{"range":{"startIndex":a,"endIndex":b}}}
+        for a,b in sorted(ranges,reverse=True)]
+    summary["journal"] = journal_info
     summary["status"]="DRY_RUN"
     if not apply or not patch["requests"]:return summary
     archive=Path(__file__).parent/"backups"
     archive.mkdir(exist_ok=True)
     name="bridge_auto_pre_"+time.strftime("%Y%m%d_%H%M%S",time.gmtime())+"_"+str(os.getpid())+".json"
     dest=archive/name
-    with dest.open("x") as f:json.dump({"document_id":doc_id,"document":doc},f,ensure_ascii=False)
-    os.chmod(dest,0o600)
-    if json.loads(dest.read_text())["document"]["revisionId"]!=doc["revisionId"]:
-        raise RuntimeError("Backup verification failed")
+    original = json.dumps({"document_id":doc_id,"document":doc},ensure_ascii=False).encode("utf-8")
+    fd = os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,"wb") as f:
+        f.write(original); f.flush(); os.fsync(f.fileno())
+    if dest.read_bytes()!=original:
+        raise RuntimeError("Full backup verification failed")
     token=client.token_mgr.get_access_token()
     request=urllib.request.Request("https://docs.googleapis.com/v1/documents/"+doc_id+":batchUpdate",
         data=json.dumps(patch).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
