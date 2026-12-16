@@ -8,16 +8,18 @@ class Tests(unittest.TestCase):
  def test_acknowledged_request_inside_managed_header_is_preserved(self):
     with tempfile.TemporaryDirectory() as directory:
       root=Path(directory);state={};blocks=[]
-      for i in range(7):
+      for i in range(8):
         q={"id":f"test_{i:08d}","action":"list_files"}
         state[q["id"]]={"status":"completed","sha256":hashlib.sha256(json.dumps(q,sort_keys=True).encode()).hexdigest()}
         (root/(q["id"]+".json")).write_text(json.dumps({"status":"completed"}))
         blocks.append(A+"\n"+json.dumps(q)+"\n"+B+"\n")
-      header="[BRIDGE MANAGED INSTRUCTIONS START V1]\n"+blocks[0]+"[BRIDGE MANAGED INSTRUCTIONS END V1]\n"
-      original=header+"".join(blocks[1:])
-      plan,info=prepare(doc(original),state,root)
+      header="[BRIDGE MANAGED INSTRUCTIONS START V1]\n"+"".join(blocks[:2])+"[BRIDGE MANAGED INSTRUCTIONS END V1]\n"
+      original=header+"".join(blocks[2:])
+      plan,info=prepare(doc(original),state,root,max_blocks=1)
       self.assertEqual(info["request_blocks"],1)
-      self.assertEqual(self.apply(original,plan),header+"".join(blocks[2:]))
+      self.assertEqual(self.apply(original,plan),header+"".join(blocks[3:]))
+      (root/"test_00000002.json").write_text("[]")
+      self.assertFalse(prepare(doc(original),state,root,max_blocks=1)[0]["requests"])
 
  def test_keep_last_five(self):
     with tempfile.TemporaryDirectory() as d:

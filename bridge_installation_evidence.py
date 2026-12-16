@@ -10,12 +10,14 @@ from pathlib import Path
 import re
 import stat
 
-_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}")
+MAX_STAGE_COMPONENT = 120
+_NAME = re.compile(rf"[A-Za-z0-9_][A-Za-z0-9_.-]{{0,{MAX_STAGE_COMPONENT - 1}}}")
 _SENSITIVE = re.compile(r"(?:^|[_.-])(?:credentials?|tokens?|secrets?|passwords?|private|oauth|auth|keys?)(?:[_.-]|$)", re.I)
 _MAX_FILE = 2 * 1024 * 1024
 _MAX_TOTAL = 16 * 1024 * 1024
 _MAX_FILES = 256
 _MAX_DEPTH = 8
+MAX_STAGE_PARTS = _MAX_DEPTH + 1
 
 
 def _safe_name(name):
@@ -52,13 +54,17 @@ def _hash_file(name, dirfd, limit):
         os.close(fd)
 
 
+def _raise_walk_error(error):
+    raise error
+
+
 def _scan(root, *, partial_review=False):
     files = {}
     excluded = {}
     total = 0
     # Directory descriptors confine each open to the inspected directory.
     # fwalk does not follow symlink directories.
-    for directory, dirs, names, dirfd in os.fwalk(root, follow_symlinks=False):
+    for directory, dirs, names, dirfd in os.fwalk(root, follow_symlinks=False, onerror=_raise_walk_error):
         rel = Path(directory).relative_to(root)
         if len(rel.parts) > _MAX_DEPTH:
             raise ValueError("STAGE_DEPTH_EXCEEDED")

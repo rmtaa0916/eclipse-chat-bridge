@@ -43,6 +43,22 @@ class StageEvidenceTests(unittest.TestCase):
         (self.root / "src" / "test.html").write_text("<p>fixture</p>")
         self.assertIn("src/test.html", self.collect()["files"])
 
+    def test_long_nested_source_is_valid_preflight_evidence(self):
+        directory = self.root / ("a" * 120)
+        directory.mkdir()
+        (directory / ("b" * 117 + ".gs")).write_text("function source() {}")
+        evidence = self.collect()
+        self.assertEqual(compare_preflight("clasp", evidence, evidence)["status"], "EVIDENCE_MATCH")
+
+    def test_walk_error_aborts_collection(self):
+        from unittest.mock import patch
+
+        def failed_walk(*args, onerror=None, **kwargs):
+            onerror(PermissionError("unreadable source directory"))
+
+        with patch("bridge_installation_evidence.os.fwalk", side_effect=failed_walk), self.assertRaises(PermissionError):
+            self.collect()
+
     def test_symlink_file_rejected(self):
         (self.root / "linked.gs").symlink_to(self.root / "main.gs")
         with self.assertRaises(OSError):

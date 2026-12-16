@@ -96,5 +96,45 @@ class CohortTests(unittest.TestCase):
         self.assertEqual(r["packages"][0]["status"],"WAITING_APPROVAL")
         self.assertEqual(a[2].executed,[])
 
+    def test_unresolvable_package_keeps_dependants_and_holds_blocked(self):
+        a = self.package("aaa", shared=True)
+        b = self.package("bbb", shared=True)
+        child = self.package("child", deps={a[0]: a[1]})
+        other = self.package("other")
+        a[2].fail = True
+        self.assertEqual(self.intake.advance(a[0], a[2])["status"], "RECONCILIATION_REQUIRED")
+
+        def unavailable(_):
+            raise OSError("backend unavailable")
+
+        a[2].resolve_plan = unavailable
+        result = self.coordinator(a, b, child, other).tick()
+        self.assertEqual([r["plan_id"] for r in result["packages"]], [other[0]])
+
+    def test_approval_waits_do_not_starve_ready_packages(self):
+        a = self.package("aaa", approved=False)
+        b = self.package("bbb", approved=False)
+        c = self.package("ccc")
+        coordinator = self.coordinator(a, b, c)
+        self.now += 10
+        coordinator.tick()
+        self.now += 10
+        result = coordinator.tick()
+        self.assertEqual(result["packages"][0]["plan_id"], c[0])
+        self.assertEqual(result["packages"][0]["status"], "READY")
+
+    def test_stale_planning_failure_does_not_stop_a_new_ready_step(self):
+        pid, _, backend = self.package("race")
+        self.assertEqual(self.intake.advance(pid, backend)["verified_steps"], 1)
+
+        class FailingPlanner:
+            def resolve_plan(inner, requested):
+                self.assertEqual(self.intake.advance(requested, backend)["verified_steps"], 2)
+                raise OSError("stale backend failure")
+
+        result = self.intake.advance(pid, FailingPlanner())
+        self.assertEqual(result["status"], "READY")
+        self.assertEqual(result["verified_steps"], 2)
+
 if __name__=="__main__":
     unittest.main()

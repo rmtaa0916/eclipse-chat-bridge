@@ -82,12 +82,13 @@ def plan_journal(doc, db, receipts, keep=5, limit=30):
             if not row or row[5] != 1 or row[4] != doc_id:
                 continue
             try:
-                expected = envelope((*row[:5], 0))
+                expected = envelope((*row[:5], 0), reference_oversize=True)
+                result = json.loads(row[2])
                 f = receipts / (ident + ".json")
                 if f.is_symlink() or not f.is_file():
                     continue
                 saved = json.loads(f.read_text())
-                if not (saved == expected["result"] or (isinstance(saved, dict) and saved.get("id") == ident and saved.get("result") == expected["result"])):
+                if not (saved == result or (isinstance(saved, dict) and saved.get("id") == ident and saved.get("result") == result)):
                     continue
                 if not matches(expected, obj):
                     continue

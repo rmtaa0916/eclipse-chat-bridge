@@ -7,11 +7,12 @@ No command execution, provider requests or target mutation is performed.
 import hashlib
 import json
 import re
+from bridge_installation_evidence import MAX_STAGE_COMPONENT, MAX_STAGE_PARTS
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}")
-_PATH = re.compile(r"[A-Za-z0-9_./-]{1,240}")
+_COMPONENT = re.compile(rf"[A-Za-z0-9_][A-Za-z0-9_.-]{{0,{MAX_STAGE_COMPONENT - 1}}}")
 _SCHEMAS = {
     "github": {"repository", "commit", "tree"},
     "clasp": {"project_id", "files"},
@@ -25,11 +26,16 @@ def _matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def _stage_path(path):
+    if not isinstance(path, str):
+        return False
+    parts = path.split('/')
+    return len(parts) <= MAX_STAGE_PARTS and all(_COMPONENT.fullmatch(part) for part in parts)
+
+
 def _files(value):
     return (isinstance(value, dict) and 1 <= len(value) <= 256 and
-            all(_matches(_PATH, path)
-                and all(part not in ("", ".", "..") for part in path.split("/"))
-                and _matches(_HASH, digest)
+            all(_stage_path(path) and _matches(_HASH, digest)
                 for path, digest in value.items()))
 
 

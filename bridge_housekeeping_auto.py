@@ -103,11 +103,10 @@ def whitespace_candidates(text):
 def prepare(doc,state,receipts,keep=5,max_blocks=30):
     text,runs=housekeeping.flatten(doc)
     history = top_level_history(text, runs)
-    request_payload,request_info=housekeeping.plan(doc,state,receipts,keep=keep,limit=max_blocks)
+    request_payload,_=housekeeping.plan(doc,state,receipts,keep=keep,limit=max_blocks,allowed_ranges=history)
     selections=[(x["deleteContentRange"]["range"]["startIndex"],
                  x["deleteContentRange"]["range"]["endIndex"],"request")
                 for x in request_payload["requests"]]
-    selections = [(a,b,kind) for a,b,kind in selections if (a,b) in history]
     if len(selections)<max_blocks:
         for a,b,ident in response_candidates(text,state,receipts,keep):
             lo,hi = housekeeping.pos_at(runs,a),housekeeping.pos_at(runs,b)

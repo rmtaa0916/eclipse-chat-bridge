@@ -195,11 +195,14 @@ class InstallationIntake:
                 row = self._row(c, pid)
             return self._public(row)
 
-    def _state(self, pid, prior, status, *, attempt=None):
+    def _state(self, pid, prior, status, *, attempt=None, observed=None):
         with closing(self._connect()) as c, c:
             c.execute("BEGIN IMMEDIATE")
             row = self._row(c, pid)
             if row is None or row["status"] != prior or (attempt is not None and row["attempt_id"] != attempt):
+                return self._public(row)
+            if observed is not None and any(row[key] != observed[key]
+                                            for key in ("step_index", "attempt_id", "grant_id")):
                 return self._public(row)
             c.execute("UPDATE installation_packages SET status=?,updated_at=? WHERE plan_id=?",
                       (status, self.clock(), pid))
@@ -269,18 +272,18 @@ class InstallationIntake:
             grant = self._grant(backend, plan, digest)
             resources = self._resources(backend, plan)
         except Exception:
-            return self._state(pid, prior, "RECONCILIATION_REQUIRED" if index else "PLAN_REJECTED")
+            return self._state(pid, prior, "RECONCILIATION_REQUIRED" if index else "PLAN_REJECTED", observed=row)
         if grant is None:
             if index or row["grant_id"]:
-                return self._state(pid, prior, "RECONCILIATION_REQUIRED")
+                return self._state(pid, prior, "RECONCILIATION_REQUIRED", observed=row)
             try:
                 backend.request_owner_decision(json.loads(_canonical(plan)), digest)
             except Exception:
                 # The existing authenticated transport owns ambiguous-delivery reconciliation.
-                return self._state(pid, prior, "RECONCILIATION_REQUIRED")
-            return self._state(pid, prior, "WAITING_APPROVAL")
+                return self._state(pid, prior, "RECONCILIATION_REQUIRED", observed=row)
+            return self._state(pid, prior, "WAITING_APPROVAL", observed=row)
         if row["grant_id"] is not None and row["grant_id"] != grant.grant_id:
-            return self._state(pid, prior, "RECONCILIATION_REQUIRED")
+            return self._state(pid, prior, "RECONCILIATION_REQUIRED", observed=row)
         step = plan["steps"][index]
         attempt = uuid4().hex
         # Atomic claim. Another worker cannot dispatch the same step.
@@ -288,7 +291,7 @@ class InstallationIntake:
             c.execute("BEGIN IMMEDIATE")
             current = self._row(c, pid)
             if (current["status"] != prior or current["step_index"] != index
-                    or current["grant_id"] != row["grant_id"]):
+                    or current["grant_id"] != row["grant_id"] or current["attempt_id"] != row["attempt_id"]):
                 return self._public(current)
             if not self._dependencies_verified(c, plan):
                 status = "RECONCILIATION_REQUIRED" if index or current["grant_id"] else "WAITING_DEPENDENCY"

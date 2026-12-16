@@ -43,15 +43,22 @@ class PackageCoordinator:
             return {"status":"COHORT_SUBMISSION_MISSING","packages":[]}
         nodes, verified, running, occupied = [], [], [], set()
         blocked = set()
-        for pid, row in rows.items():
-            plan = _validate_plan(self.backends[pid].resolve_plan(pid),
-                                  pid,row["digest"],row["checkpoint"])
+        for pid, row in sorted(rows.items(), key=lambda item: (item[1]["updated_at"], item[0])):
+            state = row["status"]
+            try:
+                plan = _validate_plan(self.backends[pid].resolve_plan(pid),
+                                      pid,row["digest"],row["checkpoint"])
+                resources = self.intake._resources(self.backends[pid],plan)
+            except Exception:
+                # Keep the unresolved identity unavailable to its dependants.
+                # Durable holds are applied independently below.
+                blocked.add(pid)
+                nodes.append({"id":pid,"depends_on":[],"resources":["unresolved:" + pid]})
+                continue
             deps = plan.get("depends_on",{})
             if any(dep not in rows or rows[dep]["digest"] != digest for dep,digest in deps.items()):
                 raise ValueError("COHORT_DEPENDENCY_BINDING_INVALID")
-            resources = self.intake._resources(self.backends[pid],plan)
             nodes.append({"id":pid,"depends_on":list(deps),"resources":list(resources)})
-            state = row["status"]
             if state == "VERIFIED":
                 verified.append(pid)
             elif state == "RUNNING":

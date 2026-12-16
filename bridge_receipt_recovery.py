@@ -3,7 +3,7 @@ from contextlib import closing
 import json,hashlib,re
 def canonical(value):
     return json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode('utf-8')
-def envelope(row,max_bytes=16384):
+def envelope(row,max_bytes=16384,*,reference_oversize=False):
     request_id,status,result,completed_at,doc_id,synced=row
     if status not in ('COMPLETED','FAILED') or synced!=0 or not completed_at or not doc_id or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}',request_id):
         raise ValueError('ineligible')
@@ -12,13 +12,23 @@ def envelope(row,max_bytes=16384):
         raise ValueError('invalid result')
     if (status=='COMPLETED')!=(data['status']=='completed'):
         raise ValueError('status mismatch')
-    receipt={'version':1,'request_id':request_id,'doc_id':doc_id,'result':data,'result_sha256':hashlib.sha256(canonical(data)).hexdigest()}
+    raw=canonical(data)
+    receipt={'version':1,'request_id':request_id,'doc_id':doc_id,'result':data,'result_sha256':hashlib.sha256(raw).hexdigest()}
+    if len(canonical(receipt))>max_bytes and reference_oversize:
+        receipt['version']=2
+        receipt['result_reference']={'bytes':len(raw),'status':status}
+        del receipt['result']
     if len(canonical(receipt))>max_bytes:
         raise ValueError('oversize; use explicit result recovery')
     return receipt
 def matches(expected,observed):
     try:
-        return isinstance(observed,dict) and canonical(expected)==canonical(observed) and observed['result_sha256']==hashlib.sha256(canonical(observed['result'])).hexdigest()
+        if not isinstance(observed,dict) or canonical(expected)!=canonical(observed):
+            return False
+        if expected.get('version') == 2:
+            # Expected is derived from the verified full local result.
+            return True
+        return observed['result_sha256']==hashlib.sha256(canonical(observed['result'])).hexdigest()
     except (TypeError,ValueError,KeyError):
         return False
 
@@ -66,7 +76,11 @@ class DocsJournal:
         self.client=client;self.doc_id=doc_id
     def read(self):
         c=self.client
-        doc = c.get_doc(self.doc_id,c.token_mgr.get_access_token())
+        request = urllib.request.Request(
+            'https://docs.googleapis.com/v1/documents/'+self.doc_id+'?fields=documentId,revisionId,body',
+            headers={'Authorization':'Bearer '+c.token_mgr.get_access_token()})
+        with c.opener.open(request,timeout=15) as response:
+            doc = json.load(response)
         if doc.get('documentId') != self.doc_id:
             raise ValueError('document identity mismatch')
         return read_journal(doc)
@@ -87,11 +101,12 @@ def load_candidate(db,results_dir,request_id=None,*,doc_id=DOC_ID):
         rows=c.execute(sql+(' and id=?' if request_id else '')+' order by completed_at,id limit 25',(doc_id,request_id) if request_id else (doc_id,)).fetchall()
     for row in rows:
         try:
-            expected=envelope(row)
+            expected=envelope(row,reference_oversize=True)
+            result=json.loads(row[2])
             p=Path(results_dir)/(row[0]+'.json')
             if p.is_symlink() or not p.is_file():continue
             saved=json.loads(p.read_text())
-            if saved!=expected['result'] and not (isinstance(saved,dict) and saved.get('id')==row[0] and saved.get('result')==expected['result']):continue
+            if saved!=result and not (isinstance(saved,dict) and saved.get('id')==row[0] and saved.get('result')==result):continue
             return row,expected
         except (OSError,ValueError,TypeError):continue
     return None

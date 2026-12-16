@@ -23,13 +23,15 @@ def pos_at(chunks,n):
     for a,b,lo,t in chunks:
         if a<=n<=b:return lo+len(t[:n-a].encode("utf-16-le"))//2
     raise ValueError("invalid mapped position")
-def plan(doc,state,receipts,keep=5,limit=25):
+def plan(doc,state,receipts,keep=5,limit=25,*,allowed_ranges=None):
     text,chunks=flatten(doc); found=[]
     for match in pattern.finditer(text):
         try:q=json.loads(match.group(1))
         except ValueError:continue
         ident=q.get("id") if isinstance(q,dict) else None
         if not isinstance(ident,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{7,63}",ident):continue
+        if allowed_ranges is not None and (pos_at(chunks, match.start()), pos_at(chunks, match.end())) not in allowed_ranges:
+            continue
         found.append((match,q,ident))
     # Preserve newest five requests whether completed or not.
     recent={i for _,_,i in found[-keep:]}
@@ -44,7 +46,7 @@ def plan(doc,state,receipts,keep=5,limit=25):
         if not file.is_file() or file.is_symlink():continue
         try:saved=json.loads(file.read_text())
         except (ValueError,OSError):continue
-        if saved.get("status")!=rec["status"]:continue
+        if not isinstance(saved,dict) or saved.get("status")!=rec["status"]:continue
         picked.append((match.start(),match.end(),ident))
         if len(picked)>=limit:break
     rev=doc.get("revisionId")

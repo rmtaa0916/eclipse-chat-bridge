@@ -18,6 +18,15 @@ class Recovery(unittest.TestCase):
         self.row[-1]=1;self.assertRaises(ValueError,envelope,self.row)
     def test_oversize(self):
         self.assertRaises(ValueError,envelope,self.row,10)
+    def test_large_result_has_a_bounded_receipt_with_full_digest(self):
+        self.row[2] = json.dumps({'action':'read_file','status':'completed',
+                                 'result':{'content':'x' * 17000}})
+        reference = envelope(self.row, reference_oversize=True)
+        self.assertEqual(reference['version'], 2)
+        self.assertNotIn('result', reference)
+        self.assertTrue(matches(reference, copy.deepcopy(reference)))
+        changed = dict(reference, result_sha256='0' * 64)
+        self.assertFalse(matches(reference, changed))
     def test_bad_json(self):
         self.row[2]='not-json';self.assertRaises(ValueError,envelope,self.row)
     def test_status_mismatch(self):
