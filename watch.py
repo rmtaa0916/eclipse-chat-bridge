@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 import urllib.request
+from bridge_docs_cooldown import docs_cooldown
 
 CORE = Path(os.environ.get('ECLIPSE_CORE_DIR', '/root/projects/chat-run-docs')).resolve()
 if not CORE.exists():
@@ -80,14 +81,20 @@ def get_doc_metadata(client: Any, doc_id: str) -> Optional[Dict[str, Any]]:
         with client.opener.open(req, timeout=10) as resp:
             return json.loads(resp.read().decode('utf-8'))
     except Exception:
-        return None
+        # A failed metadata request is not permission for an immediate full read.
+        raise
 
 
 def sync_response_to_doc(client: Any, doc_id: str, request_id: str, result: Dict[str, Any]) -> bool:
     """Update only the dedicated replaceable latest-diagnostic slot for ChatGPT doc."""
+    if docs_cooldown.remaining():
+        return False
     try:
-        return bool(replace_latest_diagnostic(client, doc_id, request_id, result))
+        synced = bool(replace_latest_diagnostic(client, doc_id, request_id, result))
+        if synced: docs_cooldown.success()
+        return synced
     except Exception as exc:
+        docs_cooldown.fail(exc)
         print(f'Warning: latest diagnostic slot could not be updated: {exc}', file=sys.stderr, flush=True)
         return False
 
@@ -361,11 +368,14 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
     """Fetch documents, parse requests for both protocols, and enqueue into SQLite."""
     enqueued_count = 0
     for doc_id in doc_ids:
+        if docs_cooldown.remaining():
+            break
         try:
             meta = get_doc_metadata(client, doc_id)
             revision = meta.get('revisionId') if isinstance(meta, dict) else None
             last_rev = last_revisions.get(doc_id)
             if revision is not None and last_rev is not None and revision == last_rev:
+                docs_cooldown.success()
                 continue
 
             doc_payload = client.get_doc(doc_id)
@@ -394,6 +404,7 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
                 from bridge_status_panel import process_status_panel
                 process_status_panel(client, doc_id, doc_payload, queue)
             except Exception as status_exc:
+                docs_cooldown.fail(status_exc)
                 print("Status panel deferred: "+type(status_exc).__name__, file=sys.stderr, flush=True)
                 last_revisions.pop(doc_id, None)
                 continue
@@ -402,7 +413,9 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
                 last_revisions[doc_id] = doc_payload['revisionId']
             else:
                 last_revisions.pop(doc_id, None)
+            docs_cooldown.success()
         except Exception as exc:
+            docs_cooldown.fail(exc)
             print(f'Polling error for doc {doc_id}: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
     return enqueued_count
 
@@ -471,12 +484,13 @@ def execute_next_queued_task(
         else:
             synced = sync_response_to_doc(client, source_doc, req_id, result)
 
-        if synced and housekeeping_enabled:
+        if synced and housekeeping_enabled and not docs_cooldown.remaining():
             try:
                 from bridge_housekeeping_auto import maintain
                 summary = maintain(client, source_doc, state_path, apply=True, max_blocks=30)
                 print(f'{req_id}: housekeeping {summary}', flush=True)
             except Exception as cleanup_exc:
+                docs_cooldown.fail(cleanup_exc)
                 print(f'Warning: housekeeping failed closed: {cleanup_exc}', file=sys.stderr, flush=True)
 
     if result.get('status') == 'completed':
