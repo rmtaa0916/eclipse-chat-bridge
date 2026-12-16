@@ -35,6 +35,8 @@ PAIRS = {
     "<<<ECLIPSE_GEMINI_RESPONSE_V1>>>": "<<<END_ECLIPSE_GEMINI_RESPONSE_V1>>>",
     "<<<ECLIPSE_DIAGNOSTIC_SECTION_V1>>>": "<<<END_ECLIPSE_DIAGNOSTIC_SECTION_V1>>>",
     "[BRIDGE MANAGED INSTRUCTIONS START V1]": "[BRIDGE MANAGED INSTRUCTIONS END V1]",
+    "<<<ECLIPSE_STATUS_QUERIES_V1>>>": "<<<END_ECLIPSE_STATUS_QUERIES_V1>>>",
+    "<<<ECLIPSE_STATUS_REPLIES_V1>>>": "<<<END_ECLIPSE_STATUS_REPLIES_V1>>>",
 }
 RECEIPT = "<<<ECLIPSE_BRIDGE_RECOVERY_RECEIPT_V1>>> "
 
@@ -172,11 +174,47 @@ def normalize_failed_for_housekeeping(state, db_path, receipts):
             result[ident] = dict(rec, status='error')
     return result
 
+def acknowledged_state(doc,state,db_path,receipts):
+    """Only exact, synchronized terminal receipts may authorize ordinary pruning."""
+    from bridge_status_panel import span,queries,REQUEST_START,REQUEST_END
+    import sqlite3
+    from contextlib import closing
+    text,_=housekeeping.flatten(doc)
+    qspan=span(text,REQUEST_START,REQUEST_END)
+    protected={q["request_id"] for q in queries(text[qspan[0]:qspan[1]].strip())
+               if q["action"]=="request_status"} if qspan else set()
+    db_path,receipts=Path(db_path),Path(receipts)
+    if not db_path.is_file() or db_path.is_symlink():
+        return {}
+    out={}
+    with closing(sqlite3.connect(db_path.resolve().as_uri()+"?mode=ro",uri=True,timeout=3)) as conn:
+        for ident,rec in state.items():
+            if ident in protected or not isinstance(rec,dict):
+                continue
+            if not isinstance(ident,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{7,63}",ident):
+                continue
+            if rec.get("status") not in ("completed","error"):
+                continue
+            row=conn.execute("SELECT status,completed_at,doc_synced,sha256,doc_id,result FROM queue WHERE id=?",(ident,)).fetchone()
+            if not row or row[0]!=("COMPLETED" if rec["status"]=="completed" else "FAILED") or row[1] is None or row[2]!=1 or row[3]!=rec.get("sha256") or row[4]!=doc.get("documentId"):
+                continue
+            f=receipts/(ident+".json")
+            if f.is_symlink() or not f.is_file():
+                continue
+            try:
+                saved=json.loads(f.read_text()); expected=json.loads(row[5])
+                if isinstance(expected,dict) and expected.get("status")==rec["status"] and saved==expected:
+                    out[ident]=rec
+            except (OSError,ValueError,TypeError):
+                continue
+    return out
+
 def maintain(client,doc_id,state_path,*,apply=False,max_blocks=30):
     base=Path(state_path)
     state=json.loads(base.read_text())
     state = normalize_failed_for_housekeeping(state, base.parent / 'bridge_queue.db', base.parent / 'results')
     doc=client.get_doc(doc_id)
+    state=acknowledged_state(doc,state,base.parent/"bridge_queue.db",base.parent/"results")
     patch,summary=prepare(doc,state,base.parent/"results",max_blocks=max_blocks)
     # Journal compaction shares the same backup and revision-protected batch.
     from bridge_housekeeping_journal import plan_journal
