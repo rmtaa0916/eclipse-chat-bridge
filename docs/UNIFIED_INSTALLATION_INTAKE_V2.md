@@ -1,0 +1,9 @@
+# Unified installation intake V2 — stage 1
+
+This candidate implements the existing ordinary Google Doc request route for structured installation_submit and installation_status actions. It retains the ordinary FIFO and receipt delivery, adds a separate durable package ledger, and rejects arbitrary commands, manifest paths, supplied approval flags and conflicting plan references. A submitted request is not approval.
+
+The broker advances an immutable owner-defined plan one step per trusted worker tick, using a locally bound InstallationBackend. It checks an authenticated grant through the backend, binds it to plan digest/checkpoint/expiry, requires the same grant throughout, records a durable claim before dispatch, checks scope again and requires independent receipt readback before advancing. Interrupted/ambiguous execution is not replayed. Recovery remains separate and must use the existing approved scope. No arbitrary shell execution or new grant mechanism is introduced.
+
+Current integration limit: the published repository does not contain the actual installed candidate-write lane. This candidate therefore has no operational backend binding, no automatic worker registration, and no ability to push CLASP or deploy Render. Ordinary requests return WAITING_TRUSTED_BACKEND until a locally integrated trusted backend exists. The existing owner-controlled manifest and Telegram decision mechanisms remain authoritative. The module's protocol is not an implementation of those mechanisms. Tests use a synthetic backend; they are not real approvals or production writes. Do not enable the candidate on a running Bridge before source reconciliation, authenticated integration, and acceptance testing.
+
+Run python3 -m unittest -v test_bridge_installation_intake. The existing watch.execute hook is exercised using the function extracted from the actual candidate source.

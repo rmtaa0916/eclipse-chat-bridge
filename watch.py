@@ -207,6 +207,9 @@ def run_script(request: Dict[str, Any], cwd: Path, directory: Path) -> Dict[str,
 
 def execute(request: Dict[str, Any], result_dir: Path) -> Dict[str, Any]:
     op = request.get('action')
+    if op in ('installation_submit', 'installation_status'):
+        from bridge_installation_intake import handle_installation_request
+        return handle_installation_request(request, STATE_DIR)
     if op == 'context_snapshot':
         return save_context_snapshot(request, result_dir, ROOT, CORE)
     if op == 'read_result':
@@ -491,6 +494,9 @@ def execute_next_queued_task(
 
     try:
         from bridge_device_lifecycle import execute_with_device, record_lifecycle
+        if action in ('installation_submit', 'installation_status') and (
+                protocol != 'chatgpt' or source_doc != DOC_ID):
+            raise PermissionError('Installation requests require the configured primary bridge document.')
         exec_res = execute_with_device(
             req_payload, lambda: execute(req_payload, results_dir),
             authentication_attempted=queue.authentication_attempted(req_id),
