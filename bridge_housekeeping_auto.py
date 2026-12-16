@@ -40,6 +40,25 @@ PAIRS = {
 }
 RECEIPT = "<<<ECLIPSE_BRIDGE_RECOVERY_RECEIPT_V1>>> "
 
+def top_level_history(text, runs):
+    """Return exact history spans outside every managed protocol section."""
+    stack, spans, offset = [], set(), 0
+    ends = set(PAIRS.values())
+    for line in text.splitlines(keepends=True):
+        marker = line.rstrip('\r\n')
+        if marker in PAIRS:
+            stack.append((PAIRS[marker], offset))
+        elif marker in ends:
+            if not stack or stack[-1][0] != marker:
+                return set()
+            _, start = stack.pop()
+            if not stack and marker in (housekeeping.B, RESPONSE_END):
+                spans.add((housekeeping.pos_at(runs, start),
+                           housekeeping.pos_at(runs, offset + len(marker))))
+        offset += len(line)
+    return set() if stack else spans
+
+
 def whitespace_candidates(text):
     lines = text.splitlines(keepends=True)
     offsets = [0]
@@ -83,13 +102,18 @@ def whitespace_candidates(text):
 
 def prepare(doc,state,receipts,keep=5,max_blocks=30):
     text,runs=housekeeping.flatten(doc)
+    history = top_level_history(text, runs)
     request_payload,request_info=housekeeping.plan(doc,state,receipts,keep=keep,limit=max_blocks)
     selections=[(x["deleteContentRange"]["range"]["startIndex"],
                  x["deleteContentRange"]["range"]["endIndex"],"request")
                 for x in request_payload["requests"]]
+    selections = [(a,b,kind) for a,b,kind in selections if (a,b) in history]
     if len(selections)<max_blocks:
         for a,b,ident in response_candidates(text,state,receipts,keep):
-            selections.append((housekeeping.pos_at(runs,a),housekeeping.pos_at(runs,b),"response"))
+            lo,hi = housekeeping.pos_at(runs,a),housekeeping.pos_at(runs,b)
+            if (lo,hi) not in history:
+                continue
+            selections.append((lo,hi,"response"))
             if len(selections)>=max_blocks:break
     # Validate contiguous UTF-16 indexing before mapping any deletions.
     expected=1

@@ -60,12 +60,16 @@ def read_journal(doc):
     if not doc.get('revisionId'):raise ValueError('missing revision')
     return doc['revisionId'],rows
 class DocsJournal:
-    def __init__(self,client,doc_id):
-        if doc_id!=DOC_ID:raise ValueError('document not allowlisted')
+    def __init__(self,client,doc_id,*,gemini_doc_id=''):
+        if not doc_id or doc_id not in (DOC_ID, gemini_doc_id):
+            raise ValueError('document not allowlisted')
         self.client=client;self.doc_id=doc_id
     def read(self):
         c=self.client
-        return read_journal(c.get_doc(self.doc_id,c.token_mgr.get_access_token()))
+        doc = c.get_doc(self.doc_id,c.token_mgr.get_access_token())
+        if doc.get('documentId') != self.doc_id:
+            raise ValueError('document identity mismatch')
+        return read_journal(doc)
     def append(self,revision,record):
         c=self.client
         payload={'requests':[{'insertText':{'endOfSegmentLocation':{},'text':'\n'+PREFIX+canonical(record).decode()+'\n'}}],'writeControl':{'requiredRevisionId':revision}}
@@ -77,10 +81,10 @@ class DocsJournal:
             if e.code in (400,409,412):return False
             raise
         except (urllib.error.URLError,TimeoutError):raise
-def load_candidate(db,results_dir,request_id=None):
+def load_candidate(db,results_dir,request_id=None,*,doc_id=DOC_ID):
     with closing(sqlite3.connect(Path(db).as_uri()+'?mode=ro',uri=True,timeout=2)) as c:
         sql="select id,status,result,completed_at,doc_id,doc_synced from queue where doc_id=? and doc_synced=0 and status in ('COMPLETED','FAILED')"
-        rows=c.execute(sql+(' and id=?' if request_id else '')+' order by completed_at,id limit 25',(DOC_ID,request_id) if request_id else (DOC_ID,)).fetchall()
+        rows=c.execute(sql+(' and id=?' if request_id else '')+' order by completed_at,id limit 25',(doc_id,request_id) if request_id else (doc_id,)).fetchall()
     for row in rows:
         try:
             expected=envelope(row)
@@ -95,20 +99,36 @@ def mark_verified(db,row):
     with closing(sqlite3.connect(db,timeout=2)) as c, c:
         cur=c.execute("update queue set doc_synced=1 where id=? and status=? and result=? and completed_at=? and doc_id=? and doc_synced=?",(row[0],row[1],row[2],row[3],row[4],row[5]))
         return cur.rowcount==1
-def recover(client,db,results_dir,request_id=None):
-    candidate=load_candidate(db,results_dir,request_id)
+def recover(client,db,results_dir,request_id=None,*,doc_id=DOC_ID,gemini_doc_id=''):
+    j=DocsJournal(client,doc_id,gemini_doc_id=gemini_doc_id)
+    candidate=load_candidate(db,results_dir,request_id,doc_id=doc_id)
     if candidate is None:return 'NO_ELIGIBLE'
     row,expected=candidate
-    j=DocsJournal(client,row[4])
     outcome=publish(expected,j.read,j.append,limit=3,max_total=MAX_TOTAL)
     if outcome!='VERIFIED':return outcome
     return 'SYNCED' if mark_verified(db,row) else 'STATE_CHANGED'
-def recover_one(client,state_path,results_dir):
-    global _last
+_next_document = 0
+
+
+def recover_one(client,state_path,results_dir,*,gemini_doc_id='',primary_monitored=True):
+    global _last, _next_document
+    documents = tuple(dict.fromkeys(doc_id for doc_id in
+        (DOC_ID if primary_monitored else '', gemini_doc_id) if doc_id))
+    if not documents:
+        return
     if time.monotonic()-_last<60 or docs_cooldown.remaining():return
     _last=time.monotonic()
+    # Alternate documents when both have a backlog. A full or unavailable
+    # journal in one document must leave the other eligible on the next tick.
+    start = _next_document % len(documents)
     try:
-        outcome=recover(client,Path(state_path).parent/'bridge_queue.db',results_dir)
+        for offset in range(len(documents)):
+            index = (start + offset) % len(documents)
+            _next_document = index + 1
+            outcome = recover(client, Path(state_path).parent/'bridge_queue.db', results_dir,
+                              doc_id=documents[index], gemini_doc_id=gemini_doc_id)
+            if outcome != 'NO_ELIGIBLE':
+                break
         if outcome=='SYNCED': docs_cooldown.success()
     except Exception as exc:
         docs_cooldown.fail(exc)

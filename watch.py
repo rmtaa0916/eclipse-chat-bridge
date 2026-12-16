@@ -453,6 +453,8 @@ def execute_next_queued_task(
     execution_mode: str,
     no_sync_doc: bool,
     housekeeping_enabled: bool,
+    gemini_doc_id: str = '',
+    primary_monitored: bool = True,
 ) -> bool:
     """Atomically fetch and execute the next task in FIFO order."""
     from bridge_device_lifecycle import AuthenticationPending
@@ -462,7 +464,8 @@ def execute_next_queued_task(
         if not no_sync_doc:
             try:
                 from bridge_receipt_recovery import recover_one
-                recover_one(client, state_path, results_dir)
+                recover_one(client, state_path, results_dir,
+                            gemini_doc_id=gemini_doc_id, primary_monitored=primary_monitored)
             except Exception as recovery_exc:
                 print('receipt recovery failed closed: '+type(recovery_exc).__name__, flush=True)
         return False
@@ -578,13 +581,16 @@ def main() -> int:
         client = GoogleDocsClient()
         doc_ids = _resolve_monitored_doc_ids(args.doc_id, getattr(args, 'gemini_doc_id', ''))
 
-        if args.housekeeping:
+        if args.housekeeping and not args.no_sync_doc:
             for d_id in doc_ids:
+                if docs_cooldown.remaining():
+                    break
                 try:
                     from bridge_housekeeping_auto import maintain
                     summary = maintain(client, d_id, state_path, apply=True, max_blocks=30)
                     print(f'Startup housekeeping ({d_id}): {summary}', flush=True)
                 except Exception as cleanup_exc:
+                    docs_cooldown.fail(cleanup_exc)
                     print(f'Warning: startup housekeeping failed closed: {cleanup_exc}', file=sys.stderr, flush=True)
 
         print(f'Watching Google Doc(s) {", ".join(doc_ids)}; scripts: {args.execution}; interval: {args.interval}s. Ctrl+C stops.', flush=True)
@@ -611,6 +617,8 @@ def main() -> int:
                     execution_mode=args.execution,
                     no_sync_doc=args.no_sync_doc,
                     housekeeping_enabled=args.housekeeping,
+                    gemini_doc_id=args.gemini_doc_id.strip(),
+                    primary_monitored=DOC_ID in doc_ids,
                 ):
                     break
             return 0
@@ -677,6 +685,8 @@ def main() -> int:
                     execution_mode=args.execution,
                     no_sync_doc=args.no_sync_doc,
                     housekeeping_enabled=args.housekeeping,
+                    gemini_doc_id=args.gemini_doc_id.strip(),
+                    primary_monitored=DOC_ID in doc_ids,
                 )
                 if not ran:
                     try:

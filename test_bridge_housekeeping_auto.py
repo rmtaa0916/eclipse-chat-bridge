@@ -5,6 +5,20 @@ from housekeeping import A,B
 def doc(s):
     return {"revisionId":"r1","body":{"content":[{"sectionBreak":{},"endIndex":1},{"paragraph":{"elements":[{"startIndex":1,"endIndex":1+len(s.encode('utf-16-le'))//2,"textRun":{"content":s}}]}}]}}
 class Tests(unittest.TestCase):
+ def test_acknowledged_request_inside_managed_header_is_preserved(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root=Path(directory);state={};blocks=[]
+      for i in range(7):
+        q={"id":f"test_{i:08d}","action":"list_files"}
+        state[q["id"]]={"status":"completed","sha256":hashlib.sha256(json.dumps(q,sort_keys=True).encode()).hexdigest()}
+        (root/(q["id"]+".json")).write_text(json.dumps({"status":"completed"}))
+        blocks.append(A+"\n"+json.dumps(q)+"\n"+B+"\n")
+      header="[BRIDGE MANAGED INSTRUCTIONS START V1]\n"+blocks[0]+"[BRIDGE MANAGED INSTRUCTIONS END V1]\n"
+      original=header+"".join(blocks[1:])
+      plan,info=prepare(doc(original),state,root)
+      self.assertEqual(info["request_blocks"],1)
+      self.assertEqual(self.apply(original,plan),header+"".join(blocks[2:]))
+
  def test_keep_last_five(self):
     with tempfile.TemporaryDirectory() as d:
       root=Path(d);state={};s="Intro\n"
