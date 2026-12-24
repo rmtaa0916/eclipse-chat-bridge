@@ -3,8 +3,8 @@
 use std::{env,ffi::CString,fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},
  os::unix::{fs::{DirBuilderExt,FileExt,MetadataExt,OpenOptionsExt,PermissionsExt,symlink},io::{AsRawFd,FromRawFd},process::{CommandExt,ExitStatusExt}},
  path::{Path,PathBuf},process::{Command,Stdio,Child},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
-#[cfg(not(any(all(target_os="linux",any(target_arch="aarch64",target_arch="x86_64")),all(target_os="android",target_arch="aarch64"))))]
-compile_error!("Linux aarch64/x86_64 or Android aarch64 only");
+#[cfg(not(all(any(target_os="linux",target_os="android"),any(target_arch="aarch64",target_arch="x86_64"))))]
+compile_error!("Linux or Android aarch64/x86_64 only");
 #[cfg(target_arch="aarch64")]const O_DIRECTORY:i32=1<<14;
 #[cfg(target_arch="aarch64")]const O_NOFOLLOW:i32=1<<15;
 #[cfg(target_arch="aarch64")]const SYS_MEMFD:isize=279;
@@ -18,11 +18,33 @@ unsafe extern "C"{fn syscall(n:isize,...)->isize;fn geteuid()->u32;fn fcntl(fd:i
 type R<T>=Result<T,String>;
 fn err(label:&str,e:std::io::Error)->String{format!("{label}: errno={}",e.raw_os_error().unwrap_or(-1))}
 fn os(label:&str)->String{err(label,std::io::Error::last_os_error())}
+unsafe extern "C"{fn openat(dir:i32,path:*const std::ffi::c_char,flags:i32,...)->i32;}
+#[link(name="dl")] unsafe extern "C"{fn dlsym(handle:*mut std::ffi::c_void,symbol:*const std::ffi::c_char)->*mut std::ffi::c_void;}
 fn pin(base:&File,name:&str,flags:i32)->R<File>{
- let c=CString::new(name).map_err(|_|"invalid synthetic name".to_owned())?;
- let how=How{flags:(flags|O_CLOEXEC) as u64,mode:0,resolve:0x01|0x02|0x04|0x08};
+ if name.starts_with('/')||name.is_empty()||name.split('/').any(|v|v.is_empty()||v=="."||v==".."){return Err("relative path refused".into())}
+ let mut dir=base.try_clone().map_err(|e|err("dir duplicate",e))?;
+ let parts:Vec<_>=name.split('/').collect();
+ for (i,part) in parts.iter().enumerate(){
+  let c=CString::new(*part).map_err(|_|"invalid synthetic name".to_owned())?;
+  let last=i+1==parts.len();
+  let actual=if last{flags|O_NOFOLLOW|O_CLOEXEC}else{O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK};
+  let raw=unsafe{openat(dir.as_raw_fd(),c.as_ptr(),actual)};
+  if raw<0{return Err(os("POSIX openat"))}
+  let next=unsafe{File::from_raw_fd(raw)};
+  let m=md(&next)?;
+  if m.file_type().is_symlink()||m.uid()!=unsafe{geteuid()}||m.mode()&0o022!=0||
+    (!last&&!m.is_dir())||(last&&flags&O_DIRECTORY!=0&&!m.is_dir())||
+    (last&&flags&O_DIRECTORY==0&&!m.is_file()){return Err("descriptor type/owner/mode refused".into())}
+  dir=next;
+ }
+ Ok(dir)
+}
+fn raw_openat2_optional(base:&File)->R<()>{
+ let c=CString::new("image").unwrap();
+ let how=How{flags:(O_PATH|O_CLOEXEC) as u64,mode:0,resolve:0x01|0x02|0x04|0x08};
  let fd=unsafe{syscall(SYS_OPENAT2,base.as_raw_fd(),c.as_ptr(),&how as *const How,std::mem::size_of::<How>())};
- if fd<0{return Err(os("openat2"))}Ok(unsafe{File::from_raw_fd(fd as i32)})
+ if fd<0{return Err(os("raw openat2"))}drop(unsafe{File::from_raw_fd(fd as i32)});
+ Ok(())
 }
 fn diffs(a:&fs::Metadata,b:&fs::Metadata)->Vec<&'static str>{
  let mut v=Vec::new();macro_rules! d{($($f:ident),*)=>{$(if a.$f()!=b.$f(){v.push(stringify!($f));})*}}
@@ -52,7 +74,7 @@ fn create_fixture(t:&Path)->R<File>{
 fn nofollow(t:&Path,base:&File)->R<()>{
  let file=pin(base,"image",O_PATH)?;if !md(&file)?.is_file(){return Err("regular pin refused".into())}
  pin(base,"subdir",O_PATH|O_DIRECTORY)?;
- for name in ["file-link","dir-link","dir-link/../image","../image"]{if pin(base,name,O_PATH).is_ok(){return Err("openat2 accepted symbolic link or traversal".into())}}
+ for name in ["file-link","dir-link","dir-link/../image","../image"]{if pin(base,name,O_PATH).is_ok(){return Err("POSIX descriptor traversal accepted symbolic link or traversal".into())}}
  if OpenOptions::new().read(true).custom_flags(O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC).open(t.join("file-link")).is_ok(){return Err("O_NOFOLLOW accepted symbolic link".into())}
  Ok(())
 }
@@ -71,7 +93,11 @@ fn identity(t:&Path,base:&File)->R<File>{
 fn sealed(source:&File)->R<File>{
  let before=md(source)?;
  let name=CString::new("native-host-synthetic").unwrap();
- let raw=unsafe{syscall(SYS_MEMFD,name.as_ptr(),3u32)};
+ let symbol=CString::new("memfd_create").unwrap();
+ let ptr=unsafe{dlsym(std::ptr::null_mut(),symbol.as_ptr())};
+ if ptr.is_null(){return Err("libc memfd_create unavailable; no raw syscall fallback".into())}
+ let create:unsafe extern "C" fn(*const std::ffi::c_char,u32)->i32=unsafe{std::mem::transmute(ptr)};
+ let raw=unsafe{create(name.as_ptr(),3u32)};
  if raw<0{return Err(os("memfd"))}
  let mut image=unsafe{File::from_raw_fd(raw as i32)};
  let mut buf=[0u8;32768];let mut off=0u64;
@@ -118,24 +144,51 @@ fn timeout_test(image:&File)->R<()>{
  if status.signal()!=Some(9)||start.elapsed()>Duration::from_secs(4){return Err("bounded timeout/reap failed".into())}
  Ok(())
 }
-fn show(label:&str,result:&R<()>)->bool{match result{Ok(())=>{println!("{label}: PASS");true},Err(e)=>{println!("{label}: FAIL ({e})");false}}}
-fn probe()->R<()>{
- let t=scratch()?;let base=create_fixture(&t.0)?;let n=nofollow(&t.0,&base);let mut ok=show("kernel nofollow/openat2",&n);
- let i=identity(&t.0,&base);
- match i{
-  Ok(f)=>{
-   show("full descriptor identity",&Ok(()));
-   match sealed(&f){Ok(image)=>{show("sealed byte-exact memfd",&Ok(()));ok&=show("direct sealed ELF execution",&child_test(&image));ok&=show("bounded timeout/group reap",&timeout_test(&image));},
-   Err(e)=>{show("sealed byte-exact memfd",&Err(e));println!("direct sealed ELF execution: SKIPPED\nbounded timeout/group reap: SKIPPED");ok=false}}
-  },Err(e)=>{show("full descriptor identity",&Err(e));println!("sealed byte-exact memfd: SKIPPED\ndirect sealed ELF execution: SKIPPED\nbounded timeout/group reap: SKIPPED");ok=false}
+
+fn operation(op:&str)->R<()>{
+ let t=scratch()?;let base=create_fixture(&t.0)?;
+ match op{
+  "raw-openat2"=>raw_openat2_optional(&base),
+  "nofollow"=>nofollow(&t.0,&base),
+  "identity"=>identity(&t.0,&base).map(|_|()),
+  "seal"=>sealed(&identity(&t.0,&base)?).map(|_|()),
+  "sealed-exec"=>child_test(&sealed(&identity(&t.0,&base)?)?),
+  "sealed-timeout"=>timeout_test(&sealed(&identity(&t.0,&base)?)?),
+  _=>Err("unknown fixed operation".into())
  }
- if ok{println!("NATIVE_HOST_CAPABILITY: PASS");Ok(())}else{Err("NATIVE_HOST_CAPABILITY: FAIL; do not activate".into())}
+}
+fn isolate(op:&str)->bool{
+ let exe=match env::current_exe(){Ok(v)=>v,Err(_)=>{println!("{op}: FAIL (current executable unavailable)");return false}};
+ let mut cmd=Command::new(exe);cmd.args(["--operation",op]).env_clear().env("TMPDIR",env::temp_dir()).stdin(Stdio::null()).process_group(0);
+ let mut child=match cmd.spawn(){Ok(c)=>c,Err(e)=>{println!("{op}: FAIL ({})",err("child launch",e));return false}};
+ let start=Instant::now();
+ loop{
+  match child.try_wait(){
+   Ok(Some(s))=>{
+    if s.success(){println!("{op}: PASS");return true}
+    if let Some(signal)=s.signal(){println!("{op}: FAIL (signal {signal}; policy/kernel denial or crash)")}else{println!("{op}: FAIL (exit {:?})",s.code())}
+    return false
+   },
+   Ok(None)=>(),
+   Err(e)=>{let _=terminate(&mut child);println!("{op}: FAIL ({})",err("wait",e));return false}
+  }
+  if start.elapsed()>Duration::from_secs(15){let _=terminate(&mut child);println!("{op}: FAIL (bounded timeout)");return false}
+  thread::sleep(Duration::from_millis(10));
+ }
 }
 fn main(){
  let args:Vec<_>=env::args_os().skip(1).collect();
  if args.as_slice()==["--child-echo"]{println!("NATIVE_HOST_CHILD_OK");return}
  if args.as_slice()==["--child-sleep"]{thread::sleep(Duration::from_secs(10));return}
+ if args.len()==2&&args[0]=="--operation"{
+  let op=args[1].to_str().unwrap_or("");
+  if let Err(e)=operation(op){eprintln!("{op}: {e}");std::process::exit(1)}return
+ }
  if !args.is_empty(){eprintln!("fixed synthetic probe accepts no arguments");std::process::exit(2)}
- println!("Native capability probe: {}",std::env::consts::ARCH);
- if let Err(e)=probe(){eprintln!("{e}");std::process::exit(1)}
+ println!("Native POSIX capability probe: {} {}",std::env::consts::OS,std::env::consts::ARCH);
+ let optional=isolate("raw-openat2");
+ if !optional{println!("Raw openat2 unavailable; not required for separately verified POSIX traversal")}
+ let mut ok=true;
+ for op in ["nofollow","identity","seal","sealed-exec","sealed-timeout"]{ok&=isolate(op)}
+ if ok{println!("NATIVE_POSIX_CAPABILITY: PASS")}else{eprintln!("NATIVE_POSIX_CAPABILITY: FAIL; do not activate");std::process::exit(1)}
 }
