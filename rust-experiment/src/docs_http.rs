@@ -535,3 +535,106 @@ mod tests {
         assert_eq!(t.fetch(ID),Err(Error::InvalidDocument));
     }
 }
+
+/// Distinct GET-only capability for explicitly configured existing production
+/// routes. Its state has no mutation plan, staging adapter, or write method.
+/// The only network call path is read_json below with Method::Get.
+#[cfg(target_os="linux")]
+pub(crate) struct ProductionReadWire {
+    id:String, title:&'static str, token:String, backend:Box<dyn Backend>,
+    diagnostic:Option<HttpDiagnostic>,
+}
+#[cfg(target_os="linux")]
+impl ProductionReadWire {
+    pub(crate) fn new(routes:&crate::production_route::ProductionRoutes,provider:Protocol,token:String)->Result<Self>{
+        Self::with_backend(routes,provider,token,Box::new(Native::new()))
+    }
+    pub(crate) fn new_local(routes:&crate::production_review::LocalReviewRoutes,provider:Protocol,token:String)->Result<Self>{
+        Self::with_pair_backend(routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini),provider,token,Box::new(Native::new()))
+    }
+    fn with_backend(routes:&crate::production_route::ProductionRoutes,provider:Protocol,token:String,backend:Box<dyn Backend>)->Result<Self>{
+        Self::with_pair_backend(routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini),provider,token,backend)
+    }
+    fn with_pair_backend(chat:&str,gemini:&str,provider:Protocol,token:String,backend:Box<dyn Backend>)->Result<Self>{
+        let id=match provider{Protocol::Chatgpt=>chat,Protocol::Gemini=>gemini};
+        let route=crate::legacy_docs_compat::Route::new(Some(chat),Some(gemini),id,provider).map_err(|_|Error::IdentityMismatch)?;
+        let mut wire=Self{id:id.into(),title:route.expected_title(),token:String::new(),backend,diagnostic:None};
+        wire.replace_token(token)?;
+        Ok(wire)
+    }
+    pub(crate) fn replace_token(&mut self,token:String)->Result<()>{
+        if token.is_empty()||token.len()>8192||!token.bytes().all(|b|(33..127).contains(&b)){return Err(Error::InvalidPayload);}
+        self.token=token;self.diagnostic=None;Ok(())
+    }
+    pub(crate) fn diagnostic(&self)->Option<HttpDiagnostic>{self.diagnostic}
+    fn note(&mut self,operation:HttpOperation,issue:HttpIssue){self.diagnostic=Some(HttpDiagnostic{operation,issue});}
+    fn read_json(&mut self,full:bool)->Result<Value>{
+        self.diagnostic=None;
+        let (fields,limit,operation)=if full{(BODY_FIELDS,MAX_DOC_BYTES,HttpOperation::Read)}
+          else{("?fields=documentId%2Ctitle%2CrevisionId",MAX_ACK_BYTES,HttpOperation::Metadata)};
+        let url=format!("{DOCS}{}{fields}",self.id);
+        let reply=match self.backend.send(Method::Get,&url,&self.token,None,limit){
+            Ok(r)=>r,Err(())=>{self.note(operation,HttpIssue::Network);return Err(Error::Transport);}
+        };
+        if reply.body.len()>limit{self.note(operation,HttpIssue::Oversized);return Err(Error::Transport);}
+        if reply.status!=200{self.note(operation,HttpIssue::Status(reply.status));return Err(Error::Transport);}
+        let v:Value=serde_json::from_slice(&reply.body).map_err(|_|{self.note(operation,HttpIssue::InvalidResponse);Error::InvalidDocument})?;
+        if v.get("documentId").and_then(Value::as_str)!=Some(self.id.as_str())||v.get("title").and_then(Value::as_str)!=Some(self.title){
+            self.note(operation,HttpIssue::InvalidResponse);return Err(Error::IdentityMismatch);
+        }
+        Ok(v)
+    }
+    pub(crate) fn metadata_revision(&mut self)->Result<String>{
+        let v=self.read_json(false)?;
+        revision(&v).map_err(|e|{self.note(HttpOperation::Metadata,HttpIssue::InvalidResponse);e})
+    }
+    pub(crate) fn fetch(&mut self)->Result<Snapshot>{
+        let v=self.read_json(true)?;
+        parse_snapshot(&v,&self.id).map_err(|e|{self.note(HttpOperation::Read,HttpIssue::InvalidResponse);e})
+    }
+}
+
+#[cfg(all(target_os="linux",test))]
+mod production_get_only_tests{
+    use super::*;
+    use std::sync::{Arc,Mutex};
+    struct ReadMock{seen:Arc<Mutex<usize>>,responses:std::collections::VecDeque<Reply>}
+    impl Backend for ReadMock{
+        fn send(&mut self,method:Method,url:&str,token:&str,body:Option<&str>,limit:usize)->std::result::Result<Reply,()>{
+            assert!(matches!(method,Method::Get));assert!(body.is_none());
+            assert_eq!(token,"synthetic-token");assert!(url.starts_with(DOCS));
+            assert!(url.contains("fields=documentId%2Ctitle%2CrevisionId"));
+            assert!(!url.contains("batchUpdate"));assert!(limit<=MAX_DOC_BYTES);
+            *self.seen.lock().unwrap()+=1;
+            self.responses.pop_front().ok_or(())
+        }
+    }
+    fn routes()->crate::production_route::ProductionRoutes{
+        crate::production_route::ProductionRoutes::new("synthetic-chatgpt-document-001","synthetic-gemini-document-002","synthetic-approval-doc-003","synthetic-owner").unwrap()
+    }
+    fn reply(id:&str,title:&str,rev:&str,full:bool)->Reply{
+        let mut v=serde_json::json!({"documentId":id,"title":title,"revisionId":rev});
+        if full{v["body"]=serde_json::json!({"content":[{"paragraph":{"elements":[{"startIndex":1,"endIndex":3,"textRun":{"content":"x\n"}}]}}]});}
+        Reply{status:200,body:v.to_string().into_bytes()}
+    }
+    #[test]fn production_wire_gets_exact_title_on_metadata_and_full_snapshot(){
+        let r=routes();let p=Protocol::Chatgpt;let id=r.doc_for(p);let title="ECLIPSE — ChatGPT Termux Bridge and Handoff";
+        let seen=Arc::new(Mutex::new(0));
+        let mut w=ProductionReadWire::with_backend(&r,p,"synthetic-token".into(),Box::new(ReadMock{seen:seen.clone(),responses:[
+            reply(id,title,"r1",false),reply(id,title,"r2",true),reply(id,"wrong-title","r3",false)
+        ].into()})).unwrap();
+        assert_eq!(w.metadata_revision().unwrap(),"r1");assert_eq!(w.fetch().unwrap().revision,"r2");
+        assert_eq!(w.metadata_revision(),Err(Error::IdentityMismatch));
+        assert_eq!(*seen.lock().unwrap(),3);
+    }
+    #[test]fn production_wire_rejects_wrong_id_and_redacts_http_failure(){
+        let r=routes();let p=Protocol::Gemini;let seen=Arc::new(Mutex::new(0));
+        let mut w=ProductionReadWire::with_backend(&r,p,"synthetic-token".into(),Box::new(ReadMock{seen,responses:[
+            reply(r.doc_for(Protocol::Chatgpt),"ECLIPSE Gemini Bridge","r1",false),
+            Reply{status:429,body:b"private synthetic response".to_vec()}
+        ].into()})).unwrap();
+        assert_eq!(w.metadata_revision(),Err(Error::IdentityMismatch));
+        assert_eq!(w.metadata_revision(),Err(Error::Transport));
+        assert_eq!(w.diagnostic(),Some(HttpDiagnostic{operation:HttpOperation::Metadata,issue:HttpIssue::Status(429)}));
+    }
+}

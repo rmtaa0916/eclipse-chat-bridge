@@ -1,0 +1,267 @@
+//! Explicit existing V1 production Docs GET-only inspection and polling.
+//! Does not open an execution gate or expose remote commands to callers.
+use crate::{auth::{AuthError,AuthProvider,RefreshTransport},docs_http::{ProductionReadWire,HttpDiagnostic,HttpIssue,HttpOperation},
+    docs_sync::Snapshot,legacy_docs_compat::{self as compat,Route,Support},production_route::ProductionRoutes,production_review::LocalReviewRoutes,protocol::Protocol};
+use sha2::{Digest,Sha256};
+use std::{fmt,time::Duration};
+
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]
+pub enum ReadError{Route,Authorization,AuthUnavailable,Transport,UnsafeLayout,Policy,Cursor}
+type Result<T>=std::result::Result<T,ReadError>;
+
+#[derive(Debug,Clone,Copy,Default,Eq,PartialEq)]
+pub struct InspectionSummary{
+    pub request_frames:usize,pub compatible_frames:usize,pub unsupported_frames:usize,
+    pub foreign_frames:usize,pub unverified_fingerprints:usize,pub historical_responses:usize,
+    pub recovery_receipts:usize,pub has_latest_slot:bool,pub has_latest_receipt:bool,pub status_queries:usize,
+}
+/// Read evidence, NOT dispatcher authority or owner approval. No raw request,
+/// status query, receipt, history text, identifier or credential is exported.
+/// Debug includes only provider and aggregate counts.
+pub struct ObservedInspection{route_digest:String,provider:Protocol,revision:String,snapshot_sha:String,summary:InspectionSummary}
+impl fmt::Debug for ObservedInspection{
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
+        f.debug_struct("ObservedInspection").field("provider",&self.provider).field("summary",&self.summary).finish()
+    }
+}
+impl ObservedInspection{
+    pub fn provider(&self)->Protocol{self.provider}
+    pub fn route_digest(&self)->&str{&self.route_digest}
+    pub fn revision(&self)->&str{&self.revision}
+    pub fn snapshot_sha256(&self)->&str{&self.snapshot_sha}
+    pub fn summary(&self)->InspectionSummary{self.summary}
+}
+fn inspect_snapshot(route:&Route,route_digest:&str,provider:Protocol,doc:&Snapshot)->Result<ObservedInspection>{
+    if doc.id!=route.id()||doc.title!=route.expected_title(){return Err(ReadError::Route);}
+    let i=compat::inspect(route,doc).map_err(|_|ReadError::UnsafeLayout)?;
+    let mut summary=InspectionSummary{request_frames:i.requests.len(),historical_responses:i.historical_response_count,
+      recovery_receipts:i.recovery_ids.len(),has_latest_slot:i.has_latest_slot,has_latest_receipt:i.latest_receipt_id.is_some(),
+      status_queries:i.status_queries.len(),..Default::default()};
+    for r in i.requests{
+        match r.support{
+            Support::InertCompatible=>summary.compatible_frames+=1,
+            Support::UnsupportedSchema=>summary.unsupported_frames+=1,
+            Support::ForeignProvider=>summary.foreign_frames+=1,
+            Support::UnverifiedFingerprint=>summary.unverified_fingerprints+=1,
+        }
+    }
+    let mut hash=Sha256::new();
+    for run in &doc.runs{hash.update(run.text.as_bytes());}
+    Ok(ObservedInspection{route_digest:route_digest.into(),provider,revision:doc.revision.clone(),
+        snapshot_sha:format!("{:x}",hash.finalize()),summary})
+}
+
+pub struct ProductionReadSession{route_digest:String,provider:Protocol,route:Route,wire:ProductionReadWire}
+impl ProductionReadSession{
+    /// Explicit runtime token only; no default route, token discovery or test marker.
+    /// Uses the existing fixed Google endpoint backend but structurally GET-only.
+    pub fn open(routes:&ProductionRoutes,provider:Protocol,access_token:String)->Result<Self>{
+        let route=Route::new(Some(routes.doc_for(Protocol::Chatgpt)),Some(routes.doc_for(Protocol::Gemini)),routes.doc_for(provider),provider).map_err(|_|ReadError::Route)?;
+        let wire=ProductionReadWire::new(routes,provider,access_token).map_err(|_|ReadError::Authorization)?;
+        Ok(Self{route_digest:routes.route_digest().into(),provider,route,wire})
+    }
+    /// Explicit owner-local route configuration, with no approval Doc.
+    pub fn open_local(routes:&LocalReviewRoutes,provider:Protocol,access_token:String)->Result<Self>{
+        let route=Route::new(Some(routes.doc_for(Protocol::Chatgpt)),Some(routes.doc_for(Protocol::Gemini)),routes.doc_for(provider),provider).map_err(|_|ReadError::Route)?;
+        let wire=ProductionReadWire::new_local(routes,provider,access_token).map_err(|_|ReadError::Authorization)?;
+        Ok(Self{route_digest:routes.route_digest().into(),provider,route,wire})
+    }
+    pub fn provider(&self)->Protocol{self.provider}
+    pub fn route_digest(&self)->&str{&self.route_digest}
+    pub fn refresh_from<T:RefreshTransport>(&mut self,auth:&mut AuthProvider<T>)->Result<()>{
+        let token=auth.access_token().map_err(|e|if e==AuthError::Unavailable{ReadError::AuthUnavailable}else{ReadError::Authorization})?;
+        self.wire.replace_token(token.to_owned()).map_err(|_|ReadError::Authorization)
+    }
+    pub fn metadata_revision(&mut self)->Result<String>{self.wire.metadata_revision().map_err(|_|ReadError::Transport)}
+    pub fn inspect(&mut self)->Result<ObservedInspection>{
+        let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
+        inspect_snapshot(&self.route,&self.route_digest,self.provider,&doc)
+    }
+    pub fn last_diagnostic(&self)->Option<HttpDiagnostic>{self.wire.diagnostic()}
+}
+
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]
+pub enum PollStop{Deadline,CycleLimit,RetryLimit,Authorization,UnsafeRead,LocalState}
+#[derive(Debug)]
+pub enum PollStep{Wait(Duration),Unchanged,Snapshot(ObservedInspection),Stopped(PollStop)}
+pub struct ReadPolicy{interval:Duration,max_backoff:Duration,max_elapsed:Duration,max_cycles:usize,max_failures:usize}
+impl ReadPolicy{
+    pub fn new(interval:Duration,max_backoff:Duration,max_elapsed:Duration,max_cycles:usize,max_failures:usize)->Result<Self>{
+        if !(Duration::from_secs(2)..=Duration::from_secs(60)).contains(&interval)||
+           !(interval..=Duration::from_secs(300)).contains(&max_backoff)||
+           !(Duration::from_secs(2)..=Duration::from_secs(900)).contains(&max_elapsed)||
+           !(1..=60).contains(&max_cycles)||!(1..=8).contains(&max_failures){return Err(ReadError::Policy);}
+        Ok(Self{interval,max_backoff,max_elapsed,max_cycles,max_failures})
+    }
+}
+trait Source{
+    fn scope(&self)->(&str,Protocol);
+    fn refresh(&mut self)->Result<()>;
+    fn invalidate(&mut self);
+    fn metadata(&mut self)->Result<String>;
+    fn inspect(&mut self)->Result<ObservedInspection>;
+    fn diagnostic(&self)->Option<HttpDiagnostic>;
+}
+struct LiveSource<'a,T:RefreshTransport>{session:&'a mut ProductionReadSession,auth:&'a mut AuthProvider<T>}
+impl<T:RefreshTransport> Source for LiveSource<'_,T>{
+    fn scope(&self)->(&str,Protocol){(self.session.route_digest(),self.session.provider())}
+    fn refresh(&mut self)->Result<()>{self.session.refresh_from(self.auth)}
+    fn invalidate(&mut self){self.auth.invalidate()}
+    fn metadata(&mut self)->Result<String>{self.session.metadata_revision()}
+    fn inspect(&mut self)->Result<ObservedInspection>{self.session.inspect()}
+    fn diagnostic(&self)->Option<HttpDiagnostic>{self.session.last_diagnostic()}
+}
+pub struct ReadPoller{
+    route:String,provider:Protocol,policy:ReadPolicy,next_due:Duration,last_elapsed:Duration,
+    cycles:usize,failures:usize,refreshed:bool,last:Option<String>,offered:Option<(String,String)>,halt:Option<PollStop>,
+}
+impl ReadPoller{
+    pub fn new(routes:&ProductionRoutes,provider:Protocol,policy:ReadPolicy)->Self{
+        Self::new_bound(routes.route_digest(),provider,policy)
+    }
+    pub fn new_local(routes:&LocalReviewRoutes,provider:Protocol,policy:ReadPolicy)->Self{
+        Self::new_bound(routes.route_digest(),provider,policy)
+    }
+    fn new_bound(route_digest:&str,provider:Protocol,policy:ReadPolicy)->Self{
+        Self{route:route_digest.into(),provider,policy,next_due:Duration::ZERO,last_elapsed:Duration::ZERO,
+        cycles:0,failures:0,refreshed:false,last:None,offered:None,halt:None}
+    }
+    pub fn mark_processed(&mut self,obs:&ObservedInspection)->Result<()>{
+        if self.halt.is_some()||obs.route_digest()!=self.route||obs.provider()!=self.provider||
+           self.offered.as_ref().is_none_or(|(rev,sha)|rev!=obs.revision()||sha!=obs.snapshot_sha256()){return Err(ReadError::Cursor);}
+        self.last=self.offered.take().map(|(rev,_)|rev);Ok(())
+    }
+    fn stop(&mut self,s:PollStop)->PollStep{self.halt=Some(s);self.offered=None;PollStep::Stopped(s)}
+    fn healthy(&mut self,elapsed:Duration){
+        self.failures=0;self.refreshed=false;
+        self.next_due=elapsed.saturating_add(self.policy.interval).min(self.policy.max_elapsed);
+    }
+    fn retry(&mut self,elapsed:Duration)->PollStep{
+        self.offered=None;self.last=None;self.failures+=1;
+        if self.failures>=self.policy.max_failures{return self.stop(PollStop::RetryLimit);}
+        let scale=1u32.checked_shl(self.failures.saturating_sub(1) as u32).unwrap_or(u32::MAX);
+        let delay=self.policy.interval.saturating_mul(scale).min(self.policy.max_backoff).min(self.policy.max_elapsed.saturating_sub(elapsed));
+        if delay.is_zero(){return self.stop(PollStop::Deadline);}
+        self.next_due=elapsed.saturating_add(delay);PollStep::Wait(delay)
+    }
+    fn fault(&mut self,source:&mut impl Source,elapsed:Duration)->PollStep{
+        match source.diagnostic(){
+            Some(d) if d.operation!=HttpOperation::Write&&d.issue==HttpIssue::Status(401)&&!self.refreshed=>{
+                self.refreshed=true;source.invalidate();self.retry(elapsed)
+            },
+            Some(d) if matches!(d.issue,HttpIssue::Status(401|403))=>self.stop(PollStop::Authorization),
+            Some(d) if d.operation!=HttpOperation::Write&&matches!(d.issue,HttpIssue::Network|HttpIssue::Status(429|500..=599))=>self.retry(elapsed),
+            _=>self.stop(PollStop::UnsafeRead),
+        }
+    }
+    fn poll(&mut self,source:&mut impl Source,elapsed:Duration)->PollStep{
+        if let Some(s)=self.halt{return PollStep::Stopped(s);}
+        if source.scope()!=(self.route.as_str(),self.provider)||elapsed<self.last_elapsed{return self.stop(PollStop::LocalState);}
+        self.last_elapsed=elapsed;
+        if elapsed>=self.policy.max_elapsed{return self.stop(PollStop::Deadline);}
+        if self.cycles>=self.policy.max_cycles{return self.stop(PollStop::CycleLimit);}
+        if elapsed<self.next_due{return PollStep::Wait(self.next_due-elapsed);}
+        self.cycles+=1;
+        match source.refresh(){Ok(())=>{},Err(ReadError::AuthUnavailable)=>return self.retry(elapsed),Err(_)=>return self.stop(PollStop::Authorization)}
+        let rev=match source.metadata(){Ok(r)=>r,Err(_)=>return self.fault(source,elapsed)};
+        if self.offered.is_none()&&self.last.as_deref()==Some(rev.as_str()){self.healthy(elapsed);return PollStep::Unchanged;}
+        match source.inspect(){
+            Ok(o) if o.route_digest()==self.route&&o.provider()==self.provider=>{
+                // Body may reflect a later revision than metadata; only the exact validated body can advance the cursor.
+                self.offered=Some((o.revision().into(),o.snapshot_sha256().into()));
+                self.healthy(elapsed);PollStep::Snapshot(o)
+            },
+            Ok(_)=>self.stop(PollStop::LocalState),
+            Err(ReadError::UnsafeLayout|ReadError::Route)=>self.stop(PollStop::UnsafeRead),
+            Err(_)=>self.fault(source,elapsed),
+        }
+    }
+    /// Caller owns interruptible waiting, not the reader. No remote write calls.
+    /// An auth failure triggers at most one explicit read-only 401 invalidation
+    /// before stopping; 403, malformed layout and identity mismatch stop.
+    pub fn poll_native<T:RefreshTransport>(&mut self,session:&mut ProductionReadSession,auth:&mut AuthProvider<T>,elapsed:Duration)->PollStep{
+        self.poll(&mut LiveSource{session,auth},elapsed)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::docs_sync::{TextRun,MANAGED_START,MANAGED_END,CHAT_START,CHAT_END};
+    use std::collections::VecDeque;
+    fn routes()->ProductionRoutes{ProductionRoutes::new("synthetic-chatgpt-document-001","synthetic-gemini-document-002","synthetic-approval-doc-003","synthetic-owner").unwrap()}
+    fn route(r:&ProductionRoutes,p:Protocol)->Route{Route::new(Some(r.doc_for(Protocol::Chatgpt)),Some(r.doc_for(Protocol::Gemini)),r.doc_for(p),p).unwrap()}
+    fn snap(r:&ProductionRoutes,p:Protocol,rev:&str)->Snapshot{
+        let provider=if p==Protocol::Chatgpt{"chatgpt"}else{"gemini"};
+        let(a,b)=p.markers();
+        let request=if p==Protocol::Chatgpt{r#"{"id":"secret-request-id","action":"run","command":"private-command"}"#}else{r#"{"request_id":"secret-request-id","action":"list_files","path":"private-path"}"#};
+        let body=format!("{MANAGED_START}\nProvider: {provider}\n{MANAGED_END}\n{a}\n{request}\n{b}\n{CHAT_START}\n{{}}\n{CHAT_END}\n");
+        Snapshot{id:r.doc_for(p).into(),title:route(r,p).expected_title().into(),revision:rev.into(),runs:vec![TextRun{start:1,end:1+body.encode_utf16().count(),text:body}]}
+    }
+    #[test]fn original_layout_no_test_marker_and_no_payload_in_debug(){
+        let r=routes();for p in [Protocol::Chatgpt,Protocol::Gemini]{
+            let d=snap(&r,p,"private-revision");
+            let o=inspect_snapshot(&route(&r,p),r.route_digest(),p,&d).unwrap();
+            assert_eq!(o.summary().request_frames,1);
+            let text=format!("{o:?}");assert!(!text.contains("secret-request-id")&&!text.contains("private-")&&!text.contains("synthetic-"));
+            let mut wrong=d.clone();wrong.title="unrelated".into();
+            assert!(matches!(inspect_snapshot(&route(&r,p),r.route_digest(),p,&wrong),Err(ReadError::Route)));
+            let mut invalid=d;invalid.runs[0].text.push_str("<<<ECLIPSE_UNKNOWN>>>\n");invalid.runs[0].end=1+invalid.runs[0].text.encode_utf16().count();
+            assert!(matches!(inspect_snapshot(&route(&r,p),r.route_digest(),p,&invalid),Err(ReadError::UnsafeLayout)));
+        }
+    }
+    struct Mock{r:ProductionRoutes,p:Protocol,metadata:VecDeque<Result<String>>,bodies:VecDeque<Result<ObservedInspection>>,diag:Option<HttpDiagnostic>,reads:usize,invalidated:usize}
+    impl Source for Mock{
+        fn scope(&self)->(&str,Protocol){(self.r.route_digest(),self.p)}
+        fn refresh(&mut self)->Result<()>{Ok(())}
+        fn invalidate(&mut self){self.invalidated+=1;}
+        fn metadata(&mut self)->Result<String>{self.metadata.pop_front().unwrap_or(Err(ReadError::Transport))}
+        fn inspect(&mut self)->Result<ObservedInspection>{self.reads+=1;self.bodies.pop_front().unwrap_or(Err(ReadError::Transport))}
+        fn diagnostic(&self)->Option<HttpDiagnostic>{self.diag}
+    }
+    fn policy()->ReadPolicy{ReadPolicy::new(Duration::from_secs(2),Duration::from_secs(8),Duration::from_secs(60),12,5).unwrap()}
+    fn mock(r:&ProductionRoutes)->Mock{Mock{r:r.clone(),p:Protocol::Chatgpt,metadata:VecDeque::new(),bodies:VecDeque::new(),diag:None,reads:0,invalidated:0}}
+    fn obs(r:&ProductionRoutes,rev:&str)->ObservedInspection{let p=Protocol::Chatgpt;inspect_snapshot(&route(r,p),r.route_digest(),p,&snap(r,p,rev)).unwrap()}
+    #[test]fn only_processed_body_revision_skips_reads(){
+        let r=routes();let mut m=mock(&r);let mut p=ReadPoller::new(&r,Protocol::Chatgpt,policy());
+        m.metadata=[Ok("r1".into()),Ok("r2".into()),Ok("r2".into())].into();
+        m.bodies=[Ok(obs(&r,"r2")),Ok(obs(&r,"r2"))].into();
+        let PollStep::Snapshot(o)=p.poll(&mut m,Duration::ZERO)else{panic!("snapshot")};
+        assert_eq!(o.revision(),"r2");assert!(p.mark_processed(&obs(&r,"r1")).is_err());
+        assert!(matches!(p.poll(&mut m,Duration::from_secs(1)),PollStep::Wait(_)));
+        // Not acknowledged: same metadata must fetch body again.
+        let PollStep::Snapshot(o)=p.poll(&mut m,Duration::from_secs(2))else{panic!("snapshot")};
+        p.mark_processed(&o).unwrap();
+        assert!(matches!(p.poll(&mut m,Duration::from_secs(4)),PollStep::Unchanged));
+        assert_eq!(m.reads,2);
+    }
+    #[test]fn bounded_network_retry_and_auth_invalidation(){
+        let r=routes();let mut m=mock(&r);let mut p=ReadPoller::new(&r,Protocol::Chatgpt,policy());
+        m.diag=Some(HttpDiagnostic{operation:HttpOperation::Metadata,issue:HttpIssue::Status(429)});
+        assert!(matches!(p.poll(&mut m,Duration::ZERO),PollStep::Wait(t) if t==Duration::from_secs(2)));
+        m.diag=Some(HttpDiagnostic{operation:HttpOperation::Metadata,issue:HttpIssue::Status(503)});
+        assert!(matches!(p.poll(&mut m,Duration::from_secs(2)),PollStep::Wait(t) if t==Duration::from_secs(4)));
+        m.diag=Some(HttpDiagnostic{operation:HttpOperation::Metadata,issue:HttpIssue::Status(401)});
+        assert!(matches!(p.poll(&mut m,Duration::from_secs(6)),PollStep::Wait(t) if t==Duration::from_secs(8)));
+        assert_eq!(m.invalidated,1);
+        assert!(matches!(p.poll(&mut m,Duration::from_secs(14)),PollStep::Stopped(PollStop::Authorization)));
+        assert_eq!(m.invalidated,1);
+    }
+    #[test]fn local_owner_routes_not_interchangeable_with_approval_doc_routes(){
+        let r=routes();let local=LocalReviewRoutes::new(r.doc_for(Protocol::Chatgpt),r.doc_for(Protocol::Gemini)).unwrap();
+        let a=ProductionReadSession::open_local(&local,Protocol::Chatgpt,"synthetic-token".into()).unwrap();
+        assert_eq!(a.route_digest(),local.route_digest());
+        assert_ne!(a.route_digest(),r.route_digest());
+        let mut p=ReadPoller::new_local(&local,Protocol::Chatgpt,policy());
+        let mut old=mock(&r);
+        assert!(matches!(p.poll(&mut old,Duration::ZERO),PollStep::Stopped(PollStop::LocalState)));
+    }
+    #[test]fn foreign_scope_and_unsafe_layout_stop(){
+        let r=routes();let mut m=mock(&r);let mut p=ReadPoller::new(&r,Protocol::Chatgpt,policy());
+        m.p=Protocol::Gemini;
+        assert!(matches!(p.poll(&mut m,Duration::ZERO),PollStep::Stopped(PollStop::LocalState)));
+        let mut m=mock(&r);let mut p=ReadPoller::new(&r,Protocol::Chatgpt,policy());
+        m.metadata.push_back(Ok("r1".into()));m.bodies.push_back(Err(ReadError::UnsafeLayout));
+        assert!(matches!(p.poll(&mut m,Duration::ZERO),PollStep::Stopped(PollStop::UnsafeRead)));
+    }
+}

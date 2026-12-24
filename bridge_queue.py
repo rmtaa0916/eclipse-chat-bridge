@@ -21,6 +21,8 @@ from contextlib import contextmanager, closing
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from bridge_rollback_guard import MARKER, RollbackGuard, RollbackGuardError
+
 
 def _json_dumps_canonical(val: Any) -> str:
     return json.dumps(val, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -30,7 +32,21 @@ class BridgeQueue:
     def __init__(self, db_path: Path | str):
         self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._rollback_guard = RollbackGuard.from_queue_parent(self.db_path.parent)
         self._init_db()
+
+    def _rollback_holds(self, request_id: str) -> bool:
+        # If a marker first appears in a running legacy service, halt rather
+        # than silently switching modes. A guarded process must retain it.
+        if self._rollback_guard is None:
+            try:
+                (self.db_path.parent / MARKER).lstat()
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                raise RollbackGuardError("Rollback marker unavailable") from exc
+            raise RollbackGuardError("Rollback activation requires a drained restart")
+        return self._rollback_guard.holds(request_id)
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -102,6 +118,8 @@ class BridgeQueue:
         - ('DUPLICATE', 'Request already enqueued or completed')
         - ('REJECTED', 'Refused changed request with reused ID')
         """
+        if self._rollback_holds(request_id):
+            return "REJECTED", "Request identity retained in rollback hold ledger"
         raw_payload = _json_dumps_canonical(payload)
         now = time.time()
         conn = self._get_connection()
@@ -118,6 +136,9 @@ class BridgeQueue:
                     return "REJECTED", f"Refused changed request with reused ID: {request_id}"
                 return "DUPLICATE", f"Request {request_id} already exists with status {existing_status}"
 
+            if self._rollback_holds(request_id):
+                conn.execute("COMMIT;")
+                return "REJECTED", "Request identity retained in rollback hold ledger"
             cur.execute(
                 """
                 INSERT INTO queue (
@@ -204,6 +225,11 @@ class BridgeQueue:
                 return None
 
             req_id = row["id"]
+            if self._rollback_holds(req_id):
+                cur.execute("UPDATE queue SET status='INTERRUPTED', started_at=NULL, error_msg=? WHERE id=? AND status='QUEUED'",
+                            ("Preserved by rollback hold ledger; not executed", req_id))
+                conn.execute("COMMIT;")
+                return None
             now = time.time()
             cur.execute(
                 "UPDATE queue SET status = 'RUNNING', started_at = ? WHERE id = ?",
@@ -406,6 +432,8 @@ class BridgeQueue:
                     continue
                 sha = rec.get("sha256", "")
                 st = rec.get("status", "completed").upper()
+                if self._rollback_holds(req_id) and st in ("QUEUED", "RUNNING", "WAITING_AUTH"):
+                    st = "INTERRUPTED"
                 cur.execute("SELECT id FROM queue WHERE id = ?", (req_id,))
                 if cur.fetchone() is None:
                     cur.execute(
