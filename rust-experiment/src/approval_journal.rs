@@ -196,6 +196,51 @@ impl Journal{
         if db(t.execute(&sql,params![to,now,scope.decision_id,d]))?!=1{return Err(Error::Conflict);}
         db(t.commit())
     }
+    // Mock transport integration; only local verified configuration may call.
+    // A delivery is reserved before HTTP, and uncertain writes remain locked.
+    fn transport_schema(&self)->Result<()>{
+        private_dir(&self.root)?;
+        db(self.db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_delivery(
+          id TEXT PRIMARY KEY, bot INTEGER NOT NULL, draft_digest TEXT NOT NULL,
+          state TEXT NOT NULL, source_message INTEGER, UNIQUE(bot,source_message));
+          CREATE TABLE IF NOT EXISTS telegram_native_cursor(bot INTEGER PRIMARY KEY,next_offset INTEGER NOT NULL);"))
+    }
+    pub(crate) fn reserve_telegram(&mut self,bot:i64,draft:&Scope,now:u64)->Result<()>{
+        if bot<=0||bot==self.owner||draft.source_message_id!=0{return Err(Error::InvalidBinding);}
+        let mut check=draft.clone();check.source_message_id=1;
+        if !scope_valid(&check,self.owner,self.chat)||now<draft.issued_at||now>=draft.expires_at{return Err(Error::InvalidBinding);}
+        self.transport_schema()?;
+        let t=db(self.db.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let n=db(t.execute("INSERT OR IGNORE INTO telegram_delivery VALUES(?1,?2,?3,'SENDING',NULL)",params![draft.decision_id,bot,digest(draft)?]))?;
+        if n!=1{return Err(Error::Replay);}
+        db(t.commit())
+    }
+    pub(crate) fn confirm_telegram(&mut self,bot:i64,scope:&Scope)->Result<()>{
+        if !scope_valid(scope,self.owner,self.chat){return Err(Error::InvalidBinding);}
+        let mut draft=scope.clone();draft.source_message_id=0;
+        self.transport_schema()?;
+        let t=db(self.db.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let n=db(t.execute("UPDATE telegram_delivery SET state='SENT',source_message=?1 WHERE id=?2 AND bot=?3 AND draft_digest=?4 AND state='SENDING'",params![scope.source_message_id,scope.decision_id,bot,digest(&draft)?]))?;
+        if n!=1{return Err(Error::Conflict);}
+        db(t.commit())
+    }
+    pub(crate) fn confirmed_telegram(&self,bot:i64,scope:&Scope)->Result<bool>{
+        if !scope_valid(scope,self.owner,self.chat){return Err(Error::InvalidBinding);}
+        self.transport_schema()?;
+        let mut draft=scope.clone();draft.source_message_id=0;
+        Ok(db(self.db.query_row("SELECT 1 FROM telegram_delivery WHERE id=?1 AND bot=?2 AND draft_digest=?3 AND source_message=?4 AND state='SENT'",params![scope.decision_id,bot,digest(&draft)?,scope.source_message_id],|r|r.get::<_,i64>(0)).optional())?.is_some())
+    }
+    pub(crate) fn telegram_cursor(&self,bot:i64)->Result<i64>{
+        if bot<=0{return Err(Error::InvalidBinding);}
+        self.transport_schema()?;
+        Ok(db(self.db.query_row("SELECT next_offset FROM telegram_native_cursor WHERE bot=?1",params![bot],|r|r.get::<_,i64>(0)).optional())?.unwrap_or(0))
+    }
+    pub(crate) fn advance_telegram(&mut self,bot:i64,next:i64)->Result<()>{
+        if bot<=0||next<=0{return Err(Error::InvalidBinding);}
+        self.transport_schema()?;
+        db(self.db.execute("INSERT INTO telegram_native_cursor VALUES(?1,?2) ON CONFLICT(bot) DO UPDATE SET next_offset=MAX(next_offset,excluded.next_offset)",params![bot,next]))?;
+        Ok(())
+    }
     pub fn state(&self,id:&str)->Result<Option<State>>{
         if !valid_id(id){return Err(Error::InvalidBinding);}
         let s=db(self.db.query_row("SELECT state FROM decisions WHERE id=?1",params![id],|r|r.get::<_,String>(0)).optional())?;

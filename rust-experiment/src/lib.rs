@@ -45,3 +45,15 @@ pub mod approval_journal;
 pub mod action_dispatch;
 #[cfg(target_os="linux")]
 pub mod unified_trial;
+
+#[cfg(target_os="linux")]
+pub mod resource_metrics;
+
+#[cfg(target_os="linux")]
+pub mod device_readiness;
+
+#[cfg(target_os="linux")]
+pub mod approved_dispatch_pool;
+
+#[cfg(target_os="linux")]
+pub mod telegram_http;

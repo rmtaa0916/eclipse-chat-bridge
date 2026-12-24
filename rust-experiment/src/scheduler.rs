@@ -235,5 +235,28 @@ impl Scheduler{
  pub fn terminal_receipt(&self,o:&str,id:&str)->Result<Option<(String,Option<String>)>>{
    retry_before_admission(||self.conn.query_row("SELECT status,receipt FROM tasks WHERE objective=?1 AND id=?2 AND status IN ('VERIFIED','FAILED','BLOCKED','CANCELLED')",params![o,id],|r|Ok((r.get(0)?,r.get(1)?))).optional())
  }
+ /// Local receipt reconciliation only: not a release of an unknown hold.
+ /// Caller is internal and must verify the independent dispatcher's exact
+ /// durable terminal receipt against the stored selector fingerprint.
+ pub(crate) fn held_receipt_candidates(&self,objective:&str)->Result<Vec<(String,i64,String)>>{
+  retry_before_admission(||{
+   let mut s=self.conn.prepare("SELECT t.id,r.attempt,t.payload FROM tasks t JOIN reservations r ON t.objective=r.o AND t.id=r.id WHERE t.objective=?1 AND t.status='BLOCKED' AND r.state='HOLD' ORDER BY t.seq")?;
+   let r=s.query_map([objective],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;r.collect()
+  })
+ }
+ pub(crate) fn reconcile_exact_terminal(&mut self,objective:&str,id:&str,attempt:i64,expected_payload:&str,now:i64,completed:bool,receipt:&str)->Result<bool>{
+  if !time_valid(now)||receipt.len()>1_048_576{return Err(rusqlite::Error::InvalidQuery)}
+  let tx=self.tx()?;
+  let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM reservations r JOIN tasks t ON t.objective=r.o AND t.id=r.id WHERE r.o=?1 AND r.id=?2 AND r.attempt=?3 AND t.attempts=?3 AND t.payload=?4 AND r.state='HOLD' AND t.status='BLOCKED' AND t.retry=0)",params![objective,id,attempt,expected_payload],|r|r.get(0))?;
+  if !eligible{return Ok(false)}
+  let status=if completed{"VERIFIED"}else{"FAILED"};
+  let prior:Option<String>=tx.query_row("SELECT body FROM checkpoints WHERE o=?1 AND id=?2 AND attempt=?3 AND stage='DISPATCH_RECEIPT'",params![objective,id,attempt],|r|r.get(0)).optional()?;
+  if prior.as_deref().is_some_and(|body|body!=expected_payload){return Ok(false)}
+  if prior.is_none(){tx.execute("INSERT INTO checkpoints VALUES(?1,?2,?3,'DISPATCH_RECEIPT',?4)",params![objective,id,attempt,expected_payload])?;}
+  tx.execute("UPDATE tasks SET status=?1,receipt=?2 WHERE objective=?3 AND id=?4",params![status,receipt,objective,id])?;
+  tx.execute("DELETE FROM reservations WHERE o=?1 AND id=?2 AND attempt=?3 AND state='HOLD'",params![objective,id,attempt])?;
+  Self::event(&tx,objective,id,attempt,"EXACT_RECEIPT_RECONCILED",now)?;
+  tx.commit()?;Ok(true)
+ }
  pub fn events(&self,o:&str,id:&str)->Result<Vec<(i64,String,i64)>>{let mut s=self.conn.prepare("SELECT attempt,event,at FROM events WHERE o=?1 AND id=?2 ORDER BY seq")?;let r=s.query_map(params![o,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;r.collect()}
 }

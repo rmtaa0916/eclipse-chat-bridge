@@ -262,6 +262,21 @@ impl Dispatcher{
             None=>Err(Error::MissingApproval),_=>Err(Error::Storage)
         }
     }
+    /// Read-only exact approval check for local scheduler admission. Does not
+    /// consume or execute a grant; dispatch independently repeats all checks.
+    pub fn verify_approved(&self,doc_id:&str,request:&ExtendedRequest)->Result<()> {
+        if doc_id!=self.doc_id{return Err(Error::WrongDocument)}
+        validate(request)?;
+        let row:Option<(String,String,String,u64,String)>=self.conn.query_row(
+            "SELECT provider,fingerprint,operation,expires,state FROM grants WHERE id=?1",
+            [&request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let (p,fp,op,expires,state)=row.ok_or(Error::MissingApproval)?;
+        if p!=provider(request.protocol)||fp!=request.fingerprint||op!=operation(&request.action){return Err(Error::GrantMismatch)}
+        if state=="RUNNING"||state=="PREPARING"{return Err(Error::Uncertain)}
+        if state!="APPROVED"{return Err(Error::Consumed)}
+        if now()?>=expires{return Err(Error::Expired)}
+        Ok(())
+    }
     /// A remote request is a selector only. Grant ID is looked up locally; it
     /// never comes from document text. Every action is at most once, even reads.
     pub fn dispatch(&mut self,doc_id:&str,request:&ExtendedRequest)->Result<DispatchReceipt>{

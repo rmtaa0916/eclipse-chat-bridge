@@ -13,6 +13,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 libc = "0.2"
+log = { version = "0.4", features = ["max_level_info"] }
 
 base64 = "0.22"
 getrandom = "0.2"
