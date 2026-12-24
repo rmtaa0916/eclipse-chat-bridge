@@ -25,3 +25,17 @@ Verified on an isolated x86_64 Linux workspace with Rust 1.100.1: 35 unit tests 
 See [PARITY.md](PARITY.md), [PROTOCOL_PARITY.md](PROTOCOL_PARITY.md), and [QUEUE_NOTES.md](QUEUE_NOTES.md). The next phases port the complete action dispatcher and safe filesystem/result access, durable receipt journal, live HTTP/OAuth adapter, supervisor/device lifecycle, managed scheduler/approvals, ancillary tools and local installation. Preserve source semantics and fail closed for unported actions. The companion OAuth and device-bound authentication components must be separately audited. Local deployed Python may differ from the committed public source; compare the exact installed version before declaring parity.
 
 Only after offline and isolated Android staging tests, including comparable speed and memory benchmarks, should the owner approve a controlled production cutover. No automatic live migration, queue reuse, credential copying, service restart, or production deployment is included. Existing external tools may still run as subprocesses; calling Python to implement an unported engine feature would remain transitional, not full Rust.
+
+## Isolated live-test candidate (second milestone)
+
+The separate test-document workflow now has a native Rust HTTPS Docs adapter,
+OAuth desktop consent and refresh helpers, bounded one-shot staging CLI,
+durable terminal receipts, and a parallel fixture stress suite. The integrated
+Linux offline suite passed 71 tests (64 unit tests, 7 integration tests).
+The four-worker overlap and 32-job dependency tests used synthetic fixtures
+and mock Docs, not the live tablet.
+
+Follow [STAGING_TEST_PLAN.md](STAGING_TEST_PLAN.md) and [AUTH_STAGING.md](AUTH_STAGING.md)
+for private setup, first consent, and safe isolated execution. No Google
+credentials or private test-document IDs are committed here. Real authenticated
+Google Docs acceptance and Android performance remain pending.

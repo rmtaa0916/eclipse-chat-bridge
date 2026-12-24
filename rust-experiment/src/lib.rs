@@ -7,3 +7,11 @@ pub mod protocol;
 pub mod docs_sync;
 
 pub mod runner;
+
+pub mod docs_http;
+
+pub mod auth;
+
+pub mod auth_bootstrap;
+#[cfg(target_os="linux")]
+pub mod staging_worker;

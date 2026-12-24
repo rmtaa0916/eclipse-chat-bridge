@@ -1,0 +1,297 @@
+//! Isolated staging-only Google Docs HTTP adapter. The only endpoints are
+//! Google's Docs API; no credential discovery, refresh or storage occurs here.
+use crate::docs_sync::{Error, Patch, Result, Snapshot, TextRun, Transport, CHAT_START, CHAT_END};
+use serde_json::Value;
+use std::{io::Read, time::Duration};
+
+pub const STAGING_MARKER: &str = "RUST_BRIDGE_STAGING_FIXTURES_V1";
+const DOCS: &str = "https://docs.googleapis.com/v1/documents/";
+const MAX_DOC_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ACK_BYTES: usize = 64 * 1024;
+const MAX_PATCH_BYTES: usize = 16 * 1024;
+const META_FIELDS: &str = "?fields=documentId%2CrevisionId";
+const BODY_FIELDS: &str = "?fields=documentId%2Ctitle%2CrevisionId%2Cbody(content)";
+struct Reply {status:u16, body:Vec<u8>}
+enum Method {Get,Post}
+trait Backend {
+    fn send(&mut self, method:Method, url:&str, token:&str, body:Option<&str>, max_bytes:usize)->std::result::Result<Reply,()>;
+}
+struct Native {agent:ureq::Agent}
+impl Native {
+    fn new()->Self { Self {agent:ureq::AgentBuilder::new()
+        .redirects(0).timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(20)).timeout_write(Duration::from_secs(20))
+        .timeout(Duration::from_secs(25)).build()} }
+}
+impl Backend for Native {
+    fn send(&mut self, method:Method,url:&str, token:&str, body:Option<&str>, max_bytes:usize)->std::result::Result<Reply,()> {
+        let authorization=format!("Bearer {token}");
+        let request=match method {Method::Get=>self.agent.get(url),Method::Post=>self.agent.post(url)}
+            .set("Authorization",&authorization).set("Accept","application/json");
+        let response=match body {
+            Some(s)=>request.set("Content-Type","application/json").send_string(s),
+            None=>request.call(),
+        };
+        // A rejected HTTP response is still data. Transport errors are not
+        // logged because they may echo request metadata or credentials.
+        let response=match response {
+            Ok(r)=>r,Err(ureq::Error::Status(_,r))=>r,Err(ureq::Error::Transport(_))=>return Err(()),
+        };
+        let status=response.status();
+        let mut body=Vec::new();
+        response.into_reader().take((max_bytes+1) as u64).read_to_end(&mut body).map_err(|_|())?;
+        if body.len()>max_bytes {return Err(());}
+        Ok(Reply{status,body})
+    }
+}
+/// Target and independently supplied expected test document must match.
+/// Public source contains no actual document ID and no default.
+pub struct GoogleDocsTransport {
+    doc_id:String,
+    token:String,
+    backend:Box<dyn Backend>,
+    snapshot:Option<Snapshot>,
+}
+impl GoogleDocsTransport {
+    pub fn new(expected_staging_id:&str,target_doc_id:&str,access_token:String)->Result<Self> {
+        Self::with_backend(expected_staging_id,target_doc_id,access_token,Box::new(Native::new()))
+    }
+    fn with_backend(expected:&str,target:&str,token:String,backend:Box<dyn Backend>)->Result<Self> {
+        let valid_id=|id:&str| !id.is_empty() && id.len()<=256 && id.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_' || b==b'-');
+        if !valid_id(expected) || !valid_id(target) || expected!=target {return Err(Error::IdentityMismatch);}
+        if token.is_empty() || token.len()>8192 || !token.bytes().all(|b|(33..127).contains(&b)) {return Err(Error::InvalidPayload);}
+        Ok(Self {doc_id:target.into(),token,backend,snapshot:None})
+    }
+    fn check(&self,id:&str)->Result<()> {
+        if id!=self.doc_id {return Err(Error::IdentityMismatch);}
+        Ok(())
+    }
+    fn get(&mut self,id:&str,fields:&str,limit:usize)->Result<Value> {
+        self.check(id)?;
+        let url=format!("{DOCS}{id}{fields}");
+        let reply=self.backend.send(Method::Get,&url,&self.token,None,limit).map_err(|_|Error::Transport)?;
+        if reply.body.len()>limit || reply.status!=200 {return Err(Error::Transport);}
+        let v:Value=serde_json::from_slice(&reply.body).map_err(|_|Error::InvalidDocument)?;
+        if v.get("documentId").and_then(Value::as_str)!=Some(id) {return Err(Error::IdentityMismatch);}
+        Ok(v)
+    }
+}
+fn revision(v:&Value)->Result<String> {
+    v.get("revisionId").and_then(Value::as_str).filter(|s|!s.is_empty() && s.len()<=4096).map(String::from).ok_or(Error::InvalidDocument)
+}
+fn parse_snapshot(v:&Value,id:&str)->Result<Snapshot> {
+    let title=v.get("title").and_then(Value::as_str).ok_or(Error::InvalidDocument)?;
+    let revision=revision(v)?;
+    let blocks=v.pointer("/body/content").and_then(Value::as_array).ok_or(Error::InvalidDocument)?;
+    let mut end=1;
+    let mut runs=vec![];
+    for (n,b) in blocks.iter().enumerate() {
+        if n==0 && b.get("sectionBreak").is_some() && b.get("endIndex").and_then(Value::as_u64)==Some(1) {continue;}
+        let elements=b.pointer("/paragraph/elements").and_then(Value::as_array).ok_or(Error::InvalidDocument)?;
+        for element in elements {
+            let index=|key:&str| element.get(key).and_then(Value::as_u64).and_then(|v|usize::try_from(v).ok()).ok_or(Error::InvalidDocument);
+            let start=index("startIndex")?;
+            let finish=index("endIndex")?;
+            let text=element.pointer("/textRun/content").and_then(Value::as_str).ok_or(Error::InvalidDocument)?;
+            if start!=end || finish!=start.checked_add(text.encode_utf16().count()).ok_or(Error::InvalidDocument)? || element.get("suggestedInsertionIds").is_some() || element.get("suggestedDeletionIds").is_some() {
+                return Err(Error::InvalidDocument);
+            }
+            runs.push(TextRun{start,end:finish,text:text.into()});
+            end=finish;
+        }
+    }
+    if !runs.last().is_some_and(|r|r.text.ends_with('\n')) {return Err(Error::InvalidDocument);}
+    Ok(Snapshot{id:id.into(),title:title.into(),revision,runs})
+}
+/// Hard defense in depth: even a direct adapter call can replace only the
+/// precisely scoped ChatGPT diagnostic slot, never request or header content.
+fn verify_patch(doc:&Snapshot,p:&Patch)->Result<()> {
+    if p.required_revision!=doc.revision || p.required_revision.is_empty() {
+        return Err(Error::Conflict);
+    }
+    let text:String=doc.runs.iter().map(|r|r.text.as_str()).collect();
+    if text.lines().filter(|line| *line==STAGING_MARKER).count()!=1 {return Err(Error::InvalidMarker);}
+    let mut start=Vec::new();let mut finish=Vec::new();let mut pos=1;
+    for line in text.split_inclusive('\n') {
+        let stripped=line.strip_suffix('\n').unwrap_or(line);
+        let marker=stripped.strip_suffix('\r').unwrap_or(stripped);
+        if marker==CHAT_START {start.push(pos+stripped.encode_utf16().count());}
+        if marker==CHAT_END {finish.push(pos);}
+        pos+=line.encode_utf16().count();
+    }
+    if start.as_slice()!=[p.start] || finish.as_slice()!=[p.end] || p.start>=p.end || p.end>=pos ||
+        !p.insert.starts_with('\n') || !p.insert.ends_with('\n') ||
+        p.insert.contains(CHAT_START) || p.insert.contains(CHAT_END) {return Err(Error::InvalidMarker);}
+    let value:Value=serde_json::from_str(p.insert.trim()).map_err(|_|Error::InvalidPayload)?;
+    if !value.get("id").and_then(Value::as_str).is_some_and(|s|s.starts_with("rustfixture-")) || value.get("result").is_none() || value.as_object().map(|m|m.len())!=Some(2) {
+        return Err(Error::InvalidPayload);
+    }
+    Ok(())
+}
+fn revision_conflict(reply:&Reply)->bool {
+    if reply.status==412 {return true;}
+    if !matches!(reply.status,400|409) {return false;}
+    let msg = serde_json::from_slice::<Value>(&reply.body).ok()
+        .and_then(|v|v.pointer("/error/message").and_then(Value::as_str).map(|s|s.to_ascii_lowercase()));
+    msg.is_some_and(|m|m.contains("revision") || m.contains("precondition"))
+}
+impl Transport for GoogleDocsTransport {
+    fn revision(&mut self,id:&str)->Result<Option<String>> {
+        let v=self.get(id,META_FIELDS,MAX_ACK_BYTES)?;
+        Ok(Some(revision(&v)?))
+    }
+    fn fetch(&mut self,id:&str)->Result<Snapshot> {
+        self.check(id)?;
+        self.snapshot=None;
+        let v=self.get(id,BODY_FIELDS,MAX_DOC_BYTES)?;
+        let parsed=parse_snapshot(&v,id)?;
+        self.snapshot=Some(parsed.clone());
+        Ok(parsed)
+    }
+    fn guarded_update(&mut self,id:&str,patch:&Patch)->Result<String> {
+        self.check(id)?;
+        let doc=self.snapshot.take().ok_or(Error::InvalidDocument)?;
+        verify_patch(&doc,patch)?;
+        let body=patch.batch_update().to_string();
+        if body.len()>MAX_PATCH_BYTES {return Err(Error::InvalidPayload);}
+        let url=format!("{DOCS}{id}:batchUpdate");
+        let reply=self.backend.send(Method::Post,&url,&self.token,Some(&body),MAX_ACK_BYTES).map_err(|_|Error::AmbiguousAcknowledgment)?;
+        if reply.body.len()>MAX_ACK_BYTES {return Err(Error::AmbiguousAcknowledgment);}
+        if revision_conflict(&reply) {return Err(Error::Conflict);}
+        if reply.status!=200 {
+            return Err(if matches!(reply.status,400|401|403|404|409|429) {Error::Transport}else{Error::AmbiguousAcknowledgment});
+        }
+        let v:Value=serde_json::from_slice(&reply.body).map_err(|_|Error::AmbiguousAcknowledgment)?;
+        if v.get("documentId").and_then(Value::as_str)!=Some(id) {return Err(Error::AmbiguousAcknowledgment);}
+        Ok(id.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docs_sync::{sync_chatgpt, Outcome, Poller, Poll};
+    use serde_json::json;
+    use std::{cell::RefCell,collections::VecDeque,rc::Rc};
+    const ID:&str="synthetic-test-document";
+    const RID:&str="rustfixture-mocked";
+    fn doc(body:&str,revision:&str)->Value {
+        json!({"documentId":ID,"title":"staging","revisionId":revision,"body":{"content":[
+            {"sectionBreak":{},"endIndex":1},
+            {"paragraph":{"elements":[{"startIndex":1,"endIndex":1+body.encode_utf16().count(),"textRun":{"content":body}}]}}
+        ]}})
+    }
+    fn response(status:u16,value:Value)->std::result::Result<Reply,()> {
+        Ok(Reply{status,body:value.to_string().into_bytes()})
+    }
+    type Requests=Rc<RefCell<Vec<(String,Option<String>)>>>;
+    struct Fake {answers:VecDeque<std::result::Result<Reply,()>>, requests:Requests}
+    impl Backend for Fake {
+        fn send(&mut self,_:Method,url:&str,token:&str,body:Option<&str>,_:usize)->std::result::Result<Reply,()> {
+            assert_eq!(token,"synthetic-token");
+            self.requests.borrow_mut().push((url.into(),body.map(String::from)));
+            self.answers.pop_front().expect("unexpected request")
+        }
+    }
+    fn transport(answers:Vec<std::result::Result<Reply,()>>)->(GoogleDocsTransport,Requests) {
+        let requests=Rc::new(RefCell::new(vec![]));
+        let t=GoogleDocsTransport::with_backend(ID,ID,"synthetic-token".into(),Box::new(Fake{answers:answers.into(),requests:requests.clone()})).unwrap();
+        (t,requests)
+    }
+    fn sample()->String{format!("{STAGING_MARKER}\nrequest 😀\n{CHAT_START}\nold\n{CHAT_END}\n")}
+    #[test] fn target_mismatch_and_uri_injection() {
+        assert!(matches!(GoogleDocsTransport::new(ID,"other","synthetic-token".into()),Err(Error::IdentityMismatch)));
+        assert!(matches!(GoogleDocsTransport::new("foo/bar","foo/bar","synthetic-token".into()),Err(Error::IdentityMismatch)));
+        let (mut t,r)=transport(vec![]);
+        assert_eq!(t.fetch("other"),Err(Error::IdentityMismatch));
+        assert!(r.borrow().is_empty());
+    }
+    #[test] fn metadata_then_full_then_skip() {
+        let (mut t,r)=transport(vec![response(200,json!({"documentId":ID,"revisionId":"r1"})),response(200,doc(&sample(),"r1")),response(200,json!({"documentId":ID,"revisionId":"r1"}))]);
+        let mut p=Poller::default();
+        assert_eq!(p.poll(&mut t,ID, |_|Ok(())),Ok(Poll::Processed));
+        assert_eq!(p.poll(&mut t,ID, |_|panic!("must skip")),Ok(Poll::Unchanged));
+        assert!(r.borrow()[0].0.ends_with(META_FIELDS));
+        assert!(r.borrow()[1].0.ends_with(BODY_FIELDS));
+        assert_eq!(r.borrow().len(),3);
+    }
+    #[test] fn guarded_update_utf16_and_readback() {
+        let value=json!({"status":"completed"});
+        let before=sample();
+        let result=format!("\n{}\n",serde_json::to_string_pretty(&json!({"id":RID,"result":value})).unwrap());
+        let after=before.replace("\nold\n",&result);
+        let (mut t,r)=transport(vec![response(200,doc(&before,"r1")),response(200,json!({"documentId":ID})),response(200,doc(&after,"r2"))]);
+        assert_eq!(sync_chatgpt(&mut t,ID,RID,&value),Ok(Outcome::Applied));
+        let patch:Value=serde_json::from_str(r.borrow()[1].1.as_ref().unwrap()).unwrap();
+        assert_eq!(patch["writeControl"]["requiredRevisionId"],"r1");
+        let start=before.find("\nold\n").unwrap();
+        assert_eq!(patch["requests"][0]["deleteContentRange"]["range"]["startIndex"],1+before[..start].encode_utf16().count());
+        assert!(r.borrow()[1].0.ends_with(":batchUpdate"));
+    }
+    #[test] fn refuses_direct_edit_outside_slot() {
+        let (mut t,r)=transport(vec![response(200,doc(&sample(),"r1"))]);
+        t.fetch(ID).unwrap();
+        assert_eq!(t.guarded_update(ID,&Patch{required_revision:"r1".into(),start:1,end:2,insert:"x".into()}),Err(Error::InvalidMarker));
+        assert_eq!(r.borrow().len(),1);
+    }
+    #[test] fn refuses_nonfixture_result() {
+        let (mut t,r)=transport(vec![response(200,doc(&sample(),"r1"))]);
+        assert_eq!(sync_chatgpt(&mut t,ID,"other",&json!({})),Err(Error::InvalidPayload));
+        assert_eq!(r.borrow().len(),1);
+    }
+    #[test] fn precondition_retries_other_edit_unknown_ack_never_retries() {
+        let before=sample();let moved=format!("changed\n{before}");
+        let (mut t,r)=transport(vec![response(200,doc(&before,"r1")),response(400,json!({"error":{"message":"revision mismatch"}})),response(200,doc(&moved,"r2")),Err(())]);
+        assert_eq!(sync_chatgpt(&mut t,ID,RID,&json!({})),Err(Error::AmbiguousAcknowledgment));
+        assert_eq!(r.borrow().len(),4);
+        let patch:Value=serde_json::from_str(r.borrow()[3].1.as_ref().unwrap()).unwrap();
+        assert_eq!(patch["writeControl"]["requiredRevisionId"],"r2");
+    }
+    #[test] fn unmarked_or_duplicate_stage_marker_denies_write() {
+        for before in [sample().replace(STAGING_MARKER,"not staging"),
+            format!("{STAGING_MARKER}\n{}",sample())] {
+            let (mut t,r)=transport(vec![response(200,doc(&before,"r1"))]);
+            assert_eq!(sync_chatgpt(&mut t,ID,RID,&json!({})),Err(Error::InvalidMarker));
+            assert_eq!(r.borrow().len(),1);
+        }
+    }
+    #[test] fn oversized_or_bad_ack_never_replays() {
+        let (mut t,r)=transport(vec![response(200,doc(&sample(),"r1")),
+            Ok(Reply{status:200,body:vec![b'x';MAX_ACK_BYTES+1]})]);
+        assert_eq!(sync_chatgpt(&mut t,ID,RID,&json!({})),Err(Error::AmbiguousAcknowledgment));
+        assert_eq!(r.borrow().len(),2);
+        let (mut t,r)=transport(vec![response(200,doc(&sample(),"r1")),
+            response(200,json!({"documentId":"wrong"}))]);
+        assert_eq!(sync_chatgpt(&mut t,ID,RID,&json!({})),Err(Error::AmbiguousAcknowledgment));
+        assert_eq!(r.borrow().len(),2);
+    }
+    #[test] fn docs_title_subtitle_and_split_text_runs() {
+        let chunks=[("TITLE","Rust Bridge Staging\n"),("SUBTITLE","Private synthetic test only\n"),
+            ("NORMAL_TEXT","RUST_BRIDGE_STAGING_FIXTURES_V1\n"),("NORMAL_TEXT","request 😀\n")];
+        let mut pos=1;
+        let mut blocks=vec![json!({"sectionBreak":{},"endIndex":1})];
+        for (style,chunk) in chunks {
+            let end=pos+chunk.encode_utf16().count();
+            blocks.push(json!({"startIndex":pos,"endIndex":end,"paragraph":{"paragraphStyle":{"namedStyleType":style},
+                "elements":[{"startIndex":pos,"endIndex":end,"textRun":{"content":chunk}}]}}));
+            pos=end;
+        }
+        let markers=format!("{CHAT_START}\nold\n{CHAT_END}\n");
+        let end=pos+markers.encode_utf16().count();
+        blocks.push(json!({"paragraph":{"elements":[{"startIndex":pos,"endIndex":end,"textRun":{"content":markers}}]}}));
+        let v=json!({"documentId":ID,"title":"staging","revisionId":"r1","body":{"content":blocks}});
+        let (mut t,r)=transport(vec![response(200,v)]);
+        let s=t.fetch(ID).unwrap();
+        assert_eq!(s.runs.len(),5);
+        assert_eq!(s.runs.last().unwrap().end,end);
+        assert!(!r.borrow()[0].0.contains("includeTabsContent"));
+    }
+    #[test] fn malformed_body_and_document_identity_rejected() {
+        let mut v=doc(&sample(),"r1");v["documentId"]=json!("wrong");
+        let (mut t,_)=transport(vec![response(200,v)]);
+        assert_eq!(t.fetch(ID),Err(Error::IdentityMismatch));
+        let mut v=doc(&sample(),"r1");v["body"]["content"][1]["paragraph"]["elements"][0]["endIndex"]=json!(100000);
+        let (mut t,_)=transport(vec![response(200,v)]);
+        assert_eq!(t.fetch(ID),Err(Error::InvalidDocument));
+    }
+}
