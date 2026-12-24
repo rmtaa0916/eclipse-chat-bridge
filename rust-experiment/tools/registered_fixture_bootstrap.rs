@@ -1,11 +1,29 @@
 //! One exact staging bootstrap: existing isolated checkout, offline Cargo
 //! cache and existing toolchain. Never touches the live production target.
-use std::{env,path::Path,process::{Command,Stdio},os::unix::process::CommandExt};
+use std::{env,path::Path,process::{Command,Stdio},io::{Read,Write},time::{Instant,Duration}};
 const TRIAL:&str="/root/.local/state/eclipse-rust-native-trial-61a00b8";
 const TOOL:&str="/root/.local/state/rust-stage-toolchain";
 const SOURCE:&str="https://github.com/rmtaa0916/eclipse-chat-bridge.git";
 const EXACT:&str="07233a6a3ffd36183dafcc31da77360ad7e38147";
 const PRIOR:&str="19c381eb0dc19241a61f2683206c704d57f4ff1e";
+fn clipboard(s:&str){
+ let helper=Path::new("/data/data/com.termux/files/usr/bin/termux-clipboard-set");
+ if helper.is_file(){if let Ok(mut child)=Command::new(helper).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(){
+  if let Some(mut input)=child.stdin.take(){let _=input.write_all(s.as_bytes());}
+  let deadline=Instant::now()+Duration::from_secs(2);loop{match child.try_wait(){Ok(Some(_))=>break,Ok(None)if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(40)),_=>{let _=child.kill();let _=child.wait();break}}}
+ }}
+}
+fn safe_diagnostic(raw:&str)->String{
+ // Copy only enumerated fixture diagnostics and enum values, never arbitrary
+ // child stderr, paths, command arguments, or authorization data.
+ let labels=["Installed Git profile refused:","Profile creation refused:","Fixture root refused:","Owner recipe refused:","Fixture state refused:","Fixture review refused:","Registered fixture preparation:","Fixture stopped safely:","Fixture stopped:","Receipt-only duplicate check refused:","Unexpected duplicate check:"];
+ let codes=["InvalidProfile","UnsafePath","Changed","UnsupportedKernel","Storage","UnsafeState","GrantMismatch","MissingApproval","Scope","Root","Profile","Approval","Receipt","History","Remote","Lease","UncertainHold","Deferred","HistoricalHold"];
+ for line in raw.lines().rev(){for label in labels{if let Some(rest)=line.trim().strip_prefix(label){
+  let code=rest.split([';',' ','{',',']).find(|s|!s.is_empty()).unwrap_or("");
+  if codes.contains(&code){return format!("{label} {code}");}
+ }}}
+ "No matching verified fixture receipt; see bounded terminal message.".into()
+}
 fn run(c:&mut Command,label:&str)->Result<(),String>{
  let rc=c.status().map_err(|e|format!("{label}: {:?}",e.kind()))?;
  if rc.success(){Ok(())}else{Err(format!("{label} refused ({rc})"))}
@@ -49,6 +67,10 @@ fn go()->Result<(),String>{
  run(&mut cmd,"isolated Cargo build")?;
  let binary=target.join("debug/registered_fixture_trial");
  if !binary.is_file(){return Err("Expected isolated fixture binary unavailable".into())}
- let e=Command::new(binary).args(args).exec();Err(format!("Fixture launch failed: {:?}",e.kind()))
+ let mut child=Command::new(binary).args(args).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::piped()).spawn().map_err(|e|format!("Fixture launch failed: {:?}",e.kind()))?;
+ let mut pipe=child.stderr.take().ok_or("Fixture error stream unavailable")?;
+ let mut tail=Vec::new();let mut buf=[0u8;1024];loop{let n=pipe.read(&mut buf).map_err(|_|"Fixture error stream stopped")?;if n==0{break}let _=std::io::stderr().write_all(&buf[..n]);tail.extend_from_slice(&buf[..n]);if tail.len()>4096{let excess=tail.len()-4096;tail.drain(..excess);}}
+ let rc=child.wait().map_err(|_|"Fixture exit unavailable")?;
+ if rc.success(){Ok(())}else{let detail=safe_diagnostic(&String::from_utf8_lossy(&tail));Err(format!("{detail} (exit {})",rc.code().unwrap_or(-1)))}
 }
-fn main(){if let Err(e)=go(){eprintln!("Registered fixture bootstrap stopped: {e}");std::process::exit(2)}}
+fn main(){if let Err(e)=go(){let report=format!("REGISTERED_DOCS_FIXTURE: FAIL\n{e}\nproduction_unchanged=true\n");eprint!("{report}");clipboard(&report);std::process::exit(2)}}
