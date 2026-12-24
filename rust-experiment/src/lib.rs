@@ -116,3 +116,12 @@ pub mod production_interlock;
 
 #[cfg(target_os="linux")]
 pub mod production_review;
+
+#[cfg(target_os="linux")]
+pub mod production_dispatch;
+
+#[cfg(target_os="linux")]
+pub mod production_receipts;
+
+#[cfg(target_os="linux")]
+pub mod production_controller;

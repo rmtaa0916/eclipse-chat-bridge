@@ -496,6 +496,13 @@ fn supervise(selection:&ExecutionRequest,script:&str,cwd:&File,prepared:Option<&
     receipt
 }
 
+// Actual production candidate script preflight. No execution without opaque
+// one-use RunPermit minted after independent gate and local durable claims.
+pub(crate) struct PreparedProductionRun{selection:ExecutionRequest,script:String,cwd:File,profile:PreparedProfile}
+impl PreparedProductionRun{pub(crate) fn verify_ready(&self,selection:&ExecutionRequest,digest:&str,cwd:&File)->Result<()>{if self.selection!=*selection||self.profile.digest!=digest||self.profile.verified_at.elapsed()>PREPARED_MAX_AGE||script_digest(&self.script)!=selection.script_sha256{return Err(Error::GrantMismatch)}let a=self.cwd.metadata().map_err(|_|Error::UnsafeCwd)?;let b=cwd.metadata().map_err(|_|Error::UnsafeCwd)?;if !a.is_dir()||a.dev()!=b.dev()||a.ino()!=b.ino()||a.uid()!=owner()||a.mode()&0o022!=0{return Err(Error::UnsafeCwd)}self.profile.profile.verify_identities().map_err(|_|Error::GrantMismatch)?;Ok(())}}
+pub(crate) fn prepare_production_run(doc:&str,selection:ExecutionRequest,script:&str,cwd:File,profile:&RuntimeProfile,digest:&str)->Result<PreparedProductionRun>{if !valid_doc(doc)||!valid_digest(digest)||!protocol::valid_id(&selection.grant_id)||!protocol::valid_id(&selection.request_id)||!valid_digest(&selection.request_fingerprint)||!script_ok(script)||script_digest(script)!=selection.script_sha256||!(1..=60).contains(&selection.timeout_seconds)||profile.digest().map_err(|_|Error::GrantMismatch)?!=digest{return Err(Error::InvalidRequest)}let m=cwd.metadata().map_err(|_|Error::UnsafeCwd)?;if !m.is_dir()||m.uid()!=owner()||m.mode()&0o022!=0{return Err(Error::UnsafeCwd)}let verification=profile.verify_script_tools().map_err(|_|Error::GrantMismatch)?;let prepared=PreparedProfile{doc_id:doc.into(),selection:selection.clone(),digest:digest.into(),profile:profile.clone(),verification,verified_at:Instant::now()};Ok(PreparedProductionRun{selection,script:script.into(),cwd,profile:prepared})}
+pub(crate) fn execute_production_run(permit:crate::production_dispatch::RunPermit,prepared:PreparedProductionRun)->Result<Receipt>{if !permit.matches(&prepared.selection,&prepared.profile.digest)||prepared.profile.verified_at.elapsed()>PREPARED_MAX_AGE||script_digest(&prepared.script)!=prepared.selection.script_sha256{return Err(Error::GrantMismatch)}prepared.profile.profile.verify_identities().map_err(|_|Error::GrantMismatch)?;Ok(supervise(&prepared.selection,&prepared.script,&prepared.cwd,Some(&prepared.profile)))}
+
 #[cfg(test)]
 mod tests{
     use super::*;

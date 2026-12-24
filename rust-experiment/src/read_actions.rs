@@ -191,6 +191,10 @@ fn list(dir: File)->Result<(Vec<String>,bool)> {
     Ok((items,truncated))
 }
 
+// Crate-local owner-reviewed production root pin; existing staging APIs unchanged.
+pub(crate) fn production_pin_root(root:&Path,device:u64,inode:u64)->Result<File>{let fd=absolute_dir(root)?;let m=fd.metadata().map_err(|_|Error::UnsafeStagingRoot)?;if !m.is_dir()||m.uid()!=owner()||m.mode()&0o022!=0||m.dev()!=device||m.ino()!=inode{return Err(Error::UnsafeStagingRoot)}Ok(fd)}
+pub(crate) fn production_pin_dir(root:&File,relative:&str)->Result<File>{let rel=if relative.is_empty(){".".into()}else{valid_relative(relative)?};let fd=openat2(root,rel.as_bytes(),libc::O_RDONLY|libc::O_DIRECTORY,0,true)?;let m=fd.metadata().map_err(|_|Error::UnsafePath)?;if !m.is_dir()||m.uid()!=owner()||m.mode()&0o022!=0{return Err(Error::UnsafePath)}Ok(fd)}
+pub(crate) fn production_read(root:&File,relative:&str,action:&Action)->Result<Value>{match action{Action::ReadFile{path,start_line,line_count}=>{let rel=valid_relative(relative)?;if rel=="."||*start_line==0||*line_count==0{return Err(Error::InvalidRequest)}let data=read_regular(root,rel.as_bytes(),MAX_FILE)?;safe_content(&data)?;let decoded=String::from_utf8_lossy(&data);let lines=python_lines(&decoded);let selected=lines.iter().skip((*start_line-1) as usize).take(*line_count as usize).enumerate().map(|(i,line)|format!("{}: {}",i as u64+*start_line,line)).collect::<Vec<_>>().join("\n");Ok(json!({"path":path,"total_lines":lines.len(),"start_line":start_line,"content":selected.chars().take(MAX_OUTPUT).collect::<String>(),"truncated":selected.chars().count()>MAX_OUTPUT}))},Action::ListFiles{path}=>{let fd=production_pin_dir(root,relative)?;let (mut items,truncated)=list(fd)?;items.retain(|n|{let n=n.to_ascii_lowercase();!["password","oauth","keyring","gcloud","ssh","cookie"].iter().any(|p|n.contains(p))});Ok(json!({"path":path,"entries":items,"truncated":truncated}))},_=>Err(Error::InvalidRequest)}}
 pub struct ReadWorkspace { root: File, workspace: File, results: File, root_path: PathBuf }
 impl ReadWorkspace {
     /// Only creates a new directory. No arbitrary existing project adoption.

@@ -1,0 +1,120 @@
+//! Bounded background worker composition. No implicit startup or remote approval.
+//! Production execution requires genuine held service locks. Private rehearsal
+//! requires both original and clean-release route pairs be explicitly denied.
+#![cfg(target_os="linux")]
+use crate::{approved_runner::unix_now,auth::{AuthProvider,RefreshTransport},
+ global_admission::{Claim,Decision,HistoryBinding,ProductionGate,Scope},
+ production_dispatch::{ProductionDispatcher,PreparedAction,VerifiedProductionReceipt},
+ production_docs_read::{ProductionReadSession,ProductionReviewedObservation},
+ production_interlock::Interlock,
+ production_receipts::{PrivateReceiptTestSession,ProductionReceiptJournal,ProductionReceiptSession},
+ production_review::{ApprovalQueue,BackgroundProof,LocalReviewRoutes,RootPolicy},
+ protocol::Protocol,runtime_profile::RuntimeProfile,action_dispatch::DispatchReceipt};
+use sha2::{Digest,Sha256};
+use std::{fs,os::unix::fs::{DirBuilderExt,MetadataExt},path::{Path,PathBuf}};
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Storage,Approval,History,Profile,Remote,Lease,Receipt,Hold}
+type Result<T>=std::result::Result<T,Error>;
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Cycle{Idle,Deferred,HistoricalHold,UncertainHold,Delivered,Recovered}
+pub struct WorkerPaths{pub review:PathBuf,pub gate:PathBuf,pub dispatcher:PathBuf,pub receipts:PathBuf}
+impl WorkerPaths{
+ pub fn under(root:&Path)->Result<Self>{let m=fs::symlink_metadata(root).map_err(|_|Error::Scope)?;
+  if !root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("rust-background-worker-"))||root.canonicalize().map_err(|_|Error::Scope)?!=root||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700{return Err(Error::Scope)}
+  Ok(Self{review:root.join("rust-prod-review-main"),gate:root.join("rust-global-admission-production-main"),dispatcher:root.join("rust-prod-dispatch-main"),receipts:root.join("rust-prod-receipts-main")})
+ }
+ pub fn initialize(root:&Path,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy)->Result<Self>{
+  if !root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("rust-background-worker-")){return Err(Error::Scope)}
+  fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Scope)?;let p=Self::under(root)?;
+  ApprovalQueue::create(&p.review,routes,policy).map_err(|_|Error::Storage)?;
+  ProductionGate::create(&p.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+  ProductionDispatcher::create(&p.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+  fs::DirBuilder::new().mode(0o700).create(&p.receipts).map_err(|_|Error::Storage)?;
+  ProductionReceiptJournal::create(&p.receipts,routes).map_err(|_|Error::Storage)?;
+  Ok(p)
+ }
+}
+pub enum NativeMode<'a>{
+ PrivateFixture{original:&'a LocalReviewRoutes,clean_release:&'a LocalReviewRoutes},
+ Production{guard:&'a Interlock,reviewed_route_digest:&'a str},
+}
+enum Session<'a>{
+ Fixture(PrivateReceiptTestSession),
+ Production{reader:ProductionReadSession,writer:ProductionReceiptSession<'a>,guard:&'a Interlock,reviewed_route_digest:&'a str}
+}
+impl<'a> Session<'a>{
+ fn open<T:RefreshTransport>(routes:&LocalReviewRoutes,p:Protocol,mode:&NativeMode<'a>,auth:&mut AuthProvider<T>)->Result<Self>{
+  let token=auth.access_token().map_err(|_|Error::Remote)?.to_owned();
+  match mode{
+   NativeMode::PrivateFixture{original,clean_release}=>Ok(Self::Fixture(PrivateReceiptTestSession::open(routes,original,clean_release,p,token).map_err(|_|Error::Scope)?)),
+   NativeMode::Production{guard,reviewed_route_digest}=>{
+    guard.assert_production_intact().map_err(|_|Error::Scope)?;
+    if routes.route_digest()!=*reviewed_route_digest{return Err(Error::Scope)}
+    Ok(Self::Production{reader:ProductionReadSession::open_local(routes,p,token.clone()).map_err(|_|Error::Remote)?,
+     writer:ProductionReceiptSession::open(routes,p,reviewed_route_digest,guard,token).map_err(|_|Error::Scope)?,guard,reviewed_route_digest})
+   }
+  }
+ }
+ fn observe(&mut self,proof:&BackgroundProof)->Result<ProductionReviewedObservation>{match self{
+  Self::Fixture(s)=>s.observe_fixture(proof).map_err(|_|Error::Remote),
+  Self::Production{reader,guard,..}=>{guard.assert_production_intact().map_err(|_|Error::Scope)?;reader.observe_reviewed(proof).map_err(|_|Error::Remote)}
+ }}
+ fn dispatch(&mut self,dispatcher:&mut ProductionDispatcher,queue:&mut ApprovalQueue,proof:&BackgroundProof,
+ gate:&mut ProductionGate,lease:&crate::global_admission::ExecutionLease,observation:&ProductionReviewedObservation,pre:PreparedAction)->Result<DispatchReceipt>{
+  match self{
+   Self::Fixture(_)=>dispatcher.dispatch_private_test(queue,proof,gate,lease,observation,pre).map_err(|_|Error::Hold),
+   Self::Production{guard,reviewed_route_digest,..}=>dispatcher.dispatch_production(guard,reviewed_route_digest,queue,proof,gate,lease,observation,pre).map_err(|_|Error::Hold)
+  }
+ }
+ fn deliver(&mut self,j:&mut ProductionReceiptJournal,proof:&VerifiedProductionReceipt)->Result<()>{
+  j.record_verified(proof).map_err(|_|Error::Receipt)?;
+  for _ in 0..3{
+   if j.is_confirmed(proof.document_id(),&proof.request().id,proof.receipt_digest()).map_err(|_|Error::Receipt)?{return Ok(())}
+   match self{Self::Fixture(s)=>j.deliver_private_test(s),Self::Production{writer,..}=>j.deliver_production(writer)}.map_err(|_|Error::Receipt)?;
+  }
+  if j.is_confirmed(proof.document_id(),&proof.request().id,proof.receipt_digest()).map_err(|_|Error::Receipt)?{Ok(())}else{Err(Error::Receipt)}
+ }
+}
+fn now()->Result<u64>{unix_now().map_err(|_|Error::Approval)}
+fn rd(receipt:&DispatchReceipt)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(receipt).map_err(|_|Error::Receipt)?)))}
+/// Execute at most one locally approved job, or recover one exact receipt.
+/// Reopen per cycle to allow the owner to review another job separately.
+pub fn cycle<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,mut load_profile:F)->Result<Cycle>
+where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
+ let mut q=ApprovalQueue::open(&paths.review,routes,policy).map_err(|_|Error::Approval)?;
+ let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let mut d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let mut j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ if let NativeMode::Production{guard,..}=mode{guard.assert_production_intact().map_err(|_|Error::Scope)?}
+ g.recover_expired(now()?).map_err(|_|Error::Lease)?;
+ // Delivery/recovery takes priority. Never execute a reserved job again.
+ for proof in q.list_reserved().map_err(|_|Error::Approval)? {
+  let r=proof.request();let b=proof.global_binding(scope).map_err(|_|Error::Approval)?;
+  if g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?.is_none(){
+   if g.state(&r.id).map_err(|_|Error::History)?.as_deref()!=Some("UNCERTAIN_HOLD"){continue}
+   let rec=match d.verified_terminal_receipt(proof.doc_id(),r,proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|_|Error::Approval)?){Ok(v)=>v,Err(_)=>continue};
+   if !g.reconcile_production_receipt(&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{continue}
+  }
+  let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
+  if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{continue}
+  let mut session=Session::open(routes,r.protocol,mode,auth)?;session.deliver(&mut j,&verified)?;return Ok(Cycle::Recovered)
+ }
+ for proof in q.list_approved().map_err(|_|Error::Approval)? {
+  let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){continue}
+  if g.state(&r.id).map_err(|_|Error::History)?.as_deref().is_some_and(|s|s!="APPROVED"&&s!="QUEUED"){continue}
+  let profile=load_profile(&proof)?;
+  d.prepare_local(&mut q,&proof,scope,profile.as_ref()).map_err(|_|Error::Approval)?;
+  if !matches!(g.approve_background(&proof,&mut q,&d,now()?).map_err(|_|Error::Approval)?,Decision::Approved|Decision::Duplicate){continue}
+  if !matches!(g.admit_background(&proof,now()?).map_err(|_|Error::Approval)?,Decision::Queued|Decision::Duplicate){continue}
+  // Never begin a new execution when prior delivery for this lane is pending.
+  if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
+  let mut session=Session::open(routes,r.protocol,mode,auth)?;
+  let pre=d.preflight(&mut q,&proof,profile.as_ref()).map_err(|_|Error::Approval)?;
+  let observation=match session.observe(&proof){Ok(o)=>o,Err(Error::Remote)=>return Ok(Cycle::Deferred),Err(e)=>return Err(e)};
+  let Claim::Granted(lease)=g.claim_background(&proof,"native-background-worker",now()?,120).map_err(|_|Error::Lease)? else{continue};
+  let rec=match session.dispatch(&mut d,&mut q,&proof,&mut g,&lease,&observation,pre){Ok(v)=>v,Err(_)=>{let _=g.finish_uncertain(&lease,now()?);return Ok(Cycle::UncertainHold)}};
+  if !g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{return Ok(Cycle::UncertainHold)}
+  let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
+  session.deliver(&mut j,&verified)?;return Ok(Cycle::Delivered)
+ }
+ Ok(Cycle::Idle)
+}

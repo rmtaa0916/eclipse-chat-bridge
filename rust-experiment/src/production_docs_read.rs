@@ -265,3 +265,70 @@ mod tests{
         assert!(matches!(p.poll(&mut m,Duration::ZERO),PollStep::Stopped(PollStop::UnsafeRead)));
     }
 }
+
+
+// Owner-local production observation: exact approved selector only. No execution.
+use crate::production_review::BackgroundProof;
+use std::time::Instant;
+pub struct ProductionReviewedObservation{
+    route_digest:String,approval_digest:String,inner:compat::ReviewedObservation,
+    observed:Instant,native:bool,fixture:bool,
+}
+impl fmt::Debug for ProductionReviewedObservation{
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
+        f.debug_struct("ProductionReviewedObservation").field("provider",&self.provider()).field("native",&self.native).finish_non_exhaustive()
+    }
+}
+impl ProductionReviewedObservation{
+    pub fn document_id(&self)->&str{self.inner.document_id()}
+    pub fn provider(&self)->Protocol{self.inner.provider()}
+    pub fn route_digest(&self)->&str{&self.route_digest}
+    pub fn request_id(&self)->&str{self.inner.request_id()}
+    pub fn fingerprint(&self)->&str{self.inner.fingerprint()}
+    pub fn revision(&self)->&str{self.inner.revision()}
+    pub fn snapshot_sha256(&self)->&str{self.inner.snapshot_sha256()}
+    pub fn reviewed_request(&self)->&crate::protocol::extended::ExtendedRequest{self.inner.reviewed_request()}
+    pub fn approval_digest(&self)->&str{&self.approval_digest}
+    pub fn is_native(&self)->bool{self.native}
+    pub(crate) fn is_private_fixture(&self)->bool{self.fixture}
+    fn matches_approval(&self,approved:&BackgroundProof)->bool{
+        self.route_digest()==approved.route_digest()&&self.document_id()==approved.doc_id()&&
+        self.approval_digest()==approved.proof_digest()&&self.reviewed_request()==approved.request()
+    }
+    pub fn is_fresh(&self,approved:&BackgroundProof)->bool{
+        self.matches_approval(approved)&&self.observed.elapsed()<=Duration::from_secs(5)&&
+        crate::approved_runner::unix_now().is_ok_and(|now|now<approved.expires_at())
+    }
+}
+pub(crate) fn reviewed_from_snapshot(route:&Route,route_digest:&str,doc:&Snapshot,approved:&BackgroundProof,native:bool,fixture:bool)->Result<ProductionReviewedObservation>{
+    if route_digest!=approved.route_digest()||route.id()!=approved.doc_id()||
+       crate::approved_runner::unix_now().map_err(|_|ReadError::Authorization)? >=approved.expires_at(){return Err(ReadError::Route);}
+    let origin=if native{compat::ObservationOrigin::NativeRead}else{compat::ObservationOrigin::OfflineSnapshot};
+    let inner=compat::observe_reviewed(route,doc,approved.request(),origin).map_err(|_|ReadError::UnsafeLayout)?;
+    Ok(ProductionReviewedObservation{route_digest:route_digest.into(),approval_digest:approved.proof_digest().into(),inner,observed:Instant::now(),native,fixture})
+}
+impl ProductionReadSession{
+    /// Full exact GET; local route digest is independently bound by BackgroundProof.
+    pub fn observe_reviewed(&mut self,approved:&BackgroundProof)->Result<ProductionReviewedObservation>{
+        if self.route_digest()!=approved.route_digest()||self.route.id()!=approved.doc_id()||
+           self.provider()!=approved.request().protocol{return Err(ReadError::Route);}
+        let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
+        reviewed_from_snapshot(&self.route,self.route_digest(),&doc,approved,true,false)
+    }
+    /// Revalidation permits no changed full revision/body. The replacement proof
+    /// is fresh, but still not an execution permit. Recheck immediately before
+    /// dispatch and consume the local approval through the independent gate.
+    pub fn revalidate_observation(&mut self,prior:&ProductionReviewedObservation,approved:&BackgroundProof)->Result<ProductionReviewedObservation>{
+        if !prior.is_native()||!prior.matches_approval(approved){return Err(ReadError::Route);}
+        let current=self.observe_reviewed(approved)?;
+        if current.route_digest()!=prior.route_digest()||current.provider()!=prior.provider()||
+           current.revision()!=prior.revision()||current.snapshot_sha256()!=prior.snapshot_sha256(){return Err(ReadError::UnsafeLayout);}
+        Ok(current)
+    }
+}
+#[cfg(test)]
+pub(crate) fn mock_reviewed_observation(routes:&LocalReviewRoutes,doc:&Snapshot,approved:&BackgroundProof)->Result<ProductionReviewedObservation>{
+    let provider=approved.request().protocol;
+    let route=Route::new(Some(routes.doc_for(Protocol::Chatgpt)),Some(routes.doc_for(Protocol::Gemini)),routes.doc_for(provider),provider).map_err(|_|ReadError::Route)?;
+    reviewed_from_snapshot(&route,routes.route_digest(),doc,approved,false,false)
+}

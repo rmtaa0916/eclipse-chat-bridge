@@ -1,0 +1,167 @@
+//! Production-only opaque Gate wrapper. No public access to staging Gate.
+use super::*;
+use crate::{production_review::{LocalReviewRoutes,BackgroundProof,ApprovalQueue},production_dispatch::ProductionDispatcher};
+
+pub struct ProductionGate{
+ inner:Gate,route_digest:String,root:PathBuf,root_digest:String,db_identity:(u64,u64),
+}
+impl ProductionGate{
+ fn verify_routes(scope:&Scope,routes:&LocalReviewRoutes)->Result<()>{
+  if scope.chatgpt_doc!=routes.doc_for(Protocol::Chatgpt)||scope.gemini_doc!=routes.doc_for(Protocol::Gemini)||!is_digest(routes.route_digest()){return Err(Error::Scope)}Ok(())
+ }
+ pub fn create(root:&Path,scope:Scope,history:HistoryBinding,routes:&LocalReviewRoutes)->Result<Self>{
+  Self::verify_routes(&scope,routes)?;
+  let inner=Gate::create_inner(root,scope,history,Some(routes.route_digest()))?;
+  Self::wrap(inner,root,routes.route_digest())
+ }
+ pub fn reopen(root:&Path,scope:Scope,history:HistoryBinding,routes:&LocalReviewRoutes)->Result<Self>{
+  Self::verify_routes(&scope,routes)?;
+  let inner=Gate::reopen_inner(root,scope,history,Some(routes.route_digest()))?;
+  Self::wrap(inner,root,routes.route_digest())
+ }
+ fn wrap(inner:Gate,root:&Path,route:&str)->Result<Self>{
+  let db=private_file(&root.join("global.sqlite"))?;
+  let value=Self{inner,route_digest:route.into(),root:root.into(),root_digest:production_root_identity(root)?,db_identity:(db.dev(),db.ino())};
+  value.check_root()?;Ok(value)
+ }
+ fn check_root(&self)->Result<()>{
+  let m=private_file(&self.root.join("global.sqlite"))?;
+  if (m.dev(),m.ino())!=self.db_identity||production_root_identity(&self.root)?!=self.root_digest{return Err(Error::Scope)}Ok(())
+ }
+ fn proof_binding(&self,proof:&BackgroundProof)->Result<ApprovalBinding>{
+  self.check_root()?;
+  if proof.route_digest()!=self.route_digest||!is_digest(proof.proof_digest())||!is_digest(proof.queue_root_digest()){return Err(Error::InvalidApproval)}
+  proof.global_binding(&self.inner.scope).map_err(|_|Error::InvalidApproval)
+ }
+ fn stored_binding(&self,proof:&BackgroundProof,root:Option<&str>)->Result<(ApprovalBinding,ProductionBinding)>{
+  let b=self.proof_binding(proof)?;
+  let p=production_row(&self.inner.conn,&b.request_id)?.ok_or(Error::InvalidApproval)?;
+  if p.proof_digest!=proof.proof_digest()||p.queue_root_digest!=proof.queue_root_digest()||!is_digest(&p.dispatcher_root_digest)||
+   root.is_some_and(|r|r!=p.dispatcher_root_digest){return Err(Error::InvalidApproval)}
+  let r=row(&self.inner.conn,&b.request_id)?.ok_or(Error::InvalidApproval)?;
+  let bd=b.digest()?;
+  if !r.matches(&b.doc_id,proof.request())||r.grant.as_deref()!=Some(b.grant_id.as_str())||
+    r.digest.as_deref()!=Some(bd.as_str())||r.profile!=b.profile_digest||r.issued!=Some(b.issued_at)||r.expires!=Some(b.expires_at){
+   return Err(Error::InvalidApproval)
+  }
+  Ok((b,p))
+ }
+ /// Quarantine historical IDs without creating fresh approvals.
+ pub fn quarantine_history(&mut self,doc:&str,request:&ExtendedRequest,now:u64)->Result<Option<Decision>>{
+  self.check_root()?;self.inner.observe_trusted_clock(now)?;check_request(&self.inner.scope,doc,request)?;
+  self.inner.history(doc,request,now)
+ }
+ /// Owner review queue and independently prepared dispatcher must both agree.
+ /// Grant + production binding inserted in a single global transaction.
+ pub fn approve_background(&mut self,proof:&BackgroundProof,queue:&mut ApprovalQueue,dispatcher:&ProductionDispatcher,now:u64)->Result<Decision>{
+  let b=self.proof_binding(proof)?;let r=proof.request();
+  let live=queue.lookup(r.protocol,&b.doc_id,&r.id).map_err(|_|Error::InvalidApproval)?;
+  if live.proof_digest()!=proof.proof_digest()||live.queue_root_digest()!=proof.queue_root_digest()||
+    live.request()!=r||live.global_binding(&self.inner.scope).map_err(|_|Error::InvalidApproval)?!=b{return Err(Error::InvalidApproval)}
+  dispatcher.verify_prepared_binding(proof,&b).map_err(|_|Error::InvalidApproval)?;
+  let root=dispatcher.dispatch_root_digest().map_err(|_|Error::InvalidApproval)?;
+  if !is_digest(&root){return Err(Error::InvalidApproval)}
+  let p=ProductionBinding{proof_digest:proof.proof_digest().into(),queue_root_digest:proof.queue_root_digest().into(),dispatcher_root_digest:root};
+  self.inner.approve_inner(&b,&b.digest()?,r,now,Some(&p))
+ }
+ pub fn admit_background(&mut self,proof:&BackgroundProof,now:u64)->Result<Decision>{
+  let b=self.proof_binding(proof)?;
+  if let Some(d)=self.quarantine_history(&b.doc_id,proof.request(),now)?{return Ok(d)}
+  let (b,_)=self.stored_binding(proof,None)?;self.inner.admit(&b.doc_id,proof.request(),now)
+ }
+ pub fn claim_background(&mut self,proof:&BackgroundProof,worker:&str,now:u64,ttl:u64)->Result<Claim>{
+  let b=self.proof_binding(proof)?;
+  if let Some(d)=self.quarantine_history(&b.doc_id,proof.request(),now)?{return Ok(Claim::Denied(d))}
+  let (b,_)=self.stored_binding(proof,None)?;self.inner.claim(&b.doc_id,proof.request(),&b.digest()?,worker,now,ttl)
+ }
+ pub fn verify_production_execution_lease(&mut self,lease:&ExecutionLease,proof:&BackgroundProof,dispatcher_root_digest:&str,now:u64)->Result<bool>{
+  let (b,_)=self.stored_binding(proof,Some(dispatcher_root_digest))?;
+  self.inner.verify_execution_lease(lease,&b.doc_id,proof.request(),&b.grant_id,&b.digest()?,b.profile_digest.as_deref(),now)
+ }
+ pub fn consume_production_dispatch_permit(&mut self,lease:&ExecutionLease,proof:&BackgroundProof,dispatcher_root_digest:&str,now:u64)->Result<bool>{
+  let (b,_)=self.stored_binding(proof,Some(dispatcher_root_digest))?;
+  self.inner.consume_dispatch_permit(lease,&b.doc_id,proof.request(),&b.grant_id,&b.digest()?,b.profile_digest.as_deref(),dispatcher_root_digest,now)
+ }
+ pub fn renew(&mut self,lease:&ExecutionLease,now:u64,ttl:u64)->Result<bool>{self.check_root()?;self.inner.renew(lease,now,ttl)}
+ pub fn finish_uncertain(&mut self,lease:&ExecutionLease,now:u64)->Result<bool>{self.check_root()?;self.inner.finish(lease,now,Completion::Uncertain,None)}
+ pub fn recover_expired(&mut self,now:u64)->Result<usize>{self.check_root()?;self.inner.recover_expired(now)}
+ pub fn state(&self,id:&str)->Result<Option<String>>{self.check_root()?;self.inner.state(id)}
+ pub fn trusted_clock_floor(&self)->Result<u64>{self.check_root()?;self.inner.trusted_clock_floor()}
+ pub fn terminal_digest(&self,doc:&str,r:&ExtendedRequest)->Result<Option<TerminalDigest>>{self.check_root()?;self.inner.terminal_digest(doc,r)}
+ fn verified_receipt(&self,proof:&BackgroundProof,queue:&mut ApprovalQueue,dispatcher:&ProductionDispatcher,expected_receipt_digest:&str)->Result<(ApprovalBinding,String,String,String)>{
+  if !is_digest(expected_receipt_digest){return Err(Error::ReceiptMismatch)}
+  let root=dispatcher.dispatch_root_digest().map_err(|_|Error::ReceiptMismatch)?;
+  let (b,_)=self.stored_binding(proof,Some(&root))?;
+  queue.verify_reserved(proof).map_err(|_|Error::ReceiptMismatch)?;
+  let r=proof.request();
+  if self.inner.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?!=HistoryDecision::NotFound{return Err(Error::ReceiptMismatch)}
+  let permitted:Option<String>=self.inner.conn.query_row("SELECT root_digest FROM dispatch_permits WHERE id=?1",[&r.id],|r|r.get(0)).optional()?;
+  if permitted.as_deref()!=Some(&root){return Err(Error::ReceiptMismatch)}
+  let receipt=dispatcher.verified_terminal_receipt(&b.doc_id,r,&b.grant_id,b.profile_digest.as_deref(),&b.digest()?).map_err(|_|Error::ReceiptMismatch)?;
+  if receipt.request_id!=r.id||receipt.fingerprint!=r.fingerprint||receipt.action!=action(r){return Err(Error::ReceiptMismatch)}
+  let state=match receipt.status.as_str(){"completed"=>"COMPLETED","failed"=>"FAILED",_=>return Err(Error::ReceiptMismatch)};
+  let rd=format!("{:x}",Sha256::digest(serde_json::to_vec(&receipt).map_err(|_|Error::ReceiptMismatch)?));
+  if rd!=expected_receipt_digest{return Err(Error::ReceiptMismatch)}
+  Ok((b,root,state.to_owned(),rd))
+ }
+ pub fn finish_production_receipt(&mut self,lease:&ExecutionLease,proof:&BackgroundProof,queue:&mut ApprovalQueue,dispatcher:&ProductionDispatcher,expected_receipt_digest:&str,now:u64)->Result<bool>{
+  self.check_root()?;self.inner.observe_trusted_clock(now)?;
+  let (b,root,state,rd)=self.verified_receipt(proof,queue,dispatcher,expected_receipt_digest)?;
+  let r=proof.request();
+  if lease.request_id!=r.id||lease.provider!=b.provider||lease.doc_id!=b.doc_id||lease.fingerprint!=b.fingerprint||
+    lease.action!=b.action||lease.grant_id!=b.grant_id||lease.approval_digest!=b.digest()?||lease.profile_digest!=b.profile_digest{return Ok(false)}
+  let tx=self.inner.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Gate::assert_clock(&tx,now)?;
+  if !Gate::owns(&tx,lease,now)?{return Ok(false)}
+  let permit:Option<String>=tx.query_row("SELECT root_digest FROM dispatch_permits WHERE id=?1",[&r.id],|r|r.get(0)).optional()?;
+  if permit.as_deref()!=Some(&root){return Err(Error::ReceiptMismatch)}
+  if tx.execute("UPDATE requests SET state=?1,receipt_digest=?2,lease_token=NULL,worker=NULL,lease_expires=NULL WHERE id=?3 AND state='RUNNING'",params![state,rd,r.id])?!=1{return Ok(false)}
+  event(&tx,&r.id,"EXACT_PRODUCTION_RECEIPT_COMPLETED",now)?;tx.commit()?;Ok(true)
+ }
+ /// Receipt-only recovery, never dispatch. Exact lease may have expired.
+ pub fn reconcile_production_receipt(&mut self,proof:&BackgroundProof,queue:&mut ApprovalQueue,dispatcher:&ProductionDispatcher,expected_receipt_digest:&str,now:u64)->Result<bool>{
+  self.check_root()?;self.inner.observe_trusted_clock(now)?;
+  let (b,root,state,rd)=self.verified_receipt(proof,queue,dispatcher,expected_receipt_digest)?;
+  let r=proof.request();let tx=self.inner.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Gate::assert_clock(&tx,now)?;
+  let Some(current)=row(&tx,&r.id)?else{return Ok(false)};
+  let bd=b.digest()?;
+  if current.state!="UNCERTAIN_HOLD"||!current.matches(&b.doc_id,r)||current.digest.as_deref()!=Some(bd.as_str()){return Ok(false)}
+  let permit:Option<String>=tx.query_row("SELECT root_digest FROM dispatch_permits WHERE id=?1",[&r.id],|r|r.get(0)).optional()?;
+  if permit.as_deref()!=Some(&root){return Err(Error::ReceiptMismatch)}
+  if tx.execute("UPDATE requests SET state=?1,receipt_digest=?2 WHERE id=?3 AND state='UNCERTAIN_HOLD' AND receipt_digest IS NULL AND lease_token IS NULL AND lease_expires IS NULL",params![state,rd,r.id])?!=1{return Ok(false)}
+  event(&tx,&r.id,"EXACT_PRODUCTION_RECEIPT_RECONCILED",now)?;tx.commit()?;Ok(true)
+ }
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ use crate::{actual_history,protocol::extended::parse_extended_request};
+ use serde_json::json;
+ use std::time::{SystemTime,UNIX_EPOCH};
+ const CHAT:&str="synthetic-production-chatgpt-001";const GEM:&str="synthetic-production-gemini-002";
+ struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+ fn setup()->(Temp,Scope,HistoryBinding,LocalReviewRoutes,ExtendedRequest){
+  let t=Temp(std::env::temp_dir().canonicalize().unwrap().join(format!("production-gate-fixture-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
+  fs::DirBuilder::new().mode(0o700).create(&t.0).unwrap();
+  let d=t.0.join("old");fs::DirBuilder::new().mode(0o700).create(&d).unwrap();let p=d.join("queue.sqlite");new_file(&p,b"").unwrap();
+  let c=Connection::open(&p).unwrap();c.execute_batch("CREATE TABLE queue(id TEXT PRIMARY KEY,protocol TEXT NOT NULL,doc_id TEXT NOT NULL,sha256 TEXT NOT NULL,action TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,result TEXT,error_msg TEXT,enqueued_at REAL NOT NULL,started_at REAL,completed_at REAL,doc_synced INTEGER NOT NULL DEFAULT 0,delivery_channel TEXT); CREATE TABLE authentication_wait(request_id TEXT PRIMARY KEY,user_id TEXT,attempted_at REAL NOT NULL); CREATE INDEX idx_queue_status_enqueued ON queue(status,enqueued_at);").unwrap();
+  let r=parse_extended_request(Protocol::Chatgpt,&json!({"id":"ordinary-historical-stage15","action":"read_file","path":"demo.txt","start_line":1,"line_count":1}).to_string()).unwrap();
+  c.execute("INSERT INTO queue(id,protocol,doc_id,sha256,action,payload,status,enqueued_at)VALUES(?1,'chatgpt',?2,?3,'read_file','synthetic','COMPLETED',100)",params![r.id,CHAT,r.fingerprint]).unwrap();drop(c);
+  let h=t.0.join("rust-stage-history-rehearsal-production-test");actual_history::rehearse(&p,&h,None).unwrap();let h=h.join("history-rehearsal.sqlite");
+  let history=HistoryBinding::new(&h,&format!("{:x}",Sha256::digest(fs::read(&h).unwrap()))).unwrap();
+  let scope=Scope::new("ordinary-production-stage15-fixture",CHAT,GEM).unwrap();let routes=LocalReviewRoutes::new(CHAT,GEM).unwrap();(t,scope,history,routes,r)
+ }
+ #[test]fn separate_marker_and_historical_quarantine(){
+  let(t,s,h,routes,r)=setup();let root=t.0.join("rust-global-admission-production-fixture");
+  assert!(Gate::create(&root,s.clone(),h.clone()).is_err());
+  let mut g=ProductionGate::create(&root,s.clone(),h.clone(),&routes).unwrap();
+  assert_eq!(g.quarantine_history(CHAT,&r,100).unwrap(),Some(Decision::HistoricalExact));
+  assert_eq!(g.state(&r.id).unwrap().as_deref(),Some("HISTORICAL_HOLD"));
+  let other=parse_extended_request(Protocol::Gemini,&r.payload.to_string()).unwrap();
+  assert_eq!(g.quarantine_history(GEM,&other,101).unwrap(),Some(Decision::HistoricalConflictOrUnknown));drop(g);
+  assert!(Gate::reopen(&root,s.clone(),h.clone()).is_err());
+  let g=ProductionGate::reopen(&root,s.clone(),h.clone(),&routes).unwrap();assert_eq!(g.trusted_clock_floor().unwrap(),101);drop(g);
+  let copied=t.0.join("rust-global-admission-production-copied");fs::DirBuilder::new().mode(0o700).create(&copied).unwrap();
+  for name in ["identity","global.sqlite"]{fs::copy(root.join(name),copied.join(name)).unwrap();}
+  assert!(ProductionGate::reopen(&copied,s.clone(),h.clone(),&routes).is_err());
+  let wrong=LocalReviewRoutes::new(GEM,CHAT).unwrap();assert!(ProductionGate::reopen(&root,s,h,&wrong).is_err());
+ }
+}

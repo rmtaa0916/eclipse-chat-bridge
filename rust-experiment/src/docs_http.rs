@@ -638,3 +638,50 @@ mod production_get_only_tests{
         assert_eq!(w.diagnostic(),Some(HttpDiagnostic{operation:HttpOperation::Metadata,issue:HttpIssue::Status(429)}));
     }
 }
+
+
+/// Separate actual production write capability, not the read-only wire.
+/// Only a crate-private opaque durable write intent can reach POST. The
+/// real lifetime-borrowed production interlock is checked at every operation.
+#[cfg(target_os="linux")]
+pub(crate) struct ProductionReceiptMutationWire<'a>{
+  read:ProductionReadWire,route_digest:String,
+  guard:&'a crate::production_interlock::Interlock,cached:Option<Snapshot>,
+}
+#[cfg(target_os="linux")]
+impl<'a> ProductionReceiptMutationWire<'a>{
+ pub(crate) fn new(routes:&crate::production_review::LocalReviewRoutes,provider:Protocol,reviewed_route_digest:&str,
+    guard:&'a crate::production_interlock::Interlock,token:String)->Result<Self>{
+  if routes.route_digest()!=reviewed_route_digest{return Err(Error::IdentityMismatch)}
+  guard.assert_production_intact().map_err(|_|Error::IdentityMismatch)?;
+  let read=ProductionReadWire::new_local(routes,provider,token)?;
+  Ok(Self{read,route_digest:routes.route_digest().into(),guard,cached:None})
+ }
+ pub(crate) fn replace_token(&mut self,token:String)->Result<()>{
+  self.guard.assert_production_intact().map_err(|_|Error::IdentityMismatch)?;self.cached=None;self.read.replace_token(token)
+ }
+ pub(crate) fn fetch(&mut self,route:&crate::legacy_docs_compat::Route)->Result<Snapshot>{
+  self.guard.assert_production_intact().map_err(|_|Error::IdentityMismatch)?;
+  if route.id()!=self.read.id{return Err(Error::IdentityMismatch)}self.cached=None;
+  let doc=self.read.fetch()?;self.cached=Some(doc.clone());Ok(doc)
+ }
+ pub(crate) fn post(&mut self,intent:&crate::production_receipts::VerifiedWriteIntent<'_>)->Result<()>{
+  self.guard.assert_production_intact().map_err(|_|Error::IdentityMismatch)?;
+  if self.route_digest!=intent.route_digest()||self.read.id!=intent.route().id(){return Err(Error::IdentityMismatch)}
+  let cached=self.cached.take().ok_or(Error::InvalidDocument)?;
+  if &cached!=intent.before(){return Err(Error::Conflict)}
+  let patch=intent.plan().checked_patch(intent.route(),&cached).map_err(|e|if e==crate::legacy_docs_compat::Error::Conflict{Error::Conflict}else{Error::InvalidPayload})?;
+  let body=patch.batch_update().to_string();if body.len()>128*1024{return Err(Error::InvalidPayload)}
+  // No generic patch API and no write retry. Exact revision precondition and
+  // subsequent full readback are enforced by the journal.
+  self.guard.assert_production_intact().map_err(|_|Error::IdentityMismatch)?;
+  let url=format!("{DOCS}{}:batchUpdate",self.read.id);
+  let reply=self.read.backend.send(Method::Post,&url,&self.read.token,Some(&body),MAX_ACK_BYTES).map_err(|_|Error::AmbiguousAcknowledgment)?;
+  if reply.body.len()>MAX_ACK_BYTES{return Err(Error::AmbiguousAcknowledgment)}
+  if revision_conflict(&reply){return Err(Error::Conflict)}
+  if reply.status!=200{return Err(Error::AmbiguousAcknowledgment)}
+  let v:Value=serde_json::from_slice(&reply.body).map_err(|_|Error::AmbiguousAcknowledgment)?;
+  if v.get("documentId").and_then(Value::as_str)!=Some(self.read.id.as_str()){return Err(Error::AmbiguousAcknowledgment)}
+  Ok(())
+ }
+}

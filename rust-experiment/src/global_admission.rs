@@ -16,6 +16,8 @@ const MAX_HISTORY_ROWS:i64=100_000;
 const MAX_LIVE_ROWS:i64=100_000;
 const MAX_APPROVAL_TTL:u64=900;
 const MARKER:&str="rust-global-admission-v1\n";
+const PROD_MARKER:&str="rust-global-admission-production-background-v1\n";
+const PROD_PREFIX:&str="rust-global-admission-production-";
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Scope,InvalidRequest,InvalidApproval,HistoryChanged,HistorySchema,Storage,Capacity,ClockRollback,ReceiptMismatch}
 pub type Result<T>=std::result::Result<T,Error>;
@@ -106,6 +108,18 @@ pub enum Completion{Completed,Failed,Uncertain}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct TerminalDigest{pub state:String,pub receipt_digest:String}
 pub struct Gate{conn:Connection,scope:Scope,history:HistoryBinding}
+#[path="production_gate.rs"] mod production_gate;
+pub use production_gate::ProductionGate;
+#[derive(Debug,Clone,Eq,PartialEq)]
+struct ProductionBinding{proof_digest:String,queue_root_digest:String,dispatcher_root_digest:String}
+fn production_root(root:&Path)->bool{root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with(PROD_PREFIX))}
+fn production_root_identity(root:&Path)->Result<String>{
+ private_dir(root)?;let m=fs::symlink_metadata(root).map_err(|_|Error::Scope)?;
+ Ok(format!("{:x}",Sha256::digest(format!("production-global-gate-v1\n{}\n{}\n{:x}",m.dev(),m.ino(),Sha256::digest(root.as_os_str().as_encoded_bytes())).as_bytes())))
+}
+fn production_row(c:&Connection,id:&str)->Result<Option<ProductionBinding>>{
+ Ok(c.query_row("SELECT proof_digest,queue_root_digest,dispatcher_root_digest FROM production_grants WHERE id=?1",[id],|r|Ok(ProductionBinding{proof_digest:r.get(0)?,queue_root_digest:r.get(1)?,dispatcher_root_digest:r.get(2)?})).optional()?)
+}
 fn owner()->u32{unsafe{libc::geteuid()}}
 fn valid_doc(s:&str)->bool{(20..=128).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 fn is_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
@@ -184,11 +198,16 @@ fn event(tx:&Transaction<'_>,id:&str,kind:&str,now:u64)->Result<()>{tx.execute("
 fn valid_time(now:u64)->Result<()>{if now>i64::MAX as u64{return Err(Error::InvalidRequest)}Ok(())}
 impl Gate{
  pub fn create(root:&Path,scope:Scope,history:HistoryBinding)->Result<Self>{
+  if production_root(root){return Err(Error::Scope)}
+  Self::create_inner(root,scope,history,None)
+ }
+ fn create_inner(root:&Path,scope:Scope,history:HistoryBinding,production_route:Option<&str>)->Result<Self>{
+  if production_root(root)!=production_route.is_some()||production_route.is_some_and(|s|!is_digest(s)){return Err(Error::Scope)}
   Self::binding(root,&scope,&history)?;
   let parent=root.parent().ok_or(Error::Scope)?;
   if parent.canonicalize().map_err(|_|Error::Scope)?!=parent{return Err(Error::Scope)}
   fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Scope)?;
-  private_dir(root)?;new_file(&root.join("identity"),MARKER.as_bytes())?;
+  private_dir(root)?;new_file(&root.join("identity"),if production_route.is_some(){PROD_MARKER.as_bytes()}else{MARKER.as_bytes()})?;
   let path=root.join("global.sqlite");new_file(&path,b"")?;
   let mut c=Self::connection(&path)?;
   let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -201,18 +220,39 @@ impl Gate{
    CREATE TABLE dispatch_permits(id TEXT PRIMARY KEY NOT NULL,root_digest TEXT NOT NULL,started_at INTEGER NOT NULL);
    CREATE INDEX states ON requests(state,lease_expires);")?;
   tx.execute("INSERT INTO binding VALUES(?1,?2,?3,?4,?5)",params![scope.epoch,scope.chatgpt_doc,scope.gemini_doc,history.path.to_str().ok_or(Error::Scope)?,history.sha256])?;
+  if let Some(route)=production_route{
+   tx.execute_batch("CREATE TABLE production_gate(route_digest TEXT NOT NULL,root_digest TEXT NOT NULL);
+    CREATE TABLE production_grants(id TEXT PRIMARY KEY NOT NULL,proof_digest TEXT UNIQUE NOT NULL,queue_root_digest TEXT NOT NULL,dispatcher_root_digest TEXT NOT NULL);")?;
+   tx.execute("INSERT INTO production_gate VALUES(?1,?2)",params![route,production_root_identity(root)?])?;
+  }
   tx.pragma_update(None,"application_id",APP)?;tx.pragma_update(None,"user_version",VERSION)?;tx.commit()?;
   File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
   Ok(Self{conn:c,scope,history})
  }
  pub fn reopen(root:&Path,scope:Scope,history:HistoryBinding)->Result<Self>{
+  if production_root(root){return Err(Error::Scope)}
+  Self::reopen_inner(root,scope,history,None)
+ }
+ fn reopen_inner(root:&Path,scope:Scope,history:HistoryBinding,production_route:Option<&str>)->Result<Self>{
+  if production_root(root)!=production_route.is_some()||production_route.is_some_and(|s|!is_digest(s)){return Err(Error::Scope)}
   Self::binding(root,&scope,&history)?;private_dir(root)?;
-  let marker=root.join("identity");if private_file(&marker)?.len()!=MARKER.len() as u64||fs::read(&marker).map_err(|_|Error::Scope)?!=MARKER.as_bytes(){return Err(Error::Scope)}
+  let marker=root.join("identity");let expected=if production_route.is_some(){PROD_MARKER}else{MARKER};if private_file(&marker)?.len()!=expected.len() as u64||fs::read(&marker).map_err(|_|Error::Scope)?!=expected.as_bytes(){return Err(Error::Scope)}
   let path=root.join("global.sqlite");private_file(&path)?;
-  let read=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;Self::check_db(&read,&scope,&history)?;drop(read);
-  let mut c=Self::connection(&path)?;Self::check_db(&c,&scope,&history)?;
+  let read=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;Self::check_db(&read,&scope,&history)?;Self::check_production(&read,root,production_route)?;drop(read);
+  let mut c=Self::connection(&path)?;Self::check_db(&c,&scope,&history)?;Self::check_production(&c,root,production_route)?;
   Self::migrate_clock(&mut c)?;Self::clock_floor(&c)?;
   Ok(Self{conn:c,scope,history})
+ }
+ fn check_production(c:&Connection,root:&Path,route:Option<&str>)->Result<()>{
+  let count:i64=c.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('production_gate','production_grants')",[],|r|r.get(0))?;
+  let Some(route)=route else{return if count==0{Ok(())}else{Err(Error::Scope)}};
+  if count!=2||c.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?!=VERSION||
+   c.query_row("SELECT count(*) FROM production_gate",[],|r|r.get::<_,i64>(0))?!=1{return Err(Error::Scope)}
+  let found:(String,String)=c.query_row("SELECT route_digest,root_digest FROM production_gate",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  if found!=(route.to_owned(),production_root_identity(root)?){return Err(Error::Scope)}
+  let missing:i64=c.query_row("SELECT count(*) FROM requests r LEFT JOIN production_grants p ON p.id=r.id WHERE r.grant_id IS NOT NULL AND p.id IS NULL",[],|r|r.get(0))?;
+  let orphan:i64=c.query_row("SELECT count(*) FROM production_grants p LEFT JOIN requests r ON r.id=p.id WHERE r.id IS NULL OR r.grant_id IS NULL",[],|r|r.get(0))?;
+  if missing!=0||orphan!=0{return Err(Error::Scope)}Ok(())
  }
  fn binding(root:&Path,scope:&Scope,history:&HistoryBinding)->Result<()>{
   if !scope.valid()||!root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("rust-global-admission-"))||
@@ -287,13 +327,17 @@ impl Gate{
  /// Trusted local operator only. Never invoke from Docs input or synthesize
  /// approval from a selector. Digest must be independently locally reviewed.
  pub fn approve_local(&mut self,binding:&ApprovalBinding,local_digest:&str,r:&ExtendedRequest,now:u64)->Result<Decision>{
+  self.approve_inner(binding,local_digest,r,now,None)
+ }
+ fn approve_inner(&mut self,binding:&ApprovalBinding,local_digest:&str,r:&ExtendedRequest,now:u64,production:Option<&ProductionBinding>)->Result<Decision>{
   self.observe_trusted_clock(now)?;
   let expected=ApprovalBinding::reviewed(&self.scope,&binding.doc_id,r,&binding.grant_id,binding.profile_digest.as_deref(),binding.issued_at,binding.expires_at)?;
   if &expected!=binding||binding.digest()?!=local_digest||now<binding.issued_at||now>=binding.expires_at{return Err(Error::InvalidApproval)}
   if let Some(d)=self.history(&binding.doc_id,r,now)?{return Ok(d)}
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
   if let Some(old)=row(&tx,&r.id)?{
-   if old.matches(&binding.doc_id,r)&&old.digest.as_deref()==Some(local_digest){
+   if old.matches(&binding.doc_id,r)&&old.digest.as_deref()==Some(local_digest)&&
+      match production{Some(p)=>production_row(&tx,&r.id)?.as_ref()==Some(p),None=>true}{
     return Ok(match old.state.as_str(){"APPROVED"|"QUEUED"=>Decision::Duplicate,"RUNNING"|"COMPLETED"|"FAILED"=>Decision::Consumed,_=>Decision::Held})
    }
    // A conflicting locally reviewed grant is genuine ambiguity, unlike
@@ -307,6 +351,9 @@ impl Gate{
   tx.execute("INSERT INTO requests(id,provider,doc,fingerprint,action,grant_id,approval_digest,profile_digest,issued,expires,state)
    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'APPROVED')",
    params![r.id,binding.provider,binding.doc_id,r.fingerprint,binding.action,binding.grant_id,local_digest,binding.profile_digest,binding.issued_at,binding.expires_at])?;
+  if let Some(p)=production{
+   tx.execute("INSERT INTO production_grants VALUES(?1,?2,?3,?4)",params![r.id,p.proof_digest,p.queue_root_digest,p.dispatcher_root_digest])?;
+  }
   event(&tx,&r.id,"LOCAL_APPROVED",now)?;tx.commit()?;Ok(Decision::Approved)
  }
  /// Remote input can only select a pre-existing exact local grant. An

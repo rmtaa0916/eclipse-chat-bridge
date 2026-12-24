@@ -120,6 +120,8 @@ impl Interlock{
  }
  /// Call before every new Rust admission wave. If lock paths/inodes changed,
  /// fail closed and drain; do not reopen automatically or recreate locks.
+ /// Strictly actual production lock root; a synthetic fixture guard cannot authorize native mutation.
+ pub fn assert_production_intact(&self)->Result<()>{if self.root!=Path::new(PRODUCTION_STATE){return Err(Error::Scope)}self.assert_intact()}
  pub fn assert_intact(&self)->Result<()>{
   compare(&self.root,&self.expected)?;
   if lock_inode(&self.supervisor.metadata().map_err(|_|Error::Storage)?)?!=self.expected.supervisor||
@@ -165,6 +167,9 @@ where C:FnMut()->Result<u64>,V:FnMut()->Result<DrainObservation>{
  fn obs()->DrainObservation{DrainObservation{observed_at:101,boot_identity_sha256:"a".repeat(64),snapshot_sha256:"b".repeat(64),python_watchers:0,python_supervisors:0,python_workers:0,active_jobs:0,in_flight_deliveries:0,restart_sources_disabled:true,process_inspection_complete:true,queue_snapshot_consistent:true}}
  fn acquire(f:&Fixture)->Result<Interlock>{acquire_at(&f.root,&f.binding,&f.binding.digest().unwrap(),||Ok(102),&mut||Ok(obs()))}
  fn hold(f:&Fixture,name:&str)->File{let v=OpenOptions::new().read(true).write(true).open(f.root.join(name)).unwrap();try_lock(&v,Error::Storage).unwrap();v}
+ #[test]fn synthetic_guard_cannot_authorize_actual_native_mutation(){
+  let f=fixture();let guard=acquire(&f).unwrap();assert!(guard.assert_intact().is_ok());assert_eq!(guard.assert_production_intact(),Err(Error::Scope));
+ }
  #[test]fn supervisor_first_and_no_partial_watcher_lock(){
   let f=fixture();let existing=hold(&f,"supervisor.lock");
   assert!(matches!(acquire(&f),Err(Error::SupervisorBusy)));

@@ -383,6 +383,7 @@ impl ProfileRunner{
     }
     pub fn workspace(&self)->PathBuf{self.root.join("workspace")}
     pub fn profile_digest(&self)->&str{&self.digest}
+    pub fn reviewed_profile(&self)->Result<RuntimeProfile>{self.checked_profile()?;Ok(self.profile.clone())}
     /// Reverify a locally reviewed auxiliary executable (e.g. CLI JS wrapper)
     /// before an exact interpreter grant. No bytes or path are exposed.
     pub fn verify_reviewed_tool_hash(&self,alias:&str)->Result<()>{

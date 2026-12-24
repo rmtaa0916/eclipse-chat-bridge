@@ -76,8 +76,24 @@ impl ReviewCandidate{
 /// control of the terminal and files is a mandatory deployment assumption.
 pub struct OperatorConfirmation{digest:String,confirmed_at:u64}
 pub fn confirm_local_tty(candidate:&ReviewCandidate)->Result<OperatorConfirmation>{if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::Confirmation)}let digest=candidate.digest()?;let mut out=io::stdout().lock();write!(out,"{}Type exactly APPROVE {digest} to approve this one job, or press Enter to cancel.\n> ",candidate.review_text()?).and_then(|_|out.flush()).map_err(|_|Error::Confirmation)?;let mut line=String::new();io::stdin().lock().take(140).read_line(&mut line).map_err(|_|Error::Confirmation)?;if line.trim_end_matches(['\r','\n'])!=format!("APPROVE {digest}"){return Err(Error::Confirmation)}let t=now()?;if t>=candidate.binding.expires_at{return Err(Error::Expired)}Ok(OperatorConfirmation{digest,confirmed_at:t})}
+/// Confirm a bounded exact batch once, using the real local terminal. Each
+/// independent approved request is still re-read and registered individually.
+pub fn confirm_local_tty_batch(candidates:&[ReviewCandidate])->Result<Vec<OperatorConfirmation>>{
+    if candidates.is_empty()||candidates.len()>8||!io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::Confirmation)}
+    let mut digests=Vec::new();
+    let mut seen=std::collections::HashSet::new();
+    let mut out=io::stdout().lock();
+    for c in candidates{let d=c.digest()?;if !seen.insert(c.binding.request_id.clone()){return Err(Error::Conflict)}
+      write!(out,"{}\n",c.review_text()?).map_err(|_|Error::Confirmation)?;digests.push(d);}
+    let aggregate=sha(format!("production-owner-review-batch-v1\n{}",digests.join("\n")).as_bytes());
+    write!(out,"Type exactly APPROVE BATCH {aggregate} to approve these {} jobs, or press Enter to cancel.\n> ",candidates.len()).and_then(|_|out.flush()).map_err(|_|Error::Confirmation)?;
+    let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|Error::Confirmation)?;
+    if line.trim_end_matches(['\r','\n'])!=format!("APPROVE BATCH {aggregate}"){return Err(Error::Confirmation)}
+    let t=now()?;if candidates.iter().any(|c|t>=c.binding.expires_at){return Err(Error::Expired)}
+    Ok(digests.into_iter().map(|digest|OperatorConfirmation{digest,confirmed_at:t}).collect())
+}
 #[derive(Clone)]pub struct BackgroundProof{binding:Binding,request:ExtendedRequest,proof_digest:String,queue_root_digest:String,nonce:String}
-impl BackgroundProof{pub fn request(&self)->&ExtendedRequest{&self.request}pub fn doc_id(&self)->&str{&self.binding.doc_id}pub fn grant_id(&self)->&str{&self.binding.grant_id}pub fn expires_at(&self)->u64{self.binding.expires_at}pub fn profile_digest(&self)->Option<&str>{self.binding.profile_digest.as_deref()}pub fn root_digest(&self)->&str{&self.binding.root_digest}pub fn root_alias(&self)->&str{&self.binding.root_alias}pub fn target_relative(&self)->Option<&str>{self.binding.target_relative.as_deref()}pub fn proof_digest(&self)->&str{&self.proof_digest}pub fn queue_root_digest(&self)->&str{&self.queue_root_digest}}
+impl BackgroundProof{pub fn request(&self)->&ExtendedRequest{&self.request}pub fn doc_id(&self)->&str{&self.binding.doc_id}pub fn issued_at(&self)->u64{self.binding.issued_at}pub fn route_digest(&self)->&str{&self.binding.route_digest}pub fn global_binding(&self,scope:&crate::global_admission::Scope)->Result<crate::global_admission::ApprovalBinding>{crate::global_admission::ApprovalBinding::reviewed(scope,&self.binding.doc_id,&self.request,&self.binding.grant_id,self.binding.profile_digest.as_deref(),self.binding.issued_at,self.binding.expires_at).map_err(|_|Error::InvalidRequest)}pub fn grant_id(&self)->&str{&self.binding.grant_id}pub fn expires_at(&self)->u64{self.binding.expires_at}pub fn profile_digest(&self)->Option<&str>{self.binding.profile_digest.as_deref()}pub fn root_digest(&self)->&str{&self.binding.root_digest}pub fn root_alias(&self)->&str{&self.binding.root_alias}pub fn target_relative(&self)->Option<&str>{self.binding.target_relative.as_deref()}pub fn proof_digest(&self)->&str{&self.proof_digest}pub fn queue_root_digest(&self)->&str{&self.queue_root_digest}}
 pub struct ApprovalQueue{root:PathBuf,conn:Connection,routes:LocalReviewRoutes,policy:RootPolicy,identity_digest:String,_lock:File}
 impl ApprovalQueue{
  fn root_identity(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<String>{private_dir(root)?;if !root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(PREFIX)){return Err(Error::Root)}let m=fs::symlink_metadata(root).map_err(|_|Error::Root)?;Ok(format!("rust-production-background-review-v1\n{}\n{}\n{}\n{}\n{}\n",routes.route_digest(),policy.digest(),m.dev(),m.ino(),sha(root.as_os_str().as_encoded_bytes())))}
@@ -94,6 +110,28 @@ impl ApprovalQueue{
  /// Lookup remains a candidate proof; not a global execution permit. All
  /// path/profile and request checks are repeated, including root identity.
  pub fn lookup(&mut self,p:Protocol,doc:&str,id:&str)->Result<BackgroundProof>{let t=self.clock()?;if self.routes.doc_for(p)!=doc||!protocol::valid_id(id){return Err(Error::Route)}let row:Option<(String,String,String,String,String,String,u64,String)>=self.conn.query_row("SELECT provider,doc,grant_id,nonce,body,proof_digest,confirmed,state FROM approvals WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;let(pr,d,grant,nonce,body,proof,confirmed,state)=row.ok_or(Error::Missing)?;if state!="APPROVED"{return Err(Error::Consumed)}if pr!=code(p)||d!=doc||!digest_ok(&nonce)||!digest_ok(&proof)||proof_hash(&self.identity_digest,&nonce,&body,confirmed)!=proof{return Err(Error::Conflict)}let b:Binding=serde_json::from_str(&body).map_err(|_|Error::Storage)?;if t>=b.expires_at{return Err(Error::Expired)}if b.schema_version!=1||b.issued_at>confirmed||confirmed>t||b.expires_at<=b.issued_at||b.expires_at-b.issued_at>MAX_TTL||b.provider!=pr||b.doc_id!=d||b.grant_id!=grant||b.request_id!=id||b.route_digest!=self.routes.route_digest()||b.root_policy_digest!=self.policy.digest()||!digest_ok(&b.file_digest){return Err(Error::Conflict)}let r=extended::parse_extended_request(p,&b.request_json).map_err(|_|Error::InvalidRequest)?;let root=self.policy.root(&b.root_alias)?;if r.id!=id||r.fingerprint!=b.fingerprint||r.payload.to_string()!=b.request_json||root.digest()?!=b.root_digest||inspect_request(&r,root,b.profile_digest.as_deref())?!=b.target_relative{return Err(Error::Conflict)}Ok(BackgroundProof{binding:b,request:r,proof_digest:proof,queue_root_digest:self.identity_digest.clone(),nonce})}
+ /// Pin exact independently reviewed owner root, no remote absolute path.
+ pub(crate) fn pin_dispatch_root(&mut self,proof:&BackgroundProof)->Result<File>{let live=self.lookup(proof.request.protocol,proof.doc_id(),&proof.request.id)?;if live.binding!=proof.binding||live.request!=proof.request||live.proof_digest!=proof.proof_digest||live.queue_root_digest!=proof.queue_root_digest||live.nonce!=proof.nonce{return Err(Error::Conflict)}let root=self.policy.root(live.root_alias())?;if root.digest()?!=live.root_digest(){return Err(Error::Root)}crate::read_actions::production_pin_root(&root.path,root.device,root.inode).map_err(|_|Error::Root)}
+ /// Recovery only; exact durable RESERVED proof, never new authorization.
+ pub fn verify_reserved(&mut self,proof:&BackgroundProof)->Result<()> {let _=self.clock()?;if proof.queue_root_digest!=self.identity_digest||proof.route_digest()!=self.routes.route_digest()||self.routes.doc_for(proof.request.protocol)!=proof.doc_id(){return Err(Error::Conflict)}let row:Option<(String,String,String,String,String,String,u64,String)>=self.conn.query_row("SELECT provider,doc,grant_id,nonce,body,proof_digest,confirmed,state FROM approvals WHERE id=?1",[&proof.request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;let(pr,d,grant,nonce,body,digest,confirmed,state)=row.ok_or(Error::Missing)?;if state!="RESERVED"||pr!=proof.binding.provider||d!=proof.doc_id()||grant!=proof.grant_id()||nonce!=proof.nonce||digest!=proof.proof_digest||proof_hash(&self.identity_digest,&nonce,&body,confirmed)!=digest{return Err(Error::Conflict)}let b:Binding=serde_json::from_str(&body).map_err(|_|Error::Storage)?;let r=extended::parse_extended_request(proof.request.protocol,&b.request_json).map_err(|_|Error::InvalidRequest)?;if b!=proof.binding||r!=proof.request||b.root_policy_digest!=self.policy.digest(){return Err(Error::Conflict)}Ok(())}
+ /// Bounded locally verified inventory, excluding expired unclaimed grants.
+ /// Does not claim, execute or expose any raw output; consumers still need
+ /// the full independent production gate and fresh provider observation.
+ pub fn list_approved(&mut self)->Result<Vec<BackgroundProof>> {let t=self.clock()?;let rows=self.select_ids("APPROVED")?;let mut out=Vec::new();for(p,doc,id) in rows{match self.lookup(p,&doc,&id){Ok(proof) if proof.expires_at()>t=>out.push(proof),Ok(_)|Err(Error::Expired)=>(),Err(e)=>return Err(e)}}Ok(out)}
+ /// Receipt-only reserved inventory survives restart. No new authorization.
+ pub fn list_reserved(&mut self)->Result<Vec<BackgroundProof>>{let rows=self.select_ids("RESERVED")?;rows.into_iter().map(|(p,doc,id)|self.lookup_reserved(p,&doc,&id)).collect()}
+ fn select_ids(&self,state:&str)->Result<Vec<(Protocol,String,String)>>{let mut q=self.conn.prepare("SELECT provider,doc,id FROM approvals WHERE state=?1 ORDER BY id LIMIT ?2")?;let mut out=Vec::new();for row in q.query_map(params![state,MAX_GRANTS+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?{let(p,d,id)=row?;out.push((provider(&p)?,d,id));}if out.len()>MAX_GRANTS as usize{return Err(Error::Capacity)}Ok(out)}
+ /// Receipt recovery only, reconstructs the reserved opaque proof after a
+ /// restart. Does not check expiry as authorization and cannot claim again.
+ pub fn lookup_reserved(&mut self,p:Protocol,doc:&str,id:&str)->Result<BackgroundProof>{
+    let _=self.clock()?;if self.routes.doc_for(p)!=doc||!protocol::valid_id(id){return Err(Error::Route)}
+    let row:Option<(String,String,String,String,String,String,u64,String)>=self.conn.query_row("SELECT provider,doc,grant_id,nonce,body,proof_digest,confirmed,state FROM approvals WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;
+    let(pr,d,grant,nonce,body,digest,confirmed,state)=row.ok_or(Error::Missing)?;
+    if state!="RESERVED"||pr!=code(p)||d!=doc||!digest_ok(&nonce)||!digest_ok(&digest)||proof_hash(&self.identity_digest,&nonce,&body,confirmed)!=digest{return Err(Error::Conflict)}
+    let b:Binding=serde_json::from_str(&body).map_err(|_|Error::Storage)?;let request=extended::parse_extended_request(p,&b.request_json).map_err(|_|Error::InvalidRequest)?;
+    if b.request_id!=id||request.id!=id||b.grant_id!=grant||b.doc_id!=doc||b.provider!=pr||b.fingerprint!=request.fingerprint||b.request_json!=request.payload.to_string()||b.route_digest!=self.routes.route_digest()||b.root_policy_digest!=self.policy.digest(){return Err(Error::Conflict)}
+    let proof=BackgroundProof{binding:b,request,proof_digest:digest,queue_root_digest:self.identity_digest.clone(),nonce};self.verify_reserved(&proof)?;Ok(proof)
+ }
  /// Irreversible reservation for future integration tests ONLY. Does not
  /// spawn, claim a live global lease, publish receipts or touch Docs. Once
  /// reserved it is consumed even if later work never starts.
@@ -101,6 +139,7 @@ impl ApprovalQueue{
 }
 fn proof_hash(root:&str,nonce:&str,body:&str,confirmed:u64)->String{sha(format!("production-owner-review-v1\n{root}\n{nonce}\n{confirmed}\n{body}").as_bytes())}
 
+#[cfg(test)]pub(crate) fn confirm_fixture_local(c:&ReviewCandidate)->OperatorConfirmation{OperatorConfirmation{digest:c.digest().unwrap(),confirmed_at:now().unwrap()}}
 #[cfg(test)]mod tests{
 use super::*;use serde_json::json;use std::{os::unix::fs::PermissionsExt,sync::atomic::{AtomicUsize,Ordering}};
 const CHAT:&str="synthetic-production-chat-route-01";const GEM:&str="synthetic-production-gem-route-02";static SERIAL:AtomicUsize=AtomicUsize::new(0);
