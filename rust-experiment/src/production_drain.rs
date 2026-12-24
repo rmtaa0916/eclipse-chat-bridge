@@ -37,7 +37,7 @@ pub struct FenceManifest{
 }
 #[derive(Debug,Serialize)]pub struct Counts{pub queue_rows:u64,pub auth_wait_rows:u64,pub active_jobs:u64,pub historical_unsynced:u64}
 #[derive(Debug,Clone)]struct Process{identity:ProcIdentity,ppid:u32,state:String,args:Vec<String>}
-pub struct DrainGuard{manifest:FenceManifest,manifest_path:PathBuf,manifest_sha:String,lock:File,proc_root:PathBuf,queue:PathBuf}
+pub struct DrainGuard{manifest:FenceManifest,manifest_path:PathBuf,manifest_sha:String,lock:File,proc_root:PathBuf,queue:PathBuf,current_boot:String}
 fn sha(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
 fn is_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn owner()->u32{unsafe{libc::geteuid()}}
@@ -292,6 +292,11 @@ impl DrainGuard{
  pub fn acquire_resume(manifest:&Path,reviewed_digest:&str,witness:&crate::production_controller::ResumeWitness,route_digest:&str)->Result<Self>{
   let m=load_manifest(manifest,reviewed_digest)?;
   if !witness.matches(&m.history_sha256,route_digest){return Err(Error::HistoryMismatch)}
+  let current=boot(Path::new("/proc"))?;
+  if current!=m.capture.boot_sha256{
+   let output=std::process::Command::new("/data/data/com.termux/files/usr/bin/sv").args(["-w","3","status","/data/data/com.termux/files/usr/var/service/eclipse-bridge"]).output().map_err(|_|Error::ProcessUnknown)?;
+   if !output.status.success()||!output.stdout.starts_with(b"down:")||output.stdout.len()>1024{return Err(Error::Active)}
+  }
   let guard=Self::acquire_existing(manifest,reviewed_digest,Path::new(OLD_ROOT),Path::new(STATE),Path::new("/proc"),true)?;
   guard.observe()?;Ok(guard)
  }
@@ -300,18 +305,19 @@ impl DrainGuard{
  }
  fn acquire_existing(manifest:&Path,reviewed_digest:&str,root:&Path,state:&Path,proc_root:&Path,resume:bool)->Result<Self>{
   let m=load_manifest(manifest,reviewed_digest)?;
-  if m.legacy_root!=root||m.state_root!=state||m.capture.boot_sha256!=boot(proc_root)?{return Err(Error::Manifest)}
+  let current_boot=boot(proc_root)?;
+  if m.legacy_root!=root||m.state_root!=state||(!resume&&m.capture.boot_sha256!=current_boot){return Err(Error::Manifest)}
   let t=now()?;if m.capture.observed_at>t||(!resume&&t-m.capture.observed_at>900){return Err(Error::Clock)}
   source_check(&m)?;
   let lock=lock_open(&m)?;
-  let guard=Self{manifest:m,manifest_path:manifest.into(),manifest_sha:reviewed_digest.into(),lock,proc_root:proc_root.into(),queue:state.join("bridge_queue.db")};
+  let guard=Self{manifest:m,manifest_path:manifest.into(),manifest_sha:reviewed_digest.into(),lock,proc_root:proc_root.into(),queue:state.join("bridge_queue.db"),current_boot};
   guard.assert_fence_intact()?;Ok(guard)
  }
  /// Checks owner-reviewed source hashes, persistent gate inode, proc boot ID.
  /// Retain this guard through Rust service lifetime; do not hand off/reopen.
  pub fn assert_fence_intact(&self)->Result<()>{
   let raw=bounded_private(&self.manifest_path,true,256*1024)?;
-  if sha(&raw)!=self.manifest_sha||boot(&self.proc_root)?!=self.manifest.capture.boot_sha256{return Err(Error::SourceChanged)}
+  if sha(&raw)!=self.manifest_sha||boot(&self.proc_root)?!=self.current_boot{return Err(Error::SourceChanged)}
   source_check(&self.manifest)?;hold_check(&self.manifest)?;
   let f=self.lock.metadata().map_err(|_|Error::Storage)?;let p=fs::symlink_metadata(self.manifest.state_root.join(FENCE)).map_err(|_|Error::Storage)?;
   if (f.dev(),f.ino())!=(self.manifest.fence_dev,self.manifest.fence_ino)||(p.dev(),p.ino())!=(f.dev(),f.ino())||!p.is_file()||p.uid()!=owner()||p.nlink()!=1||p.permissions().mode()&0o777!=0o600{return Err(Error::SourceChanged)}Ok(())
@@ -320,7 +326,7 @@ impl DrainGuard{
   let processes=scan(&self.proc_root)?;
   let captured=std::iter::once(&self.manifest.capture.watcher).chain(std::iter::once(&self.manifest.capture.supervisor)).chain(self.manifest.capture.descendants.iter()).collect::<Vec<_>>();
   for p in processes{
-   if captured.iter().any(|x|**x==p.identity)||legacy_process(&p,&self.manifest.legacy_root){return Err(Error::Active)}
+   if (self.current_boot==self.manifest.capture.boot_sha256&&captured.iter().any(|x|**x==p.identity))||legacy_process(&p,&self.manifest.legacy_root){return Err(Error::Active)}
   }Ok(())
  }
  /// Actual evidence for production_interlock callback. Zero in-flight means
@@ -330,7 +336,7 @@ impl DrainGuard{
   self.assert_fence_intact()?;self.absence()?;
   let counts=compare_queue(&self.queue,&self.manifest)?;
   self.absence()?;self.assert_fence_intact()?;
-  Ok((DrainObservation{observed_at:now()?,boot_identity_sha256:self.manifest.capture.boot_sha256.clone(),
+  Ok((DrainObservation{observed_at:now()?,boot_identity_sha256:self.current_boot.clone(),
    snapshot_sha256:self.manifest.history_sha256.clone(),python_watchers:0,python_supervisors:0,python_workers:0,active_jobs:counts.active_jobs,
    in_flight_deliveries:0,restart_sources_disabled:true,process_inspection_complete:true,queue_snapshot_consistent:true},counts))
  }
@@ -396,6 +402,15 @@ mod tests{
   fake_process(&f.proc,5000,1,100,"python\0watch.py\0");assert!(matches!(g.observe(),Err(Error::Active)));
   drop(g);fs::write(f.state.join(HOLD),b"wrong").unwrap();
   assert!(DrainGuard::acquire_existing(&f.manifest,&digest,&f.legacy,&f.state,&f.proc,true).is_err());
+ }
+
+ #[test]fn reboot_resume_uses_current_boot_and_still_rejects_legacy_processes(){
+  let f=F::new();fs::write(f.proc.join("sys/kernel/random/boot_id"),b"11111111-bbbb-cccc-dddd-eeeeeeeeeeee\n").unwrap();
+  assert!(matches!(f.guard(),Err(Error::Manifest)));
+  let g=DrainGuard::acquire_existing(&f.manifest,&f.digest,&f.legacy,&f.state,&f.proc,true).unwrap();
+  let(o,_)=g.observe().unwrap();assert_eq!(o.boot_identity_sha256,boot(&f.proc).unwrap());
+  fake_process(&f.proc,1234,1,10,"sh\0unrelated\0");assert!(g.observe().is_ok());
+  fake_process(&f.proc,6000,1,100,"python\0watch.py\0");assert!(matches!(g.observe(),Err(Error::Active)));
  }
 
 }

@@ -10,8 +10,8 @@ fn run()->Result<(),String>{
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
  use sha2::{Digest,Sha256};
  let a:Vec<_>=env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY]\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.");return Ok(())}
- if !((matches!(a.first().map(String::as_str),Some("init"|"init-after-review"))&&a.len()==7)||(matches!(a.first().map(String::as_str),Some("fixture"|"serve"))&&(a.len()==10||a.len()==11))||(a.first().map(String::as_str)==Some("resume")&&(a.len()==11||a.len()==12))){return Err("Use --help. Explicit private local paths are required.".into())}
+ if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.");return Ok(())}
+ if !((matches!(a.first().map(String::as_str),Some("init"|"init-after-review"|"status-watch"))&&a.len()==7)||(matches!(a.first().map(String::as_str),Some("fixture"|"serve"))&&(a.len()==10||a.len()==11))||(a.first().map(String::as_str)==Some("resume")&&(a.len()==11||a.len()==12))){return Err("Use --help. Explicit private local paths are required.".into())}
  let root=Path::new(&a[1]);let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Private routes refused")?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Working root policy refused")?;
  let history=HistoryBinding::new(Path::new(&a[4]),&a[5]).map_err(|_|"Historical index unavailable")?;
@@ -19,6 +19,22 @@ fn run()->Result<(),String>{
  if a[0]=="init"{WorkerPaths::initialize(root,&routes,&scope,&history,&policy).map_err(|e|format!("Local initialization refused: {e:?}"))?;println!("Local worker state initialized. No jobs executed.");return Ok(())}
  if a[0]=="init-after-review"{WorkerPaths::initialize_after_review(root,&routes,&scope,&history,&policy).map_err(|e|format!("Post-drain initialization refused: {e:?}"))?;println!("Final history and reviewed worker state initialized. No jobs executed.");return Ok(())}
  let paths=WorkerPaths::under(root).map_err(|_|"Worker state unavailable")?;
+ if a[0]=="status-watch"{
+  use std::{fs::OpenOptions,os::unix::{fs::OpenOptionsExt,io::AsRawFd}};
+  let mut last=None;
+  loop{
+   let lock=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open("/root/.local/state/eclipse-chat-bridge/legacy-launch.lock").map_err(|_|"Legacy fence unavailable")?;
+   let rc=unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)};
+   if rc==0{println!("Execution worker is stopped. Run BRIDGE to resume.");return Ok(())}
+   if std::io::Error::last_os_error().kind()!=std::io::ErrorKind::WouldBlock{return Err("Cannot verify worker lock.".into())}
+   drop(lock);
+   match production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy){
+    Ok(current) if last.as_ref()!=Some(&current)=>{print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));io::stdout().flush().ok();last=Some(current);}
+    _=>{}
+   }
+   std::thread::sleep(Duration::from_secs(3));
+  }
+ }
  let mut auth=AuthProvider::open(Path::new(&a[7]),GoogleRefresh::default()).map_err(|_|"OAuth unavailable")?;
  if a[0]=="fixture"{
   let old=LocalReviewRoutes::load_private(Path::new(&a[8])).map_err(|_|"Original route deny list unavailable")?;
@@ -44,10 +60,17 @@ fn run()->Result<(),String>{
  let digest=binding.digest().map_err(|_|"Drain binding unavailable")?;
  let route_digest=routes.route_digest().to_owned();
  let consent=format!("{:x}",Sha256::digest(format!("production-activate-v1\n{digest}\n{route_digest}\n{}",policy.digest()).as_bytes()));
+ let standing_config=match a.get(11){Some(path)=>match StandingAuthorization::load(Path::new(path),&routes,&policy){Ok(v)=>Some(v),Err(_)=>{println!("Standing authorization expired or unavailable. Manual review remains available.");None}},None=>None};
+ if a[0]=="resume"&&standing_config.is_some(){
+  // A local TTY invocation of the registered resume command is the owner action.
+  // A previously confirmed native receipt and exact intact fence are mandatory.
+  println!("Resuming the previously verified Bridge with its existing standing authorization.");
+ }else{
  println!("Rust background Bridge ready for local review.\nLegacy service drained and restart fenced.\nRoute digest: {route_digest}\nHistory: {}\nType ACTIVATE {consent} to start the native worker. Enter cancels.",history.sha256);
  print!("> ");io::stdout().flush().map_err(|_|"Terminal unavailable")?;
  let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|"Terminal unavailable")?;
  if line.trim_end_matches(['\r','\n'])!=format!("ACTIVATE {consent}"){return Err("Cancelled; persistent legacy hold retained. No worker started.".into())}
+ }
  let interlock:Interlock=production_interlock::Interlock::acquire_production(&binding,&digest,||drain.observe().map(|x|x.0).map_err(|_|production_interlock::Error::DrainRequired)).map_err(|e|format!("Production lock refused: {e:?}"))?;
  let mode=NativeMode::Production{guard:&interlock,reviewed_route_digest:&route_digest};
  static STOP:AtomicBool=AtomicBool::new(false);
@@ -56,8 +79,8 @@ fn run()->Result<(),String>{
  let notifier=NativeConfig::reviewed(Some(Path::new(TOAST_PATH)),Some(Path::new(NOTIFICATION_PATH))).and_then(Notifier::native).ok();
  println!("Eclipse Bridge • Rust\nRunning • background jobs only\nWaiting for locally approved requests.");
  let mut delivered=0u64;let mut prior=None;let mut dashboard=None;let mut failures=0u8;
- let mut standing=match a.get(11){Some(path)=>Some(StandingAuthorization::load(Path::new(path),&routes,&policy).map_err(|e|format!("Standing policy refused: {e:?}"))?),None=>None};
- let mut seen:[Option<String>;2]=[None,None];let mut last_intake=std::time::Instant::now()-Duration::from_secs(10);
+ let mut standing=standing_config;
+ let mut seen:[Option<String>;2]=[None,None];let mut next_provider=0usize;let mut last_intake=std::time::Instant::now()-Duration::from_secs(10);
  if standing.is_some(){println!("Standing authorization enabled in this worker. No second policy session needed.");}
 
  while !STOP.load(Ordering::Acquire){
@@ -69,15 +92,20 @@ fn run()->Result<(),String>{
     let attempt=(||->Result<(),String>{
      let path=Path::new(a.get(11).ok_or("Standing policy path missing")?);
      StandingAuthorization::load(path,&routes,&policy).map_err(|_|"Standing policy expired or revoked")?;
+     // One grant immediately before dispatch. Waiting behind a slow profiled
+     // command must not consume the next provider's authorization lifetime.
+     { let mut q=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(v)=>v,Err(_)=>return Ok(())};
+       if !q.list_approved().map_err(|e|format!("Standing queue inventory: {e:?}"))?.is_empty(){return Ok(())} }
      let token=auth.access_token().map_err(|_|"Standing authorization connection unavailable")?.to_owned();
-     for (i,p) in [Protocol::Chatgpt,Protocol::Gemini].into_iter().enumerate(){
+     for offset in 0..2{
+      let i=(next_provider+offset)%2;let p=[Protocol::Chatgpt,Protocol::Gemini][i];
       let mut reader=ProductionReadSession::open_local(&routes,p,token.clone()).map_err(|_|"Standing route unavailable")?;
       let revision=reader.metadata_revision().map_err(|_|"Standing revision unavailable")?;
       if seen[i].as_ref()==Some(&revision){continue}
       let pending=reader.standing_candidates().map_err(|_|"Standing request read refused")?;
       let mut queue=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(q)=>q,Err(e)=>{eprintln!("Standing queue retry: {e:?}");continue}};
-      let mut count=0;for request in pending{if queue.approve_standing(authz,&request).map_err(|e|format!("Standing review refused: {e:?}"))?{count+=1}}
-      if count>0{println!("Automatically authorized {count} enrolled requests.")}
+      let mut granted=false;for request in pending{if queue.approve_standing(authz,&request).map_err(|e|format!("Standing review refused: {e:?}"))?{granted=true;break}}
+      if granted{println!("Automatically authorized the next enrolled request.");next_provider=(i+1)%2;seen[i]=None;break}
       seen[i]=Some(revision);
      }
      Ok(())

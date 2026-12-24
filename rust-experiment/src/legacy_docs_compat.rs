@@ -495,6 +495,21 @@ fn truncate(s:&str,first:usize,last:usize)->String{
     format!("{}\n... [truncated] ...\n{}",chars[..first].iter().collect::<String>(),chars[chars.len()-last..].iter().collect::<String>())
 }
 fn chat_display(receipt:&LocalTerminal)->Result<Value>{
+    // New terminal records explicitly opt into a compact output projection.
+    // Historical confirmed receipt projections must remain byte-compatible.
+    if receipt.result.pointer("/result/display_schema").and_then(Value::as_u64)==Some(2)&&receipt.result.get("action").and_then(Value::as_str)==Some("run"){
+        let r=receipt.result.get("result").ok_or(Error::InvalidEvidence)?;
+        let stdout=r.get("stdout").and_then(Value::as_str).unwrap_or("");
+        let stderr=r.get("stderr").and_then(Value::as_str).unwrap_or("");
+        for cap in [220usize,120,60,20,0]{
+            let clipped=stdout.chars().count()>cap||stderr.chars().count()>cap||r.get("output_truncated").and_then(Value::as_bool)==Some(true);
+            let compact=json!({"status":receipt.result["status"],"action":"run","elapsed_ms":receipt.result["elapsed_ms"],
+                "result":{"exit_code":r["exit_code"],"stdout":stdout.chars().take(cap).collect::<String>(), "stderr":stderr.chars().take(cap).collect::<String>(),
+                    "truncated":clipped,"output_redacted":r.get("output_redacted").and_then(Value::as_bool).unwrap_or(false)}});
+            if char_len(&canonical(&compact,false,true)?)<=650{return Ok(json!({"id":receipt.id,"result":compact}))}
+        }
+        return Err(Error::Capacity);
+    }
     let mut bounded=receipt.result.clone();
     if char_len(&canonical(&bounded,false,true)?)>650{
         if let Some(sub)=bounded.get_mut("result").and_then(Value::as_object_mut){
@@ -877,4 +892,21 @@ mod pending_review_tests{
  }
  #[test]fn exact_selection_both_providers_no_implicit_or_historical_proposal(){for p in [Protocol::Chatgpt,Protocol::Gemini]{let a=json!({"id":"owner-review-read-01","action":"read_file","path":"demo.txt"});let b=json!({"id":"owner-review-list-02","action":"list_files","path":"demo"});let(r,d)=fixture(p,&[(p,a.clone()),(p,b)],None);let selected=select_pending_review(&r,&d,&["owner-review-read-01".into()]).unwrap();assert_eq!(selected.len(),1);assert_eq!(selected[0].payload,a);assert!(select_pending_review(&r,&d,&["not-present-01".into()]).is_err());assert!(select_pending_review(&r,&d,&["owner-review-read-01".into(),"owner-review-read-01".into()]).is_err());let(r,d)=fixture(p,&[(p,a)],Some(json!({"id":"owner-review-read-01","action":"read_file","status":"completed","result":{}})));assert!(select_pending_review(&r,&d,&["owner-review-read-01".into()]).is_err());}}
  #[test]fn foreground_foreign_unsupported_or_duplicate_frames_refused(){let p=Protocol::Chatgpt;for (provider,v) in [(p,json!({"id":"owner-review-bad-01","action":"run","script":"printf test","cwd":"trial","timeout_seconds":5,"device_requirement":"awake"})),(p,json!({"id":"owner-review-bad-01","action":"read_result","source_id":"prior-fixture-001"})),(Protocol::Gemini,json!({"id":"owner-review-bad-01","action":"read_file","path":"demo.txt"}))]{let(r,d)=fixture(p,&[(provider,v)],None);assert!(select_pending_review(&r,&d,&["owner-review-bad-01".into()]).is_err());}let a=json!({"id":"owner-review-bad-01","action":"read_file","path":"demo.txt"});let(r,d)=fixture(p,&[(p,a.clone()),(p,a)],None);assert!(select_pending_review(&r,&d,&["owner-review-bad-01".into()]).is_err());}
+}
+
+#[cfg(test)]
+mod compact_run_projection_tests{
+ use super::*;
+ #[test]fn versioned_run_output_is_visible_and_old_projection_unchanged(){
+  let doc="compact-run-chat-route-001";let route=Route::new(Some(doc),None,doc,Protocol::Chatgpt).unwrap();
+  let mut body=json!({"action":"run","status":"completed","elapsed_ms":12,"result":{"exit_code":0,"stdout":"Rust standing command verified","stderr":"","output_truncated":false,"profile_verification":"x".repeat(1000)}});
+  let old=LocalTerminal::from_local(&route,"compact-old-run-001",&"a".repeat(64),body.clone()).unwrap();
+  assert!(chat_display(&old).unwrap()["result"]["truncated"].as_bool().unwrap());
+  body["result"]["display_schema"]=json!(2);
+  let new=LocalTerminal::from_local(&route,"compact-new-run-001",&"b".repeat(64),body).unwrap();
+  let display=chat_display(&new).unwrap();
+  assert_eq!(display["result"]["result"]["stdout"],"Rust standing command verified");
+  assert_eq!(display["result"]["result"]["exit_code"],0);
+  assert_eq!(display["result"]["result"]["truncated"],false);
+ }
 }
