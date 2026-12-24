@@ -81,6 +81,55 @@ impl Backend for NativeBackend {
     }
 }
 
+// Android app_process needs the OS bootstrap classpaths and system roots.
+// Read only these named variables, never enumerate or copy the parent environment.
+const ANDROID_ENV: [&str; 8] = [
+    "EXTERNAL_STORAGE", "DEX2OATBOOTCLASSPATH", "ANDROID_DATA",
+    "ANDROID_I18N_ROOT", "ANDROID_ROOT", "BOOTCLASSPATH",
+    "ANDROID_TZDATA_ROOT", "ANDROID_ART_ROOT",
+];
+
+fn clean_absolute_path(value: &str) -> bool {
+    value.len() <= 1024 && value.starts_with('/') && !value.contains("..")
+        && value[1..].split('/').all(|component| !component.is_empty()
+            && component != "."
+            && component.bytes().all(|c| c.is_ascii_alphanumeric()
+                || matches!(c, b'.' | b'_' | b'-' | b'+' | b'@')))
+}
+
+fn system_jar(value: &str) -> bool {
+    clean_absolute_path(value) && value.ends_with(".jar")
+        && ["/system/", "/system_ext/", "/product/", "/apex/"]
+            .iter().any(|prefix| value.starts_with(prefix))
+}
+
+fn android_env_value_allowed(key: &str, value: &str) -> bool {
+    match key {
+        "BOOTCLASSPATH" | "DEX2OATBOOTCLASSPATH" => {
+            !value.is_empty() && value.len() <= 32768
+                && value.split(':').count() <= 256 && value.split(':').all(system_jar)
+        }
+        "EXTERNAL_STORAGE" => {
+            value == "/sdcard" || value.strip_prefix("/storage/emulated/")
+                .is_some_and(|id| !id.is_empty() && id.len() <= 10 && id.bytes().all(|c| c.is_ascii_digit()))
+        }
+        "ANDROID_DATA" => value == "/data",
+        "ANDROID_ROOT" => value == "/system",
+        "ANDROID_I18N_ROOT" => matches!(value, "/apex/com.android.i18n" | "/system"),
+        "ANDROID_TZDATA_ROOT" => matches!(value, "/apex/com.android.tzdata" | "/system"),
+        "ANDROID_ART_ROOT" => matches!(value, "/apex/com.android.art" | "/system"),
+        _ => false,
+    }
+}
+
+fn apply_android_runtime_env(cmd: &mut Command) {
+    for key in ANDROID_ENV {
+        if let Ok(value) = std::env::var(key) {
+            if android_env_value_allowed(key, &value) { cmd.env(key, value); }
+        }
+    }
+}
+
 fn invoke(path: Option<&Path>, args: &[&str]) -> HelperResult {
     invoke_with_timeout(path, args, TIMEOUT)
 }
@@ -99,6 +148,7 @@ fn invoke_with_timeout(path: Option<&Path>, args: &[&str], timeout: Duration) ->
         .env("HOME", "/data/data/com.termux/files/home")
         .env("TMPDIR", "/data/data/com.termux/files/usr/tmp")
         .process_group(0);
+    apply_android_runtime_env(&mut cmd);
     let Ok(mut child) = cmd.spawn() else { return HelperResult::Unavailable; };
     let start = Instant::now();
     loop {
@@ -195,6 +245,39 @@ mod tests {
         }
         values
     }
+    #[test]
+    fn android_bootstrap_environment_allows_only_bounded_system_values() {
+        let valid = [
+            ("EXTERNAL_STORAGE", "/sdcard"), ("EXTERNAL_STORAGE", "/storage/emulated/0"),
+            ("ANDROID_DATA", "/data"), ("ANDROID_ROOT", "/system"),
+            ("ANDROID_I18N_ROOT", "/apex/com.android.i18n"),
+            ("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"),
+            ("ANDROID_ART_ROOT", "/apex/com.android.art"),
+            ("BOOTCLASSPATH", "/apex/com.android.art/javalib/core-oj.jar:/system/framework/framework.jar:/product/framework/vendor.jar"),
+            ("DEX2OATBOOTCLASSPATH", "/system_ext/framework/example.jar:/apex/com.android.art@123/javalib/core-libart.jar"),
+        ];
+        for (key, value) in valid { assert!(android_env_value_allowed(key,value), "{key}"); }
+        for (key,value) in [
+            ("LD_PRELOAD", "/system/lib64/libexample.so"), ("TOKEN", "/system"), ("PATH", "/system"),
+            ("ANDROID_DATA", "/data/data/com.termux"), ("ANDROID_ROOT", "/system/"),
+            ("ANDROID_I18N_ROOT", "/apex/unknown"), ("ANDROID_ART_ROOT", "/data/local/tmp"),
+            ("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata/../evil"),
+            ("EXTERNAL_STORAGE", "/storage/emulated/0/secret"), ("EXTERNAL_STORAGE", "/storage/emulated/"),
+            ("BOOTCLASSPATH", "/system/framework/../evil.jar"), ("BOOTCLASSPATH", "/system//framework.jar"),
+            ("BOOTCLASSPATH", "/system/./framework.jar"), ("BOOTCLASSPATH", "/system/framework.jar:"),
+            ("BOOTCLASSPATH", "/system/framework.jar:/data/private.jar"),
+            ("BOOTCLASSPATH", "/system/framework.jar:/system/unsafe\n.jar"),
+            ("BOOTCLASSPATH", "/system/framework.jar:/system/unsafe space.jar"),
+            ("BOOTCLASSPATH", "system/framework.jar"), ("BOOTCLASSPATH", "/system/x.zip"),
+            ("BOOTCLASSPATH", "/system-not-real/x.jar"), ("BOOTCLASSPATH", ""),
+            ("DEX2OATBOOTCLASSPATH", "/system/framework.jar::/system/x.jar"),
+        ] { assert!(!android_env_value_allowed(key,value), "{key}: {value:?}"); }
+        assert!(!android_env_value_allowed("BOOTCLASSPATH", &vec!["/system/x.jar"; 257].join(":")));
+        assert!(!android_env_value_allowed("BOOTCLASSPATH", &format!("/system/{}.jar","x".repeat(1024))));
+        assert!(!android_env_value_allowed("BOOTCLASSPATH", &vec![format!("/system/{}.jar","x".repeat(1000)); 40].join(":")));
+        assert_eq!(ANDROID_ENV.len(), 8);
+    }
+
     #[test]
     fn only_reviewed_exact_paths() {
         assert!(NativeConfig::reviewed(Some(Path::new("termux-toast")), None).is_err());

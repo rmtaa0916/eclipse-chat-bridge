@@ -7,3 +7,19 @@ Only explicit, exact existing paths are accepted, no caller command or payload. 
 Integration: operator opt-in via NativeConfig::reviewed, construct Notifier::native, call submit(Event::Received) only after actual reviewed dispatch admission, Completed only after verified completion, Failed for terminal failed work. Use try_outcome for redacted diagnostics; don't wait for it or mark delivery from helper exit. Do not emit events on polling or historical replay.
 
 Offline synthetic tests check exact path restriction, generic messages, duplicate throttling, nonblocking submission, missing helpers, shutdown draining, cancellation and synthetic process timeout. Actual Termux API environment and OS permission/display behavior remain unverified until a user-approved controlled Android test.
+
+## Android runtime environment compatibility
+
+A controlled trial found both installed helpers timed out with the initial
+empty environment, while the same helpers accepted a call with Android
+bootstrap runtime variables. The adapter still clears the environment; it reads
+only eight fixed names for Android roots and runtime classpaths, accepting
+only the known system directories and bounded absolute system/APEX JAR paths.
+Unrecognized keys, invalid paths, empty components, parent-relative paths,
+controls and non-system classpaths are not transferred. No credentials,
+user configuration, LD_PRELOAD or arbitrary parent environment are inherited.
+The fixed local smoke command is available solely with
+`android_notice_smoke LOCAL_FIXED_NOTICE_TEST_ONLY`; it posts exactly one
+generic completion notification event, drains the worker, and reports the two
+helper exit outcomes separately without claiming actual screen visibility. The
+isolated Android trial must be explicitly authorized before invoking this command.
