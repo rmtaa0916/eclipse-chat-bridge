@@ -11,6 +11,13 @@ const MAX_ACK_BYTES: usize = 64 * 1024;
 const MAX_PATCH_BYTES: usize = 16 * 1024;
 const META_FIELDS: &str = "?fields=documentId%2CrevisionId";
 const BODY_FIELDS: &str = "?fields=documentId%2Ctitle%2CrevisionId%2Cbody(content)";
+/// Safe, bounded telemetry: no response payload, document ID, URL or token.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum HttpOperation { Metadata, Read, Write }
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum HttpIssue { Network, Status(u16), Oversized, InvalidResponse }
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct HttpDiagnostic { pub operation: HttpOperation, pub issue: HttpIssue }
 struct Reply {status:u16, body:Vec<u8>}
 enum Method {Get,Post}
 trait Backend {
@@ -40,7 +47,7 @@ impl Backend for Native {
         let status=response.status();
         let mut body=Vec::new();
         response.into_reader().take((max_bytes+1) as u64).read_to_end(&mut body).map_err(|_|())?;
-        if body.len()>max_bytes {return Err(());}
+
         Ok(Reply{status,body})
     }
 }
@@ -51,6 +58,7 @@ pub struct GoogleDocsTransport {
     token:String,
     backend:Box<dyn Backend>,
     snapshot:Option<Snapshot>,
+    diagnostic:Option<HttpDiagnostic>,
 }
 impl GoogleDocsTransport {
     pub fn new(expected_staging_id:&str,target_doc_id:&str,access_token:String)->Result<Self> {
@@ -60,18 +68,29 @@ impl GoogleDocsTransport {
         let valid_id=|id:&str| !id.is_empty() && id.len()<=256 && id.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_' || b==b'-');
         if !valid_id(expected) || !valid_id(target) || expected!=target {return Err(Error::IdentityMismatch);}
         if token.is_empty() || token.len()>8192 || !token.bytes().all(|b|(33..127).contains(&b)) {return Err(Error::InvalidPayload);}
-        Ok(Self {doc_id:target.into(),token,backend,snapshot:None})
+        Ok(Self {doc_id:target.into(),token,backend,snapshot:None,diagnostic:None})
     }
+    pub fn replace_access_token(&mut self,token:String)->Result<()> {
+        if token.is_empty() || token.len()>8192 || !token.bytes().all(|b|(33..127).contains(&b)) {return Err(Error::InvalidPayload);}
+        self.token=token;self.snapshot=None;self.diagnostic=None;Ok(())
+    }
+    pub fn last_diagnostic(&self)->Option<HttpDiagnostic> {self.diagnostic}
+    fn note(&mut self,operation:HttpOperation,issue:HttpIssue) {self.diagnostic=Some(HttpDiagnostic{operation,issue});}
     fn check(&self,id:&str)->Result<()> {
         if id!=self.doc_id {return Err(Error::IdentityMismatch);}
         Ok(())
     }
     fn get(&mut self,id:&str,fields:&str,limit:usize)->Result<Value> {
+        self.diagnostic=None;
         self.check(id)?;
+        let operation=if fields==META_FIELDS {HttpOperation::Metadata}else{HttpOperation::Read};
         let url=format!("{DOCS}{id}{fields}");
-        let reply=self.backend.send(Method::Get,&url,&self.token,None,limit).map_err(|_|Error::Transport)?;
-        if reply.body.len()>limit || reply.status!=200 {return Err(Error::Transport);}
-        let v:Value=serde_json::from_slice(&reply.body).map_err(|_|Error::InvalidDocument)?;
+        let reply=match self.backend.send(Method::Get,&url,&self.token,None,limit) {
+            Ok(r)=>r,Err(())=>{self.note(operation,HttpIssue::Network);return Err(Error::Transport);}
+        };
+        if reply.body.len()>limit {self.note(operation,HttpIssue::Oversized);return Err(Error::Transport);}
+        if reply.status!=200 {self.note(operation,HttpIssue::Status(reply.status));return Err(Error::Transport);}
+        let v:Value=serde_json::from_slice(&reply.body).map_err(|_|{self.note(operation,HttpIssue::InvalidResponse);Error::InvalidDocument})?;
         if v.get("documentId").and_then(Value::as_str)!=Some(id) {return Err(Error::IdentityMismatch);}
         Ok(v)
     }
@@ -149,20 +168,22 @@ impl Transport for GoogleDocsTransport {
         Ok(parsed)
     }
     fn guarded_update(&mut self,id:&str,patch:&Patch)->Result<String> {
+        self.diagnostic=None;
         self.check(id)?;
         let doc=self.snapshot.take().ok_or(Error::InvalidDocument)?;
         verify_patch(&doc,patch)?;
         let body=patch.batch_update().to_string();
         if body.len()>MAX_PATCH_BYTES {return Err(Error::InvalidPayload);}
         let url=format!("{DOCS}{id}:batchUpdate");
-        let reply=self.backend.send(Method::Post,&url,&self.token,Some(&body),MAX_ACK_BYTES).map_err(|_|Error::AmbiguousAcknowledgment)?;
-        if reply.body.len()>MAX_ACK_BYTES {return Err(Error::AmbiguousAcknowledgment);}
-        if revision_conflict(&reply) {return Err(Error::Conflict);}
+        let reply=match self.backend.send(Method::Post,&url,&self.token,Some(&body),MAX_ACK_BYTES) {Ok(r)=>r,Err(())=>{self.note(HttpOperation::Write,HttpIssue::Network);return Err(Error::AmbiguousAcknowledgment);}};
+        if reply.body.len()>MAX_ACK_BYTES {self.note(HttpOperation::Write,HttpIssue::Oversized);return Err(Error::AmbiguousAcknowledgment);}
+        if revision_conflict(&reply) {self.note(HttpOperation::Write,HttpIssue::Status(reply.status));return Err(Error::Conflict);}
         if reply.status!=200 {
+            self.note(HttpOperation::Write,HttpIssue::Status(reply.status));
             return Err(if matches!(reply.status,400|401|403|404|409|429) {Error::Transport}else{Error::AmbiguousAcknowledgment});
         }
-        let v:Value=serde_json::from_slice(&reply.body).map_err(|_|Error::AmbiguousAcknowledgment)?;
-        if v.get("documentId").and_then(Value::as_str)!=Some(id) {return Err(Error::AmbiguousAcknowledgment);}
+        let v:Value=serde_json::from_slice(&reply.body).map_err(|_|{self.note(HttpOperation::Write,HttpIssue::InvalidResponse);Error::AmbiguousAcknowledgment})?;
+        if v.get("documentId").and_then(Value::as_str)!=Some(id) {self.note(HttpOperation::Write,HttpIssue::InvalidResponse);return Err(Error::AmbiguousAcknowledgment);}
         Ok(id.into())
     }
 }
@@ -285,6 +306,18 @@ mod tests {
         assert_eq!(s.runs.len(),5);
         assert_eq!(s.runs.last().unwrap().end,end);
         assert!(!r.borrow()[0].0.contains("includeTabsContent"));
+    }
+    #[test] fn typed_errors_only_contain_http_operation_and_status() {
+        for status in [403,429,503] {
+            let (mut t,_)=transport(vec![response(status,json!({"error":{"message":"do not log this confidential response"}}))]);
+            assert_eq!(t.fetch(ID),Err(Error::Transport));
+            let d=t.last_diagnostic().unwrap();
+            assert_eq!(d,HttpDiagnostic{operation:HttpOperation::Read,issue:HttpIssue::Status(status)});
+            assert!(!format!("{d:?}").contains("confidential"));
+        }
+        let (mut t,_)=transport(vec![Err(())]);
+        assert_eq!(t.revision(ID),Err(Error::Transport));
+        assert_eq!(t.last_diagnostic(),Some(HttpDiagnostic{operation:HttpOperation::Metadata,issue:HttpIssue::Network}));
     }
     #[test] fn malformed_body_and_document_identity_rejected() {
         let mut v=doc(&sample(),"r1");v["documentId"]=json!("wrong");

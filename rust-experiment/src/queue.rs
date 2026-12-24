@@ -3,6 +3,7 @@
 //! decision. No external execution, authentication or receipt delivery occurs here.
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{path::Path, time::Duration};
+const SCHEMA_VERSION: i64 = 1;
 
 const APP_ID: i64 = 0x52425145;
 pub type Result<T> = rusqlite::Result<T>;
@@ -19,6 +20,23 @@ pub struct Job {
     pub attempt: i64,
     pub worker: String,
     pub lease_expires: i64,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct EnqueueInput<'a> {
+    pub id: &'a str, pub fingerprint: &'a str, pub payload: &'a str, pub priority: i64,
+    pub mode: Mode, pub deps: &'a [&'a str], pub retry: RetryPolicy, pub max_attempts: i64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchEnqueue { Committed(Vec<Enqueue>), FingerprintConflict { index: usize, id: String } }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptRecord {
+    pub id: String, pub attempt: i64, pub worker: Option<String>,
+    pub status: String, pub body: Option<String>, pub delivery: String,
+    pub started_at: Option<i64>, pub finished_at: Option<i64>, pub delivery_error: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryDiagnostic {
+    pub sequence: i64, pub id: String, pub attempt: i64, pub outcome: String, pub detail: Option<String>,
 }
 pub struct Queue { conn: Connection }
 
@@ -38,13 +56,15 @@ impl Queue {
         let id:i64=check.query_row("PRAGMA application_id", [], |r|r.get(0))?;
         if id!=APP_ID {return Err(rusqlite::Error::InvalidQuery);}
         drop(check);
-        let conn=Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let mut conn=Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let id:i64=conn.query_row("PRAGMA application_id", [], |r|r.get(0))?;
         if id!=APP_ID {return Err(rusqlite::Error::InvalidQuery);}
+        conn.pragma_update(None,"synchronous","FULL")?;
+        Self::migrate(&mut conn)?;
         Ok(Self{conn})
     }
-    fn initialize(conn: Connection) -> Result<Self> {
+    fn initialize(mut conn: Connection) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
           BEGIN IMMEDIATE;
@@ -59,7 +79,32 @@ impl Queue {
           CREATE INDEX jobs_ready ON jobs(mode,status,priority,seq);
           COMMIT;")?;
         conn.pragma_update(None,"application_id",APP_ID)?;
+        Self::migrate(&mut conn)?;
         Ok(Self{conn})
+    }
+    // Only experimental app-id DBs can reach this migration. Atomic version change,
+    // old receipt delivery provenance is unknown; do not auto-send it.
+    fn migrate(conn:&mut Connection)->Result<()> {
+        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ver:i64=tx.query_row("PRAGMA user_version",[],|r|r.get(0))?;
+        if ver>SCHEMA_VERSION {return Err(rusqlite::Error::InvalidQuery)}
+        if ver==0 {
+            tx.execute_batch("CREATE TABLE queue_receipts (
+                job_id TEXT NOT NULL, attempt INTEGER NOT NULL, worker TEXT,
+                status TEXT NOT NULL, body TEXT, delivery TEXT NOT NULL,
+                started_at INTEGER, finished_at INTEGER, delivery_error TEXT,
+                PRIMARY KEY(job_id,attempt));
+                CREATE INDEX queue_receipts_pending ON queue_receipts(delivery,job_id,attempt);
+                CREATE TABLE queue_delivery_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
+                attempt INTEGER NOT NULL, outcome TEXT NOT NULL, detail TEXT);
+                INSERT INTO queue_receipts(job_id,attempt,worker,status,body,delivery)
+                  SELECT id,attempts,worker,status,CASE WHEN status='RUNNING' THEN NULL ELSE receipt END,
+                    CASE WHEN status='RUNNING' THEN 'NONE' WHEN receipt IS NULL THEN 'NONE' ELSE 'UNKNOWN' END
+                  FROM jobs WHERE attempts>0;")?;
+            tx.pragma_update(None,"user_version",SCHEMA_VERSION)?;
+        }
+        tx.commit()
     }
     fn tx(&mut self)->Result<Transaction<'_>> {
         self.conn.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -69,27 +114,45 @@ impl Queue {
     /// responsible for SHA-256 verification and canonical serialization.
     pub fn enqueue(&mut self, id:&str, fingerprint:&str, payload:&str, priority:i64,
                    mode:Mode, deps:&[&str], retry:RetryPolicy, max_attempts:i64)->Result<Enqueue> {
-        if id.is_empty() || fingerprint.is_empty() || (mode==Mode::LegacyFifo && !deps.is_empty()) {
-            return Err(rusqlite::Error::InvalidQuery)
+        let input=EnqueueInput{id,fingerprint,payload,priority,mode,deps,retry,max_attempts};
+        match self.enqueue_batch(&[input])? {
+            BatchEnqueue::Committed(v)=>Ok(v[0]),
+            BatchEnqueue::FingerprintConflict{..}=>Ok(Enqueue::FingerprintConflict),
         }
+    }
+    /// The entire input list is one transaction. Conflicts, cycles and invalid
+    /// inputs leave no newly admitted jobs or dependency edges behind.
+    pub fn enqueue_batch(&mut self, inputs:&[EnqueueInput<'_>])->Result<BatchEnqueue> {
         let tx=self.tx()?;
-        let old:Option<String>=tx.query_row("SELECT fingerprint FROM jobs WHERE id=?1",[id],|r|r.get(0)).optional()?;
-        if let Some(old)=old {return Ok(if old==fingerprint {Enqueue::Duplicate}else{Enqueue::FingerprintConflict});}
-        tx.execute("INSERT INTO jobs(id,fingerprint,payload,priority,mode,retry,max_attempts,status)
-          VALUES (?1,?2,?3,?4,?5,?6,?7,'QUEUED')",params![id,fingerprint,payload,priority,Self::mode(mode),
-            i64::from(retry==RetryPolicy::VerifiedReadOnly && mode!=Mode::LegacyFifo), max_attempts.max(1)])?;
-        for dep in deps {
-            if dep.is_empty() {return Err(rusqlite::Error::InvalidQuery)}
-            tx.execute("INSERT OR IGNORE INTO dependencies(job_id,prerequisite) VALUES (?1,?2)",params![id,dep])?;
+        let mut results=Vec::with_capacity(inputs.len());
+        for (index,input) in inputs.iter().enumerate() {
+            let EnqueueInput{id,fingerprint,payload,priority,mode,deps,retry,max_attempts}=*input;
+            if id.is_empty() || fingerprint.is_empty() || (mode==Mode::LegacyFifo && !deps.is_empty()) {
+                return Err(rusqlite::Error::InvalidQuery)
+            }
+            let old:Option<(String,String)>=tx.query_row("SELECT fingerprint,payload FROM jobs WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((old,old_payload))=old {
+                if old!=fingerprint || old_payload!=payload {
+                    return Ok(BatchEnqueue::FingerprintConflict{index,id:id.to_owned()})
+                }
+                results.push(Enqueue::Duplicate);
+                continue;
+            }
+            tx.execute("INSERT INTO jobs(id,fingerprint,payload,priority,mode,retry,max_attempts,status)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,'QUEUED')",params![id,fingerprint,payload,priority,Self::mode(mode),
+                i64::from(retry==RetryPolicy::VerifiedReadOnly && mode!=Mode::LegacyFifo),max_attempts.max(1)])?;
+            for dep in deps {
+                if dep.is_empty() {return Err(rusqlite::Error::InvalidQuery)}
+                tx.execute("INSERT OR IGNORE INTO dependencies(job_id,prerequisite) VALUES (?1,?2)",params![id,dep])?;
+            }
+            let cycle:bool=tx.query_row("WITH RECURSIVE reach(x) AS (
+                SELECT prerequisite FROM dependencies WHERE job_id=?1
+                UNION SELECT d.prerequisite FROM dependencies d JOIN reach r ON d.job_id=r.x)
+                SELECT EXISTS(SELECT 1 FROM reach WHERE x=?1)",[id],|r|r.get(0))?;
+            if cycle {return Err(rusqlite::Error::InvalidQuery)}
+            results.push(Enqueue::Inserted);
         }
-        // Supports forward references; reject cycles atomically even if the
-        // last missing node is introduced later.
-        let cycle:bool=tx.query_row("WITH RECURSIVE reach(x) AS (
-            SELECT prerequisite FROM dependencies WHERE job_id=?1
-            UNION SELECT d.prerequisite FROM dependencies d JOIN reach r ON d.job_id=r.x)
-            SELECT EXISTS(SELECT 1 FROM reach WHERE x=?1)",[id],|r|r.get(0))?;
-        if cycle {return Err(rusqlite::Error::InvalidQuery)}
-        tx.commit()?; Ok(Enqueue::Inserted)
+        tx.commit()?; Ok(BatchEnqueue::Committed(results))
     }
     pub fn status(&self,id:&str)->Result<Option<String>> {
         self.conn.query_row("SELECT status FROM jobs WHERE id=?1",[id],|r|r.get(0)).optional()
@@ -115,6 +178,8 @@ impl Queue {
         let attempt=prior+1;
         tx.execute("UPDATE jobs SET status='RUNNING',attempts=?1,worker=?2,lease_expires=?3
           WHERE id=?4 AND status='QUEUED'",params![attempt,worker,expires,id])?;
+        tx.execute("INSERT INTO queue_receipts(job_id,attempt,worker,status,delivery,started_at)
+            VALUES(?1,?2,?3,'RUNNING','NONE',?4)",params![id,attempt,worker,now])?;
         tx.commit()?;
         Ok(Some(Job{id,payload,attempt,worker:worker.to_owned(),lease_expires:expires}))
     }
@@ -137,6 +202,15 @@ impl Queue {
             receipt=?2,worker=NULL,lease_expires=NULL WHERE id=?3 AND status='RUNNING'
             AND worker=?4 AND attempts=?5 AND lease_expires>?6",
           params![success,receipt,job.id,job.worker,job.attempt,now])?;
+        if n==1 {
+            let status:String=tx.query_row("SELECT status FROM jobs WHERE id=?1",[&job.id],|r|r.get(0))?;
+            let delivery=if status=="QUEUED" {"NONE"}else{"PENDING"};
+            let attempt_status=if status=="QUEUED" {"RETRY"}else{&status};
+            let updated=tx.execute("UPDATE queue_receipts SET status=?1,body=?2,delivery=?3,finished_at=?4
+                WHERE job_id=?5 AND attempt=?6 AND status='RUNNING'",
+                params![attempt_status,receipt,delivery,now,job.id,job.attempt])?;
+            if updated!=1{return Err(rusqlite::Error::InvalidQuery);}
+        }
         tx.commit()?; Ok(n==1)
     }
     /// Startup/reconciliation for local synthetic queue. Legacy RUNNING rows
@@ -144,12 +218,78 @@ impl Queue {
     /// may replay only if explicitly classified read-only; uncertain blocked.
     pub fn recover(&mut self,now:i64)->Result<usize>{
         let tx=self.tx()?;
+        let pending={
+            let mut stmt=tx.prepare("SELECT id,attempts FROM jobs WHERE status='RUNNING' AND (mode=0 OR lease_expires<=?1) ORDER BY seq")?;
+            let rows=stmt.query_map([now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
         let n=tx.execute("UPDATE jobs SET status=CASE WHEN mode=0 THEN 'INTERRUPTED'
             WHEN attempts>=max_attempts THEN 'FAILED'
             WHEN retry=1 THEN 'QUEUED' ELSE 'BLOCKED' END,
             worker=NULL,lease_expires=NULL WHERE status='RUNNING'
             AND (mode=0 OR lease_expires<=?1)",[now])?;
+        for (id,attempt) in pending {
+            let status:String=tx.query_row("SELECT status FROM jobs WHERE id=?1",[&id],|r|r.get(0))?;
+            let reason=if status=="QUEUED" {"EXPIRED_RETRY"}else{&status};
+            if tx.execute("UPDATE queue_receipts SET status=?1,finished_at=?2,delivery='NONE'
+                WHERE job_id=?3 AND attempt=?4 AND status='RUNNING'",params![reason,now,id,attempt])?!=1 {
+                return Err(rusqlite::Error::InvalidQuery)
+            }
+        }
         tx.commit()?;Ok(n)
+    }
+    fn receipt_row(r:&rusqlite::Row<'_>)->Result<ReceiptRecord> {
+        Ok(ReceiptRecord{id:r.get(0)?,attempt:r.get(1)?,worker:r.get(2)?,status:r.get(3)?,
+            body:r.get(4)?,delivery:r.get(5)?,started_at:r.get(6)?,finished_at:r.get(7)?,delivery_error:r.get(8)?})
+    }
+    pub fn receipt_history(&self,id:&str)->Result<Vec<ReceiptRecord>> {
+        let mut stmt=self.conn.prepare("SELECT job_id,attempt,worker,status,body,delivery,started_at,finished_at,delivery_error
+            FROM queue_receipts WHERE job_id=?1 ORDER BY attempt")?;
+        let rows=stmt.query_map([id],Self::receipt_row)?;
+        rows.collect()
+    }
+    /// Terminal receipts stored atomically with terminal state. No execution
+    /// replay needed for delivery. UNKNOWN migrated receipts excluded.
+    pub fn pending_receipts(&self)->Result<Vec<ReceiptRecord>> {
+        let mut stmt=self.conn.prepare("SELECT r.job_id,r.attempt,r.worker,r.status,r.body,r.delivery,r.started_at,r.finished_at,r.delivery_error
+            FROM queue_receipts r JOIN jobs j ON j.id=r.job_id
+            WHERE r.delivery='PENDING' ORDER BY j.seq,r.attempt")?;
+        let rows=stmt.query_map([],Self::receipt_row)?;
+        rows.collect()
+    }
+    /// The caller must verify exact remote receipt body before acknowledging.
+    /// Idempotent for same body; wrong/stale attempt cannot acknowledge another.
+    pub fn mark_receipt_delivered(&mut self,id:&str,attempt:i64,body:&str)->Result<bool> {
+        let tx=self.tx()?;
+        let state:Option<String>=tx.query_row("SELECT delivery FROM queue_receipts
+            WHERE job_id=?1 AND attempt=?2 AND body=?3",params![id,attempt,body],|r|r.get(0)).optional()?;
+        match state.as_deref() {
+            Some("DELIVERED")=>return Ok(true),
+            Some("PENDING")=>(),
+            _=>return Ok(false)
+        }
+        tx.execute("UPDATE queue_receipts SET delivery='DELIVERED',delivery_error=NULL
+            WHERE job_id=?1 AND attempt=?2",params![id,attempt])?;
+        tx.execute("INSERT INTO queue_delivery_events(job_id,attempt,outcome) VALUES(?1,?2,'DELIVERED')",params![id,attempt])?;
+        tx.commit()?;Ok(true)
+    }
+    /// Stores only caller-supplied safe diagnostic text. Ambiguous delivery
+    /// retains PENDING; cannot authorize a repeat write or execution.
+    pub fn record_delivery_failure(&mut self,id:&str,attempt:i64,body:&str,reason:&str)->Result<bool> {
+        let tx=self.tx()?;
+        let n=tx.execute("UPDATE queue_receipts SET delivery_error=?1 WHERE job_id=?2
+            AND attempt=?3 AND body=?4 AND delivery='PENDING'",params![reason,id,attempt,body])?;
+        if n==1 {
+            tx.execute("INSERT INTO queue_delivery_events(job_id,attempt,outcome,detail) VALUES(?1,?2,'DELIVERY_FAILED',?3)",
+                params![id,attempt,reason])?;
+        }
+        tx.commit()?;Ok(n==1)
+    }
+    pub fn delivery_diagnostics(&self,id:&str)->Result<Vec<DeliveryDiagnostic>> {
+        let mut s=self.conn.prepare("SELECT seq,job_id,attempt,outcome,detail FROM queue_delivery_events WHERE job_id=?1 ORDER BY seq")?;
+        let rows=s.query_map([id],|r|Ok(DeliveryDiagnostic{sequence:r.get(0)?,id:r.get(1)?,attempt:r.get(2)?,outcome:r.get(3)?,detail:r.get(4)?}))?;
+        rows.collect()
+
     }
 }
 

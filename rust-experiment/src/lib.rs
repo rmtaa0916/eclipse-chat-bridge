@@ -15,3 +15,12 @@ pub mod auth;
 pub mod auth_bootstrap;
 #[cfg(target_os="linux")]
 pub mod staging_worker;
+
+#[cfg(target_os="linux")]
+pub mod policy;
+
+#[cfg(target_os="linux")]
+pub mod supervisor;
+
+#[cfg(target_os="linux")]
+pub mod read_actions;

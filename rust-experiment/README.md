@@ -39,3 +39,11 @@ Follow [STAGING_TEST_PLAN.md](STAGING_TEST_PLAN.md) and [AUTH_STAGING.md](AUTH_S
 for private setup, first consent, and safe isolated execution. No Google
 credentials or private test-document IDs are committed here. Real authenticated
 Google Docs acceptance and Android performance remain pending.
+
+## Production-parity foundation (third milestone)
+
+See [PARITY_MILESTONE_3.md](PARITY_MILESTONE_3.md) for the expanded read actions,
+capability authorization, atomic queue/receipt ledger, bounded supervisor,
+and scope-limited test procedure. Offline integrated verification: 109 tests,
+three consecutive parallel-scheduled runs. Arbitrary execution and other
+unported production features are still disabled. No production cutover.

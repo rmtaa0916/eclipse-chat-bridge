@@ -5,7 +5,7 @@
 use crate::{
     docs_sync::{self, Snapshot, Transport},
     protocol::{self, Action, Protocol, Request},
-    queue::{Enqueue, Job, Mode, Queue, RetryPolicy},
+    queue::{BatchEnqueue, EnqueueInput, Enqueue, Job, Mode, Queue, RetryPolicy},
     runner::{Fixture, FixtureRoot, RunLimits, StopReason},
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -106,7 +106,18 @@ fn safe_root(path: &Path) -> Result<()> {
 fn private_file(path: &Path) -> Result<File> {
     Ok(OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)?)
 }
-fn lock_root(path: &Path, create: bool) -> Result<File> {
+// Explicit unlock on orderly drop avoids a transient inherited open-file
+// description keeping the lock alive across another concurrent fork/exec.
+// Preserve the exclusive nonblocking acquisition; never bypass a busy lock.
+struct WorkerLock(File);
+impl Drop for WorkerLock {
+    fn drop(&mut self) {
+        // Rust File descriptors are CLOEXEC; explicit LOCK_UN additionally
+        // releases the shared open-file-description after orderly shutdown.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+fn lock_root(path: &Path, create: bool) -> Result<WorkerLock> {
     let file = if create { private_file(path)? } else {
         safe_owner_file(path)?;
         OpenOptions::new().read(true).write(true).open(path)?
@@ -115,7 +126,7 @@ fn lock_root(path: &Path, create: bool) -> Result<File> {
     // LOCK_EX | LOCK_NB. Holding the file descriptor for Worker lifetime
     // excludes concurrent recovery, execution, and slot replacement.
     if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 { return Err(Error::Busy); }
-    Ok(file)
+    Ok(WorkerLock(file))
 }
 
 fn classify(request: &Request) -> Result<Fixture> {
@@ -184,9 +195,10 @@ pub struct StagingWorker {
     config: StageConfig,
     queue: Queue,
     outbox: Connection,
-    _lock: File,
+    _lock: WorkerLock,
 }
 impl StagingWorker {
+    pub fn document_id(&self) -> &str { self.config.id() }
     /// Must point to a nonexistent directory under an owned/safe parent.
     pub fn create(root: &Path, config: StageConfig) -> Result<Self> {
         FixtureRoot::create(root)?;
@@ -253,7 +265,7 @@ impl StagingWorker {
     /// Result and queue terminal status are committed atomically by Queue::finish.
     /// Separate durable delivery journal marks INFLIGHT before any Docs update.
     /// A restart verifies an uncertain acknowledgement without republishing.
-    fn deliver_pending<T: Transport>(&self, transport: &mut T, remaining: usize) -> Result<usize> {
+    fn deliver_pending<T: Transport>(&mut self, transport: &mut T, remaining: usize) -> Result<usize> {
         let db = self.queue_read()?;
         let mut stmt = db.prepare("SELECT id,status,attempts,receipt FROM jobs
           WHERE status IN ('COMPLETED','VERIFIED','FAILED','INTERRUPTED') ORDER BY seq")?;
@@ -265,12 +277,17 @@ impl StagingWorker {
             let (id, status, attempt, raw) = row?;
             if !protocol::valid_id(&id) || !id.starts_with(ID_PREFIX) { return Err(Error::UnsafeState); }
             let prior = self.delivery_state(&id)?;
-            if prior.as_deref() == Some("ACKED") { continue; }
+            if prior.as_deref() == Some("ACKED") {
+                // Reconcile ledger only from durable previously acknowledged
+                // outbox state. Migrated UNKNOWN receipts remain historical.
+                if let Some(ref body)=raw { let _=self.queue.mark_receipt_delivered(&id,attempt,body)?; }
+                continue;
+            }
             let result = if status == "INTERRUPTED" || (status == "FAILED" && raw.is_none()) {
                 json!({"status":"interrupted","action":"fixture","attempt":attempt,
                     "note":"Interrupted before terminal receipt; not replayed."})
             } else {
-                serde_json::from_str::<Value>(&raw.ok_or(Error::UnsafeState)?)
+                serde_json::from_str::<Value>(raw.as_deref().ok_or(Error::UnsafeState)?)
                     .map_err(|_| Error::UnsafeState)?
             };
             if result.to_string().chars().count() > 650 { return Err(Error::UnsafeState); }
@@ -288,9 +305,13 @@ impl StagingWorker {
                 self.mark(&id, "INFLIGHT")?;
                 // A definite conflict is also handled conservatively: any
                 // error leaves INFLIGHT, requiring exact readback to resume.
-                docs_sync::sync_chatgpt(&mut guard, doc_id, &id, &result)?;
+                if let Err(e)=docs_sync::sync_chatgpt(&mut guard, doc_id, &id, &result) {
+                    if let Some(ref body)=raw { let _=self.queue.record_delivery_failure(&id,attempt,body,"guarded Docs sync failed or uncertain")?; }
+                    return Err(e.into())
+                }
             }
             self.mark(&id, "ACKED")?;
+            if let Some(ref body)=raw { let _=self.queue.mark_receipt_delivered(&id,attempt,body)?; }
             count += 1;
         }
         Ok(count)
@@ -325,13 +346,19 @@ impl StagingWorker {
         report.interrupted = self.queue.recover(now().saturating_add(LEASE_SECONDS + 1))?;
         report.receipts_confirmed = self.deliver_pending(transport, MAX_PER_CYCLE)?;
         if report.receipts_confirmed >= MAX_PER_CYCLE { return Ok(report); }
-        for request in &requests {
-            let payload = request.payload.to_string();
-            match self.queue.enqueue(&request.id, &request.fingerprint, &payload, 0,
-                Mode::AgenticFifo, &[], RetryPolicy::NeverReplay, 1)? {
-                Enqueue::Inserted => report.admitted += 1,
-                Enqueue::Duplicate => report.duplicates += 1,
-                Enqueue::FingerprintConflict => return Err(Error::FingerprintConflict),
+        let payloads:Vec<String>=requests.iter().map(|r|r.payload.to_string()).collect();
+        let inputs:Vec<EnqueueInput<'_>>=requests.iter().zip(payloads.iter()).map(|(r,p)|EnqueueInput {
+            id:&r.id,fingerprint:&r.fingerprint,payload:p,priority:0,mode:Mode::AgenticFifo,
+            deps:&[],retry:RetryPolicy::NeverReplay,max_attempts:1,
+        }).collect();
+        match self.queue.enqueue_batch(&inputs)? {
+            BatchEnqueue::FingerprintConflict{..}=>return Err(Error::FingerprintConflict),
+            BatchEnqueue::Committed(outcomes)=>for status in outcomes {
+                match status {
+                    Enqueue::Inserted=>report.admitted+=1,
+                    Enqueue::Duplicate=>report.duplicates+=1,
+                    Enqueue::FingerprintConflict=>return Err(Error::FingerprintConflict),
+                }
             }
         }
         // Claim up to the explicit worker cap. Run only independent, fixed

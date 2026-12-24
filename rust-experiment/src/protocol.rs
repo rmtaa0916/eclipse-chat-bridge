@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Component, Path};
 
+pub mod extended;
+
 pub const MAX_REQUEST_BYTES: usize = 32_000;
 pub const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BLOCKS: usize = 1024;
@@ -147,7 +149,7 @@ fn python_fingerprint(m: &Map<String, Value>) -> Result<String, Error> {
     }
     Ok(format!("{:x}", Sha256::digest(format!("{{{}}}", pairs.join(", ")).as_bytes())))
 }
-pub fn parse_request(protocol: Protocol, raw: &str) -> Result<Request, Error> {
+fn decode_request(protocol: Protocol, raw: &str) -> Result<(String, Map<String, Value>), Error> {
     let mut text = raw.trim();
     let unfenced;
     if text.starts_with("```") && text.ends_with("```") {
@@ -169,6 +171,10 @@ pub fn parse_request(protocol: Protocol, raw: &str) -> Result<Request, Error> {
     };
     if !valid_id(&id) { return Err(Error::InvalidId); }
     m.insert("id".to_owned(), Value::String(id.clone()));
+    Ok((id,m))
+}
+pub fn parse_request(protocol: Protocol, raw: &str) -> Result<Request, Error> {
+    let (id,m) = decode_request(protocol,raw)?;
     let action = match m.get("action").and_then(Value::as_str).ok_or(Error::InvalidAction)? {
         "read_file" => {
             allow_fields(&m, &["path","start_line","line_count"], protocol)?;
@@ -210,6 +216,9 @@ pub fn parse_request(protocol: Protocol, raw: &str) -> Result<Request, Error> {
 /// request makes the entire batch invalid; no partial acceptance. Ignores prose
 /// outside request frames. Orders ChatGPT before Gemini like the Python watcher.
 pub fn parse_document(input: &str) -> Result<Vec<Request>, Error> {
+    parse_frames(input, parse_request, |r| (&r.id,r.protocol))
+}
+fn parse_frames<T>(input: &str, parse: impl Fn(Protocol,&str)->Result<T,Error>, info: impl Fn(&T)->(&str,Protocol)) -> Result<Vec<T>,Error> {
     if input.len() > MAX_DOCUMENT_BYTES { return Err(Error::DocumentTooLarge); }
     let mut frame: Option<(Protocol, Vec<&str>)> = None;
     let mut requests = Vec::new();
@@ -227,13 +236,13 @@ pub fn parse_document(input: &str) -> Result<Vec<Request>, Error> {
             let (active, lines) = frame.take().ok_or(Error::InvalidFrame)?;
             if p != active { return Err(Error::InvalidFrame); }
             if requests.len() >= MAX_BLOCKS { return Err(Error::TooManyBlocks); }
-            let req = parse_request(p, &lines.concat())?;
-            if !ids.insert(req.id.clone()) { return Err(Error::DuplicateId); }
+            let req = parse(p, &lines.concat())?;
+            if !ids.insert(info(&req).0.to_owned()) { return Err(Error::DuplicateId); }
             requests.push(req);
         } else if let Some((_, lines)) = frame.as_mut() { lines.push(raw_line); }
     }
     if frame.is_some() { return Err(Error::InvalidFrame); }
-    requests.sort_by_key(|r| if r.protocol == Protocol::Chatgpt {0} else {1});
+    requests.sort_by_key(|r| if info(r).1 == Protocol::Chatgpt {0} else {1});
     Ok(requests)
 }
 /// Frames an already-validated, synthetic response for offline preview only.
