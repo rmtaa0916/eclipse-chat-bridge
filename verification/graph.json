@@ -349,7 +349,7 @@
       "id": "tool:rust-verification-runner",
       "type": "tool",
       "source": "verification/runner/src/bin/verify.rs",
-      "evidence": "isolated native Rust candidate; CI required"
+      "evidence": "Verified 51598927112 and 51602685741"
     },
     {
       "id": "tool:rust-fuzz-helper",
@@ -366,6 +366,43 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51597634373",
       "result": "6 lanes passed; 414 native tests, 2402003 fuzz inputs"
+    },
+    {
+      "id": "component:native-rust-docs-transport",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/protocol/extended.rs",
+        "rust-experiment/src/runtime_profile.rs",
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/production_dispatch.rs",
+        "rust-experiment/src/production_receipts.rs",
+        "rust-experiment/src/legacy_docs_compat.rs",
+        "rust-experiment/src/actual_history.rs"
+      ]
+    },
+    {
+      "id": "evidence:native-transport-release-gate",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51602685741",
+      "result": "427 native regression tests, all six lanes, 3627599 fuzz input executions; staged only"
+    },
+    {
+      "id": "evidence:native-transport-arm64",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51601728282",
+      "result": "19 passed on real Linux ARM64; Android device pending"
+    },
+    {
+      "id": "invariant:native-artifact-authorization",
+      "type": "invariant",
+      "description": "Exact reviewed artifact hash, literal argv, profile, provider, one-use permit, receipt and expiry; old grants cannot authorize new action"
+    },
+    {
+      "id": "evidence:managed-fixture-clock-race",
+      "type": "evidence",
+      "description": "Stale time samples reordered due to concurrent fixture; transactional fixture ordering corrected; rollback guard unchanged",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51601543895"
     }
   ],
   "edges": [
@@ -678,6 +715,41 @@
       "source": "evidence:initial-controlled-trial",
       "target": "component:verification",
       "type": "supports"
+    },
+    {
+      "source": "component:native-rust-docs-transport",
+      "target": "component:authorization",
+      "type": "affects"
+    },
+    {
+      "source": "component:native-rust-docs-transport",
+      "target": "component:dispatch",
+      "type": "affects"
+    },
+    {
+      "source": "component:native-rust-docs-transport",
+      "target": "component:docs",
+      "type": "affects"
+    },
+    {
+      "source": "component:native-rust-docs-transport",
+      "target": "invariant:native-artifact-authorization",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:native-transport-release-gate",
+      "target": "component:native-rust-docs-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:native-transport-arm64",
+      "target": "component:native-rust-docs-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:managed-fixture-clock-race",
+      "target": "component:worker",
+      "type": "refines"
     }
   ]
 }

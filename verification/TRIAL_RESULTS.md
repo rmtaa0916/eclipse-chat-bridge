@@ -19,3 +19,25 @@ Fuzzing itself ran for approximately 61 seconds, 39,377 inputs/sec, with 526 MB 
 The baseline build took 42.035 seconds; candidate no-run build reused the same target and took 0.275 seconds. The target size grew from 638,230,614 bytes to 642,519,002 bytes (+4,288,388 bytes, approximately 0.67%). Candidate full-suite execution appears to include additional compilation; its 25.457 seconds must not be compared as an equivalent warm speed measurement. The next Rust-native trial measures both warm suites immediately following their builds.
 
 No defects were identified by this finite trial; that is not proof of absence. Coverage increased by five real native integration tests plus four generated-input properties, a Loom model, mathematical proofs, interpreter and sanitizer checks. AI debugging savings are not yet measured. All new dependencies are isolated; no existing production dependency versions changed. No new tablet installations or paid API use. Android/ARM64 execution, actual Graphify refresh, and authorized live post-deployment fixture remain unverified. The post-deployment gate is deliberately blocked without an authorized isolated fixture.
+
+## Native Rust runner follow-up
+
+[GitHub Actions run 51598927112](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51598927112), code commit `01cd7b8ef453d5a03f689d70d2120a6e4fb0830d`: all six selected lanes and aggregate gate passed. Rust replaces the pilot Python selector, baseline measurement and Bash fuzz wrapper; application code and external tools retain their native languages.
+
+| Metric | Baseline | Candidate |
+|---|---:|---:|
+| Warm regression test count | 409 | 414 |
+| Warm wall time (s) | 14.119 | 13.937 |
+| Warm child CPU (s) | 6.209 | 6.368 |
+| Peak child RSS (KiB) | 224596 | 224716 |
+| Build target apparent bytes | 665009283 | 669309958 |
+| Build-only wall time (s) | 29.602 | 0.293 (shared cache) |
+
+Matched warm tests were run immediately after each build. Wall time was approximately 1.3% lower despite five additional integration tests, but one measurement does not establish a statistically meaningful performance gain. CPU rose about 2.6%, peak child RSS was essentially unchanged, and the shared target grew by about 4.30 MB (0.65%). These figures describe the controlled regression suite, not live Bridge throughput. Setup and first compilation dominate expensive verification tools.
+
+Native runner unit tests: 14 passed, including timeout, missing tool, bounded output and deterministic planning. Abstract model: 69 reachable states and 2070 transitions. Kani proof passed in 9.699 s; Verus reported 3 verified, 0 errors in 0.657 s; Miri model passed in 6.168 s. Loom passed in 31.055 s including compilation; four Proptest properties passed in 0.429 s. cargo-fuzz executed 2,055,101 inputs, coverage 2164, features 7989, 33,690 executions/s, 520 MB fuzz-process peak RSS, no crash; combined sanitizer build/run wall time 275.683 s. Required gates passed without weakening. No production changes or paid API usage. Native tablet compatibility and actual authorized live post-deployment verification remain unverified.
+
+The separate direct Rust request-transport trial is not part of this verified runner revision; do not confuse the native verification runner with production support for a direct Rust request payload. The current deployed V1 run action still interprets a script through Bash; native task execution requires staged protocol and authorization integration.
+
+
+See [staged native task transport evidence](../rust-experiment/DIRECT_NATIVE_RUST_TASK.md) for the separately verified request-path upgrade.

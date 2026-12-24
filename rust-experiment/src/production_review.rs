@@ -3,6 +3,7 @@
 //! request-file review must precede a durable one-use grant. The queue is not
 //! an execution sandbox or a replacement for the independent production gate.
 #![cfg(target_os="linux")]
+pub mod diagnostics;
 use crate::{approved_runner::unix_now,protocol::{self,Action,Protocol,extended::{self,ExtendedRequest,ExtendedAction,DeviceRequirement}}};
 use rusqlite::{params,Connection,OpenFlags,OptionalExtension,TransactionBehavior};use serde::{Deserialize,Serialize};use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal,BufRead},os::unix::{fs::{DirBuilderExt,MetadataExt,OpenOptionsExt},io::AsRawFd},path::{Path,PathBuf,Component},time::Duration};
@@ -320,6 +321,21 @@ fn local_confirmation(c:&ReviewCandidate)->OperatorConfirmation{OperatorConfirma
  assert!(!q.approve_standing(&auth,&other).unwrap());
 }
 
+#[test]fn physical_root_rejects_hidden_writable_and_symlink_paths(){
+ let(t,_routes,_policy,_q)=setup();
+ // A private visible fixture path is intentional. The tablet test harness
+ // must use a nonhidden TMPDIR rather than weakening production path policy.
+ let safe=t.0.join("visible-project");fs::DirBuilder::new().mode(0o700).create(&safe).unwrap();
+ let hidden=t.0.join(".local");fs::DirBuilder::new().mode(0o700).create(&hidden).unwrap();
+ let nested=hidden.join("visible-project");fs::DirBuilder::new().mode(0o700).create(&nested).unwrap();
+ let alias=t.0.join("symlink-project");std::os::unix::fs::symlink(&safe,&alias).unwrap();
+ let file=t.0.join("test-roots.json");
+ let input=|path:&Path|json!({"schema_version":1,"roots":[{"alias":"test-root","path":path,"virtual_root":"/root/projects/test-root","profile_digests":[]} ]});
+ write(&file,&input(&safe));assert!(RootPolicy::load_private(&file).is_ok());
+ for invalid in [&nested,&alias]{fs::write(&file,serde_json::to_vec(&input(invalid)).unwrap()).unwrap();assert!(matches!(RootPolicy::load_private(&file),Err(Error::Root)));}
+ fs::set_permissions(&safe,fs::Permissions::from_mode(0o770)).unwrap();
+ fs::write(&file,serde_json::to_vec(&input(&safe)).unwrap()).unwrap();assert!(matches!(RootPolicy::load_private(&file),Err(Error::Root)));
+}
 #[test]fn native_exact_local_review_only_with_profile_and_no_replay(){
  let(t,routes,policy,mut q)=setup();let p=Protocol::Chatgpt;let digest="a".repeat(64);
  let action=json!({"action":"run_rust","artifact":"fixture-native","artifact_sha256":"b".repeat(64),"argv_json":"[\"example\"]","cwd":"/root/projects/fixture-root/trial","timeout_seconds":5});
