@@ -285,6 +285,75 @@ pub struct ToolRequest {
     pub id:String,pub profile_digest:String,pub tool:String,pub args:Vec<String>,
     pub cwd:String,pub timeout_seconds:u64,
 }
+
+/// Opt-in staged direct native task request. This is separate from the V1
+/// Docs protocol, so existing script fingerprints and standing grants do not
+/// acquire any new authority. A native ELF header does not establish provenance
+/// or prove that a binary was compiled from Rust source; the local reviewer
+/// supplies the independently trusted build artifact and exact digest.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRustTask {
+    pub schema_version:u32,
+    pub id:String,
+    pub artifact:String,
+    pub artifact_sha256:String,
+    pub profile_digest:String,
+    pub argv:Vec<String>,
+    pub cwd:String,
+    pub timeout_seconds:u64,
+}
+impl NativeRustTask {
+    pub fn parse(raw:&str)->Result<Self>{
+        if raw.len()>24_000{return Err(Error::Capacity)}
+        let task:Self=serde_json::from_str(raw).map_err(|_|Error::InvalidRequest)?;
+        task.tool_request()?;
+        Ok(task)
+    }
+    fn tool_request(&self)->Result<ToolRequest>{
+        if self.schema_version!=1||!valid_hash(&self.artifact_sha256)||self.timeout_seconds>60{return Err(Error::InvalidRequest)}
+        let request=ToolRequest{id:self.id.clone(),profile_digest:self.profile_digest.clone(),tool:self.artifact.clone(),
+            args:self.argv.clone(),cwd:self.cwd.clone(),timeout_seconds:self.timeout_seconds};
+        request.validate()?;
+        Ok(request)
+    }
+}
+/// Copy only the exact approved native image into a sealed executable memfd.
+/// The copied bytes (not merely the path or inode) are checked against the
+/// locally enrolled SHA-256. There is no fallback to shell execution or to an
+/// unsealed file. The copy closes an in-place artifact modification race;
+/// dynamic linker/library dependencies remain a separate local trust boundary.
+fn seal_native_image(tool:&BoundTool,pin:&File,expected:&str)->Result<File>{
+    if tool.sha256!=expected||!valid_hash(expected){return Err(Error::GrantMismatch)}
+    if tool.file.identity.len>MAX_BINARY{return Err(Error::Capacity)}
+    let mut input=File::open(format!("/proc/self/fd/{}",pin.as_raw_fd())).map_err(|_|Error::UnsafePath)?;
+    if Identity::from(&input.metadata().map_err(|_|Error::UnsafePath)?)!=tool.file.identity{return Err(Error::Changed)}
+    let name=CString::new("reviewed-native-task").map_err(|_|Error::Storage)?;
+    let raw=unsafe{libc::syscall(libc::SYS_memfd_create,name.as_ptr(),libc::MFD_CLOEXEC|libc::MFD_ALLOW_SEALING)};
+    if raw<0{return Err(Error::UnsupportedKernel)}
+    let mut image=unsafe{File::from_raw_fd(raw as i32)};
+    let mut header=[0u8;4];input.read_exact(&mut header).map_err(|_|Error::InvalidRequest)?;
+    if &header!=b"\x7fELF"{return Err(Error::InvalidRequest)}
+    let mut hash=Sha256::new();hash.update(header);
+    image.write_all(&header).map_err(|_|Error::Storage)?;
+    let mut total=4u64;let mut buf=vec![0u8;1024*1024];
+    loop{
+        let n=input.read(&mut buf).map_err(|_|Error::Storage)?;
+        if n==0{break}
+        total=total.checked_add(n as u64).ok_or(Error::Capacity)?;
+        if total>MAX_BINARY||total>tool.file.identity.len{return Err(Error::Changed)}
+        hash.update(&buf[..n]);image.write_all(&buf[..n]).map_err(|_|Error::Storage)?;
+    }
+    if total!=tool.file.identity.len||format!("{:x}",hash.finalize())!=expected||
+        Identity::from(&input.metadata().map_err(|_|Error::Storage)?)!=tool.file.identity{return Err(Error::Changed)}
+    let fd=image.as_raw_fd();
+    if unsafe{libc::fchmod(fd,0o500)}!=0{return Err(Error::UnsafePath)}
+    let seals=libc::F_SEAL_SEAL|libc::F_SEAL_SHRINK|libc::F_SEAL_GROW|libc::F_SEAL_WRITE;
+    if unsafe{libc::fcntl(fd,libc::F_ADD_SEALS,seals)}!=0||
+        unsafe{libc::fcntl(fd,libc::F_GET_SEALS)}!=seals{return Err(Error::UnsupportedKernel)}
+    Ok(image)
+}
+
 fn cwd_ok(s:&str)->bool{
     if s=="."{return true}
     !s.is_empty()&&s.len()<=1024&&!s.starts_with('/')&&!s.contains('\\')&&!s.chars().any(char::is_control)
@@ -308,6 +377,16 @@ pub struct ToolReceipt{
     pub id:String,pub fingerprint:String,pub profile_digest:String,pub tool:String,pub stop:Stop,
     pub exit_code:Option<i32>,pub signal:Option<i32>,pub elapsed_ms:u64,pub stdout:String,pub stderr:String,
     pub bytes_observed:usize,pub truncated:bool,pub redacted:bool,pub cleanup_incomplete:bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_artifact_sha256:Option<String>,
+}
+fn bound_fingerprint(request:&ToolRequest,native_hash:Option<&str>)->Result<String>{
+    let legacy=request.fingerprint()?;
+    match native_hash{
+        None=>Ok(legacy),
+        Some(expected) if valid_hash(expected)=>Ok(sha(format!("eclipse-direct-native-v1\n{legacy}\n{expected}").as_bytes())),
+        Some(_)=>Err(Error::InvalidRequest),
+    }
 }
 fn private_dir(path:&Path)->Result<()>{
     let m=fs::symlink_metadata(path).map_err(|_|Error::UnsafeState)?;
@@ -414,7 +493,10 @@ impl ProfileRunner{
     }
     /// Trusted local approval only; never create a grant from a Doc automatically.
     pub fn approve_local(&mut self,grant_id:&str,reviewed:&ToolRequest,expires_at:u64)->Result<()>{
-        let now=unix_now()?;let fp=reviewed.fingerprint()?;
+        self.approve_bound(grant_id,reviewed,expires_at,None)
+    }
+    fn approve_bound(&mut self,grant_id:&str,reviewed:&ToolRequest,expires_at:u64,native_hash:Option<&str>)->Result<()>{
+        let now=unix_now()?;let fp=bound_fingerprint(reviewed,native_hash)?;
         if !valid_id(grant_id)||reviewed.profile_digest!=self.digest||expires_at<=now||expires_at-now>MAX_TTL{return Err(Error::InvalidRequest)}
         self.checked_profile()?;self.profile.tool_pin(&reviewed.tool)?;self.cwd_pin(&reviewed.cwd)?;
         let payload=serde_json::to_string(reviewed).map_err(|_|Error::Storage)?;
@@ -435,12 +517,29 @@ impl ProfileRunner{
             None=>Err(Error::MissingApproval),_=>Err(Error::Storage)
         }
     }
+    /// Owner-local approval only. Exact native task approval is deliberately
+    /// kept separate from general tool grants with a domain-separated fingerprint. No remote frame grants authority.
+    pub fn approve_native_local(&mut self,grant_id:&str,reviewed:&NativeRustTask,expires_at:u64)->Result<()>{
+        let request=reviewed.tool_request()?;
+        self.checked_profile()?;
+        let (tool,pin)=self.profile.tool_pin(&request.tool)?;
+        let _sealed=seal_native_image(tool,&pin,&reviewed.artifact_sha256)?;
+        self.approve_bound(grant_id,&request,expires_at,Some(&reviewed.artifact_sha256))
+    }
+    pub fn execute_native(&mut self,doc:&str,request:&NativeRustTask)->Result<ToolReceipt>{
+        self.execute_bound(doc,&request.tool_request()?,Some(&request.artifact_sha256))
+    }
     pub fn execute(&mut self,doc:&str,request:&ToolRequest)->Result<ToolReceipt>{
+        self.execute_bound(doc,request,None)
+    }
+    fn execute_bound(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>)->Result<ToolReceipt>{
         if doc!=self.doc{return Err(Error::WrongDocument)}
-        let fp=request.fingerprint()?;
+        let fp=bound_fingerprint(request,native_hash)?;
         if request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
         self.checked_profile()?;
         let (tool,pin)=self.profile.tool_pin(&request.tool)?;
+        let sealed=native_hash.map(|expected|seal_native_image(tool,&pin,expected)).transpose()?;
+        let exec=sealed.as_ref().unwrap_or(&pin);
         let cwd=self.cwd_pin(&request.cwd)?;
         let now=unix_now()?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -450,11 +549,12 @@ impl ProfileRunner{
         let local:ToolRequest=serde_json::from_str(&local_raw).map_err(|_|Error::Storage)?;
         if state=="RUNNING"{return Err(Error::Uncertain)}if state!="APPROVED"{return Err(Error::Consumed)}
         if expires<=now{return Err(Error::Expired)}
-        if &local!=request||bound_fp!=fp||local.fingerprint()?!=fp{return Err(Error::GrantMismatch)}
+        if &local!=request||bound_fp!=fp||bound_fingerprint(&local,native_hash)?!=fp{return Err(Error::GrantMismatch)}
         if tx.execute("UPDATE grants SET state='RUNNING' WHERE id=?1 AND state='APPROVED'",[&request.id])?!=1{return Err(Error::Consumed)}
         tx.commit()?;
         // Actual command arguments are loaded from the local stored approval.
-        let receipt=supervise(&self.profile,tool,&pin,&cwd,&local,&fp);
+        let mut receipt=supervise(&self.profile,tool,exec,&cwd,&local,&fp);
+        receipt.native_artifact_sha256=native_hash.map(str::to_owned);
         let raw=serde_json::to_string(&receipt).map_err(|_|Error::Uncertain)?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.execute("UPDATE grants SET state='TERMINAL',receipt=?1 WHERE id=?2 AND state='RUNNING'",params![raw,request.id])?!=1{return Err(Error::Uncertain)}
@@ -502,7 +602,7 @@ fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&
     let start=Instant::now();
     let mut receipt=ToolReceipt{id:local.id.clone(),fingerprint:fp.into(),profile_digest:local.profile_digest.clone(),
         tool:local.tool.clone(),stop:Stop::SpawnError,exit_code:None,signal:None,elapsed_ms:0,stdout:String::new(),stderr:String::new(),
-        bytes_observed:0,truncated:false,redacted:false,cleanup_incomplete:false};
+        bytes_observed:0,truncated:false,redacted:false,cleanup_incomplete:false,native_artifact_sha256:None};
     // Pinned fd path prevents swapping the executable between validation and
     // exec. Lexical argv[0] is supplied when possible for interpreter semantics.
     // Shebang interpreter needs the pinned descriptor to survive exec; this
@@ -590,6 +690,90 @@ mod tests{
         ToolRequest{id:id.into(),profile_digest:r.profile_digest().into(),tool:"fake".into(),
             args:vec![arg.into()],cwd:".".into(),timeout_seconds:5}
     }
+
+    // The child executable is the Rust test harness itself: no /bin/bash,
+    // interpreter, rustup installation, network call or external tool needed.
+    #[test]
+    #[ignore = "invoked explicitly by native direct-task tests"]
+    fn native_task_child_print(){
+        println!("native-rust-fixture: {}", 6*7);
+        assert!(std::env::var_os("HOME").is_none());
+        assert!(std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").is_none());
+    }
+    #[test]
+    #[ignore = "invoked explicitly by native direct-task tests"]
+    fn native_task_child_sleep(){
+        std::thread::sleep(Duration::from_secs(10));
+    }
+    fn direct_fixture(tmp:&Temp)->(ProfileRunner,PathBuf,String){
+        let bin=tmp.mkdir("native-bin");
+        let binary=bin.join("rust-fixture");
+        fs::copy(std::env::current_exe().unwrap(),&binary).unwrap();
+        fs::set_permissions(&binary,fs::Permissions::from_mode(0o500)).unwrap();
+        let profile=RuntimeProfile::review_local("native-fixture-profile",&[review(&bin)],&[],None,
+            &[ReviewedTool{alias:"rust-fixture".into(),executable:review(&binary)}]).unwrap();
+        let digest=profile.tools[0].sha256.clone();
+        (tmp.runner(profile),binary,digest)
+    }
+    fn native_task(r:&ProfileRunner,id:&str,digest:&str,child:&str,timeout:u64)->NativeRustTask{
+        let module=module_path!().split_once("::").unwrap().1;
+        NativeRustTask{schema_version:1,id:id.into(),artifact:"rust-fixture".into(),
+            artifact_sha256:digest.into(),profile_digest:r.profile_digest().into(),
+            argv:vec!["--ignored".into(),"--exact".into(),format!("{module}::{child}"),"--nocapture".into()],
+            cwd:".".into(),timeout_seconds:timeout}
+    }
+    #[test]
+    fn direct_native_rust_exact_approval_receipt_and_replay(){
+        let tmp=Temp::new();let (mut r,_binary,digest)=direct_fixture(&tmp);
+        let task=native_task(&r,"native-fixture-one",&digest,"native_task_child_print",5);
+        let raw=serde_json::to_string(&task).unwrap();
+        assert_eq!(NativeRustTask::parse(&raw).unwrap(),task);
+        assert!(NativeRustTask::parse(&raw.replacen("\"schema_version\":1","\"schema_version\":1,\"schema_version\":1",1)).is_err());
+        assert!(r.execute_native(DOC,&task).is_err());
+        r.approve_native_local("native-grant-one",&task,unix_now().unwrap()+60).unwrap();
+        let mut changed=task.clone();changed.argv.push("--list".into());
+        assert_eq!(r.execute_native(DOC,&changed).unwrap_err(),Error::GrantMismatch);
+        let mut changed=task.clone();changed.artifact_sha256="0".repeat(64);
+        assert_eq!(r.execute_native(DOC,&changed).unwrap_err(),Error::GrantMismatch);
+        assert_eq!(r.execute(DOC,&task.tool_request().unwrap()).unwrap_err(),Error::GrantMismatch);
+        let receipt=r.execute_native(DOC,&task).unwrap();
+        assert_eq!(receipt.stop,Stop::Completed);assert_eq!(receipt.exit_code,Some(0));
+        assert!(receipt.stdout.contains("native-rust-fixture: 42"));
+        assert_eq!(receipt.native_artifact_sha256.as_deref(),Some(digest.as_str()));
+        assert_eq!(r.execute_native(DOC,&task).unwrap_err(),Error::Consumed);
+        let profile=r.profile_digest().to_owned();drop(r);
+        let mut r=ProfileRunner::open(&tmp.0.join("rust-runtime-stage"),DOC,&profile).unwrap();
+        assert_eq!(r.receipt(&task.id).unwrap(),Some(receipt));
+        assert_eq!(r.execute_native(DOC,&task).unwrap_err(),Error::Consumed);
+        let generic=native_task(&r,"native-generic-two",&digest,"native_task_child_print",5);
+        r.approve_local("native-generic-grant",&generic.tool_request().unwrap(),unix_now().unwrap()+60).unwrap();
+        assert_eq!(r.execute_native(DOC,&generic).unwrap_err(),Error::GrantMismatch);
+    }
+    #[test]
+    fn direct_native_rust_timeout_and_modified_artifact_fail_closed(){
+        let tmp=Temp::new();let (mut r,binary,digest)=direct_fixture(&tmp);
+        let task=native_task(&r,"native-timeout-one",&digest,"native_task_child_sleep",1);
+        r.approve_native_local("native-timeout-grant",&task,unix_now().unwrap()+60).unwrap();
+        let receipt=r.execute_native(DOC,&task).unwrap();
+        assert_eq!(receipt.stop,Stop::Timeout);
+        assert!(!receipt.cleanup_incomplete);
+        let task=native_task(&r,"native-tamper-one",&digest,"native_task_child_print",5);
+        r.approve_native_local("native-tamper-grant",&task,unix_now().unwrap()+60).unwrap();
+        fs::set_permissions(&binary,fs::Permissions::from_mode(0o700)).unwrap();
+        let mut file=OpenOptions::new().append(true).open(&binary).unwrap();
+        file.write_all(b"modified").unwrap();drop(file);
+        assert!(matches!(r.execute_native(DOC,&task),Err(Error::Changed|Error::UnsafePath)));
+        assert_eq!(r.receipt(&task.id).unwrap(),None);
+    }
+    #[test]
+    fn direct_native_refuses_interpreter_scripts_even_if_reviewed(){
+        let tmp=Temp::new();let mut r=tmp.runner(tmp.profile());
+        let digest=r.profile.tools[0].sha256.clone();
+        let mut task=native_task(&r,"native-not-elf",&digest,"native_task_child_print",5);
+        task.artifact="fake".into();
+        assert_eq!(r.approve_native_local("native-not-elf-grant",&task,unix_now().unwrap()+60).unwrap_err(),Error::InvalidRequest);
+    }
+
     #[test]
     fn large_reviewed_aliases_rehashed_once_per_preflight_without_skipping_identity(){
         let tmp=Temp::new();
