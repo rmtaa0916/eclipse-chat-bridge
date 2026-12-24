@@ -67,11 +67,11 @@ fn inspect_request(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&str>)->
  };Ok(target)
 }
 
-/// Owner-enrolled standing authorization for exact read-only templates.
-/// There is no generic script permission and no remote enrollment.
+/// Owner-enrolled standing authorization for exact request templates.
+/// Shell recipes require an exact owner-reviewed script and existing runtime profile; no generic script permission and no remote enrollment.
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StandingRule { provider:String, root_alias:String, request:serde_json::Value }
+struct StandingRule { provider:String, root_alias:String, #[serde(default,skip_serializing_if="Option::is_none")] profile_digest:Option<String>, request:serde_json::Value }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StandingInput { schema_version:u32, duration_hours:u64, rules:Vec<StandingRule> }
@@ -87,8 +87,13 @@ impl StandingAuthorization {
   if obj.contains_key("id"){return Err(Error::InvalidRequest)}
   obj.insert("id".into(),serde_json::Value::String("auto-policy-template".into()));
   let r=extended::parse_extended_request(p,&value.to_string()).map_err(|_|Error::InvalidRequest)?;
-  if !matches!(&r.action,ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..})) || r.device_requirement!=DeviceRequirement::Background {return Err(Error::Unsupported)}
-  inspect_request(&r,policy.root(&rule.root_alias)?,None)?;
+  if r.device_requirement!=DeviceRequirement::Background{return Err(Error::Unsupported)}
+  match &r.action{
+   ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..}) if rule.profile_digest.is_none()=>{},
+   ExtendedAction::Run{timeout_seconds:1..=60,..} if rule.profile_digest.as_deref().is_some_and(digest_ok)=>{},
+   _=>return Err(Error::Unsupported)
+  }
+  inspect_request(&r,policy.root(&rule.root_alias)?,rule.profile_digest.as_deref())?;
   Ok(r)
  }
  fn validate(file:&StandingFile,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<()> {
@@ -106,7 +111,7 @@ impl StandingAuthorization {
   let t=now()?; let file=StandingFile{schema_version:1,route_digest:routes.route_digest().into(),root_digest:policy.digest().into(),issued_at:t,expires_at:t+input.duration_hours*3600,rules:input.rules};
   Self::validate(&file,routes,policy)?;
   let raw=serde_json::to_vec(&file).map_err(|_|Error::InvalidRequest)?;let digest=sha(&raw);
-  println!("Enable automatic authorization for these exact read-only templates until Unix {}.\n{}\nNo shell commands, writes, or other operations are authorized. Remove the policy file or stop the policy worker to revoke future grants. An already issued grant expires within 60 seconds.\nType ENABLE {digest} to authorize this scope once.",file.expires_at,serde_json::to_string_pretty(&file).map_err(|_|Error::InvalidRequest)?);
+  println!("Enable automatic authorization for these exact work templates until Unix {}.\n{}\nOnly the exact listed commands and file operations are authorized; no wildcard or arbitrary script permission. Remove the policy file or stop the policy worker to revoke future grants. An already issued grant expires within 60 seconds.\nType ENABLE {digest} to authorize this scope once.",file.expires_at,serde_json::to_string_pretty(&file).map_err(|_|Error::InvalidRequest)?);
   io::stdout().flush().map_err(|_|Error::Confirmation)?;
   let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|Error::Confirmation)?;
   if line.trim_end_matches(['\r','\n'])!=format!("ENABLE {digest}"){return Err(Error::Confirmation)}
@@ -120,12 +125,12 @@ impl StandingAuthorization {
   Self::validate(&file,routes,policy)?;
   Ok(Self{path:path.into(),digest:sha(&raw),file})
  }
- pub fn matching_root(&self,r:&ExtendedRequest,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Option<String>>{
+ pub fn matching_rule(&self,r:&ExtendedRequest,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Option<(String,Option<String>)>>{
   let live=Self::load(&self.path,routes,policy)?;
   if live.digest!=self.digest{return Err(Error::Confirmation)}
-  if !r.id.starts_with("auto-")||r.device_requirement!=DeviceRequirement::Background||!matches!(&r.action,ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..})){return Ok(None)}
+  if !r.id.starts_with("auto-")||r.device_requirement!=DeviceRequirement::Background||!matches!(&r.action,ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..})|ExtendedAction::Run{timeout_seconds:1..=60,..}){return Ok(None)}
   let mut value=r.payload.clone();value.as_object_mut().ok_or(Error::InvalidRequest)?.remove("id");
-  for rule in &self.file.rules{if rule.provider==code(r.protocol)&&rule.request==value{Self::rule_request(rule,policy)?;return Ok(Some(rule.root_alias.clone()))}}
+  for rule in &self.file.rules{if rule.provider==code(r.protocol)&&rule.request==value{Self::rule_request(rule,policy)?;return Ok(Some((rule.root_alias.clone(),rule.profile_digest.clone())))}}
   Ok(None)
  }
 }
@@ -206,13 +211,13 @@ impl ApprovalQueue{
  /// Independent standing scope; never constructs a fake interactive token.
  pub fn approve_standing(&mut self,authorization:&StandingAuthorization,request:&ExtendedRequest)->Result<bool>{
    self.check_identity()?;
-   let Some(root)=authorization.matching_root(request,&self.routes,&self.policy)? else{return Ok(false)};
+   let Some((root,profile))=authorization.matching_rule(request,&self.routes,&self.policy)? else{return Ok(false)};
    let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&request.id],|row|row.get(0))?;
    if exists{return Ok(false)}
-   let draft=self.prepare_review_batch(request.protocol,&root,None,&[request.clone()],Some(&authorization.digest))?;
+   let draft=self.prepare_review_batch(request.protocol,&root,profile.as_deref(),&[request.clone()],Some(&authorization.digest))?;
    let candidate=&draft.candidates()[0];
    let fresh=self.review_file(&candidate.request_file)?;
-   if fresh.binding!=candidate.binding||fresh.request!=candidate.request||authorization.matching_root(&fresh.request,&self.routes,&self.policy)?.as_deref()!=Some(root.as_str()){return Err(Error::Confirmation)}
+   if fresh.binding!=candidate.binding||fresh.request!=candidate.request||authorization.matching_rule(&fresh.request,&self.routes,&self.policy)?.as_ref()!=Some(&(root.clone(),profile.clone())){return Err(Error::Confirmation)}
    let confirmed_at=self.clock()?;
    self.persist_authorized(fresh,confirmed_at)?;
    Ok(true)
@@ -274,7 +279,7 @@ fn local_confirmation(c:&ReviewCandidate)->OperatorConfirmation{OperatorConfirma
 #[test]fn standing_scope_only_exact_read_templates_and_no_replay(){
  let(t,routes,policy,mut q)=setup();
  let path=t.0.join("standing.json");let n=now().unwrap();
- let file=StandingFile{schema_version:1,route_digest:routes.route_digest().into(),root_digest:policy.digest().into(),issued_at:n,expires_at:n+3600,rules:vec![StandingRule{provider:"chatgpt".into(),root_alias:"fixture-root".into(),request:json!({"action":"read_file","path":"demo.txt","start_line":1,"line_count":2})}]};
+ let file=StandingFile{schema_version:1,route_digest:routes.route_digest().into(),root_digest:policy.digest().into(),issued_at:n,expires_at:n+3600,rules:vec![StandingRule{provider:"chatgpt".into(),root_alias:"fixture-root".into(),profile_digest:None,request:json!({"action":"read_file","path":"demo.txt","start_line":1,"line_count":2})}]};
  write(&path,&serde_json::to_value(file).unwrap());let auth=StandingAuthorization::load(&path,&routes,&policy).unwrap();
  let req=|p,v:serde_json::Value|extended::parse_extended_request(p,&v.to_string()).unwrap();
  let exact=req(Protocol::Chatgpt,json!({"id":"auto-exact-001","action":"read_file","path":"demo.txt","start_line":1,"line_count":2}));
@@ -289,10 +294,21 @@ fn local_confirmation(c:&ReviewCandidate)->OperatorConfirmation{OperatorConfirma
 }
 #[test]fn standing_policy_refuses_script_and_expired_scope(){
  let(t,routes,policy,_q)=setup();let n=now().unwrap();let path=t.0.join("standing.json");
- let mut file=StandingFile{schema_version:1,route_digest:routes.route_digest().into(),root_digest:policy.digest().into(),issued_at:n,expires_at:n+3600,rules:vec![StandingRule{provider:"chatgpt".into(),root_alias:"fixture-root".into(),request:json!({"action":"run","script":"printf test","cwd":"trial","timeout_seconds":5})}]};
+ let mut file=StandingFile{schema_version:1,route_digest:routes.route_digest().into(),root_digest:policy.digest().into(),issued_at:n,expires_at:n+3600,rules:vec![StandingRule{provider:"chatgpt".into(),root_alias:"fixture-root".into(),profile_digest:None,request:json!({"action":"run","script":"printf test","cwd":"trial","timeout_seconds":5})}]};
  write(&path,&serde_json::to_value(&file).unwrap());assert!(StandingAuthorization::load(&path,&routes,&policy).is_err());
  file.rules[0].request=json!({"action":"read_file","path":"demo.txt"});file.issued_at=n-10;file.expires_at=n-1;
  fs::write(&path,serde_json::to_vec(&file).unwrap()).unwrap();assert!(StandingAuthorization::load(&path,&routes,&policy).is_err());
+}
+
+#[test]fn standing_command_requires_exact_profiled_recipe(){
+ let(t,routes,policy,mut q)=setup();let n=now().unwrap();let path=t.0.join("standing.json");
+ let file=StandingFile{schema_version:1,route_digest:routes.route_digest().into(),root_digest:policy.digest().into(),issued_at:n,expires_at:n+3600,rules:vec![StandingRule{provider:"chatgpt".into(),root_alias:"fixture-root".into(),profile_digest:Some("a".repeat(64)),request:json!({"action":"run","script":"printf test","cwd":"trial","timeout_seconds":5})}]};
+ write(&path,&serde_json::to_value(file).unwrap());let auth=StandingAuthorization::load(&path,&routes,&policy).unwrap();
+ let p=Protocol::Chatgpt;
+ let exact=extended::parse_extended_request(p,&json!({"id":"auto-pinned-script-001","action":"run","script":"printf test","cwd":"trial","timeout_seconds":5}).to_string()).unwrap();
+ assert!(q.approve_standing(&auth,&exact).unwrap());assert_eq!(q.lookup(p,CHAT,&exact.id).unwrap().profile_digest(),Some("a".repeat(64).as_str()));
+ let other=extended::parse_extended_request(p,&json!({"id":"auto-other-script-001","action":"run","script":"printf different","cwd":"trial","timeout_seconds":5}).to_string()).unwrap();
+ assert!(!q.approve_standing(&auth,&other).unwrap());
 }
 
 }

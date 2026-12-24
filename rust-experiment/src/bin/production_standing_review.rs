@@ -1,4 +1,4 @@
-//! Separate locally enrolled read-only policy worker. No execution or writes to Docs.
+//! Separate locally enrolled scoped policy worker. No execution or writes to Docs.
 #[cfg(target_os="linux")]
 fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{auth::{AuthProvider,GoogleRefresh},production_docs_read::ProductionReadSession,production_review::{ApprovalQueue,LocalReviewRoutes,RootPolicy,StandingAuthorization},protocol::Protocol};
@@ -10,7 +10,7 @@ fn run()->Result<(),String>{
   let r=LocalReviewRoutes::load_private(Path::new(&a[1])).map_err(|_|"Routes refused")?;
   let p=RootPolicy::load_private(Path::new(&a[2])).map_err(|_|"Root policy refused")?;
   StandingAuthorization::enroll(Path::new(&a[3]),Path::new(&a[4]),&r,&p).map_err(|e|format!("Enrollment refused: {e:?}"))?;
-  println!("Standing read-only authorization enrolled.");Ok(())
+  println!("Standing authorization enrolled.");Ok(())
  }
  Some("watch") if a.len()==6=>{
   let r=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Routes refused")?;
@@ -18,7 +18,7 @@ fn run()->Result<(),String>{
   let policy_path=Path::new(&a[5]);let policy=StandingAuthorization::load(policy_path,&r,&p).map_err(|_|"No active enrolled policy")?;
   let mut auth=AuthProvider::open(Path::new(&a[4]),GoogleRefresh::default()).map_err(|_|"OAuth unavailable")?;
   let mut previous=[None,None];let mut failures=0u8;
-  println!("Standing read-only review running. No arbitrary scripts are authorized.");
+  println!("Standing authorization running. Only exact enrolled commands and reads are authorized.");
   loop {
    StandingAuthorization::load(policy_path,&r,&p).map_err(|_|"Policy ended or revoked")?;
    let token=auth.access_token().map_err(|_|"OAuth unavailable")?.to_owned();let mut failed=false;
@@ -30,7 +30,7 @@ fn run()->Result<(),String>{
     // Short lock scope; the production worker keeps exclusive dispatch.
     let mut queue=match ApprovalQueue::open(Path::new(&a[1]),&r,&p){Ok(q)=>q,Err(_)=>{failed=true;continue}};
     let mut count=0;for request in requests {if queue.approve_standing(&policy,&request).map_err(|e|format!("Standing review refused: {e:?}"))?{count+=1;}}
-    if count>0{println!("Locally authorized {count} exact read-only requests.");}
+    if count>0{println!("Locally authorized {count} exact enrolled requests.");}
     previous[i]=Some(revision);
    }
    if failed{failures=failures.saturating_add(1);if failures>=4{return Err("Policy worker paused after repeated read failures.".into())}}else{failures=0;}

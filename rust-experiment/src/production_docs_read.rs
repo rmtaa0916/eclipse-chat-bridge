@@ -90,7 +90,7 @@ impl ProductionReadSession{
         let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
         let inventory=compat::inspect(&self.route,&doc).map_err(|_|ReadError::UnsafeLayout)?;
         let mut out=Vec::new();
-        for item in inventory.requests.iter().filter(|r|r.id.starts_with("auto-")&&r.protocol==self.provider&&r.support==Support::InertCompatible&&(r.action=="read_file"||r.action=="list_files")){
+        for item in inventory.requests.iter().filter(|r|r.id.starts_with("auto-")&&r.protocol==self.provider&&r.support==Support::InertCompatible&&(r.action=="read_file"||r.action=="list_files"||r.action=="run")){
             if let Ok(mut found)=compat::select_pending_review(&self.route,&doc,&[item.id.clone()]){out.append(&mut found);}
             if out.len()>128{return Err(ReadError::Policy)}
         }
