@@ -282,13 +282,13 @@ fn diagnostic_self_test()->Result<()>{
    writeln!(test_log,"---- production_dispatch::failure_{idx} stdout ----\nthread 'production_dispatch::failure_{idx}' panicked at src/production_dispatch.rs:{}:9:\ncalled `Result::unwrap()` on an `Err` value: {variant}\nassertion `left == right` failed\n  left: Err({variant})\n right: Ok(())\nraw unrelated diagnostic marker",100+idx).map_err(|_|fail("fixture write"))?;
   }drop(test_log);
   let mut f=new_log(&src.join("unrelated.txt"))?;f.write_all(b"error: unrelated private fixture").map_err(|_|fail("fixture write"))?;drop(f);
-  symlink(src.join("unrelated.txt"),src.join("fetch.err")).map_err(|_|fail("fixture symlink"))?;
+  symlink(src.join("unrelated.txt"),src.join("fetch-new.err")).map_err(|_|fail("fixture symlink"))?;
   export_diagnostics(&src,&dest,"synthetic prior failure",false)?;
   let report=fs::read_to_string(dest.join(DIAG_NAME)).map_err(|_|fail("fixture read"))?;
   for (idx,variant) in ["Busy","UnsupportedKernel","InvalidRequest","Conflict","UnsafePath","GrantMismatch"].iter().enumerate(){
    if !report.contains(&format!("src/production_dispatch.rs:{}:9",100+idx))||!report.contains(&format!("value: {variant}"))||!report.contains(&format!("left: Err({variant})")){return Err(fail("libtest failure block lost"))}
   }
-  if report.contains("raw unrelated diagnostic marker")||!report.contains("right: Ok(())")||!report.contains("mismatched types at src/lib.rs:42")||!report.contains("fetch.err: unavailable or unsafe")||report.contains("/root/private")||report.contains("synthetic-do-not-disclose")||report.contains("example.invalid")||report.contains("unrelated private fixture")||export_diagnostics(&src,&dest,"replacement refused",false).is_ok(){return Err(fail("diagnostic fixture failed"))}
+  if report.contains("raw unrelated diagnostic marker")||!report.contains("right: Ok(())")||!report.contains("mismatched types at src/lib.rs:42")||!report.contains("fetch-new.err: unavailable or unsafe")||report.contains("/root/private")||report.contains("synthetic-do-not-disclose")||report.contains("example.invalid")||report.contains("unrelated private fixture")||export_diagnostics(&src,&dest,"replacement refused",false).is_ok(){return Err(fail("diagnostic fixture failed"))}
   if fs::read_to_string(dest.join(DIAG_NAME)).map_err(|_|fail("fixture read"))?!=report{return Err(fail("report overwritten"))}
   Ok(())
  })();
