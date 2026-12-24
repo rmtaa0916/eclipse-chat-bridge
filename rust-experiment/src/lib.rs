@@ -85,3 +85,17 @@ pub mod legacy_docs_transport;
 
 #[cfg(target_os="linux")]
 pub mod legacy_runtime_stage;
+
+#[cfg(target_os="linux")]
+pub mod managed_native_stage;
+
+#[cfg(target_os="linux")]
+pub mod review_registry;
+#[cfg(target_os="linux")]
+pub mod managed_runtime;
+#[cfg(target_os="linux")]
+pub mod legacy_rolling;
+
+pub mod terminal_dashboard;
+#[cfg(target_os="linux")]
+pub mod android_notifications;

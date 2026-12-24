@@ -44,6 +44,21 @@ fn terminal(g:&mut Gate,d:&Dispatcher,b:&ApprovalBinding,r:&ExtendedRequest,h:&s
 /// no generic polling, no new grants, no retry of execution. On any uncertain
 /// outcome preserve the local hold and require independently verified recovery.
 pub fn run_native_once(session:&mut NativeLegacySession,g:&mut Gate,d:&mut Dispatcher,b:&ApprovalBinding,r:&ExtendedRequest,previous_display:Option<&Value>)->Result<CycleResult>{
+    let (proof,receipt,rd)=execute_native_terminal(session,g,d,b,r,||{})?;
+    publish_terminal(session,&proof,&receipt,previous_display,&rd,true)
+}
+/// Same guarded native execution but intentionally separate from document
+/// delivery. Managed rolling journals must read the independently persisted
+/// receipt and corresponding terminal gate digest; never replay the action.
+pub fn execute_native_unpublished(session:&mut NativeLegacySession,g:&mut Gate,d:&mut Dispatcher,b:&ApprovalBinding,r:&ExtendedRequest)->Result<String>{
+    execute_native_terminal(session,g,d,b,r,||{}).map(|(_,_,digest)|digest)
+}
+/// Nonblocking local event hook after an exact fresh request is accepted and
+/// resource/lease checks pass. Notification failure must not affect dispatch.
+pub fn execute_native_unpublished_with_ready(session:&mut NativeLegacySession,g:&mut Gate,d:&mut Dispatcher,b:&ApprovalBinding,r:&ExtendedRequest,on_ready:impl FnOnce())->Result<String>{
+    execute_native_terminal(session,g,d,b,r,on_ready).map(|(_,_,digest)|digest)
+}
+fn execute_native_terminal(session:&mut NativeLegacySession,g:&mut Gate,d:&mut Dispatcher,b:&ApprovalBinding,r:&ExtendedRequest,on_ready:impl FnOnce())->Result<(ReviewedObservation,DispatchReceipt,String)>{
     if session.document_id()!=b.doc_id||session.provider()!=r.protocol{return Err(Error::Scope)}
     let h=check_binding(b,r)?;verify_local(d,b,r,&h)?;resource_gate(r)?;
     let proof=session.observe_reviewed(r).map_err(|_|Error::Observation)?;
@@ -52,9 +67,10 @@ pub fn run_native_once(session:&mut NativeLegacySession,g:&mut Gate,d:&mut Dispa
     // Re-read after globally claiming; if revision or selector changed, no run.
     if session.revalidate_observation(&proof).is_err(){hold(g,&l);return Err(Error::Observation)}
     if resource_gate(r).is_err(){hold(g,&l);return Err(Error::Deferred)}
+    on_ready();
     let receipt=match d.dispatch_legacy_test(&proof,g,&l){Ok(v)=>v,Err(_)=>{hold(g,&l);return Err(Error::DispatchHold)}};
     let (receipt,rd)=match terminal(g,d,b,r,&h,&l,receipt){Ok(v)=>v,Err(e)=>{hold(g,&l);return Err(e)}};
-    publish_terminal(session,&proof,&receipt,previous_display,&rd,true)
+    Ok((proof,receipt,rd))
 }
 fn publish_terminal(session:&mut NativeLegacySession,proof:&ReviewedObservation,receipt:&DispatchReceipt,previous_display:Option<&Value>,rd:&str,executed:bool)->Result<CycleResult>{
     let _=proof.bind_terminal(receipt).map_err(|_|Error::ReceiptHold)?;
@@ -69,6 +85,20 @@ fn publish_terminal(session:&mut NativeLegacySession,proof:&ReviewedObservation,
 /// effects are reconciled first; unresolved effects stay held.
 pub fn recover_native_delivery(session:&mut NativeLegacySession,g:&mut Gate,d:&Dispatcher,b:&ApprovalBinding,r:&ExtendedRequest,previous_display:Option<&Value>)->Result<CycleResult>{
     if session.document_id()!=b.doc_id||session.provider()!=r.protocol{return Err(Error::Scope)}
+    let (receipt,rd)=recover_local_terminal(g,d,b,r)?;
+    let _=session.reconcile().map_err(|_|Error::DeliveryHold)?;
+    let confirmed=session.verify_terminal_receipt(r,&receipt).map_err(|_|Error::DeliveryHold)?;
+    if confirmed.location()!=ReceiptLocation::Missing{return Ok(CycleResult{receipt_digest:rd,delivery:Delivery::AlreadyVerified,executed:false})}
+    let outcome=session.latest_reviewed(r,&receipt,previous_display).map_err(|_|Error::DeliveryHold)?;
+    let confirmed=session.verify_terminal_receipt(r,&receipt).map_err(|_|Error::DeliveryHold)?;
+    if confirmed.location()==ReceiptLocation::Missing{return Err(Error::DeliveryHold)}
+    Ok(CycleResult{receipt_digest:rd,delivery:match outcome{Outcome::Applied=>Delivery::Applied,Outcome::Unchanged=>Delivery::AlreadyVerified,Outcome::Reconciled=>Delivery::Reconciled},executed:false})
+}
+
+/// Receipt-only recovery. This can never perform execution or contact Docs.
+/// Used to reconcile a verified durable local terminal after an interrupted
+/// gate commit before handing it to the rolling per-provider delivery queue.
+pub fn recover_local_terminal(g:&mut Gate,d:&Dispatcher,b:&ApprovalBinding,r:&ExtendedRequest)->Result<(DispatchReceipt,String)>{
     let h=check_binding(b,r)?;
     g.recover_expired(now()?).map_err(|_|Error::Gate)?;
     let receipt=d.verified_terminal_receipt(&b.doc_id,r,&b.grant_id,b.profile_digest.as_deref(),&h).map_err(|_|Error::ReceiptHold)?;
@@ -77,13 +107,7 @@ pub fn recover_native_delivery(session:&mut NativeLegacySession,g:&mut Gate,d:&D
         if !g.reconcile_dispatch_receipt(&b.doc_id,r,&h,d,&rd,now()?).map_err(|_|Error::ReceiptHold)?{return Err(Error::ReceiptHold)}
     }
     if g.terminal_digest(&b.doc_id,r).map_err(|_|Error::Gate)?.map(|q|q.receipt_digest)!=Some(rd.clone()){return Err(Error::ReceiptHold)}
-    let _=session.reconcile().map_err(|_|Error::DeliveryHold)?;
-    let confirmed=session.verify_terminal_receipt(r,&receipt).map_err(|_|Error::DeliveryHold)?;
-    if confirmed.location()!=ReceiptLocation::Missing{return Ok(CycleResult{receipt_digest:rd,delivery:Delivery::AlreadyVerified,executed:false})}
-    let outcome=session.latest_reviewed(r,&receipt,previous_display).map_err(|_|Error::DeliveryHold)?;
-    let confirmed=session.verify_terminal_receipt(r,&receipt).map_err(|_|Error::DeliveryHold)?;
-    if confirmed.location()==ReceiptLocation::Missing{return Err(Error::DeliveryHold)}
-    Ok(CycleResult{receipt_digest:rd,delivery:match outcome{Outcome::Applied=>Delivery::Applied,Outcome::Unchanged=>Delivery::AlreadyVerified,Outcome::Reconciled=>Delivery::Reconciled},executed:false})
+    Ok((receipt,rd))
 }
 
 #[cfg(test)]mod tests{

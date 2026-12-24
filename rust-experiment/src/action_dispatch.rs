@@ -21,6 +21,8 @@ use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},
 
 const VERSION:&str="rust-unified-dispatch-staging-v1";
 const LEGACY_PREFIX:&str="rust-stage-legacy-dispatch-";
+const REVIEW_PREFIX:&str="rust-stage-review-dispatch-";
+const REVIEW_VERSION:&str="rust-reviewed-dispatch-test-v1";
 const LEGACY_VERSION:&str="rust-unified-dispatch-legacy-test-v1";
 const DB:&str="dispatch.sqlite";
 const MAX_GRANTS:i64=128;
@@ -140,6 +142,10 @@ fn validate(req:&ExtendedRequest,scope:DispatchScope)->Result<()>{
     if let DispatchScope::Legacy(p)=scope{
         if req.protocol!=p||!matches!(&req.action,ExtendedAction::Existing(_)|ExtendedAction::Run{..}){return Err(Error::InvalidRequest)}
     }
+    if let DispatchScope::Reviewed(p)=scope{
+        if req.protocol!=p{return Err(Error::InvalidRequest)}
+        if matches!(&req.action,ExtendedAction::Run{timeout_seconds,..} if *timeout_seconds>60){return Err(Error::InvalidRequest)}
+    }
     if req.device_requirement!=DeviceRequirement::Background{return Err(Error::DeviceDenied)}
     Ok(())
 }
@@ -169,20 +175,22 @@ fn profile_error(e:approved_runner::Error)->Error{
     }
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum DispatchScope{Fixture,Legacy(Protocol)}
+enum DispatchScope{Fixture,Legacy(Protocol),Reviewed(Protocol)}
 impl DispatchScope{
-    fn valid_id(self,id:&str)->bool{match self{Self::Fixture=>valid_id(id),Self::Legacy(_)=>protocol::valid_id(id)}}
+    fn valid_id(self,id:&str)->bool{match self{Self::Fixture=>valid_id(id),Self::Legacy(_)|Self::Reviewed(_)=>protocol::valid_id(id)}}
     fn valid_root(self,path:&Path)->bool{
         path.file_name().and_then(|x|x.to_str()).is_some_and(|s|match self{
-            Self::Fixture=>s.starts_with("rust-stage-")&&!s.starts_with(LEGACY_PREFIX),
+            Self::Fixture=>s.starts_with("rust-stage-")&&!s.starts_with(LEGACY_PREFIX)&&!s.starts_with(REVIEW_PREFIX),
             Self::Legacy(_)=>s.starts_with(LEGACY_PREFIX),
+            Self::Reviewed(_)=>s.starts_with(REVIEW_PREFIX),
         })
     }
     fn version(self,root:&Path)->Result<String>{match self{
         Self::Fixture=>Ok(VERSION.into()),
-        Self::Legacy(p)=>{
+        Self::Legacy(p)|Self::Reviewed(p)=>{
+            let version=if matches!(self,Self::Reviewed(_)){REVIEW_VERSION}else{LEGACY_VERSION};
             let md=fs::symlink_metadata(root).map_err(|_|Error::UnsafeState)?;
-            Ok(format!("{LEGACY_VERSION}:{}:{}:{}:{:x}",provider(p),md.dev(),md.ino(),Sha256::digest(root.as_os_str().as_encoded_bytes())))
+            Ok(format!("{version}:{}:{}:{}:{:x}",provider(p),md.dev(),md.ino(),Sha256::digest(root.as_os_str().as_encoded_bytes())))
         }
     }}
 }
@@ -198,6 +206,11 @@ impl Dispatcher{
     /// separately supplied live-ID deny list and test-ID configuration.
     pub fn create_legacy_test(root:&Path,gate:&LegacyTestGate)->Result<Self>{
         Self::create_scoped(root,gate.id(),DispatchScope::Legacy(gate.provider()))
+    }
+    /// Separate registry-reviewed test scope with bounded context actions.
+    /// Exact grants can only be provisioned by the owner-local registry.
+    pub fn create_reviewed_test(root:&Path,gate:&LegacyTestGate)->Result<Self>{
+        Self::create_scoped(root,gate.id(),DispatchScope::Reviewed(gate.provider()))
     }
     fn create_scoped(root:&Path,expected_doc_id:&str,scope:DispatchScope)->Result<Self>{
         if !valid_doc(expected_doc_id){return Err(Error::WrongDocument)}
@@ -223,7 +236,7 @@ impl Dispatcher{
                 fingerprint TEXT NOT NULL,operation TEXT NOT NULL,issued INTEGER NOT NULL,expires INTEGER NOT NULL,
                 state TEXT NOT NULL CHECK(state IN ('PREPARING','APPROVED','RUNNING','TERMINAL')),receipt TEXT);")?;
         conn.execute("INSERT INTO identity VALUES (?1,?2)",params![version,expected_doc_id])?;
-        if matches!(scope,DispatchScope::Legacy(_)){conn.execute_batch("CREATE TABLE legacy_approval_bindings(id TEXT PRIMARY KEY,digest TEXT NOT NULL);")?;}
+        if matches!(scope,DispatchScope::Legacy(_)|DispatchScope::Reviewed(_)){conn.execute_batch("CREATE TABLE legacy_approval_bindings(id TEXT PRIMARY KEY,digest TEXT NOT NULL);")?;}
         sync_dir(root)?;
         Ok(Self{root:root.to_owned(),doc_id:expected_doc_id.to_owned(),scope,conn,read,policy,scripts,_lock:lock})
     }
@@ -232,6 +245,9 @@ impl Dispatcher{
     }
     pub fn open_legacy_test(root:&Path,gate:&LegacyTestGate)->Result<Self>{
         Self::open_scoped(root,gate.id(),DispatchScope::Legacy(gate.provider()))
+    }
+    pub fn open_reviewed_test(root:&Path,gate:&LegacyTestGate)->Result<Self>{
+        Self::open_scoped(root,gate.id(),DispatchScope::Reviewed(gate.provider()))
     }
     fn open_scoped(root:&Path,expected_doc_id:&str,scope:DispatchScope)->Result<Self>{
         if !valid_doc(expected_doc_id){return Err(Error::WrongDocument)}
@@ -260,7 +276,7 @@ impl Dispatcher{
     /// Stable identity for one independently provisioned legacy test root.
     /// Checked against private filesystem identity and durable DB identity.
     pub fn dispatch_root_digest(&self)->Result<String>{
-        if !matches!(self.scope,DispatchScope::Legacy(_)){return Err(Error::UnsafeState)}
+        if !matches!(self.scope,DispatchScope::Legacy(_)|DispatchScope::Reviewed(_)){return Err(Error::UnsafeState)}
         safe_dir(&self.root)?;let version=self.scope.version(&self.root)?;
         let marker=format!("{version}\n{}\n",self.doc_id);
         if read_private(&self.root.join("dispatch-identity"),512)?!=marker.as_bytes(){return Err(Error::UnsafeState)}
@@ -314,6 +330,18 @@ impl Dispatcher{
     /// and remotely observed text. Same immutable binding is stored separately.
     pub fn approve_legacy_local(&mut self,binding:&ApprovalBinding,reviewed:&ExtendedRequest)->Result<()> {
         if !matches!(self.scope,DispatchScope::Legacy(_)){return Err(Error::InvalidGrant)}
+        self.approve_exact_binding(binding,reviewed)
+    }
+    pub(crate) fn verify_reviewed_scope(&self,doc:&str,p:Protocol,profile:Option<&str>)->Result<String>{
+        if self.scope!=DispatchScope::Reviewed(p)||self.doc_id!=doc{return Err(Error::WrongDocument)}
+        if let Some(digest)=profile{self.load_local_profile(digest)?.verify_identities().map_err(|_|Error::GrantMismatch)?;}
+        self.dispatch_root_digest()
+    }
+    pub(crate) fn approve_registry_local(&mut self,binding:&ApprovalBinding,reviewed:&ExtendedRequest)->Result<()> {
+        self.verify_reviewed_scope(&binding.doc_id,reviewed.protocol,binding.profile_digest.as_deref())?;
+        self.approve_exact_binding(binding,reviewed)
+    }
+    fn approve_exact_binding(&mut self,binding:&ApprovalBinding,reviewed:&ExtendedRequest)->Result<()> {
         validate(reviewed,self.scope)?;
         if binding.doc_id!=self.doc_id||binding.provider!=provider(reviewed.protocol)||binding.request_id!=reviewed.id||
            binding.fingerprint!=reviewed.fingerprint||binding.action!=operation(&reviewed.action)||!protocol::valid_id(&binding.epoch)||
@@ -422,7 +450,7 @@ impl Dispatcher{
         Ok(digest)
     }
     fn verify_legacy_binding(&self,doc:&str,request:&ExtendedRequest,grant_id:&str,profile_digest:Option<&str>,approval_digest:&str)->Result<()> {
-        if !matches!(self.scope,DispatchScope::Legacy(_))||doc!=self.doc_id{return Err(Error::WrongDocument)}
+        if !matches!(self.scope,DispatchScope::Legacy(_)|DispatchScope::Reviewed(_))||doc!=self.doc_id{return Err(Error::WrongDocument)}
         validate(request,self.scope)?;
         if !valid_profile_digest(approval_digest){return Err(Error::GrantMismatch)}
         let row:Option<(String,String,String,String,String)>=self.conn.query_row(
@@ -460,7 +488,7 @@ impl Dispatcher{
     }
     fn dispatch_legacy_observation(&mut self,observation:&ReviewedObservation,global:&mut global_admission::Gate,lease:&ExecutionLease)->Result<DispatchReceipt>{
         let request=observation.reviewed_request();let doc=observation.document_id();
-        if self.scope!=DispatchScope::Legacy(observation.provider())||observation.request_id()!=request.id||observation.fingerprint()!=request.fingerprint{return Err(Error::WrongDocument)}
+        if !matches!(self.scope,DispatchScope::Legacy(p)|DispatchScope::Reviewed(p) if p==observation.provider())||observation.request_id()!=request.id||observation.fingerprint()!=request.fingerprint{return Err(Error::WrongDocument)}
         self.verify_approved_binding(doc,request,&lease.grant_id,lease.profile_digest.as_deref(),&lease.approval_digest)?;
         if !global.verify_execution_lease(lease,doc,request,&lease.grant_id,&lease.approval_digest,lease.profile_digest.as_deref(),now()?).map_err(|_|Error::GrantMismatch)?{
             return Err(Error::GrantMismatch)

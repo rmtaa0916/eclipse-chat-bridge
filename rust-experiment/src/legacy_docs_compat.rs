@@ -370,7 +370,7 @@ pub(crate) fn revalidate_reviewed(route:&Route,doc:&Snapshot,proof:&ReviewedObse
     Ok(())
 }
 #[cfg(target_os="linux")]
-fn bind_local_terminal(route:&Route,reviewed:&extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt)->std::result::Result<LocalTerminal,ObservationError>{
+pub(crate) fn bind_local_terminal(route:&Route,reviewed:&extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt)->std::result::Result<LocalTerminal,ObservationError>{
     exact_local(route,reviewed)?;
     let action=reviewed.payload.get("action").and_then(Value::as_str).ok_or(ObservationError::LocalSelector)?;
     if receipt.request_id!=reviewed.id||receipt.fingerprint!=reviewed.fingerprint||receipt.action!=action||
@@ -383,7 +383,7 @@ fn bind_local_terminal(route:&Route,reviewed:&extended::ExtendedRequest,receipt:
 }
 #[cfg(target_os="linux")]
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]
-pub enum ReceiptLocation{Missing,LatestVerified,RecoveryVerified,HistoricalVerified,LatestAndRecoveryVerified}
+pub enum ReceiptLocation{Missing,LatestVerified,RecoveryVerified,HistoricalVerified,LatestAndRecoveryVerified,LatestAndHistoricalVerified}
 /// Separate terminal readback proof. NOT a new-execution observation. Exact
 /// durable local receipt provenance remains the caller/global gate's job.
 #[cfg(target_os="linux")]
@@ -403,6 +403,10 @@ impl TerminalObservation{
 }
 #[cfg(target_os="linux")]
 pub(crate) fn observe_terminal(route:&Route,doc:&Snapshot,reviewed:&extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt)->std::result::Result<TerminalObservation,ObservationError>{
+    observe_terminal_policy(route,doc,reviewed,receipt,false)
+}
+#[cfg(target_os="linux")]
+pub(crate) fn observe_terminal_policy(route:&Route,doc:&Snapshot,reviewed:&extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt,allow_preservation_transition:bool)->std::result::Result<TerminalObservation,ObservationError>{
     let terminal=bind_local_terminal(route,reviewed,receipt)?;
     let l=observation_layout(route,doc)?;
     // Removal after execution is allowed for exact durable receipt recovery.
@@ -429,6 +433,7 @@ pub(crate) fn observe_terminal(route:&Route,doc:&Snapshot,reviewed:&extended::Ex
         // The legacy recovery journal is deliberately independent of the
         // replaceable latest display; exact matching copies are recognized.
         (true,true,false)=>ReceiptLocation::LatestAndRecoveryVerified,
+        (true,false,true) if allow_preservation_transition&&route.protocol==Protocol::Gemini=>ReceiptLocation::LatestAndHistoricalVerified,
         _=>return Err(ObservationError::Ambiguous),
     };
     Ok(TerminalObservation{terminal,location,revision:doc.revision.clone(),snapshot_sha:sha(&l.body)})
@@ -556,6 +561,30 @@ fn plan(route:&Route,doc:&Snapshot,l:&Layout,a:usize,b:usize,replacement:String)
     if !after.ends_with('\n'){return Err(Error::InvalidStructure);}
     Ok(Plan{patch:Patch{required_revision:doc.revision.clone(),start:1+l.body[..a].encode_utf16().count(),end:1+l.body[..b].encode_utf16().count(),insert:replacement},
         before:l.body.clone(),after,doc:route.doc.clone(),protocol:route.protocol})
+}
+#[cfg(target_os="linux")]
+pub(crate) fn local_display(route:&Route,terminal:&LocalTerminal)->Result<Value>{
+    terminal.check(route)?;
+    if route.protocol==Protocol::Chatgpt{chat_display(terminal)}else{gem_display(terminal)}
+}
+/// Controlled rolling preservation: append the exact previously displayed
+/// Gemini receipt as a legacy historical response. No original frame deleted.
+/// An exact duplicate is recognized only for the caller's durable transition.
+#[cfg(target_os="linux")]
+pub(crate) fn plan_preserve_gemini_history(route:&Route,doc:&Snapshot,reviewed:&extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt)->Result<Option<Plan>>{
+    if route.protocol!=Protocol::Gemini{return Err(Error::WrongRoute);}
+    let terminal=observe_terminal_policy(route,doc,reviewed,receipt,true).map_err(|_|Error::InvalidEvidence)?;
+    match terminal.location(){
+        ReceiptLocation::LatestAndHistoricalVerified|ReceiptLocation::HistoricalVerified=>return Ok(None),
+        ReceiptLocation::LatestVerified=>{},
+        _=>return Err(Error::InvalidEvidence),
+    }
+    let l=layout(route,doc)?;
+    let desired=local_display(route,terminal.terminal())?;
+    let body=serde_json::to_string_pretty(&desired).map_err(|_|Error::InvalidJson)?;
+    if body.len()+GEM_RESP_START.len()+GEM_RESP_END.len()+2>128*1024{return Err(Error::Capacity);}
+    let end=l.body.len()-1;
+    plan(route,doc,&l,end,end,format!("\n{GEM_RESP_START}\n{body}\n{GEM_RESP_END}\n")).map(Some)
 }
 /// Existing managed latest slot only. Any old nonempty body must agree exactly
 /// with supplied local previous-display evidence before replacement. Historical

@@ -8,7 +8,7 @@ use std::{fs::{self,OpenOptions},os::unix::fs::{MetadataExt,PermissionsExt,OpenO
 pub const NATIVE_TEST_MARKER:&str="RUST_BRIDGE_LEGACY_NATIVE_TEST_V1";
 const APP_ID:i64=0x524c4a4c;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Error {Route,Layout,Journal,Plan,Conflict,Hold,Transport,Uncertain,Observation(legacy::ObservationError)}
+pub enum Error {Route,Layout,Journal,Plan,Conflict,Hold,Transport,Uncertain,AuthUnavailable,AuthDenied,Observation(legacy::ObservationError)}
 pub type Result<T>=std::result::Result<T,Error>;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Outcome{Applied,Unchanged,Reconciled}
@@ -143,7 +143,7 @@ pub(crate) trait LegacyWire{
     fn fetch(&mut self,gate:&LegacyTestGate)->docs_sync::Result<Snapshot>;
     fn post(&mut self,gate:&LegacyTestGate,plan:&Plan,snapshot:&Snapshot)->docs_sync::Result<()>;
 }
-struct Session<W>{gate:LegacyTestGate,journal:IntentJournal,wire:W}
+pub(crate) struct Session<W>{gate:LegacyTestGate,journal:IntentJournal,wire:W}
 impl<W:LegacyWire> Session<W>{
     fn read(&mut self)->Result<Snapshot>{
         let doc=self.wire.fetch(&self.gate).map_err(|_|Error::Transport)?;self.gate.validate(&doc)?;Ok(doc)
@@ -205,6 +205,20 @@ impl NativeLegacySession{
     }
     pub fn document_id(&self)->&str{self.inner.gate.id()}
     pub fn provider(&self)->Protocol{self.inner.gate.provider()}
+    /// Explicit staged native OAuth refresh, never retry an unknown mutation.
+    pub fn refresh_from<T:crate::auth::RefreshTransport>(&mut self,auth:&mut crate::auth::AuthProvider<T>)->Result<()>{
+        let token=auth.access_token().map_err(|e|if matches!(e,crate::auth::AuthError::Unavailable){Error::AuthUnavailable}else{Error::AuthDenied})?.to_owned();
+        self.inner.wire.replace_token(token).map_err(|_|Error::AuthDenied)
+    }
+    pub fn metadata_revision(&mut self)->Result<Option<String>>{
+        self.inner.wire.metadata_revision(&self.inner.gate).map_err(|_|Error::Transport)
+    }
+    pub fn last_diagnostic(&self)->Option<crate::docs_http::HttpDiagnostic>{self.inner.wire.diagnostic()}
+    pub fn inspect_revisioned(&mut self)->Result<(String,legacy::Inspection)>{
+        let doc=self.inner.read()?;
+        let result=legacy::inspect(self.inner.gate.route(),&doc).map_err(|_|Error::Layout)?;
+        Ok((doc.revision,result))
+    }
     pub fn inspect(&mut self)->Result<legacy::Inspection>{
         let doc=self.inner.read()?;legacy::inspect(self.inner.gate.route(),&doc).map_err(|_|Error::Layout)
     }
@@ -244,6 +258,56 @@ impl NativeLegacySession{
     }
 }
 
+impl<W:LegacyWire> crate::legacy_rolling::RollingSession for Session<W>{
+    fn route(&self)->&Route{self.gate.route()}
+    fn provider(&self)->Protocol{self.gate.provider()}
+    fn reconcile(&mut self)->Result<Outcome>{Session::reconcile(self)}
+    fn observe_batch(&mut self,rows:&[crate::legacy_rolling::Row])->Result<(legacy::Inspection,Vec<legacy::TerminalObservation>)>{
+        if self.journal.pending(&self.gate)?.is_some(){return Err(Error::Hold);}
+        let d=self.read()?;
+        let inspection=legacy::inspect(self.gate.route(),&d).map_err(|_|Error::Layout)?;
+        let evidence=rows.iter().map(|row|legacy::observe_terminal_policy(self.gate.route(),&d,&row.request,&row.receipt,row.preservation_allowed()).map_err(Error::Observation)).collect::<Result<Vec<_>>>()?;
+        Ok((inspection,evidence))
+    }
+    fn verify(&mut self,r:&crate::protocol::extended::ExtendedRequest,v:&crate::action_dispatch::DispatchReceipt,allow:bool)->Result<legacy::TerminalObservation>{
+        if self.journal.pending(&self.gate)?.is_some(){return Err(Error::Hold);}
+        let d=self.read()?;
+        legacy::observe_terminal_policy(self.gate.route(),&d,r,v,allow).map_err(Error::Observation)
+    }
+    fn preserve_gemini(&mut self,r:&crate::protocol::extended::ExtendedRequest,v:&crate::action_dispatch::DispatchReceipt)->Result<Outcome>{
+        self.apply(|route,doc|legacy::plan_preserve_gemini_history(route,doc,r,v))
+    }
+    fn preserve_chat(&mut self,t:&LocalTerminal,known:&[Value])->Result<Outcome>{
+        self.apply(|route,doc|legacy::plan_recovery(route,doc,t,known))
+    }
+    fn latest(&mut self,r:&crate::protocol::extended::ExtendedRequest,v:&crate::action_dispatch::DispatchReceipt,previous:Option<&Value>)->Result<Outcome>{
+        self.apply(|route,doc|{
+            let evidence=legacy::observe_terminal(route,doc,r,v).map_err(|_|legacy::Error::InvalidEvidence)?;
+            if evidence.location()!=legacy::ReceiptLocation::Missing{return Ok(None);}
+            legacy::plan_latest(route,doc,evidence.terminal(),previous)
+        })
+    }
+}
+impl crate::legacy_rolling::RollingSession for NativeLegacySession{
+    fn route(&self)->&Route{self.inner.gate.route()}
+    fn provider(&self)->Protocol{self.inner.gate.provider()}
+    fn reconcile(&mut self)->Result<Outcome>{NativeLegacySession::reconcile(self)}
+    fn observe_batch(&mut self,rows:&[crate::legacy_rolling::Row])->Result<(legacy::Inspection,Vec<legacy::TerminalObservation>)>{
+        crate::legacy_rolling::RollingSession::observe_batch(&mut self.inner,rows)
+    }
+    fn verify(&mut self,r:&crate::protocol::extended::ExtendedRequest,v:&crate::action_dispatch::DispatchReceipt,allow:bool)->Result<legacy::TerminalObservation>{
+        crate::legacy_rolling::RollingSession::verify(&mut self.inner,r,v,allow)
+    }
+    fn preserve_gemini(&mut self,r:&crate::protocol::extended::ExtendedRequest,v:&crate::action_dispatch::DispatchReceipt)->Result<Outcome>{
+        crate::legacy_rolling::RollingSession::preserve_gemini(&mut self.inner,r,v)
+    }
+    fn preserve_chat(&mut self,t:&LocalTerminal,known:&[Value])->Result<Outcome>{
+        crate::legacy_rolling::RollingSession::preserve_chat(&mut self.inner,t,known)
+    }
+    fn latest(&mut self,r:&crate::protocol::extended::ExtendedRequest,v:&crate::action_dispatch::DispatchReceipt,previous:Option<&Value>)->Result<Outcome>{
+        self.latest_reviewed(r,v,previous)
+    }
+}
 /// Synthetic mock rehearsal only, callable without a token or network. It
 /// exercises both provider layouts through the same durable-intent orchestration.
 pub fn mock_smoke()->Result<()>{
@@ -449,6 +513,107 @@ mod tests{
         assert_eq!(s.reconcile(),Ok(Outcome::Reconciled));
         assert_eq!(s.verify_terminal_receipt(&request,&terminal(&request)).unwrap().location(),legacy::ReceiptLocation::LatestVerified);
         assert_eq!(s.wire.posts,1);
+    }
+    fn second_reviewed(p:Protocol)->crate::protocol::extended::ExtendedRequest{
+        crate::protocol::extended::parse_extended_request(p,&serde_json::json!({"id":"ordinary-request-002","action":"read_file","path":"second-fixture.txt"}).to_string()).unwrap()
+    }
+    fn receipt_sha(r:&crate::action_dispatch::DispatchReceipt)->String{
+        use sha2::{Digest,Sha256};format!("{:x}",Sha256::digest(serde_json::to_vec(r).unwrap()))
+    }
+    #[test]fn rolling_two_ordinary_requests_both_providers_preserve_remote_history(){
+        use crate::legacy_rolling::{RollingJournal,RollingOutcome};
+        for p in [Protocol::Chatgpt,Protocol::Gemini]{
+            let mut s=setup(p);let first=reviewed(p);let second=second_reviewed(p);
+            append_body(&mut s,&request_frame(&first));append_body(&mut s,&request_frame(&second));
+            let r1=terminal(&first);let r2=terminal(&second);
+            let mut j=RollingJournal::memory().unwrap();
+            j.record_fixture(s.gate.route(),&first,&r1).unwrap();
+            j.record_fixture(s.gate.route(),&second,&r2).unwrap();
+            assert_eq!(j.pending_count_for(s.gate.id()).unwrap(),2);
+            assert_eq!(j.deliver_with(&mut s).unwrap(),RollingOutcome::Applied);
+            assert_eq!(j.deliver_with(&mut s).unwrap(),RollingOutcome::Applied);
+            assert!(j.is_confirmed(s.gate.id(),&first.id,&receipt_sha(&r1)).unwrap());
+            assert!(j.is_confirmed(s.gate.id(),&second.id,&receipt_sha(&r2)).unwrap());
+            assert_eq!(j.pending_count_for(s.gate.id()).unwrap(),0);
+            assert_eq!(s.verify_terminal_receipt(&first,&r1).unwrap().location(),if p==Protocol::Chatgpt{legacy::ReceiptLocation::RecoveryVerified}else{legacy::ReceiptLocation::HistoricalVerified});
+            assert_eq!(s.verify_terminal_receipt(&second,&r2).unwrap().location(),legacy::ReceiptLocation::LatestVerified);
+            assert!(s.wire.doc.runs[0].text.contains("Preserve history."));
+            let posts=s.wire.posts;assert_eq!(posts,3);
+            assert_eq!(j.deliver_with(&mut s).unwrap(),RollingOutcome::Idle);assert_eq!(s.wire.posts,posts);
+        }
+    }
+    #[test]fn rolling_unknown_prior_slot_holds_without_overwrite(){
+        use crate::legacy_rolling::{RollingJournal,Error as RollError};
+        let mut s=setup(Protocol::Chatgpt);let first=reviewed(Protocol::Chatgpt);
+        append_body(&mut s,&request_frame(&first));
+        edit_body(&mut s,&format!("{}\n{{}}\n{}",crate::docs_sync::CHAT_START,crate::docs_sync::CHAT_END),
+            &format!("{}\n{}\n{}",crate::docs_sync::CHAT_START,serde_json::json!({"id":"unknown-old-001","result":{"status":"completed"}}),crate::docs_sync::CHAT_END));
+        let mut j=RollingJournal::memory().unwrap();
+        j.record_fixture(s.gate.route(),&first,&terminal(&first)).unwrap();
+        let before=s.wire.doc.clone();
+        assert_eq!(j.deliver_with(&mut s),Err(RollError::DeliveryHold));assert_eq!(s.wire.doc,before);assert_eq!(s.wire.posts,0);
+    }
+    #[test]fn rolling_unknown_preservation_ack_reconciles_before_new_latest(){
+        use crate::legacy_rolling::{RollingJournal,RollingOutcome,Error as RollError};
+        for p in [Protocol::Chatgpt,Protocol::Gemini]{
+            let mut s=setup(p);let first=reviewed(p);let second=second_reviewed(p);
+            append_body(&mut s,&request_frame(&first));append_body(&mut s,&request_frame(&second));
+            let r1=terminal(&first);let r2=terminal(&second);let mut j=RollingJournal::memory().unwrap();
+            j.record_fixture(s.gate.route(),&first,&r1).unwrap();j.record_fixture(s.gate.route(),&second,&r2).unwrap();
+            assert_eq!(j.deliver_with(&mut s).unwrap(),RollingOutcome::Applied);
+            s.wire.unknown=true;s.wire.apply_unknown=true;
+            assert_eq!(j.deliver_with(&mut s),Err(RollError::DeliveryHold));assert_eq!(s.wire.posts,2);
+            s.wire.unknown=false;
+            assert_eq!(j.deliver_with(&mut s).unwrap(),RollingOutcome::Reconciled);assert_eq!(s.wire.posts,2);
+            assert_eq!(j.deliver_with(&mut s).unwrap(),RollingOutcome::Applied);assert_eq!(s.wire.posts,3);
+            assert!(j.is_confirmed(s.gate.id(),&second.id,&receipt_sha(&r2)).unwrap());
+        }
+    }
+    #[test]fn rolling_concurrent_revision_refusal_keeps_old_latest(){
+        use crate::legacy_rolling::{RollingJournal,RollingOutcome,Error as RollError};
+        let p=Protocol::Gemini;let mut s=setup(p);let first=reviewed(p);let second=second_reviewed(p);
+        append_body(&mut s,&request_frame(&first));append_body(&mut s,&request_frame(&second));
+        let r1=terminal(&first);let r2=terminal(&second);let mut j=RollingJournal::memory().unwrap();
+        j.record_fixture(s.gate.route(),&first,&r1).unwrap();j.record_fixture(s.gate.route(),&second,&r2).unwrap();
+        assert_eq!(j.deliver_with(&mut s).unwrap(),RollingOutcome::Applied);
+        s.wire.conflict=true;assert_eq!(j.deliver_with(&mut s),Err(RollError::DeliveryHold));assert_eq!(s.wire.posts,1);
+        assert_eq!(s.verify_terminal_receipt(&first,&r1).unwrap().location(),legacy::ReceiptLocation::LatestVerified);
+        s.wire.conflict=false;append_body(&mut s,"concurrent outside edit\n");
+        assert_eq!(j.deliver_with(&mut s).unwrap(),RollingOutcome::Applied);assert_eq!(s.wire.posts,3);
+        assert!(j.is_confirmed(s.gate.id(),&second.id,&receipt_sha(&r2)).unwrap());
+    }
+    #[test]fn staged_native_oauth_mock_refresh_and_session_is_send(){
+        use std::{io::Write,os::unix::fs::DirBuilderExt,sync::{Arc,atomic::{AtomicUsize,Ordering}}};
+        use crate::auth::{self,AuthProvider,OAuthConfig,TokenReply,RefreshTransport};
+        fn require_send<T:Send>(){}require_send::<NativeLegacySession>();
+        static N:AtomicUsize=AtomicUsize::new(0);
+        let suffix=format!("{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed));
+        let authroot=std::env::temp_dir().join(format!("rust-stage-auth-rolling-{suffix}"));
+        let journalroot=std::env::temp_dir().join(format!("rust-stage-legacy-rolling-{suffix}"));
+        struct Cleanup(Vec<std::path::PathBuf>);impl Drop for Cleanup{fn drop(&mut self){for p in &self.0{let _=fs::remove_dir_all(p);}}}
+        let _c=Cleanup(vec![authroot.clone(),journalroot.clone()]);
+        for p in [&authroot,&journalroot]{fs::DirBuilder::new().mode(0o700).create(p).unwrap();}
+        let write=|name:&str,body:&str|{
+            let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).open(authroot.join(name)).unwrap();
+            f.write_all(body.as_bytes()).unwrap();f.sync_all().unwrap();
+        };
+        write("oauth-desktop.json",r#"{"installed":{"client_id":"synthetic-id","client_secret":"synthetic-secret","token_uri":"https://oauth2.googleapis.com/token"}}"#);
+        write("oauth-refresh.json",&serde_json::json!({"refresh_token":"synthetic-refresh","scope":auth::DOCS_SCOPE}).to_string());
+        struct MockRefresh(Arc<AtomicUsize>);
+        impl RefreshTransport for MockRefresh{
+            fn refresh(&mut self,_:&OAuthConfig,_:&str)->std::result::Result<TokenReply,auth::AuthError>{
+                self.0.fetch_add(1,Ordering::SeqCst);
+                Ok(serde_json::from_value(serde_json::json!({"access_token":"synthetic-access-token","expires_in":3600,"token_type":"Bearer","scope":auth::DOCS_SCOPE})).unwrap())
+            }
+        }
+        let calls=Arc::new(AtomicUsize::new(0));
+        let mut provider=AuthProvider::open(&authroot,MockRefresh(calls.clone())).unwrap();
+        let gate=fixture_gate(Protocol::Chatgpt).unwrap();let j=IntentJournal::create(&journalroot).unwrap();
+        // Construct native HTTPS adapter but never fetch or POST: only mock
+        // native OAuth wrapper token replacement, proving no real traffic.
+        let mut session=NativeLegacySession::open(gate,j,"synthetic-initial".into()).unwrap();
+        session.refresh_from(&mut provider).unwrap();session.refresh_from(&mut provider).unwrap();assert_eq!(calls.load(Ordering::SeqCst),1);
+        provider.invalidate();session.refresh_from(&mut provider).unwrap();assert_eq!(calls.load(Ordering::SeqCst),2);
     }
     #[test]fn both_providers_mock_roundtrip(){mock_smoke().unwrap();}
     #[test]fn live_ids_and_missing_marker_denied(){

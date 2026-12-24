@@ -22,7 +22,7 @@ pub enum HttpIssue { Network, Status(u16), Oversized, InvalidResponse }
 pub struct HttpDiagnostic { pub operation: HttpOperation, pub issue: HttpIssue }
 struct Reply {status:u16, body:Vec<u8>}
 enum Method {Get,Post}
-trait Backend {
+trait Backend: Send {
     fn send(&mut self, method:Method, url:&str, token:&str, body:Option<&str>, max_bytes:usize)->std::result::Result<Reply,()>;
 }
 struct Native {agent:ureq::Agent}
@@ -225,6 +225,9 @@ impl ReceiptTransport for GoogleDocsTransport{
 pub(crate) struct LegacyNativeWire{inner:GoogleDocsTransport}
 #[cfg(target_os="linux")]
 impl LegacyNativeWire{
+    pub(crate) fn replace_token(&mut self,token:String)->Result<()>{self.inner.replace_access_token(token)}
+    pub(crate) fn metadata_revision(&mut self,gate:&crate::legacy_docs_transport::LegacyTestGate)->Result<Option<String>>{self.inner.revision(gate.id())}
+    pub(crate) fn diagnostic(&self)->Option<HttpDiagnostic>{self.inner.last_diagnostic()}
     pub(crate) fn new(gate:&crate::legacy_docs_transport::LegacyTestGate,token:String)->Result<Self>{
         Ok(Self{inner:GoogleDocsTransport::new(gate.id(),gate.id(),token)?})
     }
@@ -252,7 +255,7 @@ mod tests {
     use super::*;
     use crate::docs_sync::{sync_chatgpt, Outcome, Poller, Poll};
     use serde_json::json;
-    use std::{cell::RefCell,collections::VecDeque,rc::Rc};
+    use std::{collections::VecDeque,sync::{Arc,Mutex}};
     const ID:&str="synthetic-test-document";
     const RID:&str="rustfixture-mocked";
     fn doc(body:&str,revision:&str)->Value {
@@ -264,17 +267,17 @@ mod tests {
     fn response(status:u16,value:Value)->std::result::Result<Reply,()> {
         Ok(Reply{status,body:value.to_string().into_bytes()})
     }
-    type Requests=Rc<RefCell<Vec<(String,Option<String>)>>>;
+    type Requests=Arc<Mutex<Vec<(String,Option<String>)>>>;
     struct Fake {answers:VecDeque<std::result::Result<Reply,()>>, requests:Requests}
     impl Backend for Fake {
         fn send(&mut self,_:Method,url:&str,token:&str,body:Option<&str>,_:usize)->std::result::Result<Reply,()> {
             assert_eq!(token,"synthetic-token");
-            self.requests.borrow_mut().push((url.into(),body.map(String::from)));
+            self.requests.lock().unwrap().push((url.into(),body.map(String::from)));
             self.answers.pop_front().expect("unexpected request")
         }
     }
     fn transport(answers:Vec<std::result::Result<Reply,()>>)->(GoogleDocsTransport,Requests) {
-        let requests=Rc::new(RefCell::new(vec![]));
+        let requests=Arc::new(Mutex::new(vec![]));
         let t=GoogleDocsTransport::with_backend(ID,ID,"synthetic-token".into(),Box::new(Fake{answers:answers.into(),requests:requests.clone()})).unwrap();
         (t,requests)
     }
@@ -302,7 +305,7 @@ mod tests {
             let receipt=fixture_receipt(&gate).unwrap();let previous=fixture_previous(provider);
             let plan=legacy_docs_compat::plan_latest(gate.route(),&snapshot,&receipt,previous.as_ref()).unwrap().unwrap();
             wire.post(&gate,&plan,&snapshot).unwrap();
-            let r=requests.borrow();assert_eq!(r.len(),2);assert!(r[1].0.ends_with(":batchUpdate"));
+            let r=requests.lock().unwrap();assert_eq!(r.len(),2);assert!(r[1].0.ends_with(":batchUpdate"));
             let posted:Value=serde_json::from_str(r[1].1.as_ref().unwrap()).unwrap();
             assert_eq!(posted["writeControl"]["requiredRevisionId"],"legacy-r1");
             assert_eq!(posted["requests"][0]["deleteContentRange"]["range"]["startIndex"],plan.bounds().0);
@@ -314,16 +317,16 @@ mod tests {
         assert!(matches!(GoogleDocsTransport::new("foo/bar","foo/bar","synthetic-token".into()),Err(Error::IdentityMismatch)));
         let (mut t,r)=transport(vec![]);
         assert_eq!(t.fetch("other"),Err(Error::IdentityMismatch));
-        assert!(r.borrow().is_empty());
+        assert!(r.lock().unwrap().is_empty());
     }
     #[test] fn metadata_then_full_then_skip() {
         let (mut t,r)=transport(vec![response(200,json!({"documentId":ID,"revisionId":"r1"})),response(200,doc(&sample(),"r1")),response(200,json!({"documentId":ID,"revisionId":"r1"}))]);
         let mut p=Poller::default();
         assert_eq!(p.poll(&mut t,ID, |_|Ok(())),Ok(Poll::Processed));
         assert_eq!(p.poll(&mut t,ID, |_|panic!("must skip")),Ok(Poll::Unchanged));
-        assert!(r.borrow()[0].0.ends_with(META_FIELDS));
-        assert!(r.borrow()[1].0.ends_with(BODY_FIELDS));
-        assert_eq!(r.borrow().len(),3);
+        assert!(r.lock().unwrap()[0].0.ends_with(META_FIELDS));
+        assert!(r.lock().unwrap()[1].0.ends_with(BODY_FIELDS));
+        assert_eq!(r.lock().unwrap().len(),3);
     }
     #[test] fn guarded_update_utf16_and_readback() {
         let value=json!({"status":"completed"});
@@ -332,29 +335,29 @@ mod tests {
         let after=before.replace("\nold\n",&result);
         let (mut t,r)=transport(vec![response(200,doc(&before,"r1")),response(200,json!({"documentId":ID})),response(200,doc(&after,"r2"))]);
         assert_eq!(sync_chatgpt(&mut t,ID,RID,&value),Ok(Outcome::Applied));
-        let patch:Value=serde_json::from_str(r.borrow()[1].1.as_ref().unwrap()).unwrap();
+        let patch:Value=serde_json::from_str(r.lock().unwrap()[1].1.as_ref().unwrap()).unwrap();
         assert_eq!(patch["writeControl"]["requiredRevisionId"],"r1");
         let start=before.find("\nold\n").unwrap();
         assert_eq!(patch["requests"][0]["deleteContentRange"]["range"]["startIndex"],1+before[..start].encode_utf16().count());
-        assert!(r.borrow()[1].0.ends_with(":batchUpdate"));
+        assert!(r.lock().unwrap()[1].0.ends_with(":batchUpdate"));
     }
     #[test] fn refuses_direct_edit_outside_slot() {
         let (mut t,r)=transport(vec![response(200,doc(&sample(),"r1"))]);
         t.fetch(ID).unwrap();
         assert_eq!(t.guarded_update(ID,&Patch{required_revision:"r1".into(),start:1,end:2,insert:"x".into()}),Err(Error::InvalidMarker));
-        assert_eq!(r.borrow().len(),1);
+        assert_eq!(r.lock().unwrap().len(),1);
     }
     #[test] fn refuses_nonfixture_result() {
         let (mut t,r)=transport(vec![response(200,doc(&sample(),"r1"))]);
         assert_eq!(sync_chatgpt(&mut t,ID,"other",&json!({})),Err(Error::InvalidPayload));
-        assert_eq!(r.borrow().len(),1);
+        assert_eq!(r.lock().unwrap().len(),1);
     }
     #[test] fn precondition_retries_other_edit_unknown_ack_never_retries() {
         let before=sample();let moved=format!("changed\n{before}");
         let (mut t,r)=transport(vec![response(200,doc(&before,"r1")),response(400,json!({"error":{"message":"revision mismatch"}})),response(200,doc(&moved,"r2")),Err(())]);
         assert_eq!(sync_chatgpt(&mut t,ID,RID,&json!({})),Err(Error::AmbiguousAcknowledgment));
-        assert_eq!(r.borrow().len(),4);
-        let patch:Value=serde_json::from_str(r.borrow()[3].1.as_ref().unwrap()).unwrap();
+        assert_eq!(r.lock().unwrap().len(),4);
+        let patch:Value=serde_json::from_str(r.lock().unwrap()[3].1.as_ref().unwrap()).unwrap();
         assert_eq!(patch["writeControl"]["requiredRevisionId"],"r2");
     }
     #[test] fn unmarked_or_duplicate_stage_marker_denies_write() {
@@ -362,18 +365,18 @@ mod tests {
             format!("{STAGING_MARKER}\n{}",sample())] {
             let (mut t,r)=transport(vec![response(200,doc(&before,"r1"))]);
             assert_eq!(sync_chatgpt(&mut t,ID,RID,&json!({})),Err(Error::InvalidMarker));
-            assert_eq!(r.borrow().len(),1);
+            assert_eq!(r.lock().unwrap().len(),1);
         }
     }
     #[test] fn oversized_or_bad_ack_never_replays() {
         let (mut t,r)=transport(vec![response(200,doc(&sample(),"r1")),
             Ok(Reply{status:200,body:vec![b'x';MAX_ACK_BYTES+1]})]);
         assert_eq!(sync_chatgpt(&mut t,ID,RID,&json!({})),Err(Error::AmbiguousAcknowledgment));
-        assert_eq!(r.borrow().len(),2);
+        assert_eq!(r.lock().unwrap().len(),2);
         let (mut t,r)=transport(vec![response(200,doc(&sample(),"r1")),
             response(200,json!({"documentId":"wrong"}))]);
         assert_eq!(sync_chatgpt(&mut t,ID,RID,&json!({})),Err(Error::AmbiguousAcknowledgment));
-        assert_eq!(r.borrow().len(),2);
+        assert_eq!(r.lock().unwrap().len(),2);
     }
     #[test] fn docs_title_subtitle_and_split_text_runs() {
         let chunks=[("TITLE","Rust Bridge Staging\n"),("SUBTITLE","Private synthetic test only\n"),
@@ -394,7 +397,7 @@ mod tests {
         let s=t.fetch(ID).unwrap();
         assert_eq!(s.runs.len(),5);
         assert_eq!(s.runs.last().unwrap().end,end);
-        assert!(!r.borrow()[0].0.contains("includeTabsContent"));
+        assert!(!r.lock().unwrap()[0].0.contains("includeTabsContent"));
     }
     #[test] fn typed_errors_only_contain_http_operation_and_status() {
         for status in [403,429,503] {
@@ -409,11 +412,11 @@ mod tests {
         assert_eq!(t.last_diagnostic(),Some(HttpDiagnostic{operation:HttpOperation::Metadata,issue:HttpIssue::Network}));
     }
     struct HistoryState{body:String,rev:usize,posts:usize,conflicts:usize,unknown_at:Option<usize>,drop_readback:bool,fail_readback_at:Option<usize>}
-    struct HistoryBackend(Rc<RefCell<HistoryState>>);
+    struct HistoryBackend(Arc<Mutex<HistoryState>>);
     impl Backend for HistoryBackend{
         fn send(&mut self,method:Method,url:&str,token:&str,body:Option<&str>,_:usize)->std::result::Result<Reply,()>{
             assert_eq!(token,"synthetic-token");
-            let mut state=self.0.borrow_mut();
+            let mut state=self.0.lock().unwrap();
             match method{
                 Method::Get=>{
                     if state.drop_readback{return Err(());}
@@ -448,12 +451,12 @@ mod tests {
             }
         }
     }
-    fn history_transport(provider:Protocol,enable:bool)->(GoogleDocsTransport,crate::receipt_sync::Scope,Rc<RefCell<HistoryState>>){
+    fn history_transport(provider:Protocol,enable:bool)->(GoogleDocsTransport,crate::receipt_sync::Scope,Arc<Mutex<HistoryState>>){
         use crate::receipt_sync::{QS,QE,RS,RE};
         let scope=crate::receipt_sync::Scope::new(ID,ID,provider).unwrap();
         let (a,b)=scope.markers(false);let (c,d)=scope.markers(true);
         let body=format!("{STAGING_MARKER}\n{a}\n{b}\n{c}\n{d}\n{QS}\n[]\n{QE}\n{RS}\n{{}}\n{RE}\nunchanged 😀\n");
-        let s=Rc::new(RefCell::new(HistoryState{body,rev:1,posts:0,conflicts:0,unknown_at:None,drop_readback:false,fail_readback_at:None}));
+        let s=Arc::new(Mutex::new(HistoryState{body,rev:1,posts:0,conflicts:0,unknown_at:None,drop_readback:false,fail_readback_at:None}));
         let mut t=GoogleDocsTransport::with_backend(ID,ID,"synthetic-token".into(),Box::new(HistoryBackend(s.clone()))).unwrap();
         if enable{t.receipt_provider=Some(provider);}
         (t,scope,s)
@@ -463,20 +466,20 @@ mod tests {
         for provider in [Protocol::Chatgpt,Protocol::Gemini]{
             let (mut t,s,state)=history_transport(provider,true);
             let mut l=Ledger::memory().unwrap();l.record(&s,RID,&"a".repeat(64),&json!({"status":"completed","result":"sample"})).unwrap();
-            state.borrow_mut().conflicts=1;
+            state.lock().unwrap().conflicts=1;
             assert!(deliver(&mut l,&mut t,&s,RID).is_ok());assert_eq!(l.state(&s,RID).unwrap(),State::Confirmed);
             assert!(archive_confirmed(&mut l,&mut t,&s,RID,true).is_ok());assert_eq!(l.state(&s,RID).unwrap(),State::Archived);
-            assert_eq!(state.borrow().posts,4);assert!(state.borrow().body.contains("unchanged 😀"));assert!(state.borrow().body.contains("concurrent outside edit"));
+            assert_eq!(state.lock().unwrap().posts,4);assert!(state.lock().unwrap().body.contains("unchanged 😀"));assert!(state.lock().unwrap().body.contains("concurrent outside edit"));
         }
     }
     #[test] fn default_adapter_refuses_typed_receipt_and_receipt_mode_refuses_generic_patch(){
         use crate::receipt_sync::{Ledger,deliver};
         let (mut t,s,state)=history_transport(Protocol::Chatgpt,false);
         let mut l=Ledger::memory().unwrap();l.record(&s,RID,&"a".repeat(64),&json!({})).unwrap();
-        assert!(deliver(&mut l,&mut t,&s,RID).is_err());assert_eq!(state.borrow().posts,0);
+        assert!(deliver(&mut l,&mut t,&s,RID).is_err());assert_eq!(state.lock().unwrap().posts,0);
         let (mut t,_,state)=history_transport(Protocol::Chatgpt,true);
         let d=t.fetch(ID).unwrap();assert_eq!(t.guarded_update(ID,&Patch{start:1,end:2,required_revision:d.revision,insert:"bad".into()}),Err(Error::InvalidPayload));
-        assert_eq!(state.borrow().posts,0);
+        assert_eq!(state.lock().unwrap().posts,0);
     }
     #[test] fn receipt_provider_and_wrong_document_denied_before_post(){
         use crate::receipt_sync::{Ledger,Scope,deliver};
@@ -484,29 +487,29 @@ mod tests {
         let s=Scope::new(ID,ID,Protocol::Chatgpt).unwrap();
         // Deliberately place both marker sets; mode still cannot authorize other provider.
         let (a,b)=s.markers(false);let(c,d)=s.markers(true);
-        state.borrow_mut().body.push_str(&format!("{a}\n{b}\n{c}\n{d}\n"));
+        state.lock().unwrap().body.push_str(&format!("{a}\n{b}\n{c}\n{d}\n"));
         let mut l=Ledger::memory().unwrap();l.record(&s,RID,&"a".repeat(64),&json!({})).unwrap();
-        assert!(deliver(&mut l,&mut t,&s,RID).is_err());assert_eq!(state.borrow().posts,0);
+        assert!(deliver(&mut l,&mut t,&s,RID).is_err());assert_eq!(state.lock().unwrap().posts,0);
         assert_eq!(t.fetch("wrong-document"),Err(Error::IdentityMismatch));
     }
     #[test] fn native_receipt_unknown_ack_reconciles_and_unconfirmed_archive_refused(){
         use crate::receipt_sync::{Ledger,deliver,archive_confirmed,State,Sync};
         let (mut t,s,state)=history_transport(Protocol::Gemini,true);
         let mut l=Ledger::memory().unwrap();l.record(&s,RID,&"a".repeat(64),&json!({})).unwrap();
-        assert!(archive_confirmed(&mut l,&mut t,&s,RID,true).is_err());assert_eq!(state.borrow().posts,0);
-        state.borrow_mut().unknown_at=Some(1);
+        assert!(archive_confirmed(&mut l,&mut t,&s,RID,true).is_err());assert_eq!(state.lock().unwrap().posts,0);
+        state.lock().unwrap().unknown_at=Some(1);
         assert!(deliver(&mut l,&mut t,&s,RID).is_err());assert_eq!(l.state(&s,RID).unwrap(),State::Inflight);
-        assert_eq!(deliver(&mut l,&mut t,&s,RID).unwrap(),Sync::Reconciled);assert_eq!(state.borrow().posts,1);
+        assert_eq!(deliver(&mut l,&mut t,&s,RID).unwrap(),Sync::Reconciled);assert_eq!(state.lock().unwrap().posts,1);
     }
     #[test] fn receipt_mode_ack_without_readback_is_uncertain_not_replayed(){
         use crate::receipt_sync::{Ledger,deliver,State,Sync};
         let (mut t,s,state)=history_transport(Protocol::Chatgpt,true);
         let mut l=Ledger::memory().unwrap();l.record(&s,RID,&"a".repeat(64),&json!({})).unwrap();
-        state.borrow_mut().fail_readback_at=Some(1);
+        state.lock().unwrap().fail_readback_at=Some(1);
         assert!(deliver(&mut l,&mut t,&s,RID).is_err());
         assert_eq!(l.state(&s,RID).unwrap(),State::Inflight);
-        state.borrow_mut().drop_readback=false;
-        assert_eq!(deliver(&mut l,&mut t,&s,RID).unwrap(),Sync::Reconciled);assert_eq!(state.borrow().posts,1);
+        state.lock().unwrap().drop_readback=false;
+        assert_eq!(deliver(&mut l,&mut t,&s,RID).unwrap(),Sync::Reconciled);assert_eq!(state.lock().unwrap().posts,1);
     }
     #[test] fn native_status_write_readback_and_protected_request(){
         use crate::receipt_sync::{Ledger,Heartbeat,sync_status,Sync};
@@ -515,13 +518,13 @@ mod tests {
         let h=Heartbeat{cycle:1,elapsed_ms:20,observed_at:0,queued:0,running:0,completed:0,failed:0};
         assert_eq!(sync_status(&l,&mut t,&s,h).unwrap(),Sync::Applied);
         assert_eq!(sync_status(&l,&mut t,&s,h).unwrap(),Sync::AlreadyConfirmed);
-        assert_eq!(state.borrow().posts,1);
+        assert_eq!(state.lock().unwrap().posts,1);
         let (rq_start,rq_end)=Protocol::Chatgpt.markers();
         let (start,end)=s.markers(false);
-        let before=state.borrow().body.clone();
-        state.borrow_mut().body=before.replace(start,&format!("{rq_start}\n{start}")).replace(end,&format!("{end}\n{rq_end}"));
+        let before=state.lock().unwrap().body.clone();
+        state.lock().unwrap().body=before.replace(start,&format!("{rq_start}\n{start}")).replace(end,&format!("{end}\n{rq_end}"));
         let h=Heartbeat{cycle:2,..h};
-        assert!(sync_status(&l,&mut t,&s,h).is_err());assert_eq!(state.borrow().posts,1);
+        assert!(sync_status(&l,&mut t,&s,h).is_err());assert_eq!(state.lock().unwrap().posts,1);
     }
     #[test] fn malformed_body_and_document_identity_rejected() {
         let mut v=doc(&sample(),"r1");v["documentId"]=json!("wrong");
