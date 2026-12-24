@@ -43,3 +43,17 @@ exact installed-source drift reconciliation, all production Docs request
 and recovery semantics, actual foreground/device behavior, managed service
 and controlled rollback still need verification before replacing Python.
 Telegram is excluded from the initial Docs-only scope.
+
+## Expanded tooling check
+
+The same native reviewed profile and fixed one-shot local grants verified
+additional installed AI/development tools: Codex, Antigravity (agy),
+Gemini CLI, n8n, npx, pip/pip3, common data/document/OCR tools, Chromium
+version, build utilities, and the existing Render CLI via its explicit
+non-PATH executable. The two project-local Sculta executable copies
+matched by hash; one reviewed CLI help invocation passed. In total,
+30 named version/help entry-point checks passed, with the existing
+interpreter’s full distribution visibility recovered. Graphify was not
+found as a standalone executable in the reviewed locations. No live
+authenticated operations, 3D asset changes, browser session actions, model
+generation or provider traffic were tested by these version/help probes.
