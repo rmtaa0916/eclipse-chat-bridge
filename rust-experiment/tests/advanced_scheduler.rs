@@ -94,6 +94,25 @@ impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
  loop{assert!(start.elapsed()<Duration::from_secs(10));if done.lock().unwrap().len()==32{break}
  if let Some(l)=pick(&mut s,&format!("w{i}"),0){let j=ids.iter().position(|id|id==&l.id).unwrap();if j>=4{assert_eq!(s.status("test",&ids[j-4]).unwrap().as_deref(),Some("VERIFIED"));}
  assert!(s.usage().unwrap().active<=3);assert!(s.complete(&l,1,Completion::Verified,"ok",REG).unwrap());assert!(done.lock().unwrap().insert(l.id));}
- else{std::thread::yield_now();}}})}).collect();
+ else{std::thread::sleep(Duration::from_millis(5+i as u64));}}})}).collect();
  for h in handles{h.join().unwrap()}assert_eq!(done.lock().unwrap().len(),32);assert_eq!(Scheduler::reopen(&db).unwrap().usage().unwrap().active,0);
+}
+
+#[test]fn preadmission_busy_retries_without_repeating_committed_write(){
+ let temp=Temp::new();let db=temp.db();let mut s=Scheduler::create(&db,4).unwrap();
+ s.enqueue(input("job",&[],&[])).unwrap();
+ let l=pick(&mut s,"w",0).unwrap();
+ let barrier=Arc::new(Barrier::new(2));let other=barrier.clone();let db2=db.clone();
+ let h=std::thread::spawn(move||{
+   let c=rusqlite::Connection::open(db2).unwrap();c.execute_batch("BEGIN IMMEDIATE;").unwrap();
+   other.wait();std::thread::sleep(Duration::from_millis(900));c.execute_batch("ROLLBACK;").unwrap();
+ });
+ barrier.wait();
+ let start=Instant::now();
+ assert!(s.complete(&l,1,Completion::Verified,"one completion",REG).unwrap());
+ assert!(start.elapsed()>=Duration::from_millis(500));
+ h.join().unwrap();
+ assert_eq!(s.events("test","job").unwrap().iter().filter(|(_,e,_)|e=="VERIFIED").count(),1);
+ assert_eq!(s.terminal_receipt("test","job").unwrap(),Some(("VERIFIED".into(),Some("one completion".into()))));
+ assert!(!s.complete(&l,2,Completion::Verified,"duplicate",REG).unwrap());
 }

@@ -35,3 +35,13 @@ pub mod approved_runner;
 pub mod staged_script_trial;
 #[cfg(target_os="linux")]
 pub mod context_actions;
+
+#[cfg(target_os="linux")]
+pub mod migration;
+pub mod worker_pool;
+#[cfg(target_os="linux")]
+pub mod approval_journal;
+#[cfg(target_os="linux")]
+pub mod action_dispatch;
+#[cfg(target_os="linux")]
+pub mod unified_trial;

@@ -226,10 +226,179 @@ fn load<T:Transport>(t:&mut T,scope:&Scope,archive:bool)->Result<(Snapshot,Strin
     if r.0<other.1 && other.0<r.1{return Err(Error::Invalid);}
     Ok((doc,body,r,list))
 }
-fn change<T:Transport>(t:&mut T,scope:&Scope,archive:bool,expected:&Entry,remove:bool)->Result<()>{
+/// A typed mutation generated only after the receipt ledger's safety state
+/// transition (or status query validation). Fields are deliberately private.
+/// A caller holding a generic Docs Patch cannot construct this permit.
+pub struct ReceiptWrite<'a>{
+    scope:&'a Scope,operation:WriteOperation<'a>,patch:&'a Patch,
+}
+#[derive(Clone,Copy)]
+enum WriteOperation<'a>{
+    Append(&'a Entry),ArchiveCopy(&'a Entry),ArchiveRemove(&'a Entry),Status,
+}
+impl ReceiptWrite<'_>{
+    pub fn patch(&self)->&Patch{self.patch}
+    pub fn provider(&self)->Protocol{self.scope.protocol}
+}
+pub trait ReceiptTransport:Transport{
+    fn guarded_receipt_update(&mut self,id:&str,write:&ReceiptWrite<'_>)->docs_sync::Result<String>;
+}
+fn overlap(a:(usize,usize),b:(usize,usize))->bool{a.0<b.1&&b.0<a.1}
+fn protected_ranges(body:&str,markers:(&str,&str))->Result<Vec<(usize,usize)>>{
+    let mut ranges=vec![];let mut open=None;let mut pos=0usize;
+    for line in body.split_inclusive('\n'){
+        let token=line.strip_suffix('\n').unwrap_or(line);
+        let token=token.strip_suffix('\r').unwrap_or(token);
+        if token==markers.0{
+            if open.is_some(){return Err(Error::Invalid);}
+            open=Some(pos);
+        }else if token==markers.1{
+            let start=open.take().ok_or(Error::Invalid)?;
+            ranges.push((start,pos+line.len()));
+        }
+        pos+=line.len();
+    }
+    if open.is_some(){return Err(Error::Invalid);}
+    Ok(ranges)
+}
+fn protect_ranges(body:&str,ranges:&[(usize,usize)])->Result<()>{
+    let mut pos=0usize;let mut stage=None;
+    for line in body.split_inclusive('\n'){
+        if line.trim_end_matches(['\r','\n'])==STAGING{stage=Some((pos,pos+line.len()));}
+        pos+=line.len();
+    }
+    let stage=stage.ok_or(Error::Scope)?;
+    if ranges.iter().any(|r|overlap(*r,stage)){return Err(Error::Invalid);}
+    let marker_pairs=[Protocol::Chatgpt.markers(),Protocol::Gemini.markers(),
+        (docs_sync::CHAT_START,docs_sync::CHAT_END),(docs_sync::GEM_START,docs_sync::GEM_END),
+        (docs_sync::MANAGED_START,docs_sync::MANAGED_END),(QS,QE)];
+    for pair in marker_pairs{
+        for p in protected_ranges(body,pair)?{
+            if ranges.iter().any(|r|overlap(*r,p))||overlap(stage,p){return Err(Error::Invalid);}
+        }
+    }
+    Ok(())
+}
+fn entry_valid(scope:&Scope,entry:&Entry)->Result<()>{
+    let inner=format!("\n{}\n",entry.frame);
+    let parsed=entries(scope,&inner,(0,inner.len()))?;
+    if parsed.len()!=1||parsed[0].id!=entry.id||parsed[0].frame!=entry.frame{return Err(Error::Invalid);}
+    let value:Value=serde_json::from_str(entry.frame.lines().nth(1).ok_or(Error::Invalid)?).map_err(|_|Error::Invalid)?;
+    if !value.get("receipt_fingerprint").and_then(Value::as_str).is_some_and(fingerprint)||
+       !value.get("receipt_sha256").and_then(Value::as_str).is_some_and(fingerprint)||
+       value.get("result").is_none(){return Err(Error::Invalid);}
+    Ok(())
+}
+/// Independently rederive the exact allowed operation from one current
+/// snapshot, including proof that an archive source/destination is identical.
+fn validate_write_inner(doc:&Snapshot,write:&ReceiptWrite<'_>)->Result<()>{
+    let scope=write.scope;let body=text(scope,doc)?;
+    let active=span(&body,scope.markers(false))?;
+    let archive=span(&body,scope.markers(true))?;
+    if overlap(active,archive){return Err(Error::Invalid);}
+    protect_ranges(&body,&[active,archive])?;
+    let active_entries=entries(scope,&body,active)?;
+    let archive_entries=entries(scope,&body,archive)?;
+    let (range,desired)=match write.operation{
+        WriteOperation::Append(entry)=>{
+            entry_valid(scope,entry)?;
+            if current(&active_entries,entry)?||current(&archive_entries,entry)?{return Err(Error::Conflict);}
+            let mut list=active_entries;
+            if list.len()>=MAX_ITEMS{return Err(Error::Capacity);}
+            list.push(entry.clone());(active,formatted(&list))
+        }
+        WriteOperation::ArchiveCopy(entry)=>{
+            entry_valid(scope,entry)?;
+            if !current(&active_entries,entry)?||current(&archive_entries,entry)?{return Err(Error::Conflict);}
+            let mut list=archive_entries;
+            if list.len()>=MAX_ITEMS{return Err(Error::Capacity);}
+            list.push(entry.clone());(archive,formatted(&list))
+        }
+        WriteOperation::ArchiveRemove(entry)=>{
+            entry_valid(scope,entry)?;
+            if !current(&active_entries,entry)?||!current(&archive_entries,entry)?{return Err(Error::Conflict);}
+            let mut list=active_entries;list.retain(|r|r.id!=entry.id);(active,formatted(&list))
+        }
+        WriteOperation::Status=>{
+            let q=span(&body,(QS,QE))?;let r=span(&body,(RS,RE))?;
+            if q.1>=r.0||overlap(q,active)||overlap(q,archive)||overlap(r,active)||overlap(r,archive){return Err(Error::Invalid);}
+            protect_ranges(&body,&[r])?;
+            let original:Value=serde_json::from_str(body[q.0..q.1].trim()).map_err(|_|Error::Invalid)?;
+            let previous:Value=serde_json::from_str(body[r.0..r.1].trim()).map_err(|_|Error::Invalid)?;
+            if !previous.is_object(){return Err(Error::Invalid);}
+            let desired=&write.patch.insert;
+            if desired.len()>16384||!desired.starts_with('\n')||!desired.ends_with('\n') {return Err(Error::Capacity);}
+            let payload:Value=serde_json::from_str(desired.trim()).map_err(|_|Error::Invalid)?;
+            let queries=payload.get("queries").and_then(Value::as_array).ok_or(Error::Invalid)?;
+            let replies=payload.get("replies").and_then(Value::as_array).ok_or(Error::Invalid)?;
+            if payload.as_object().map(|v|v.len())!=Some(3)||payload.get("queries")!=Some(&original)||queries.len()>8||replies.len()!=queries.len(){return Err(Error::Invalid);}
+            let heartbeat=payload.get("heartbeat").and_then(Value::as_object).ok_or(Error::Invalid)?;
+            if heartbeat.len()!=3||["cycle","elapsed_ms","observed_at"].iter().any(|k|heartbeat.get(*k).and_then(Value::as_u64).is_none()){return Err(Error::Invalid);}
+            let mut ids=std::collections::BTreeSet::new();
+            for (query,reply) in queries.iter().zip(replies){
+                let id=query.get("id").and_then(Value::as_str).filter(|s|valid_id(s)).ok_or(Error::Invalid)?;
+                if !ids.insert(id)||reply.get("id").and_then(Value::as_str)!=Some(id)||reply.get("action")!=query.get("action"){return Err(Error::Invalid);}
+                match query.get("action").and_then(Value::as_str){
+                    Some("request_status") if query.as_object().map(|o|o.len())==Some(3)=>{
+                        let rid=query.get("request_id").and_then(Value::as_str).filter(|s|id_ok(s)).ok_or(Error::Invalid)?;
+                        let state=reply.get("delivery_state").and_then(Value::as_str).ok_or(Error::Invalid)?;
+                        if reply.as_object().map(|o|o.len())!=Some(4)||reply.get("request_id").and_then(Value::as_str)!=Some(rid)||
+                           (state!="NOT_FOUND"&&State::parse(state).is_err()){return Err(Error::Invalid);}
+                    }
+                    Some("queue_status") if query.as_object().map(|o|o.len())==Some(2)=>{
+                        let counts=reply.get("counts").and_then(Value::as_object).ok_or(Error::Invalid)?;
+                        let delivery=reply.get("delivery_counts").and_then(Value::as_object).ok_or(Error::Invalid)?;
+                        if reply.as_object().map(|o|o.len())!=Some(5)||reply.get("scope").and_then(Value::as_str)!=Some("staging")||
+                           counts.len()!=4||["queued","running","completed","failed"].iter().any(|k|counts.get(*k).and_then(Value::as_u64).is_none())||
+                           delivery.iter().any(|(k,v)|State::parse(k).is_err()||v.as_u64().is_none()){return Err(Error::Invalid);}
+                    }
+                    _=>return Err(Error::Invalid),
+                }
+            }
+            (r,desired.clone())
+        }
+    };
+    if &patch(doc,&body,range,desired)?!=write.patch{return Err(Error::Invalid);}
+    Ok(())
+}
+pub(crate) fn validate_receipt_write(doc:&Snapshot,write:&ReceiptWrite<'_>)->docs_sync::Result<()>{
+    if doc.revision!=write.patch.required_revision{return Err(docs_sync::Error::Conflict);}
+    validate_write_inner(doc,write).map_err(|e|match e{
+        Error::Scope=>docs_sync::Error::IdentityMismatch,
+        Error::Conflict=>docs_sync::Error::ConcurrentSlotEdit,
+        _=>docs_sync::Error::InvalidPayload,
+    })
+}
+pub(crate) fn verify_receipt_readback(doc:&Snapshot,write:&ReceiptWrite<'_>)->docs_sync::Result<()>{
+    let scope=write.scope;
+    let check=(||->Result<()>{
+        let body=text(scope,doc)?;
+        let marks=match write.operation{
+            WriteOperation::ArchiveCopy(_)=>scope.markers(true),
+            WriteOperation::Status=>(RS,RE),
+            _=>scope.markers(false),
+        };
+        let range=span(&body,marks)?;
+        let active=span(&body,scope.markers(false))?;let archive=span(&body,scope.markers(true))?;
+        if overlap(active,archive){return Err(Error::Invalid);}
+        protect_ranges(&body,&[active,archive,range])?;
+        if body[range.0..range.1]!=write.patch.insert{return Err(Error::Uncertain);}
+        if let WriteOperation::ArchiveRemove(entry)=write.operation{
+            let a=span(&body,scope.markers(true))?;
+            if !current(&entries(scope,&body,a)?,entry)?{return Err(Error::Uncertain);}
+        }
+        Ok(())
+    })();
+    check.map_err(|_|docs_sync::Error::AmbiguousAcknowledgment)
+}
+fn change<T:ReceiptTransport>(t:&mut T,scope:&Scope,archive:bool,expected:&Entry,remove:bool)->Result<()>{
     for _ in 0..3{
         let (doc,body,range,mut records)=load(t,scope,archive)?;
         let present=current(&records,expected)?;
+        if !archive&&!remove {
+            let other=span(&body,scope.markers(true))?;
+            if current(&entries(scope,&body,other)?,expected)?{return Err(Error::Conflict);}
+        }
         if archive||remove {
             // Same revision proof of the source (copy) or destination (remove).
             let other=span(&body,scope.markers(!archive))?;
@@ -241,7 +410,9 @@ fn change<T:Transport>(t:&mut T,scope:&Scope,archive:bool,expected:&Entry,remove
             records.push(expected.clone());
         }
         let desired=formatted(&records);let p=patch(&doc,&body,range,desired.clone())?;
-        match t.guarded_update(&scope.id,&p){
+        let operation=if archive{WriteOperation::ArchiveCopy(expected)}else if remove{WriteOperation::ArchiveRemove(expected)}else{WriteOperation::Append(expected)};
+        let write=ReceiptWrite{scope,operation,patch:&p};
+        match t.guarded_receipt_update(&scope.id,&write){
             Ok(ack) if ack==scope.id=>{
                 let (_,after,rr,recs)=load(t,scope,archive)?;
                 if remove {
@@ -260,7 +431,7 @@ fn change<T:Transport>(t:&mut T,scope:&Scope,archive:bool,expected:&Entry,remove
 }
 /// Durable publication. Unknown ack leaves INFLIGHT. Subsequent invocation
 /// reads, never resends without exact evidence. Local full receipt is retained.
-pub fn deliver<T:Transport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,id:&str)->Result<Sync>{
+pub fn deliver<T:ReceiptTransport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,id:&str)->Result<Sync>{
     let (state,fp,full)=ledger.row(scope,id)?;
     if matches!(state,State::Confirmed|State::ArchiveCopyInflight|State::ArchiveCopied|State::ArchiveRemoveInflight|State::Archived){return Ok(Sync::AlreadyConfirmed);}
     let expected=receipt_entry(scope,id,&fp,&full)?;
@@ -283,7 +454,7 @@ pub fn deliver<T:Transport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,id:&str)->R
 /// Archive only confirmed records and only when explicitly authorized. Copy
 /// first, prove matching archive receipt, then delete confirmed original.
 /// Each unknown stage is reconciled with readback; absent evidence stops.
-pub fn archive_confirmed<T:Transport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,id:&str,permit:bool)->Result<Sync>{
+pub fn archive_confirmed<T:ReceiptTransport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,id:&str,permit:bool)->Result<Sync>{
     if !permit{return Err(Error::Scope);}
     let (mut state,fp,full)=ledger.row(scope,id)?;
     let expected=receipt_entry(scope,id,&fp,&full)?;
@@ -328,7 +499,7 @@ pub fn archive_confirmed<T:Transport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,i
 pub struct Heartbeat{pub cycle:u64,pub elapsed_ms:u64,pub observed_at:u64,pub queued:u64,pub running:u64,pub completed:u64,pub failed:u64}
 /// Read-only queries, capped at eight, provider scoped. Status panel writes are
 /// allowed only inside separately marked staging replies, never query sections.
-pub fn sync_status<T:Transport>(ledger:&Ledger,t:&mut T,scope:&Scope,h:Heartbeat)->Result<Sync>{
+pub fn sync_status<T:ReceiptTransport>(ledger:&Ledger,t:&mut T,scope:&Scope,h:Heartbeat)->Result<Sync>{
     let doc=t.fetch(&scope.id)?;let body=text(scope,&doc)?;
     let q=span(&body,(QS,QE))?;let r=span(&body,(RS,RE))?;
     if q.1>=r.0{return Err(Error::Invalid);}
@@ -358,7 +529,8 @@ pub fn sync_status<T:Transport>(ledger:&Ledger,t:&mut T,scope:&Scope,h:Heartbeat
     if body[r.0..r.1]==desired{return Ok(Sync::AlreadyConfirmed);}
     // No automatic retry: changed queries or receipt may invalidate reply.
     let p=patch(&doc,&body,r,desired.clone())?;
-    match t.guarded_update(&scope.id,&p){
+    let write=ReceiptWrite{scope,operation:WriteOperation::Status,patch:&p};
+    match t.guarded_receipt_update(&scope.id,&write){
         Ok(ack) if ack==scope.id=>{
             let after=text(scope,&t.fetch(&scope.id)?)?;let rr=span(&after,(RS,RE))?;
             if after[rr.0..rr.1]!=desired{return Err(Error::Uncertain);}
@@ -395,7 +567,40 @@ mod tests{
             if unknown{Err(docs_sync::Error::AmbiguousAcknowledgment)}else{Ok(DOC.into())}
         }
     }
+    impl ReceiptTransport for Mock{
+        fn guarded_receipt_update(&mut self,id:&str,write:&ReceiptWrite<'_>)->docs_sync::Result<String>{
+            let doc=self.fetch(id)?;
+            validate_receipt_write(&doc,write)?;
+            self.guarded_update(id,write.patch())
+        }
+    }
     fn record(l:&mut Ledger,s:&Scope,id:&str){assert_eq!(l.record(s,id,&"a".repeat(64),&json!({"status":"completed","result":"full 😀"})).unwrap(),Insert::Inserted);}
+    #[test] fn typed_guard_rejects_wrong_range_wrong_revision_and_unproven_archive(){
+        let s=scope(Protocol::Chatgpt);let mut m=Mock::new(&s);
+        let doc=m.fetch(DOC).unwrap();let body=text(&s,&doc).unwrap();
+        let entry=receipt_entry(&s,RID,&"a".repeat(64),&json!({"status":"completed"}).to_string()).unwrap();
+        let range=span(&body,s.markers(false)).unwrap();
+        let good=patch(&doc,&body,range,formatted(&[entry.clone()])).unwrap();
+        let mut bad=good.clone();bad.start=1;
+        let w=ReceiptWrite{scope:&s,operation:WriteOperation::Append(&entry),patch:&bad};
+        assert_eq!(validate_receipt_write(&doc,&w),Err(docs_sync::Error::InvalidPayload));
+        let mut stale=good.clone();stale.required_revision="stale".into();
+        let w=ReceiptWrite{scope:&s,operation:WriteOperation::Append(&entry),patch:&stale};
+        assert_eq!(validate_receipt_write(&doc,&w),Err(docs_sync::Error::Conflict));
+        let w=ReceiptWrite{scope:&s,operation:WriteOperation::ArchiveRemove(&entry),patch:&good};
+        assert_eq!(validate_receipt_write(&doc,&w),Err(docs_sync::Error::ConcurrentSlotEdit));
+        let w=ReceiptWrite{scope:&s,operation:WriteOperation::Append(&entry),patch:&good};
+        assert_eq!(validate_receipt_write(&doc,&w),Ok(()));
+    }
+    #[test] fn typed_guard_refuses_receipt_section_nested_in_request(){
+        let s=scope(Protocol::Chatgpt);let mut m=Mock::new(&s);
+        let (start,end)=s.markers(false);let (request_start,request_end)=Protocol::Chatgpt.markers();
+        m.body=m.body.replace(start,&format!("{request_start}\n{start}")).replace(end,&format!("{end}\n{request_end}"));
+        let doc=m.fetch(DOC).unwrap();let body=text(&s,&doc).unwrap();let entry=receipt_entry(&s,RID,&"a".repeat(64),"{}").unwrap();
+        let range=span(&body,s.markers(false)).unwrap();let p=patch(&doc,&body,range,formatted(&[entry.clone()])).unwrap();
+        let w=ReceiptWrite{scope:&s,operation:WriteOperation::Append(&entry),patch:&p};
+        assert_eq!(validate_receipt_write(&doc,&w),Err(docs_sync::Error::InvalidPayload));
+    }
     #[test] fn both_providers_append_and_exact_dedup(){
         for p in [Protocol::Chatgpt,Protocol::Gemini]{
             let s=scope(p);let mut l=Ledger::memory().unwrap();let mut m=Mock::new(&s);

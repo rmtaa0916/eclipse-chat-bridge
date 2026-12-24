@@ -56,3 +56,13 @@ device lifecycle, staged context operations, provider receipt foundation
 and an integrated harmless output trial. 154 tests passed locally. Live
 script and platform verification, remaining integrations and exact installed
 source compatibility are still release gates; this is not a production deployment.
+
+## Production migration milestone 5
+
+[PRODUCTION_PARITY_STAGE5.md](PRODUCTION_PARITY_STAGE5.md) documents the
+unified native staging dispatcher, interactive local grant review,
+bounded live Docs receipt loop, worker-pool and approval journal
+foundations, and synthetic migration quarantine. 194 offline tests pass.
+Production remains the existing Python service until the remaining
+physical device, provider routing, actual task concurrency and migration
+gates are verified.

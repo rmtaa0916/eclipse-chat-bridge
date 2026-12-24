@@ -2,8 +2,25 @@
 //! Caller supplies trusted capability registry and synthetic resource metrics.
 //! Distinct SQLite application ID; no production schema migration.
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use std::{path::Path, time::Duration};
+use std::{path::Path, thread, time::{Duration,Instant}};
 const APP:i64=0x52534348;
+const SQLITE_BUSY_WAIT:Duration=Duration::from_millis(400);
+const RETRY_BUDGET:Duration=Duration::from_secs(4);
+fn busy(e:&rusqlite::Error)->bool{matches!(e,rusqlite::Error::SqliteFailure(inner,_) if matches!(inner.code,rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked))}
+/// Retry only read-only operations and a definitely uncommitted BEGIN. Never
+/// wrap transaction bodies or commit: their outcomes can be ambiguous.
+fn retry_before_admission<T>(mut op:impl FnMut()->Result<T>)->Result<T>{
+ let started=Instant::now();let mut delay=Duration::from_millis(5);
+ loop{
+  match op(){
+   Err(e) if busy(&e)&&started.elapsed()<RETRY_BUDGET=>{
+    thread::sleep(delay.min(RETRY_BUDGET.saturating_sub(started.elapsed())));
+    delay=(delay*2).min(Duration::from_millis(80));
+   }
+   result=>return result,
+  }
+ }
+}
 pub type Result<T>=rusqlite::Result<T>;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Lane{ReadOnly,Lightweight,Heavy,Device,Verification,Delivery}
@@ -49,16 +66,16 @@ impl Scheduler{
  }
  pub fn reopen(path:&Path)->Result<Self>{
   let check=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-  Self::check(&check)?;drop(check);
+  check.busy_timeout(SQLITE_BUSY_WAIT)?;retry_before_admission(||Self::check(&check))?;drop(check);
   let c=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-  c.busy_timeout(Duration::from_secs(5))?;Self::check(&c)?;c.pragma_update(None,"synchronous","FULL")?;Ok(Self{conn:c})
+  c.busy_timeout(SQLITE_BUSY_WAIT)?;retry_before_admission(||Self::check(&c))?;c.pragma_update(None,"synchronous","FULL")?;Ok(Self{conn:c})
  }
  fn check(c:&Connection)->Result<()>{
   if c.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0))?!=APP||c.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?!=1{return Err(rusqlite::Error::InvalidQuery)}Ok(())
  }
  fn init(mut c:Connection,slots:i64)->Result<Self>{
   if !(1..=32).contains(&slots){return Err(rusqlite::Error::InvalidQuery)}
-  c.busy_timeout(Duration::from_secs(5))?;c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+  c.busy_timeout(SQLITE_BUSY_WAIT)?;c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
   let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
   tx.execute_batch("CREATE TABLE settings(slots INTEGER NOT NULL);
   CREATE TABLE tasks(seq INTEGER PRIMARY KEY AUTOINCREMENT,objective TEXT NOT NULL,id TEXT NOT NULL,fingerprint TEXT NOT NULL,payload TEXT NOT NULL,lane INTEGER NOT NULL,capability TEXT NOT NULL,priority INTEGER NOT NULL,retry INTEGER NOT NULL,max_attempts INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,created INTEGER NOT NULL,status TEXT NOT NULL,receipt TEXT,UNIQUE(objective,id));
@@ -71,7 +88,16 @@ impl Scheduler{
   tx.execute("INSERT INTO settings VALUES(?1)",[slots])?;
   tx.pragma_update(None,"application_id",APP)?;tx.pragma_update(None,"user_version",1)?;tx.commit()?;Ok(Self{conn:c})
  }
- fn tx(&mut self)->Result<Transaction<'_>>{self.conn.transaction_with_behavior(TransactionBehavior::Immediate)}
+ fn tx(&mut self)->Result<Transaction<'_>>{
+  let c=&self.conn;
+  // BEGIN IMMEDIATE either acquires the write reservation or fails with
+  // autocommit still true. The outer retry never touches an admitted tx.
+  if !c.is_autocommit(){return Err(rusqlite::Error::InvalidQuery)}
+  retry_before_admission(||{
+   if !c.is_autocommit(){return Err(rusqlite::Error::InvalidQuery)}
+   Transaction::new_unchecked(c,TransactionBehavior::Immediate)
+  })
+ }
  fn event(tx:&Transaction<'_>,o:&str,id:&str,a:i64,event:&str,t:i64)->Result<()>{
   tx.execute("INSERT INTO events(o,id,attempt,event,at)VALUES(?1,?2,?3,?4,?5)",params![o,id,a,event,t])?;Ok(())
  }
@@ -95,17 +121,25 @@ impl Scheduler{
   let cycle:bool=tx.query_row("WITH RECURSIVE reach(x) AS(SELECT p FROM deps WHERE o=?1 AND id=?2 UNION SELECT d.p FROM deps d JOIN reach y ON d.id=y.x WHERE d.o=?1) SELECT EXISTS(SELECT 1 FROM reach WHERE x=?2)",params![i.objective,i.id],|r|r.get(0))?;
   if cycle{return Err(rusqlite::Error::InvalidQuery)}Self::event(&tx,i.objective,i.id,0,"QUEUED",i.now)?;tx.commit()?;Ok(Admission::Inserted)
  }
- pub fn status(&self,o:&str,id:&str)->Result<Option<String>>{self.conn.query_row("SELECT status FROM tasks WHERE objective=?1 AND id=?2",params![o,id],|r|r.get(0)).optional()}
+ pub fn status(&self,o:&str,id:&str)->Result<Option<String>>{retry_before_admission(||self.conn.query_row("SELECT status FROM tasks WHERE objective=?1 AND id=?2",params![o,id],|r|r.get(0)).optional())}
  fn usage_c(c:&Connection)->Result<Usage>{c.query_row("SELECT COUNT(*),COALESCE(SUM(mem),0),COALESCE(SUM(state='HOLD'),0) FROM reservations",[],|r|Ok(Usage{active:r.get(0)?,reserved_kib:r.get(1)?,held:r.get(2)?}))}
- pub fn usage(&self)->Result<Usage>{Self::usage_c(&self.conn)}
+ pub fn usage(&self)->Result<Usage>{retry_before_admission(||Self::usage_c(&self.conn))}
  /// Atomic task claim + lane/global/memory/resource reservation with deterministic
  /// aged priority (+1 each 30s, FIFO ties). Expired leases remain charged until
  /// explicit recovery. Unknown capability/approval fails closed.
  pub fn claim(&mut self,worker:&str,now:i64,ttl:i64,metrics:ResourceSample,registry:&[Capability<'_>])->Result<Dispatch>{
+  self.claim_inner(None,worker,now,ttl,metrics,registry)
+ }
+ /// The worker pool selects only locally authorized objective tasks.
+ pub fn claim_for_objective(&mut self,objective:&str,worker:&str,now:i64,ttl:i64,metrics:ResourceSample,registry:&[Capability<'_>])->Result<Dispatch>{
+  if !valid(objective){return Err(rusqlite::Error::InvalidQuery)}
+  self.claim_inner(Some(objective),worker,now,ttl,metrics,registry)
+ }
+ fn claim_inner(&mut self,objective:Option<&str>,worker:&str,now:i64,ttl:i64,metrics:ResourceSample,registry:&[Capability<'_>])->Result<Dispatch>{
   if !valid(worker)||!time_valid(now)||!(1..=86400).contains(&ttl)||metrics.available_kib<0||metrics.cpu_load_per_cpu_milli<0{return Err(rusqlite::Error::InvalidQuery)}
   let tx=self.tx()?;let usage=Self::usage_c(&tx)?;let global:i64=tx.query_row("SELECT slots FROM settings",[],|r|r.get(0))?;
-  let list={let mut s=tx.prepare("SELECT objective,id,lane,capability,payload,attempts FROM tasks WHERE status='QUEUED' AND attempts<max_attempts ORDER BY priority+MAX(0,(?1-created)/30) DESC,seq")?;
-    let rows=s.query_map([now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?)))?;rows.collect::<Result<Vec<_>>>()?};
+  let list={let mut s=tx.prepare("SELECT objective,id,lane,capability,payload,attempts FROM tasks WHERE status='QUEUED' AND attempts<max_attempts AND (?2 IS NULL OR objective=?2) ORDER BY priority+MAX(0,(?1-created)/30) DESC,seq")?;
+    let rows=s.query_map(params![now,objective],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?)))?;rows.collect::<Result<Vec<_>>>()?};
   let mut deferred=vec![];
   for (o,id,l,name,payload,prior) in list{
    let lane=Lane::decode(l)?;let cp=cap(registry,&name);
@@ -120,7 +154,7 @@ impl Scheduler{
     else if matches!(lane,Lane::Lightweight|Lane::Heavy)&&metrics.cpu_load_per_cpu_milli>1500{Some("CPU_PRESSURE")}else{None};
    if let Some(reason)=reason{deferred.push(Deferred{objective:o,id,reason});continue}
    let a=prior+1;let exp=now+ttl;
-   if tx.execute("UPDATE tasks SET status='RUNNING',attempts=?1 WHERE objective=?2 AND id=?3 AND status='QUEUED'",params![a,o,id])?!=1{return Err(rusqlite::Error::InvalidQuery)}
+   if tx.execute("UPDATE tasks SET status='RUNNING',attempts=?1,receipt=NULL WHERE objective=?2 AND id=?3 AND status='QUEUED'",params![a,o,id])?!=1{return Err(rusqlite::Error::InvalidQuery)}
    tx.execute("INSERT INTO reservations VALUES(?1,?2,?3,?4,?5,?6,?7,'ACTIVE')",params![o,id,worker,a,exp,l,mem])?;
    Self::event(&tx,&o,&id,a,"CLAIMED",now)?;tx.commit()?;return Ok(Dispatch{lease:Some(Lease{objective:o,id,worker:worker.into(),attempt:a,expires:exp,lane,capability:name,payload}),deferred})
   }
@@ -143,12 +177,25 @@ impl Scheduler{
  }
  pub fn checkpoints(&self,o:&str,id:&str)->Result<Vec<(i64,String,String)>>{let mut s=self.conn.prepare("SELECT attempt,stage,body FROM checkpoints WHERE o=?1 AND id=?2 ORDER BY attempt,rowid")?;let r=s.query_map(params![o,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;r.collect()}
  pub fn complete(&mut self,l:&Lease,now:i64,outcome:Completion,receipt:&str,registry:&[Capability<'_>])->Result<bool>{
+  self.complete_inner(l,now,outcome,receipt,None,registry)
+ }
+ /// Final checkpoint and receipt/status commit in one SQLite transaction.
+ pub fn complete_with_checkpoint(&mut self,l:&Lease,now:i64,outcome:Completion,receipt:&str,stage:&str,body:&str,registry:&[Capability<'_>])->Result<bool>{
+  if !valid(stage)||body.len()>1_048_576{return Err(rusqlite::Error::InvalidQuery)}
+  self.complete_inner(l,now,outcome,receipt,Some((stage,body)),registry)
+ }
+ fn complete_inner(&mut self,l:&Lease,now:i64,outcome:Completion,receipt:&str,checkpoint:Option<(&str,&str)>,registry:&[Capability<'_>])->Result<bool>{
   if !time_valid(now)||receipt.len()>1_048_576{return Err(rusqlite::Error::InvalidQuery)}
   let tx=self.tx()?;if !Self::owned(&tx,l,now)?{return Ok(false)}
   let (allowed,max,lane,name):(bool,i64,i64,String)=tx.query_row("SELECT retry,max_attempts,lane,capability FROM tasks WHERE objective=?1 AND id=?2",params![l.objective,l.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
   let lane=Lane::decode(lane)?;
   let safe=allowed&&l.attempt<max&&cap(registry,&name).is_some_and(|c|c.safe(lane));
   let next=match outcome{Completion::Verified=>"VERIFIED",Completion::Failed if safe=>"QUEUED",Completion::Failed=>"FAILED",Completion::Uncertain=>"BLOCKED"};
+  if let Some((stage,body))=checkpoint{
+    let old:Option<String>=tx.query_row("SELECT body FROM checkpoints WHERE o=?1 AND id=?2 AND attempt=?3 AND stage=?4",params![l.objective,l.id,l.attempt,stage],|r|r.get(0)).optional()?;
+    if old.as_deref().is_some_and(|old|old!=body){return Ok(false)}
+    if old.is_none(){tx.execute("INSERT INTO checkpoints VALUES(?1,?2,?3,?4,?5)",params![l.objective,l.id,l.attempt,stage,body])?;}
+  }
   tx.execute("UPDATE tasks SET status=?1,receipt=?2 WHERE objective=?3 AND id=?4",params![next,receipt,l.objective,l.id])?;
   if outcome==Completion::Uncertain{tx.execute("UPDATE reservations SET state='HOLD' WHERE o=?1 AND id=?2",params![l.objective,l.id])?;}else{tx.execute("DELETE FROM reservations WHERE o=?1 AND id=?2",params![l.objective,l.id])?;}
   Self::event(&tx,&l.objective,&l.id,l.attempt,if next=="QUEUED"{"RETRY"}else{next},now)?;tx.commit()?;Ok(true)
@@ -157,10 +204,17 @@ impl Scheduler{
  /// Only explicitly retryable, currently authorized idempotent read-only work
  /// can be reclaimed; stale workers cannot write/renew/checkpoint/complete.
  pub fn recover_expired(&mut self,now:i64,registry:&[Capability<'_>])->Result<usize>{
+  self.recover_inner(None,now,registry)
+ }
+ pub fn recover_expired_for_objective(&mut self,objective:&str,now:i64,registry:&[Capability<'_>])->Result<usize>{
+  if !valid(objective){return Err(rusqlite::Error::InvalidQuery)}
+  self.recover_inner(Some(objective),now,registry)
+ }
+ fn recover_inner(&mut self,objective:Option<&str>,now:i64,registry:&[Capability<'_>])->Result<usize>{
   if !time_valid(now){return Err(rusqlite::Error::InvalidQuery)}
   let tx=self.tx()?;
-  let rows={let mut s=tx.prepare("SELECT r.o,r.id,r.attempt,t.retry,t.max_attempts,t.lane,t.capability FROM reservations r JOIN tasks t ON t.objective=r.o AND t.id=r.id WHERE r.state='ACTIVE' AND r.expires<=?1 AND t.status='RUNNING' ORDER BY t.seq")?;
-   let r=s.query_map([now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?)))?;r.collect::<Result<Vec<_>>>()?};
+  let rows={let mut s=tx.prepare("SELECT r.o,r.id,r.attempt,t.retry,t.max_attempts,t.lane,t.capability FROM reservations r JOIN tasks t ON t.objective=r.o AND t.id=r.id WHERE r.state='ACTIVE' AND r.expires<=?1 AND t.status='RUNNING' AND (?2 IS NULL OR r.o=?2) ORDER BY t.seq")?;
+   let r=s.query_map(params![now,objective],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?)))?;r.collect::<Result<Vec<_>>>()?};
   for (o,id,a,allowed,max,lane,name) in &rows{
    let lane=Lane::decode(*lane)?;let safe=*allowed&&cap(registry,name).is_some_and(|c|c.safe(lane));
    let next=if safe&&a<max{"QUEUED"}else if safe{"FAILED"}else{"BLOCKED"};
@@ -175,6 +229,11 @@ impl Scheduler{
   let tx=self.tx()?;let n=tx.execute("UPDATE tasks SET status='CANCELLED' WHERE objective=?1 AND id=?2 AND status='QUEUED'",params![o,id])?;
   if n==1{let a:i64=tx.query_row("SELECT attempts FROM tasks WHERE objective=?1 AND id=?2",params![o,id],|r|r.get(0))?;Self::event(&tx,o,id,a,"CANCELLED",now)?;}
   tx.commit()?;Ok(n==1)
+ }
+ /// Read terminal receipt and status from the same transaction that committed
+ /// completion. A recovered interruption has no fabricated result.
+ pub fn terminal_receipt(&self,o:&str,id:&str)->Result<Option<(String,Option<String>)>>{
+   retry_before_admission(||self.conn.query_row("SELECT status,receipt FROM tasks WHERE objective=?1 AND id=?2 AND status IN ('VERIFIED','FAILED','BLOCKED','CANCELLED')",params![o,id],|r|Ok((r.get(0)?,r.get(1)?))).optional())
  }
  pub fn events(&self,o:&str,id:&str)->Result<Vec<(i64,String,i64)>>{let mut s=self.conn.prepare("SELECT attempt,event,at FROM events WHERE o=?1 AND id=?2 ORDER BY seq")?;let r=s.query_map(params![o,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;r.collect()}
 }
