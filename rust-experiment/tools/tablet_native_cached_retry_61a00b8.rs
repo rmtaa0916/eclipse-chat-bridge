@@ -347,11 +347,17 @@ fn exact_test_binary(line:&str,trial:&Path)->Result<Option<PathBuf>>{
  let Some(p)=l.strip_prefix("Running unittests src/lib.rs (").and_then(|v|v.strip_suffix(')')) else{return Ok(None)};
  let path=PathBuf::from(p);
  let parent=trial.join("target/debug/deps");
- if path.parent()!=Some(parent.as_path()){return Err(fail("test binary is not inside the exact trial target"))}
+ // Cargo can print a relative path or a PRoot host-qualified path. Treat
+ // display text only as an exact crate basename selector; never execute
+ // the displayed directory. Any executable is resolved exclusively into
+ // the independently fixed, owner-validated private trial target.
+ if !path.parent().is_some_and(|v|v.ends_with("target/debug/deps")){
+  return Err(fail("cargo manifest does not name a target/debug/deps test"))
+ }
  let name=path.file_name().and_then(|s|s.to_str()).ok_or_else(||fail("invalid test binary name"))?;
  let hash=name.strip_prefix(TEST_PREFIX).ok_or_else(||fail("unexpected test binary name"))?;
  if hash.len()!=16||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(fail("unexpected test binary hash name"))}
- Ok(Some(path))
+ Ok(Some(parent.join(name)))
 }
 fn validate_cached_binary(trial:&Path)->Result<(PathBuf,fs::Metadata)>{
  let dir=diag_dir(trial,true)?;
@@ -375,7 +381,12 @@ fn retry_fixture_test()->Result<()>{
  diagnostic_self_test()?;
  let trial=Path::new(TRIAL);
  let good=format!(" Running unittests src/lib.rs ({TRIAL}/target/debug/deps/{TEST_PREFIX}0123456789abcdef)");
- if exact_test_binary(&good,trial)?.is_none()||
+ let expected=trial.join("target/debug/deps").join(format!("{TEST_PREFIX}0123456789abcdef"));
+ let relative=format!("Running unittests src/lib.rs (../../target/debug/deps/{TEST_PREFIX}0123456789abcdef)");
+ let host=format!("Running unittests src/lib.rs (/synthetic/host/root/target/debug/deps/{TEST_PREFIX}0123456789abcdef)");
+ if exact_test_binary(&good,trial)?.as_ref()!=Some(&expected)||
+    exact_test_binary(&relative,trial)?.as_ref()!=Some(&expected)||
+    exact_test_binary(&host,trial)?.as_ref()!=Some(&expected)||
     exact_test_binary(" Running unittests src/lib.rs (/tmp/unrelated)",trial).is_ok()||
     exact_test_binary(&good.replace("0123456789abcdef","bad"),trial).is_ok()||
     exact_test_binary("not a manifest",trial)?.is_some(){return Err(fail("binary manifest parsing test failed"))}
