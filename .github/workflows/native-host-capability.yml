@@ -1,0 +1,37 @@
+name: Native Android host capability probe
+on:
+  push:
+    branches: [experiment/native-host-capability]
+permissions:
+  contents: read
+jobs:
+  arm64-static-probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test on Linux ARM64
+        run: |
+          rustc --edition=2024 -O rust-experiment/tools/native_host_capability.rs -o /tmp/probe-gnu
+          /tmp/probe-gnu
+      - name: Build static ARM64 binary
+        run: |
+          rustup target add aarch64-unknown-linux-musl
+          mkdir -p /tmp/probe-artifact
+          rustc --edition=2024 -O --target aarch64-unknown-linux-musl -C target-feature=+crt-static -C link-self-contained=yes -C linker=rust-lld rust-experiment/tools/native_host_capability.rs -o /tmp/probe-artifact/native-host-capability
+          file /tmp/probe-artifact/native-host-capability
+          if readelf -l /tmp/probe-artifact/native-host-capability | grep -q INTERP; then exit 1; fi
+      - name: Test the exact static binary
+        run: |
+          /tmp/probe-artifact/native-host-capability
+          sha256sum rust-experiment/tools/native_host_capability.rs
+          cd /tmp/probe-artifact
+          sha256sum native-host-capability | tee native-host-capability.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-host-capability-arm64
+          path: /tmp/probe-artifact/
+          retention-days: 2
+          if-no-files-found: error
