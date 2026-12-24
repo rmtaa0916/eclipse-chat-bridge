@@ -14,6 +14,22 @@ const COMMIT:&str="61a00b89cf407b53eb1f6269bb99c346a126fa22";
 const REMOTE:&str="https://github.com/rmtaa0916/eclipse-chat-bridge.git";
 const LOG_CAP:usize=256*1024;
 const HARD_CAP:u64=16*1024*1024;
+// Linux UAPI asm/fcntl.h diverges on ARM64 for AArch32 compatibility.
+// Keep the std-only bootstrap tied to explicitly supported ABI values.
+#[cfg(not(all(target_os="linux",any(target_arch="x86_64",target_arch="aarch64"))))]
+compile_error!("native rehearsal supports Linux x86_64 and aarch64 only");
+#[cfg(target_arch="aarch64")]const O_DIRECTORY:i32=1<<14;
+#[cfg(target_arch="aarch64")]const O_NOFOLLOW:i32=1<<15;
+#[cfg(target_arch="x86_64")]const O_DIRECTORY:i32=1<<16;
+#[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
+const O_NONBLOCK:i32=0x800;
+const O_CLOEXEC:i32=0x80000;
+const O_WRONLY:i32=1;
+const O_CREAT:i32=0x40;
+const O_EXCL:i32=0x80;
+const F_GETFL:i32=3;
+const F_SETFL:i32=4;
+fn err_code(label:&str,e:io::Error)->String{format!("{label} (errno {})",e.raw_os_error().map(|n|n.to_string()).unwrap_or_else(||"unknown".into()))}
 type Result<T>=std::result::Result<T,String>;
 unsafe extern "C" {fn geteuid()->u32;fn fcntl(fd:i32,cmd:i32,...)->i32;fn kill(pid:i32,sig:i32)->i32;}
 
@@ -67,8 +83,8 @@ fn config(cmd:&mut Command,root:&Path,bin:&Path){
 fn nonblocking<T:AsRawFd>(pipe:&T)->Result<()>{
     // Linux F_GETFL/F_SETFL, O_NONBLOCK. No shell helper or dependency.
     let fd=pipe.as_raw_fd();
-    let flags=unsafe{fcntl(fd,3)};
-    if flags<0||unsafe{fcntl(fd,4,flags|0x800)}<0{return Err(fail("pipe setup failed"))}
+    let flags=unsafe{fcntl(fd,F_GETFL)};
+    if flags<0||unsafe{fcntl(fd,F_SETFL,flags|O_NONBLOCK)}<0{return Err(err_code("pipe setup failed",io::Error::last_os_error()))}
     Ok(())
 }
 fn terminate(child:&mut Child){
@@ -197,7 +213,7 @@ fn same_meta(a:&fs::Metadata,b:&fs::Metadata)->bool{
 }
 fn diag_dir(path:&Path,private:bool)->Result<File>{
  safe_dir(path)?;
- let f=OpenOptions::new().read(true).custom_flags(0x10000|0x20000|0x80000).open(path).map_err(|_|fail("approved diagnostic directory unavailable"))?;
+ let f=OpenOptions::new().read(true).custom_flags(O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC).open(path).map_err(|e|err_code("approved diagnostic directory unavailable",e))?;
  let a=f.metadata().map_err(|_|fail("diagnostic directory identity unavailable"))?;
  let b=fs::symlink_metadata(path).map_err(|_|fail("diagnostic directory identity unavailable"))?;
  if !a.is_dir()||a.uid()!=unsafe{geteuid()}||a.mode()&0o022!=0||(private&&a.mode()&0o777!=0o700)||a.dev()!=b.dev()||a.ino()!=b.ino()||path.canonicalize().map_err(|_|fail("diagnostic directory identity unavailable"))?!=path {return Err(fail("diagnostic directory identity changed"))}
@@ -207,8 +223,8 @@ fn read_diag_log(dir:&File,name:&str)->Result<Option<String>>{
  use std::os::fd::FromRawFd;
  let name=cstr(name)?;
  // Linux O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC; no symlink or traversal.
- let fd=unsafe{openat(dir.as_raw_fd(),name.as_ptr(),0x800|0x20000|0x80000)};
- if fd<0{if io::Error::last_os_error().kind()==io::ErrorKind::NotFound{return Ok(None)}return Err(fail("diagnostic log refused"))}
+ let fd=unsafe{openat(dir.as_raw_fd(),name.as_ptr(),O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC)};
+ if fd<0{let e=io::Error::last_os_error();if e.kind()==io::ErrorKind::NotFound{return Ok(None)}return Err(err_code("diagnostic log refused",e))}
  let f=unsafe{File::from_raw_fd(fd)};
  let a=f.metadata().map_err(|_|fail("diagnostic log stat failed"))?;
  if !a.is_file()||a.uid()!=unsafe{geteuid()}||a.nlink()!=1||a.mode()&0o777!=0o600||a.len()>LOG_CAP as u64{return Err(fail("diagnostic log identity/size refused"))}
@@ -246,7 +262,7 @@ fn report_text(dir:&File,result:&str)->String{
    let name=format!("{stage}.{suffix}");
    match read_diag_log(dir,&name){
     Ok(None)=>report.push_str(&format!("{name}: not created\n")),
-    Err(_)=>report.push_str(&format!("{name}: unavailable or unsafe\n")),
+    Err(e)=>report.push_str(&format!("{name}: unavailable or unsafe ({e})\n")),
     Ok(Some(raw))=>{
      report.push_str(&format!("{name}: {} bytes examined\n",raw.len()));
      let mut priority=Vec::new();let mut ordinary=Vec::new();let mut panic_context=0usize;
@@ -280,16 +296,16 @@ fn write_diag_report(dir:&File,report:&str)->Result<()>{
  use std::os::fd::FromRawFd;
  if report.len()>DIAG_LIMIT{return Err(fail("diagnostic report exceeded cap"))}
  let final_name=cstr(DIAG_NAME)?;let temporary=cstr(&format!(".{DIAG_NAME}.tmp-{}",std::process::id()))?;
- let fd=unsafe{openat(dir.as_raw_fd(),temporary.as_ptr(),1|0x40|0x80|0x20000|0x80000,0o600u32)};
- if fd<0{return Err(fail("diagnostic temporary file unavailable"))}
+ let fd=unsafe{openat(dir.as_raw_fd(),temporary.as_ptr(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0o600u32)};
+ if fd<0{return Err(err_code("diagnostic temporary file unavailable",io::Error::last_os_error()))}
  let mut f=unsafe{File::from_raw_fd(fd)};
  let result=(||->Result<()>{
   f.write_all(report.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|fail("diagnostic report write failed"))?;
-  if unsafe{linkat(dir.as_raw_fd(),temporary.as_ptr(),dir.as_raw_fd(),final_name.as_ptr(),0)}!=0{return Err(fail("diagnostic report already exists or atomic publication refused"))}
+  if unsafe{linkat(dir.as_raw_fd(),temporary.as_ptr(),dir.as_raw_fd(),final_name.as_ptr(),0)}!=0{return Err(err_code("diagnostic report already exists or atomic publication refused",io::Error::last_os_error()))}
   Ok(())
  })();
  let removed=unsafe{unlinkat(dir.as_raw_fd(),temporary.as_ptr(),0)}==0;
- if !removed{return Err(fail("diagnostic publication cleanup incomplete"))}
+ if !removed{return Err(err_code("diagnostic publication cleanup incomplete",io::Error::last_os_error()))}
  result?;dir.sync_all().map_err(|_|fail("diagnostic report directory sync failed"))?;Ok(())
 }
 fn export_diagnostics(source:&Path,dest:&Path,result:&str,print:bool)->Result<()>{
@@ -300,6 +316,7 @@ fn export_diagnostics(source:&Path,dest:&Path,result:&str,print:bool)->Result<()
  write_diag_report(&out,&report)
 }
 fn diagnostic_self_test()->Result<()>{
+ println!("Diagnostic self-test ABI: {} O_DIRECTORY={O_DIRECTORY:#x} O_NOFOLLOW={O_NOFOLLOW:#x}",std::env::consts::ARCH);
  let t=std::env::temp_dir().canonicalize().map_err(|_|fail("test root unavailable"))?.join(format!("native-diagnostics-fixture-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|fail("test clock"))?.as_nanos()));
  make_dir(&t)?;
  let res=(||->Result<()>{
