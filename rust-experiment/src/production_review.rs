@@ -66,6 +66,70 @@ fn inspect_request(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&str>)->
   ExtendedAction::Run{script,cwd,timeout_seconds}=>{if *timeout_seconds>60||sensitive_text(script){return Err(Error::Unsupported)}Some(root.target(cwd,true)?)},
  };Ok(target)
 }
+
+/// Owner-enrolled standing authorization for exact read-only templates.
+/// There is no generic script permission and no remote enrollment.
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandingRule { provider:String, root_alias:String, request:serde_json::Value }
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandingInput { schema_version:u32, duration_hours:u64, rules:Vec<StandingRule> }
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandingFile { schema_version:u32, route_digest:String, root_digest:String, issued_at:u64, expires_at:u64, rules:Vec<StandingRule> }
+pub struct StandingAuthorization { path:PathBuf, digest:String, file:StandingFile }
+impl StandingAuthorization {
+ fn rule_request(rule:&StandingRule, policy:&RootPolicy)->Result<ExtendedRequest>{
+  let p=provider(&rule.provider)?;
+  let mut value=rule.request.clone();
+  let obj=value.as_object_mut().ok_or(Error::InvalidRequest)?;
+  if obj.contains_key("id"){return Err(Error::InvalidRequest)}
+  obj.insert("id".into(),serde_json::Value::String("auto-policy-template".into()));
+  let r=extended::parse_extended_request(p,&value.to_string()).map_err(|_|Error::InvalidRequest)?;
+  if !matches!(&r.action,ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..})) || r.device_requirement!=DeviceRequirement::Background {return Err(Error::Unsupported)}
+  inspect_request(&r,policy.root(&rule.root_alias)?,None)?;
+  Ok(r)
+ }
+ fn validate(file:&StandingFile,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<()> {
+  let t=now()?;
+  if file.schema_version!=1||file.route_digest!=routes.route_digest()||file.root_digest!=policy.digest()||file.issued_at>t||file.expires_at<=t||file.expires_at.checked_sub(file.issued_at).is_none_or(|n|n>7*86400)||file.rules.is_empty()||file.rules.len()>32{return Err(Error::Confirmation)}
+  let mut seen=std::collections::BTreeSet::new();
+  for rule in &file.rules { Self::rule_request(rule,policy)?; if !seen.insert((rule.provider.clone(),rule.request.to_string())){return Err(Error::Conflict)} }
+  Ok(())
+ }
+ pub fn enroll(input:&Path,destination:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<()> {
+  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::Confirmation)}
+  let input:StandingInput=serde_json::from_slice(&read_local(input)?).map_err(|_|Error::InvalidRequest)?;
+  if input.schema_version!=1||!(1..=168).contains(&input.duration_hours){return Err(Error::InvalidRequest)}
+  private_dir(destination.parent().ok_or(Error::LocalFile)?)?;
+  let t=now()?; let file=StandingFile{schema_version:1,route_digest:routes.route_digest().into(),root_digest:policy.digest().into(),issued_at:t,expires_at:t+input.duration_hours*3600,rules:input.rules};
+  Self::validate(&file,routes,policy)?;
+  let raw=serde_json::to_vec(&file).map_err(|_|Error::InvalidRequest)?;let digest=sha(&raw);
+  println!("Enable automatic authorization for these exact read-only templates until Unix {}.\n{}\nNo shell commands, writes, or other operations are authorized. Remove the policy file or stop the policy worker to revoke future grants. An already issued grant expires within 60 seconds.\nType ENABLE {digest} to authorize this scope once.",file.expires_at,serde_json::to_string_pretty(&file).map_err(|_|Error::InvalidRequest)?);
+  io::stdout().flush().map_err(|_|Error::Confirmation)?;
+  let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|Error::Confirmation)?;
+  if line.trim_end_matches(['\r','\n'])!=format!("ENABLE {digest}"){return Err(Error::Confirmation)}
+  Self::validate(&file,routes,policy)?;
+  let mut out=new_file(destination)?;out.write_all(&raw).and_then(|_|out.sync_all()).map_err(|_|Error::Storage)?;
+  File::open(destination.parent().ok_or(Error::LocalFile)?).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  Ok(())
+ }
+ pub fn load(path:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{
+  let raw=read_local(path)?;let file=serde_json::from_slice(&raw).map_err(|_|Error::InvalidRequest)?;
+  Self::validate(&file,routes,policy)?;
+  Ok(Self{path:path.into(),digest:sha(&raw),file})
+ }
+ pub fn matching_root(&self,r:&ExtendedRequest,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Option<String>>{
+  let live=Self::load(&self.path,routes,policy)?;
+  if live.digest!=self.digest{return Err(Error::Confirmation)}
+  if !r.id.starts_with("auto-")||r.device_requirement!=DeviceRequirement::Background||!matches!(&r.action,ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..})){return Ok(None)}
+  let mut value=r.payload.clone();value.as_object_mut().ok_or(Error::InvalidRequest)?.remove("id");
+  for rule in &self.file.rules{if rule.provider==code(r.protocol)&&rule.request==value{Self::rule_request(rule,policy)?;return Ok(Some(rule.root_alias.clone()))}}
+  Ok(None)
+ }
+}
+
 #[derive(Clone)]pub struct ReviewCandidate{binding:Binding,request:ExtendedRequest,request_file:PathBuf,physical_root:PathBuf}
 impl ReviewCandidate{
  pub fn digest(&self)->Result<String>{self.binding.digest()}
@@ -113,6 +177,9 @@ impl ApprovalQueue{
  /// Explicit operator root/profile selection, no approval until TTY confirms.
  /// This method accepts neither arbitrary file paths nor a remote root policy.
  pub fn prepare_remote_review_batch(&self,p:Protocol,root_alias:&str,profile:Option<&str>,requests:&[ExtendedRequest])->Result<ReviewBatch>{
+    self.prepare_review_batch(p,root_alias,profile,requests,None)
+ }
+ fn prepare_review_batch(&self,p:Protocol,root_alias:&str,profile:Option<&str>,requests:&[ExtendedRequest],standing:Option<&str>)->Result<ReviewBatch>{
     self.check_identity()?;if requests.is_empty()||requests.len()>8{return Err(Error::Capacity)}
     let root=self.policy.root(root_alias)?;let mut ids=std::collections::HashSet::new();let mut manifests=Vec::new();let t=now()?;
     let mut any_run=false;
@@ -122,7 +189,7 @@ impl ApprovalQueue{
       inspect_request(r,root,selected_profile)?;
       let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&r.id],|row|row.get(0))?;if exists{return Err(Error::Conflict)}
       let mut rng=[0u8;16];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let grant=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();
-      manifests.push(serde_json::json!({"schema_version":1,"provider":code(p),"doc_id":self.routes.doc_for(p),"grant_id":format!("local-{grant}"),"root_alias":root_alias,"profile_digest":selected_profile,"issued_at":t,"expires_at":t.checked_add(MAX_TTL).ok_or(Error::Expired)?,"request_json":r.payload.to_string()}));
+      manifests.push(serde_json::json!({"schema_version":1,"provider":code(p),"doc_id":self.routes.doc_for(p),"grant_id":match standing{Some(d)=>format!("policy-{}-{grant}",&d[..12]),None=>format!("local-{grant}")},"root_alias":root_alias,"profile_digest":selected_profile,"issued_at":t,"expires_at":t.checked_add(if standing.is_some(){60}else{MAX_TTL}).ok_or(Error::Expired)?,"request_json":r.payload.to_string()}));
     }
     if profile.is_some()&&!any_run{return Err(Error::Unsupported)}
     let mut rng=[0u8;16];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let nonce=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();
@@ -133,7 +200,23 @@ impl ApprovalQueue{
  }
  /// Manual TTY confirmation is the only non-test constructor for the proof.
  /// Re-read exact local file and root after confirmation. No remote input.
- pub fn approve_local(&mut self,candidate:&ReviewCandidate,confirmation:OperatorConfirmation)->Result<BackgroundProof>{let t=self.clock()?;let fresh=self.review_file(&candidate.request_file)?;if fresh.binding!=candidate.binding||fresh.request!=candidate.request||confirmation.digest!=candidate.digest()?||confirmation.confirmed_at>t||t-confirmation.confirmed_at>60{return Err(Error::Confirmation)}if self.clock()?>=fresh.binding.expires_at{return Err(Error::Expired)}let mut rng=[0u8;32];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let nonce=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();let body=serde_json::to_string(&fresh.binding).map_err(|_|Error::Storage)?;let proof=proof_hash(&self.identity_digest,&nonce,&body,confirmation.confirmed_at);let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;let count:i64=tx.query_row("SELECT count(*) FROM approvals",[],|r|r.get(0))?;if count>=MAX_GRANTS{return Err(Error::Capacity)}let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1 OR grant_id=?2)",params![fresh.binding.request_id,fresh.binding.grant_id],|r|r.get(0))?;if exists{return Err(Error::Conflict)}tx.execute("INSERT INTO approvals VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'APPROVED')",params![fresh.binding.request_id,fresh.binding.grant_id,fresh.binding.provider,fresh.binding.doc_id,nonce,body,proof,confirmation.confirmed_at])?;tx.commit()?;Ok(BackgroundProof{binding:fresh.binding,request:fresh.request,proof_digest:proof,queue_root_digest:self.identity_digest.clone(),nonce})}
+ pub fn approve_local(&mut self,candidate:&ReviewCandidate,confirmation:OperatorConfirmation)->Result<BackgroundProof>{let t=self.clock()?;let fresh=self.review_file(&candidate.request_file)?;if fresh.binding!=candidate.binding||fresh.request!=candidate.request||confirmation.digest!=candidate.digest()?||confirmation.confirmed_at>t||t-confirmation.confirmed_at>60{return Err(Error::Confirmation)}self.persist_authorized(fresh,confirmation.confirmed_at)}
+ fn persist_authorized(&mut self,fresh:ReviewCandidate,confirmed_at:u64)->Result<BackgroundProof>{if self.clock()?>=fresh.binding.expires_at{return Err(Error::Expired)}let mut rng=[0u8;32];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let nonce=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();let body=serde_json::to_string(&fresh.binding).map_err(|_|Error::Storage)?;let proof=proof_hash(&self.identity_digest,&nonce,&body,confirmed_at);let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;let count:i64=tx.query_row("SELECT count(*) FROM approvals",[],|r|r.get(0))?;if count>=MAX_GRANTS{return Err(Error::Capacity)}let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1 OR grant_id=?2)",params![fresh.binding.request_id,fresh.binding.grant_id],|r|r.get(0))?;if exists{return Err(Error::Conflict)}tx.execute("INSERT INTO approvals VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'APPROVED')",params![fresh.binding.request_id,fresh.binding.grant_id,fresh.binding.provider,fresh.binding.doc_id,nonce,body,proof,confirmed_at])?;tx.commit()?;Ok(BackgroundProof{binding:fresh.binding,request:fresh.request,proof_digest:proof,queue_root_digest:self.identity_digest.clone(),nonce})}
+
+ /// Independent standing scope; never constructs a fake interactive token.
+ pub fn approve_standing(&mut self,authorization:&StandingAuthorization,request:&ExtendedRequest)->Result<bool>{
+   self.check_identity()?;
+   let Some(root)=authorization.matching_root(request,&self.routes,&self.policy)? else{return Ok(false)};
+   let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&request.id],|row|row.get(0))?;
+   if exists{return Ok(false)}
+   let draft=self.prepare_review_batch(request.protocol,&root,None,&[request.clone()],Some(&authorization.digest))?;
+   let candidate=&draft.candidates()[0];
+   let fresh=self.review_file(&candidate.request_file)?;
+   if fresh.binding!=candidate.binding||fresh.request!=candidate.request||authorization.matching_root(&fresh.request,&self.routes,&self.policy)?.as_deref()!=Some(root.as_str()){return Err(Error::Confirmation)}
+   let confirmed_at=self.clock()?;
+   self.persist_authorized(fresh,confirmed_at)?;
+   Ok(true)
+ }
  /// Lookup remains a candidate proof; not a global execution permit. All
  /// path/profile and request checks are repeated, including root identity.
  pub fn lookup(&mut self,p:Protocol,doc:&str,id:&str)->Result<BackgroundProof>{let t=self.clock()?;if self.routes.doc_for(p)!=doc||!protocol::valid_id(id){return Err(Error::Route)}let row:Option<(String,String,String,String,String,String,u64,String)>=self.conn.query_row("SELECT provider,doc,grant_id,nonce,body,proof_digest,confirmed,state FROM approvals WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;let(pr,d,grant,nonce,body,proof,confirmed,state)=row.ok_or(Error::Missing)?;if state!="APPROVED"{return Err(Error::Consumed)}if pr!=code(p)||d!=doc||!digest_ok(&nonce)||!digest_ok(&proof)||proof_hash(&self.identity_digest,&nonce,&body,confirmed)!=proof{return Err(Error::Conflict)}let b:Binding=serde_json::from_str(&body).map_err(|_|Error::Storage)?;if t>=b.expires_at{return Err(Error::Expired)}if b.schema_version!=1||b.issued_at>confirmed||confirmed>t||b.expires_at<=b.issued_at||b.expires_at-b.issued_at>MAX_TTL||b.provider!=pr||b.doc_id!=d||b.grant_id!=grant||b.request_id!=id||b.route_digest!=self.routes.route_digest()||b.root_policy_digest!=self.policy.digest()||!digest_ok(&b.file_digest){return Err(Error::Conflict)}let r=extended::parse_extended_request(p,&b.request_json).map_err(|_|Error::InvalidRequest)?;let root=self.policy.root(&b.root_alias)?;if r.id!=id||r.fingerprint!=b.fingerprint||r.payload.to_string()!=b.request_json||root.digest()?!=b.root_digest||inspect_request(&r,root,b.profile_digest.as_deref())?!=b.target_relative{return Err(Error::Conflict)}Ok(BackgroundProof{binding:b,request:r,proof_digest:proof,queue_root_digest:self.identity_digest.clone(),nonce})}
@@ -188,4 +271,28 @@ fn local_confirmation(c:&ReviewCandidate)->OperatorConfirmation{OperatorConfirma
  let proof=q.approve_local(&batch.candidates()[0],local_confirmation(&batch.candidates()[0])).unwrap();assert_eq!(proof.request(),&request);let draft=batch.dir.clone();drop(batch);assert!(!draft.exists());assert!(q.prepare_remote_review_batch(p,"fixture-root",None,&[request]).is_err());
  let script=extended::parse_extended_request(p,&json!({"id":"remote-script-proposal","action":"run","script":"printf test","cwd":"trial","timeout_seconds":5}).to_string()).unwrap();assert!(q.prepare_remote_review_batch(p,"fixture-root",None,&[script.clone()]).is_err());let d="a".repeat(64);let batch=q.prepare_remote_review_batch(p,"fixture-root",Some(&d),&[script]).unwrap();assert_eq!(batch.candidates()[0].binding.profile_digest.as_deref(),Some(d.as_str()));drop(batch);drop(t);
 }
+#[test]fn standing_scope_only_exact_read_templates_and_no_replay(){
+ let(t,routes,policy,mut q)=setup();
+ let path=t.0.join("standing.json");let n=now().unwrap();
+ let file=StandingFile{schema_version:1,route_digest:routes.route_digest().into(),root_digest:policy.digest().into(),issued_at:n,expires_at:n+3600,rules:vec![StandingRule{provider:"chatgpt".into(),root_alias:"fixture-root".into(),request:json!({"action":"read_file","path":"demo.txt","start_line":1,"line_count":2})}]};
+ write(&path,&serde_json::to_value(file).unwrap());let auth=StandingAuthorization::load(&path,&routes,&policy).unwrap();
+ let req=|p,v:serde_json::Value|extended::parse_extended_request(p,&v.to_string()).unwrap();
+ let exact=req(Protocol::Chatgpt,json!({"id":"auto-exact-001","action":"read_file","path":"demo.txt","start_line":1,"line_count":2}));
+ assert!(q.approve_standing(&auth,&exact).unwrap()); assert!(!q.approve_standing(&auth,&exact).unwrap());
+ let proof=q.lookup(Protocol::Chatgpt,CHAT,&exact.id).unwrap();assert!(proof.grant_id().starts_with("policy-"));assert!(proof.expires_at()-proof.issued_at()<=60);
+ for (provider,v) in [(Protocol::Gemini,json!({"id":"auto-foreign-001","action":"read_file","path":"demo.txt","start_line":1,"line_count":2})),(Protocol::Chatgpt,json!({"id":"auto-changed-001","action":"read_file","path":"demo.txt","start_line":1,"line_count":3})),(Protocol::Chatgpt,json!({"id":"manual-exact-001","action":"read_file","path":"demo.txt","start_line":1,"line_count":2})),(Protocol::Chatgpt,json!({"id":"auto-script-001","action":"run","script":"printf test","cwd":"trial","timeout_seconds":5}))] {
+  assert!(!q.approve_standing(&auth,&req(provider,v)).unwrap());
+ }
+ fs::remove_file(&path).unwrap();
+ let fresh=req(Protocol::Chatgpt,json!({"id":"auto-revoked-001","action":"read_file","path":"demo.txt","start_line":1,"line_count":2}));
+ assert!(q.approve_standing(&auth,&fresh).is_err());
+}
+#[test]fn standing_policy_refuses_script_and_expired_scope(){
+ let(t,routes,policy,_q)=setup();let n=now().unwrap();let path=t.0.join("standing.json");
+ let mut file=StandingFile{schema_version:1,route_digest:routes.route_digest().into(),root_digest:policy.digest().into(),issued_at:n,expires_at:n+3600,rules:vec![StandingRule{provider:"chatgpt".into(),root_alias:"fixture-root".into(),request:json!({"action":"run","script":"printf test","cwd":"trial","timeout_seconds":5})}]};
+ write(&path,&serde_json::to_value(&file).unwrap());assert!(StandingAuthorization::load(&path,&routes,&policy).is_err());
+ file.rules[0].request=json!({"action":"read_file","path":"demo.txt"});file.issued_at=n-10;file.expires_at=n-1;
+ fs::write(&path,serde_json::to_vec(&file).unwrap()).unwrap();assert!(StandingAuthorization::load(&path,&routes,&policy).is_err());
+}
+
 }

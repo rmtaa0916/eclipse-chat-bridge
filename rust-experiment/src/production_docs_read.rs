@@ -84,6 +84,18 @@ impl ProductionReadSession{
         let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
         compat::select_pending_review(&self.route,&doc,ids).map_err(|_|ReadError::UnsafeLayout)
     }
+    /// Return bounded exact candidates marked for locally enrolled authorization.
+    /// Merely reading them does not approve them.
+    pub fn standing_candidates(&mut self)->Result<Vec<crate::protocol::extended::ExtendedRequest>>{
+        let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
+        let inventory=compat::inspect(&self.route,&doc).map_err(|_|ReadError::UnsafeLayout)?;
+        let mut out=Vec::new();
+        for item in inventory.requests.iter().filter(|r|r.id.starts_with("auto-")&&r.protocol==self.provider&&r.support==Support::InertCompatible&&(r.action=="read_file"||r.action=="list_files")){
+            if let Ok(mut found)=compat::select_pending_review(&self.route,&doc,&[item.id.clone()]){out.append(&mut found);}
+            if out.len()>128{return Err(ReadError::Policy)}
+        }
+        Ok(out)
+    }
     pub fn last_diagnostic(&self)->Option<HttpDiagnostic>{self.wire.diagnostic()}
 }
 
