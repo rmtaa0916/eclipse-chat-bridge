@@ -200,6 +200,34 @@ mod tests{
         assert_eq!(lookup_private(&d,"request-orphan","chatgpt",FP).unwrap(),Lookup::HistoricalConflictOrUnknown);
         let raw=fs::read(d).unwrap();assert!(!raw.windows(16).any(|x|x==b"DO-NOT-COPY-USER"));
     }
+    #[test] fn native_artifact_history_is_identity_only_and_never_runnable(){
+        use crate::protocol::{Protocol,extended::parse_extended_request};
+        let f=F::new();let c=f.db();
+        for (provider,p) in [("chatgpt",Protocol::Chatgpt),("gemini",Protocol::Gemini)]{
+            let id=format!("native-history-{provider}");
+            let request=serde_json::json!({"id":id,"action":"run_rust","artifact":"native-task","artifact_sha256":"a".repeat(64),"argv_json":"[\"hello\"]","cwd":"/root/projects/native-demo","timeout_seconds":5,"device_requirement":"background"});
+            let parsed=parse_extended_request(p,&request.to_string()).unwrap();
+            F::row(&c,&id,provider,&parsed.fingerprint,"RUNNING",0);
+            c.execute("UPDATE queue SET action='run_rust',payload=?1 WHERE id=?2",params![request.to_string(),id]).unwrap();
+        }
+        drop(c);let summary=rehearse(&f.source,&f.dst,None).unwrap();
+        assert_eq!(summary.identity_rows,2);
+        assert_eq!(summary.disposition_counts["INTERRUPTED_NEVER_REPLAY"],2);
+        assert!(summary.all_identities_hold&&!summary.runnable);
+        let dest=f.dst.join(DEST);
+        for (provider,p) in [("chatgpt",Protocol::Chatgpt),("gemini",Protocol::Gemini)]{
+            let id=format!("native-history-{provider}");
+            let mut request=serde_json::json!({"id":id,"action":"run_rust","artifact":"native-task","artifact_sha256":"a".repeat(64),"argv_json":"[\"hello\"]","cwd":"/root/projects/native-demo","timeout_seconds":5,"device_requirement":"background"});
+            let parsed=parse_extended_request(p,&request.to_string()).unwrap();
+            assert_eq!(lookup_private(&dest,&id,provider,&parsed.fingerprint).unwrap(),Lookup::HistoricalExact);
+            request["artifact_sha256"]=serde_json::json!("b".repeat(64));
+            let changed=parse_extended_request(p,&request.to_string()).unwrap();
+            assert_eq!(lookup_private(&dest,&id,provider,&changed.fingerprint).unwrap(),Lookup::HistoricalConflictOrUnknown);
+        }
+        // The history index should not contain the working directory or arguments.
+        let raw=fs::read(&dest).unwrap();let artifact=b"/root/projects/native-demo";
+        assert!(!raw.windows(artifact.len()).any(|x|x==artifact));
+    }
     #[test] fn active_wal_read_snapshot_never_checkpoint(){
         let f=F::new();let c=f.db();c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
         F::row(&c,"request-wal","chatgpt",FP,"COMPLETED",1);

@@ -562,6 +562,82 @@ impl ProfileRunner{
     }
 }
 
+
+/// Exact production-native selection. Provider/document, root policy and
+/// request fingerprint are independently bound by the production dispatcher
+/// and global gate; no Doc text can construct the one-use execution permit.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct NativeSelection {
+    grant_id:String,
+    request_fingerprint:String,
+    task:NativeRustTask,
+}
+impl NativeSelection {
+    pub(crate) fn from_request(grant:&str,r:&crate::protocol::extended::ExtendedRequest,profile:&str,relative:&str)->Result<Self>{
+        use crate::protocol::extended::{self,DeviceRequirement,ExtendedAction};
+        if !valid_id(grant)||!valid_hash(&r.fingerprint)||r.device_requirement!=DeviceRequirement::Background||
+            extended::parse_extended_request(r.protocol,&r.payload.to_string()).map_err(|_|Error::InvalidRequest)?!=*r{
+            return Err(Error::InvalidRequest)
+        }
+        let ExtendedAction::RunRust{artifact,artifact_sha256,argv_json,timeout_seconds,..}=&r.action else{return Err(Error::InvalidRequest)};
+        let argv=extended::parse_rust_argv(argv_json).map_err(|_|Error::InvalidRequest)?;
+        let task=NativeRustTask{schema_version:1,id:r.id.clone(),artifact:artifact.clone(),artifact_sha256:artifact_sha256.clone(),
+            profile_digest:profile.into(),argv,cwd:if relative.is_empty(){".".into()}else{relative.into()},timeout_seconds:*timeout_seconds};
+        task.tool_request()?;
+        Ok(Self{grant_id:grant.into(),request_fingerprint:r.fingerprint.clone(),task})
+    }
+    pub(crate) fn grant_id(&self)->&str{&self.grant_id}
+    pub(crate) fn request_fingerprint(&self)->&str{&self.request_fingerprint}
+    pub(crate) fn profile_digest(&self)->&str{&self.task.profile_digest}
+}
+/// Own the verified image and pinned working directory; no path re-resolution
+/// is used for the executable at launch. Unsupported sealing fails closed.
+pub(crate) struct PreparedProductionNative{
+    selection:NativeSelection,
+    profile:RuntimeProfile,
+    image:File,
+    cwd:File,
+    verified_at:Instant,
+}
+fn exact_cwd(a:&File,b:&File)->Result<()>{
+    let a=a.metadata().map_err(|_|Error::UnsafePath)?;
+    let b=b.metadata().map_err(|_|Error::UnsafePath)?;
+    if !a.is_dir()||!b.is_dir()||a.dev()!=b.dev()||a.ino()!=b.ino()||a.uid()!=owner()||a.mode()&0o022!=0{
+        return Err(Error::UnsafePath)
+    }
+    Ok(())
+}
+impl PreparedProductionNative{
+    pub(crate) fn verify_ready(&self,selection:&NativeSelection,cwd:&File)->Result<()>{
+        if &self.selection!=selection||self.verified_at.elapsed()>Duration::from_secs(5)||
+            self.profile.digest()?!=selection.profile_digest(){return Err(Error::GrantMismatch)}
+        exact_cwd(&self.cwd,cwd)?;
+        self.profile.verify_identities()
+    }
+}
+pub(crate) fn prepare_production_native(selection:NativeSelection,cwd:File,profile:&RuntimeProfile)->Result<PreparedProductionNative>{
+    if profile.digest()?!=selection.profile_digest(){return Err(Error::GrantMismatch)}
+    exact_cwd(&cwd,&cwd)?;
+    let request=selection.task.tool_request()?;
+    let (tool,pin)=profile.tool_pin(&request.tool)?;
+    let image=seal_native_image(tool,&pin,&selection.task.artifact_sha256)?;
+    profile.verify_identities()?;
+    Ok(PreparedProductionNative{selection,profile:profile.clone(),image,cwd,verified_at:Instant::now()})
+}
+/// The opaque production permit is minted only after the same global and
+/// local single-use claims as shell execution. Native execution does not
+/// use the independent ProfileRunner local test journal or invoke a shell.
+pub(crate) fn execute_production_native(permit:crate::production_dispatch::NativeRunPermit,prepared:PreparedProductionNative)->Result<ToolReceipt>{
+    if !permit.matches(&prepared.selection){return Err(Error::GrantMismatch)}
+    prepared.verify_ready(&prepared.selection,&prepared.cwd)?;
+    let local=prepared.selection.task.tool_request()?;
+    let tool=prepared.profile.tools.iter().find(|t|t.alias==local.tool).ok_or(Error::GrantMismatch)?;
+    if tool.sha256!=prepared.selection.task.artifact_sha256{return Err(Error::GrantMismatch)}
+    let mut receipt=supervise(&prepared.profile,tool,&prepared.image,&prepared.cwd,&local,&prepared.selection.request_fingerprint);
+    receipt.native_artifact_sha256=Some(prepared.selection.task.artifact_sha256.clone());
+    Ok(receipt)
+}
+
 fn kill_group(pid:u32)->io::Result<()>{
     let rc=unsafe{libc::kill(-(pid as i32),libc::SIGKILL)};
     if rc==0||io::Error::last_os_error().raw_os_error()==Some(libc::ESRCH){Ok(())}else{Err(io::Error::last_os_error())}

@@ -116,7 +116,8 @@ const KINDS:[Kind;9]=[Kind::Managed,Kind::ChatRequest,Kind::GemRequest,Kind::Cha
 struct Span{kind:Kind,start:usize,inner_start:usize,inner_end:usize,end:usize,parent:Option<Kind>}
 #[derive(Debug,Clone,Eq,PartialEq)]
 pub enum Support{InertCompatible,UnsupportedSchema,ForeignProvider,UnverifiedFingerprint}
-/// Inventory only; never dispatch these values or infer approval.
+/// Inventory only; never dispatch these values or infer approval. The historically
+/// named python_fingerprint carries the wire fingerprint, domain-separated for RunRust.
 #[derive(Debug,Clone)]
 pub struct RequestInventory{pub protocol:Protocol,pub id:String,pub action:String,pub python_fingerprint:Option<String>,pub support:Support}
 #[derive(Debug)]
@@ -151,7 +152,15 @@ fn request(route:&Route,k:Kind,raw:&str)->Result<RequestInventory>{
     if protocol==Protocol::Gemini{map.insert("id".into(),json!(id));}
     let action=map.get("action").and_then(Value::as_str).unwrap_or("task").to_owned();
     let payload=Value::Object(map);
-    let fp=match canonical(&payload,true,true){Ok(x)=>Some(sha(&x)),Err(Error::UnsupportedNumeric)=>None,Err(e)=>return Err(e)};
+    let fp=match canonical(&payload,true,true){
+        Ok(x)=>{
+            let legacy=sha(&x);
+            // RunRust has an explicitly separate fingerprint namespace. This
+            // independent inventory computation must mirror the strict parser;
+            // legacy action fingerprints remain byte-compatible.
+            Some(if action=="run_rust"{sha(&format!("eclipse-run-rust-v1\0{legacy}"))}else{legacy})
+        },
+        Err(Error::UnsupportedNumeric)=>None,Err(e)=>return Err(e)};
     let compatible=extended::parse_extended_request(protocol,&raw).ok().is_some_and(|r|Some(r.fingerprint)==fp);
     let support=if route.protocol!=protocol{Support::ForeignProvider}else if fp.is_none(){Support::UnverifiedFingerprint}else if compatible{Support::InertCompatible}else{Support::UnsupportedSchema};
     Ok(RequestInventory{protocol,id,action,python_fingerprint:fp,support})
@@ -380,7 +389,7 @@ pub(crate) fn select_pending_review(route:&Route,doc:&Snapshot,ids:&[String])->s
             if let Ok(r)=extended::parse_extended_request(p,&raw){if &r.id==id{if exact.is_some(){return Err(ObservationError::Ambiguous)}exact=Some(r)}}
         }
         let r=exact.ok_or(ObservationError::Unsupported)?;exact_local(route,&r)?;check_remote_request(route,&l,&r,true)?;
-        if !matches!(&r.action,extended::ExtendedAction::Existing(protocol::Action::ReadFile{..}|protocol::Action::ListFiles{..})|extended::ExtendedAction::Run{timeout_seconds:1..=60,..}){return Err(ObservationError::Unsupported)}
+        if !matches!(&r.action,extended::ExtendedAction::Existing(protocol::Action::ReadFile{..}|protocol::Action::ListFiles{..})|extended::ExtendedAction::Run{timeout_seconds:1..=60,..}|extended::ExtendedAction::RunRust{timeout_seconds:1..=60,..}){return Err(ObservationError::Unsupported)}
         selected.push(r);
     }
     Ok(selected)
@@ -406,11 +415,28 @@ pub(crate) fn bind_local_terminal(route:&Route,reviewed:&extended::ExtendedReque
     let action=reviewed.payload.get("action").and_then(Value::as_str).ok_or(ObservationError::LocalSelector)?;
     if receipt.request_id!=reviewed.id||receipt.fingerprint!=reviewed.fingerprint||receipt.action!=action||
        !matches!(receipt.status.as_str(),"completed"|"failed"){return Err(ObservationError::ReceiptConflict);}
+    // The native artifact digest and request fingerprint must be repeated
+    // exactly by the dispatcher. A shell-run result or result for another
+    // artifact cannot become a native execution receipt.
+    let native=if let extended::ExtendedAction::RunRust{artifact_sha256,..}=&reviewed.action{
+        if receipt.result.get("native_artifact_sha256").and_then(Value::as_str)!=Some(artifact_sha256.as_str())||
+           receipt.result.get("fingerprint").and_then(Value::as_str)!=Some(reviewed.fingerprint.as_str())||
+           receipt.result.get("display_schema").and_then(Value::as_u64)!=Some(2){
+            return Err(ObservationError::ReceiptConflict);
+        }
+        true
+    }else{false};
     // Preserve the full exact native receipt as local evidence (including
     // request fingerprint, elapsed time and result); formatters may bound the
     // displayed subset, never run any input.
     let saved=serde_json::to_value(receipt).map_err(|_|ObservationError::ReceiptConflict)?;
-    LocalTerminal::from_local(route,&reviewed.id,&reviewed.fingerprint,saved).map_err(|_|ObservationError::ReceiptConflict)
+    let terminal=LocalTerminal::from_local(route,&reviewed.id,&reviewed.fingerprint,saved).map_err(|_|ObservationError::ReceiptConflict)?;
+    // Validate that a new native ChatGPT receipt can later be recovered before
+    // publishing it in the replaceable latest slot. Never truncate exact proof.
+    if native&&route.protocol==Protocol::Chatgpt{
+        recovery_envelope(route,&terminal).map_err(|_|ObservationError::ReceiptConflict)?;
+    }
+    Ok(terminal)
 }
 #[cfg(target_os="linux")]
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]
@@ -480,6 +506,13 @@ impl LocalTerminal{
            !result.get("status").and_then(Value::as_str).is_some_and(|s|matches!(s,"completed"|"error"|"failed")){
             return Err(Error::InvalidEvidence);
         }
+        if result.get("action").and_then(Value::as_str)==Some("run_rust")&&(
+            result.get("fingerprint").and_then(Value::as_str)!=Some(fingerprint)||
+            result.pointer("/result/fingerprint").and_then(Value::as_str)!=Some(fingerprint)||
+            !result.pointer("/result/native_artifact_sha256").and_then(Value::as_str).is_some_and(hex64)||
+            result.pointer("/result/display_schema").and_then(Value::as_u64)!=Some(2)){
+            return Err(Error::InvalidEvidence);
+        }
         // Canonical proof is intentionally restricted until numeric parity
         // for arbitrary Python floating-point receipt values is verified.
         if canonical(&result,false,false)?.len()>1024*1024{return Err(Error::Capacity);}
@@ -495,6 +528,25 @@ fn truncate(s:&str,first:usize,last:usize)->String{
     format!("{}\n... [truncated] ...\n{}",chars[..first].iter().collect::<String>(),chars[chars.len()-last..].iter().collect::<String>())
 }
 fn chat_display(receipt:&LocalTerminal)->Result<Value>{
+    // Native receipts retain exact identity and artifact digest even when
+    // output needs clipping; existing shell-run projections are untouched.
+    if receipt.result.get("action").and_then(Value::as_str)==Some("run_rust"){
+        let r=receipt.result.get("result").ok_or(Error::InvalidEvidence)?;
+        let stdout=r.get("stdout").and_then(Value::as_str).unwrap_or("");
+        let stderr=r.get("stderr").and_then(Value::as_str).unwrap_or("");
+        let digest=r.get("native_artifact_sha256").and_then(Value::as_str).filter(|s|hex64(s)).ok_or(Error::InvalidEvidence)?;
+        for cap in [120usize,60,20,0]{
+            let clipped=stdout.chars().count()>cap||stderr.chars().count()>cap||
+                r.get("truncated").and_then(Value::as_bool)==Some(true)||r.get("output_truncated").and_then(Value::as_bool)==Some(true);
+            let compact=json!({"status":receipt.result["status"],"action":"run_rust","fingerprint":receipt.fingerprint,
+                "elapsed_ms":receipt.result["elapsed_ms"],"result":{"native_artifact_sha256":digest,
+                "exit_code":r["exit_code"],"stdout":stdout.chars().take(cap).collect::<String>(),
+                "stderr":stderr.chars().take(cap).collect::<String>(),"truncated":clipped,
+                "output_redacted":r.get("redacted").and_then(Value::as_bool)==Some(true)||r.get("output_redacted").and_then(Value::as_bool)==Some(true)}});
+            if char_len(&canonical(&compact,false,true)?)<=650{return Ok(json!({"id":receipt.id,"result":compact}))}
+        }
+        return Err(Error::Capacity);
+    }
     // New terminal records explicitly opt into a compact output projection.
     // Historical confirmed receipt projections must remain byte-compatible.
     if receipt.result.pointer("/result/display_schema").and_then(Value::as_u64)==Some(2)&&receipt.result.get("action").and_then(Value::as_str)==Some("run"){
@@ -537,6 +589,7 @@ fn gem_display(receipt:&LocalTerminal)->Result<Value>{
     let status=res.get("status").and_then(Value::as_str).ok_or(Error::InvalidEvidence)?;
     let action=res.get("action").and_then(Value::as_str).ok_or(Error::InvalidEvidence)?;
     let mut display=json!({"id":receipt.id,"status":status,"action":action});
+    if action=="run_rust"{display["fingerprint"]=json!(receipt.fingerprint);}
     let raw=res.get("result").cloned().or_else(||if status!="error"{Some(res.clone())}else{None});
     if let Some(mut raw)=raw{
         if let Some(m)=raw.as_object_mut(){
@@ -552,6 +605,10 @@ fn gem_display(receipt:&LocalTerminal)->Result<Value>{
         // legacy long-content truncation parity remains a separate test gate.
         display=json!({"id":receipt.id,"status":status,"action":action,"truncated":true,"partial_delivery":true,
             "result":{"truncated":true,"partial_delivery":true,"summary":"Response payload bounded to limit","content":""}});
+        if action=="run_rust"{
+            display["fingerprint"]=json!(receipt.fingerprint);
+            display["result"]["native_artifact_sha256"]=res.pointer("/result/native_artifact_sha256").cloned().ok_or(Error::InvalidEvidence)?;
+        }
     }
     if size(&display)?>32768{return Err(Error::Capacity);}
     Ok(display)
@@ -891,6 +948,22 @@ mod pending_review_tests{
   let doc=Snapshot{id:id.into(),title:route.expected_title().into(),revision:"synthetic-review-revision".into(),runs:vec![TextRun{start:1,end:1+text.encode_utf16().count(),text}]};(route,doc)
  }
  #[test]fn exact_selection_both_providers_no_implicit_or_historical_proposal(){for p in [Protocol::Chatgpt,Protocol::Gemini]{let a=json!({"id":"owner-review-read-01","action":"read_file","path":"demo.txt"});let b=json!({"id":"owner-review-list-02","action":"list_files","path":"demo"});let(r,d)=fixture(p,&[(p,a.clone()),(p,b)],None);let selected=select_pending_review(&r,&d,&["owner-review-read-01".into()]).unwrap();assert_eq!(selected.len(),1);assert_eq!(selected[0].payload,a);assert!(select_pending_review(&r,&d,&["not-present-01".into()]).is_err());assert!(select_pending_review(&r,&d,&["owner-review-read-01".into(),"owner-review-read-01".into()]).is_err());let(r,d)=fixture(p,&[(p,a)],Some(json!({"id":"owner-review-read-01","action":"read_file","status":"completed","result":{}})));assert!(select_pending_review(&r,&d,&["owner-review-read-01".into()]).is_err());}}
+ #[test]fn native_selection_is_exact_and_never_reuses_shell_or_previous_receipt(){
+  for p in [Protocol::Chatgpt,Protocol::Gemini]{
+   let payload=json!({"id":"native-review-01","action":"run_rust","artifact":"native-task","artifact_sha256":"a".repeat(64),"argv_json":"[\"hello\"]","cwd":"/root/projects/native-demo","timeout_seconds":5,"device_requirement":"background"});
+   let(r,d)=fixture(p,&[(p,payload.clone())],None);
+   let selected=select_pending_review(&r,&d,&["native-review-01".into()]).unwrap();
+   assert!(matches!(selected[0].action,extended::ExtendedAction::RunRust{..}));
+   let mut changed=payload.clone();changed["artifact_sha256"]=json!("b".repeat(64));
+   let(_,other)=fixture(p,&[(p,changed)],None);
+   assert!(matches!(observe_reviewed(&r,&other,&selected[0],ObservationOrigin::OfflineSnapshot),Err(ObservationError::Changed)));
+   let shell=json!({"id":"native-review-01","action":"run","script":"printf fixture","cwd":"/root/projects/native-demo","timeout_seconds":5,"device_requirement":"background"});
+   let(_,other)=fixture(p,&[(p,shell)],None);
+   assert!(matches!(observe_reviewed(&r,&other,&selected[0],ObservationOrigin::OfflineSnapshot),Err(ObservationError::Changed)));
+   let(_,historic)=fixture(p,&[(p,payload)],Some(json!({"id":"native-review-01","action":"run_rust","status":"completed","result":{}})));
+   assert!(select_pending_review(&r,&historic,&["native-review-01".into()]).is_err());
+  }
+ }
  #[test]fn foreground_foreign_unsupported_or_duplicate_frames_refused(){let p=Protocol::Chatgpt;for (provider,v) in [(p,json!({"id":"owner-review-bad-01","action":"run","script":"printf test","cwd":"trial","timeout_seconds":5,"device_requirement":"awake"})),(p,json!({"id":"owner-review-bad-01","action":"read_result","source_id":"prior-fixture-001"})),(Protocol::Gemini,json!({"id":"owner-review-bad-01","action":"read_file","path":"demo.txt"}))]{let(r,d)=fixture(p,&[(provider,v)],None);assert!(select_pending_review(&r,&d,&["owner-review-bad-01".into()]).is_err());}let a=json!({"id":"owner-review-bad-01","action":"read_file","path":"demo.txt"});let(r,d)=fixture(p,&[(p,a.clone()),(p,a)],None);assert!(select_pending_review(&r,&d,&["owner-review-bad-01".into()]).is_err());}
 }
 

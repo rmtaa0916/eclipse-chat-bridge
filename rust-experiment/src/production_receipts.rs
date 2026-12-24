@@ -267,6 +267,47 @@ impl ProductionReceiptJournal{
   fn fetch(&mut self,_:&Route)->Result<Snapshot>{Ok(self.doc.clone())}
   fn apply_typed(&mut self,i:&VerifiedWriteIntent<'_>)->Result<()>{if self.conflict||i.before()!=&self.doc{return Err(Error::Conflict)}self.writes+=1;self.doc=i.plan().mock_compare_apply(i.route(),&self.doc,&format!("r{}",self.writes)).map_err(|_|Error::Conflict)?;if self.uncertain{self.uncertain=false;Err(Error::Uncertain)}else{Ok(())}}
  }
+ fn native_pair(p:Protocol,id:&str,artifact_hash:&str)->(ExtendedRequest,DispatchReceipt){
+  let request=serde_json::json!({"id":id,"action":"run_rust","artifact":"native-task",
+      "artifact_sha256":artifact_hash,"argv_json":"[\"hello\"]","cwd":"/root/projects/native-demo","timeout_seconds":5,"device_requirement":"background"});
+  let r=extended::parse_extended_request(p,&request.to_string()).unwrap();
+  let v=DispatchReceipt{request_id:id.into(),fingerprint:r.fingerprint.clone(),action:"run_rust".into(),status:"completed".into(),elapsed_ms:2,
+   result:serde_json::json!({"fingerprint":r.fingerprint,"native_artifact_sha256":artifact_hash,"display_schema":2,
+    "exit_code":0,"stdout":"hello native","stderr":"","truncated":false,"redacted":false,"bytes_observed":12})};
+  (r,v)
+ }
+ #[test]fn native_receipt_exact_publish_recovery_and_replacement_both_providers(){
+  let routes=routes();let artifact_a="a".repeat(64);let artifact_b="b".repeat(64);
+  for p in [Protocol::Chatgpt,Protocol::Gemini]{
+   let mut journal=ProductionReceiptJournal::memory(&routes).unwrap();
+   let mut wire=Mock{doc:snapshot(&routes,p),writes:0,uncertain:true,conflict:false};
+   let(a,v)=native_pair(p,&format!("{}-native-a",code(p)),&artifact_a);
+   let(b,w)=native_pair(p,&format!("{}-native-b",code(p)),&artifact_b);
+   assert!(wire.doc.runs[0].text.contains("Provider:"));
+   journal.record_exact(&a,&v).unwrap();
+   journal.record_exact(&a,&v).unwrap(); // exact local repeat is idempotent
+   let mut wrong=v.clone();wrong.action="run".into();
+   assert_eq!(journal.record_exact(&a,&wrong),Err(Error::Proof));
+   let mut wrong=v.clone();wrong.result["native_artifact_sha256"]=serde_json::json!(artifact_b);
+   assert_eq!(journal.record_exact(&a,&wrong),Err(Error::Proof));
+   let mut wrong=v.clone();wrong.result["fingerprint"]=serde_json::json!("0".repeat(64));
+   assert_eq!(journal.record_exact(&a,&wrong),Err(Error::Proof));
+   let (different,different_receipt)=native_pair(p,&a.id,&artifact_b);
+   assert_eq!(journal.record_exact(&different,&different_receipt),Err(Error::Proof));
+   assert_eq!(journal.deliver_candidate(p,&mut wire),Err(Error::Uncertain));
+   assert_eq!(journal.deliver_candidate(p,&mut wire),Ok(Outcome::Reconciled));
+   assert_eq!(wire.writes,1);assert!(wire.doc.runs[0].text.contains(&a.fingerprint));
+   assert!(wire.doc.runs[0].text.contains(&artifact_a));
+   journal.record_exact(&b,&w).unwrap();
+   assert_eq!(journal.deliver_candidate(p,&mut wire),Ok(Outcome::Applied));
+   assert_eq!(journal.deliver_candidate(p,&mut wire),Ok(Outcome::Applied));
+   assert_eq!(journal.deliver_candidate(p,&mut wire),Ok(Outcome::Idle));
+   assert_eq!(wire.writes,3);
+   assert!(wire.doc.runs[0].text.contains(&artifact_a)&&wire.doc.runs[0].text.contains(&artifact_b));
+   assert!(journal.is_confirmed(routes.doc_for(p),&a.id,&digest(&v).unwrap()).unwrap());
+   assert!(journal.is_confirmed(routes.doc_for(p),&b.id,&digest(&w).unwrap()).unwrap());
+  }
+ }
  #[test]fn both_providers_preserve_before_replacement(){
   let r=routes();let mut j=ProductionReceiptJournal::memory(&r).unwrap();
   for p in [Protocol::Chatgpt,Protocol::Gemini]{let mut w=Mock{doc:snapshot(&r,p),writes:0,uncertain:false,conflict:false};let(a,v)=pair(p,&format!("{}-alpha",code(p)));let(b,u)=pair(p,&format!("{}-beta",code(p)));

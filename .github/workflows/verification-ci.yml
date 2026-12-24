@@ -1,7 +1,7 @@
 name: Selective Eclipse verification
 on:
   push:
-    branches: [experiment/verification-first]
+    branches: [experiment/verification-first, experiment/native-rust-task-transport]
   pull_request:
     branches: [main, experiment/verification-first]
   workflow_dispatch:

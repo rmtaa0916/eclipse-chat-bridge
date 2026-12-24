@@ -7,6 +7,7 @@ use super::*;
 pub enum ExtendedAction {
     Existing(Action),
     Run { script: String, cwd: String, timeout_seconds: u64 },
+    RunRust { artifact: String, artifact_sha256: String, argv_json: String, cwd: String, timeout_seconds: u64 },
     ContextSnapshot { project: String, goal: String },
     ContextOverview { root: String, query: Option<String>, max_chars: Option<u64>, max_results: Option<u64> },
     ContextSearch { root: String, query: Option<String>, max_chars: Option<u64>, max_results: Option<u64> },
@@ -56,6 +57,24 @@ pub fn parse_extended_request(p: Protocol, raw: &str) -> Result<ExtendedRequest,
             let cwd=if m.contains_key("cwd"){string(&m,"cwd")?}else{"/root/projects/chat-run-docs"};
             ExtendedAction::Run{script:script.to_owned(),cwd:preflight_path(cwd)?,timeout_seconds:bounded(&m,"timeout_seconds",60,1,120)?}
         }
+        "run_rust"=>{
+            allow_fields(&m,&["artifact","artifact_sha256","argv_json","cwd","timeout_seconds","device_requirement"],p)?;
+            let artifact=string(&m,"artifact")?;
+            let artifact_sha256=string(&m,"artifact_sha256")?;
+            let argv_json=string(&m,"argv_json")?;
+            let cwd=string(&m,"cwd")?;
+            if !name(artifact,1,64,true)||!hex(artifact_sha256,64){return Err(Error::InvalidField);}
+            parse_rust_argv(argv_json)?;
+            // Explicit absolute, unambiguous working directory. Lexical only;
+            // the trusted dispatcher must independently enforce descriptor scope.
+            if !Path::new(cwd).is_absolute() || cwd.ends_with('/') ||
+                cwd.strip_prefix('/').is_none_or(|rest|rest.split('/').any(str::is_empty)) {
+                return Err(Error::UnsafePath);
+            }
+            let cwd=preflight_path(cwd)?;
+            if !m.contains_key("timeout_seconds"){return Err(Error::InvalidField);}
+            ExtendedAction::RunRust{artifact:artifact.to_owned(),artifact_sha256:artifact_sha256.to_owned(),argv_json:argv_json.to_owned(),cwd,timeout_seconds:bounded(&m,"timeout_seconds",60,1,120)?}
+        }
         "context_snapshot"=>{
             allow_fields(&m,&["project","goal","device_requirement"],p)?;
             let project=string(&m,"project")?;
@@ -90,11 +109,30 @@ pub fn parse_extended_request(p: Protocol, raw: &str) -> Result<ExtendedRequest,
         }
         _=>return Err(Error::UnsupportedAction),
     };
-    let fingerprint=python_fingerprint(&m)?;
+    let fingerprint=if op=="run_rust"{
+        // Explicit domain separation; do not alter any historical V1 identity.
+        let canonical=python_fingerprint(&m)?;
+        let mut digest=Sha256::new();
+        digest.update(b"eclipse-run-rust-v1\0");
+        digest.update(canonical.as_bytes());
+        format!("{:x}",digest.finalize())
+    }else{python_fingerprint(&m)?};
     Ok(ExtendedRequest{protocol:p,device_requirement,id,action,fingerprint,payload:Value::Object(m)})
 }
 pub fn parse_extended_document(text: &str)->Result<Vec<ExtendedRequest>,Error>{
     parse_frames(text,parse_extended_request,|r|(&r.id,r.protocol))
+}
+/// RunRust uses a scalar string containing a canonical, compact JSON array of
+/// literal arguments. No shell parsing, no objects, no numbers or control bytes.
+/// This is syntax validation only, never authorization to execute the artifact.
+pub fn parse_rust_argv(raw:&str)->Result<Vec<String>,Error>{
+    if raw.len()>8192{return Err(Error::RequestTooLarge);}
+    let argv:Vec<String>=serde_json::from_str(raw).map_err(|_|Error::InvalidField)?;
+    if argv.len()>32 || argv.iter().any(|s|s.len()>1024||s.chars().any(char::is_control)){
+        return Err(Error::InvalidField);
+    }
+    if serde_json::to_string(&argv).map_err(|_|Error::InvalidField)?!=raw{return Err(Error::InvalidField);}
+    Ok(argv)
 }
 fn name(s:&str,min:usize,max:usize,first_alnum:bool)->bool{
     (min..=max).contains(&s.len()) && (!first_alnum || s.as_bytes()[0].is_ascii_alphanumeric()) &&
@@ -244,6 +282,69 @@ mod tests {
             let raw=format!(r#"{{"id":"sample-run01","action":"run","script":"echo synthetic","timeout_seconds":{}}}"#,n);
             assert!(parse_extended_request(Protocol::Chatgpt,&raw).is_err());
         }
+    }
+    fn rust_request()->Value{
+        serde_json::json!({"id":"sample-rust01","action":"run_rust","artifact":"verification-runner","artifact_sha256":"0".repeat(64),"argv_json":"[\"status\",\"--quiet\"]","cwd":"/root/projects/demo","timeout_seconds":30})
+    }
+    #[test]
+    fn rust_request_domain_and_literal_args(){
+        let data=rust_request(); let raw=data.to_string();
+        assert_eq!(parse_request(Protocol::Chatgpt,&raw),Err(Error::UnsupportedAction));
+        let r=parse_extended_request(Protocol::Chatgpt,&raw).unwrap();
+        assert_eq!(r.device_requirement,DeviceRequirement::Background);
+        assert!(matches!(r.action,ExtendedAction::RunRust{timeout_seconds:30,..}));
+        assert_ne!(r.fingerprint,python_fingerprint(data.as_object().unwrap()).unwrap());
+        let reordered=format!(r#"{{"timeout_seconds":30,"cwd":"/root/projects/demo","argv_json":"[\"status\",\"--quiet\"]","artifact_sha256":"{}","artifact":"verification-runner","action":"run_rust","id":"sample-rust01"}}"#,"0".repeat(64));
+        // Test stable identity even when object keys are reordered.
+        assert_eq!(parse_extended_request(Protocol::Chatgpt,&reordered).unwrap().fingerprint,r.fingerprint);
+        for (key,value) in [
+            ("artifact",serde_json::json!("another-runner")),
+            ("artifact_sha256",serde_json::json!("1".repeat(64))),
+            ("argv_json",serde_json::json!("[]")),
+            ("cwd",serde_json::json!("/root/projects/another")),
+            ("timeout_seconds",serde_json::json!(31))
+        ]{let mut d=data.clone();d[key]=value;assert_ne!(parse_extended_request(Protocol::Chatgpt,&d.to_string()).unwrap().fingerprint,r.fingerprint);}
+        assert_eq!(parse_rust_argv(r#"["--literal","a; b",""]"#).unwrap(),vec!["--literal","a; b",""]);
+        assert_eq!(parse_rust_argv("[]").unwrap(),Vec::<String>::new());
+        let mut background=data.clone();background["device_requirement"]=serde_json::json!("background");
+        assert_eq!(parse_extended_request(Protocol::Chatgpt,&background.to_string()).unwrap().device_requirement,DeviceRequirement::Background);
+        assert_eq!(parse_rust_argv(r#"["é"]"#).unwrap(),vec!["é"]);
+    }
+    #[test]
+    fn rust_request_rejects_noncanonical_and_unsafe(){
+        for argv in ["null","{}","[1]","[true]","[null]","[[]]","[{}]"," [\"x\"]","[\"x\", \"y\"]","[\"\\u0078\"]","[\"\\u0000\"]","[\"\\n\"]","[\"x\"]\n"]{
+            assert!(parse_rust_argv(argv).is_err(),"accepted {argv:?}");
+        }
+        assert!(parse_rust_argv(&serde_json::to_string(&vec!["x";33]).unwrap()).is_err());
+        assert!(parse_rust_argv(&serde_json::to_string(&vec!["x".repeat(1025)]).unwrap()).is_err());
+        assert!(parse_rust_argv(&serde_json::to_string(&vec!["x".repeat(1024);9]).unwrap()).is_err());
+        let data=rust_request();
+        for (key,bad) in [
+            ("artifact",serde_json::json!("../runner")),("artifact",serde_json::json!("-runner")),
+            ("artifact",serde_json::json!("a".repeat(65))),
+            ("artifact_sha256",serde_json::json!("A".repeat(64))),("artifact_sha256",serde_json::json!("0".repeat(63))),
+            ("argv_json",serde_json::json!(["status"])),("argv_json",serde_json::json!("[1]")),
+            ("cwd",serde_json::json!("/etc")),("cwd",serde_json::json!("demo")),
+            ("cwd",serde_json::json!("/root/projects//demo")),("cwd",serde_json::json!("/root/projects/demo/")),
+            ("cwd",serde_json::json!("/root/projects/demo/..")),("cwd",serde_json::json!("/root/projects/demo/.ssh")),
+            ("timeout_seconds",serde_json::json!(0)),("timeout_seconds",serde_json::json!(121)),("timeout_seconds",serde_json::json!(1.0)),
+            ("device_requirement",serde_json::json!("awake")),("device_requirement",serde_json::json!("authenticated")),
+            ("script",serde_json::json!("echo forbidden")),("env",serde_json::json!({}))
+        ]{let mut d=data.clone();d[key]=bad;assert!(parse_extended_request(Protocol::Chatgpt,&d.to_string()).is_err(),"accepted {key}");}
+        for key in ["artifact","artifact_sha256","argv_json","cwd","timeout_seconds"]{
+            let mut d=data.clone();d.as_object_mut().unwrap().remove(key);assert!(parse_extended_request(Protocol::Chatgpt,&d.to_string()).is_err(),"missing {key}");
+        }
+        let raw=data.to_string().replacen(r#""artifact":"#,r#""artifact":"duplicate","artifact":"#,1);
+        assert_eq!(parse_extended_request(Protocol::Chatgpt,&raw),Err(Error::InvalidJson));
+    }
+    #[test]
+    fn rust_request_gemini_and_duplicate_documents(){
+        let mut data=rust_request(); let id=data.as_object_mut().unwrap().remove("id").unwrap(); data["request_id"]=id;
+        let r=parse_extended_request(Protocol::Gemini,&data.to_string()).unwrap();
+        assert_eq!(r.id,"sample-rust01");
+        let (gs,ge)=Protocol::Gemini.markers();let (cs,ce)=Protocol::Chatgpt.markers();
+        let doc=format!("{gs}\n{}\n{ge}\n{cs}\n{}\n{ce}\n",data,rust_request());
+        assert_eq!(parse_extended_document(&doc),Err(Error::DuplicateId));
     }
     #[test]
     fn request_context_schemas(){

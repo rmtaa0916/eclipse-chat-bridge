@@ -85,7 +85,8 @@ impl ApprovalBinding{
  pub fn reviewed(scope:&Scope,doc:&str,r:&ExtendedRequest,grant_id:&str,profile_digest:Option<&str>,issued_at:u64,expires_at:u64)->Result<Self>{
   check_request(scope,doc,r)?;
   if !protocol::valid_id(grant_id)||profile_digest.is_some_and(|d|!is_digest(d))||
-     (profile_digest.is_some()&&!matches!(r.action,ExtendedAction::Run{..}))||
+     (profile_digest.is_some()&&!matches!(r.action,ExtendedAction::Run{..}|ExtendedAction::RunRust{..}))||
+     (matches!(r.action,ExtendedAction::RunRust{..})&&(profile_digest.is_none()||grant_id.starts_with("policy-")))||
      expires_at<=issued_at||expires_at-issued_at>MAX_APPROVAL_TTL||expires_at>i64::MAX as u64{return Err(Error::InvalidApproval)}
   Ok(Self{grant_id:grant_id.into(),epoch:scope.epoch.clone(),provider:provider(r.protocol).into(),doc_id:doc.into(),
     request_id:r.id.clone(),fingerprint:r.fingerprint.clone(),action:action(r).into(),
@@ -125,7 +126,7 @@ fn valid_doc(s:&str)->bool{(20..=128).contains(&s.len())&&s.bytes().all(|b|b.is_
 fn is_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn provider(p:Protocol)->&'static str{match p{Protocol::Chatgpt=>"chatgpt",Protocol::Gemini=>"gemini"}}
 fn action(r:&ExtendedRequest)->&'static str{match &r.action{
- ExtendedAction::Run{..}=>"run",ExtendedAction::ContextSnapshot{..}=>"context_snapshot",
+ ExtendedAction::Run{..}=>"run",ExtendedAction::RunRust{..}=>"run_rust",ExtendedAction::ContextSnapshot{..}=>"context_snapshot",
  ExtendedAction::ContextOverview{..}=>"context_overview",ExtendedAction::ContextSearch{..}=>"context_search",
  ExtendedAction::Existing(a)=>match a{protocol::Action::ReadFile{..}=>"read_file",protocol::Action::ListFiles{..}=>"list_files",protocol::Action::ReadResult{..}=>"read_result",protocol::Action::FindResult{..}=>"find_result"}}}
 fn check_request(scope:&Scope,doc:&str,r:&ExtendedRequest)->Result<()>{
@@ -330,6 +331,9 @@ impl Gate{
   self.approve_inner(binding,local_digest,r,now,None)
  }
  fn approve_inner(&mut self,binding:&ApprovalBinding,local_digest:&str,r:&ExtendedRequest,now:u64,production:Option<&ProductionBinding>)->Result<Decision>{
+  // The new native action cannot use the older generic staging grant API.
+  // Only ProductionGate supplies the verified owner-local opaque proof.
+  if matches!(r.action,ExtendedAction::RunRust{..})&&production.is_none(){return Err(Error::InvalidApproval)}
   self.observe_trusted_clock(now)?;
   let expected=ApprovalBinding::reviewed(&self.scope,&binding.doc_id,r,&binding.grant_id,binding.profile_digest.as_deref(),binding.issued_at,binding.expires_at)?;
   if &expected!=binding||binding.digest()?!=local_digest||now<binding.issued_at||now>=binding.expires_at{return Err(Error::InvalidApproval)}
