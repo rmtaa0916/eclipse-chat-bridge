@@ -133,3 +133,8 @@ pub mod production_rollback_prepare;
 pub mod production_drain;
 #[cfg(target_os="linux")]
 pub mod visual_dashboard;
+
+#[cfg(target_os="linux")]
+pub mod installed_tasks;
+#[cfg(target_os="linux")]
+pub mod installed_recipes;

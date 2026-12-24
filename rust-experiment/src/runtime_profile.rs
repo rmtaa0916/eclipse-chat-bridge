@@ -428,15 +428,20 @@ pub struct ToolReceipt{
     pub bytes_observed:usize,pub truncated:bool,pub redacted:bool,pub cleanup_incomplete:bool,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub native_artifact_sha256:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub recipe_digest:Option<String>,
 }
-fn bound_fingerprint(request:&ToolRequest,native_hash:Option<&str>)->Result<String>{
+fn bound_fingerprint(request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>)->Result<String>{
     let legacy=request.fingerprint()?;
-    match native_hash{
-        None=>Ok(legacy),
-        Some(expected) if valid_hash(expected)=>Ok(sha(format!("eclipse-direct-native-v1\n{legacy}\n{expected}").as_bytes())),
-        Some(_)=>Err(Error::InvalidRequest),
+    match (native_hash,recipe_digest){
+        (None,None)=>Ok(legacy),
+        (Some(expected),None) if valid_hash(expected)=>Ok(sha(format!("eclipse-direct-native-v1\n{legacy}\n{expected}").as_bytes())),
+        (None,Some(expected)) if valid_hash(expected)=>Ok(sha(format!("eclipse-installed-recipe-v1\n{legacy}\n{expected}").as_bytes())),
+        _=>Err(Error::InvalidRequest),
     }
 }
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+pub struct CompletedToolReceipt {pub id:String,pub fingerprint:String,pub profile_digest:String,pub tool:String,pub stop:Stop,pub exit_code:Option<i32>,pub elapsed_ms:u64}
 fn private_dir(path:&Path)->Result<()>{
     let m=fs::symlink_metadata(path).map_err(|_|Error::UnsafeState)?;
     if !path.is_absolute()||path.canonicalize().map_err(|_|Error::UnsafeState)?!=path||!m.is_dir()||m.uid()!=owner()
@@ -462,6 +467,11 @@ fn read_private(path:&Path,limit:usize)->Result<Vec<u8>>{
     if Identity::from(&f.metadata().map_err(|_|Error::UnsafeState)?)!=Identity::from(&before){return Err(Error::Changed)}
     let mut data=Vec::new();f.take((limit+1) as u64).read_to_end(&mut data).map_err(|_|Error::Storage)?;
     if data.len()>limit{return Err(Error::Capacity)}Ok(data)
+}
+pub(crate) fn read_owner_recipe(path:&Path)->Result<Vec<u8>>{
+    private_dir(path.parent().ok_or(Error::UnsafeState)?)?;
+    if path.canonicalize().map_err(|_|Error::UnsafeState)?!=path{return Err(Error::UnsafeState)}
+    read_private(path,24_000)
 }
 fn prep(conn:&Connection)->Result<()>{
     conn.busy_timeout(Duration::from_secs(3))?;conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;Ok(())
@@ -542,10 +552,10 @@ impl ProfileRunner{
     }
     /// Trusted local approval only; never create a grant from a Doc automatically.
     pub fn approve_local(&mut self,grant_id:&str,reviewed:&ToolRequest,expires_at:u64)->Result<()>{
-        self.approve_bound(grant_id,reviewed,expires_at,None)
+        self.approve_bound(grant_id,reviewed,expires_at,None,None)
     }
-    fn approve_bound(&mut self,grant_id:&str,reviewed:&ToolRequest,expires_at:u64,native_hash:Option<&str>)->Result<()>{
-        let now=unix_now()?;let fp=bound_fingerprint(reviewed,native_hash)?;
+    fn approve_bound(&mut self,grant_id:&str,reviewed:&ToolRequest,expires_at:u64,native_hash:Option<&str>,recipe_digest:Option<&str>)->Result<()>{
+        let now=unix_now()?;let fp=bound_fingerprint(reviewed,native_hash,recipe_digest)?;
         if !valid_id(grant_id)||reviewed.profile_digest!=self.digest||expires_at<=now||expires_at-now>MAX_TTL{return Err(Error::InvalidRequest)}
         self.checked_profile()?;self.profile.tool_pin(&reviewed.tool)?;self.cwd_pin(&reviewed.cwd)?;
         let payload=serde_json::to_string(reviewed).map_err(|_|Error::Storage)?;
@@ -556,6 +566,22 @@ impl ProfileRunner{
         if exists{return Err(Error::Consumed)}
         tx.execute("INSERT INTO grants VALUES (?1,?2,?3,?4,?5,'APPROVED',NULL)",params![grant_id,reviewed.id,fp,payload,expires_at])?;
         tx.commit()?;Ok(())
+    }
+    pub fn completed_receipts(&self,limit:usize)->Result<Vec<CompletedToolReceipt>>{
+        if !(1..=128).contains(&limit){return Err(Error::Capacity)}
+        private_dir(&self.root)?;
+        if read_private(&self.root.join("identity"),512)?!=format!("{MARKER}\n{}\n{}\n",self.doc,self.digest).as_bytes(){return Err(Error::Changed)}
+        let mut q=self.conn.prepare("SELECT id,fingerprint,receipt FROM grants WHERE state='TERMINAL' ORDER BY id LIMIT ?1")?;
+        let rows=q.query_map([limit as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
+        let mut result=Vec::new();
+        for row in rows{
+            let(id,fingerprint,raw)=row?;
+            if raw.len()>131072{return Err(Error::Capacity)}
+            let receipt:ToolReceipt=serde_json::from_str(&raw).map_err(|_|Error::Storage)?;
+            if receipt.id!=id||receipt.fingerprint!=fingerprint||receipt.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
+            result.push(CompletedToolReceipt{id,fingerprint,profile_digest:receipt.profile_digest,tool:receipt.tool,stop:receipt.stop,exit_code:receipt.exit_code,elapsed_ms:receipt.elapsed_ms});
+        }
+        Ok(result)
     }
     pub fn receipt(&self,id:&str)->Result<Option<ToolReceipt>>{
         if !valid_id(id){return Err(Error::InvalidRequest)}
@@ -573,17 +599,25 @@ impl ProfileRunner{
         self.checked_profile()?;
         let (tool,pin)=self.profile.tool_pin(&request.tool)?;
         let _sealed=seal_native_image(tool,&pin,&reviewed.artifact_sha256)?;
-        self.approve_bound(grant_id,&request,expires_at,Some(&reviewed.artifact_sha256))
+        self.approve_bound(grant_id,&request,expires_at,Some(&reviewed.artifact_sha256),None)
     }
     pub fn execute_native(&mut self,doc:&str,request:&NativeRustTask)->Result<ToolReceipt>{
-        self.execute_bound(doc,&request.tool_request()?,Some(&request.artifact_sha256))
+        self.execute_bound(doc,&request.tool_request()?,Some(&request.artifact_sha256),None)
+    }
+    /// Private recipe binding. Only the local recipe registry may construct
+    /// this exact digest; generic or native-image grants cannot activate it.
+    pub(crate) fn approve_recipe_local(&mut self,grant_id:&str,request:&ToolRequest,expires:u64,digest:&str)->Result<()>{
+        self.approve_bound(grant_id,request,expires,None,Some(digest))
+    }
+    pub(crate) fn execute_recipe_local(&mut self,doc:&str,request:&ToolRequest,digest:&str)->Result<ToolReceipt>{
+        self.execute_bound(doc,request,None,Some(digest))
     }
     pub fn execute(&mut self,doc:&str,request:&ToolRequest)->Result<ToolReceipt>{
-        self.execute_bound(doc,request,None)
+        self.execute_bound(doc,request,None,None)
     }
-    fn execute_bound(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>)->Result<ToolReceipt>{
+    fn execute_bound(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>)->Result<ToolReceipt>{
         if doc!=self.doc{return Err(Error::WrongDocument)}
-        let fp=bound_fingerprint(request,native_hash)?;
+        let fp=bound_fingerprint(request,native_hash,recipe_digest)?;
         if request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
         self.checked_profile()?;
         let (tool,pin)=self.profile.tool_pin(&request.tool)?;
@@ -598,12 +632,13 @@ impl ProfileRunner{
         let local:ToolRequest=serde_json::from_str(&local_raw).map_err(|_|Error::Storage)?;
         if state=="RUNNING"{return Err(Error::Uncertain)}if state!="APPROVED"{return Err(Error::Consumed)}
         if expires<=now{return Err(Error::Expired)}
-        if &local!=request||bound_fp!=fp||bound_fingerprint(&local,native_hash)?!=fp{return Err(Error::GrantMismatch)}
+        if &local!=request||bound_fp!=fp||bound_fingerprint(&local,native_hash,recipe_digest)?!=fp{return Err(Error::GrantMismatch)}
         if tx.execute("UPDATE grants SET state='RUNNING' WHERE id=?1 AND state='APPROVED'",[&request.id])?!=1{return Err(Error::Consumed)}
         tx.commit()?;
         // Actual command arguments are loaded from the local stored approval.
         let mut receipt=supervise(&self.profile,tool,exec,&cwd,&local,&fp);
         receipt.native_artifact_sha256=native_hash.map(str::to_owned);
+        receipt.recipe_digest=recipe_digest.map(str::to_owned);
         let raw=serde_json::to_string(&receipt).map_err(|_|Error::Uncertain)?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.execute("UPDATE grants SET state='TERMINAL',receipt=?1 WHERE id=?2 AND state='RUNNING'",params![raw,request.id])?!=1{return Err(Error::Uncertain)}
@@ -727,7 +762,7 @@ fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&
     let start=Instant::now();
     let mut receipt=ToolReceipt{id:local.id.clone(),fingerprint:fp.into(),profile_digest:local.profile_digest.clone(),
         tool:local.tool.clone(),stop:Stop::SpawnError,exit_code:None,signal:None,elapsed_ms:0,stdout:String::new(),stderr:String::new(),
-        bytes_observed:0,truncated:false,redacted:false,cleanup_incomplete:false,native_artifact_sha256:None};
+        bytes_observed:0,truncated:false,redacted:false,cleanup_incomplete:false,native_artifact_sha256:None,recipe_digest:None};
     // Pinned fd path prevents swapping the executable between validation and
     // exec. Lexical argv[0] is supplied when possible for interpreter semantics.
     // Shebang interpreter needs the pinned descriptor to survive exec; this
