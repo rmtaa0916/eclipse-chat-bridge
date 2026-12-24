@@ -83,19 +83,44 @@ impl<'a> Session<'a>{
 }
 fn now()->Result<u64>{unix_now().map_err(|_|Error::Approval)}
 fn rd(receipt:&DispatchReceipt)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(receipt).map_err(|_|Error::Receipt)?)))}
+/// Only temporary lock contention is retryable. Integrity failures remain fatal.
+fn open_cycle_queue(paths:&WorkerPaths,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Option<ApprovalQueue>>{
+ match ApprovalQueue::open(&paths.review,routes,policy){
+  Ok(q)=>Ok(Some(q)),Err(crate::production_review::Error::Busy)=>Ok(None),
+  Err(e)=>{eprintln!("Review queue refused: {e:?}");Err(Error::Approval)}
+ }
+}
+/// Opaque proof of an already activated native installation, based on an
+/// independently confirmed prior terminal receipt; no initial launch bypass.
+pub struct ResumeWitness{history_sha:String,route_digest:String}
+impl ResumeWitness{pub(crate) fn matches(&self,history:&str,route:&str)->bool{self.history_sha==history&&self.route_digest==route}}
+pub fn resume_witness(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy)->Result<ResumeWitness>{
+ let mut q=ApprovalQueue::open(&paths.review,routes,policy).map_err(|e|{eprintln!("Resume review queue: {e:?}");Error::Approval})?;
+ let g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ for proof in q.list_reserved().map_err(|e|{eprintln!("Reserved approval inventory: {e:?}");Error::Approval})? {
+  if let Ok(verified)=d.verified_publication(&proof,&mut q,&g){
+   if j.is_confirmed(verified.document_id(),&proof.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{
+    return Ok(ResumeWitness{history_sha:history.sha256.clone(),route_digest:routes.route_digest().into()})
+   }
+  }
+ }
+ Err(Error::Hold)
+}
 /// Execute at most one locally approved job, or recover one exact receipt.
 /// Reopen per cycle to allow the owner to review another job separately.
 pub fn cycle<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,mut load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
- let mut q=ApprovalQueue::open(&paths.review,routes,policy).map_err(|_|Error::Approval)?;
+ let Some(mut q)=open_cycle_queue(paths,routes,policy)? else{return Ok(Cycle::Deferred)};
  let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
  let mut d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
  let mut j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
  if let NativeMode::Production{guard,..}=mode{guard.assert_production_intact().map_err(|_|Error::Scope)?}
  g.recover_expired(now()?).map_err(|_|Error::Lease)?;
  // Delivery/recovery takes priority. Never execute a reserved job again.
- for proof in q.list_reserved().map_err(|_|Error::Approval)? {
+ for proof in q.list_reserved().map_err(|e|{eprintln!("Reserved approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();let b=proof.global_binding(scope).map_err(|_|Error::Approval)?;
   if g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?.is_none(){
    if g.state(&r.id).map_err(|_|Error::History)?.as_deref()!=Some("UNCERTAIN_HOLD"){continue}
@@ -106,17 +131,17 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{continue}
   let mut session=Session::open(routes,r.protocol,mode,auth)?;session.deliver(&mut j,&verified)?;return Ok(Cycle::Recovered)
  }
- for proof in q.list_approved().map_err(|_|Error::Approval)? {
+ for proof in q.list_approved().map_err(|e|{eprintln!("Available approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){continue}
   if g.state(&r.id).map_err(|_|Error::History)?.as_deref().is_some_and(|s|s!="APPROVED"&&s!="QUEUED"){continue}
   let profile=load_profile(&proof)?;
-  d.prepare_local(&mut q,&proof,scope,profile.as_ref()).map_err(|_|Error::Approval)?;
-  if !matches!(g.approve_background(&proof,&mut q,&d,now()?).map_err(|_|Error::Approval)?,Decision::Approved|Decision::Duplicate){continue}
-  if !matches!(g.admit_background(&proof,now()?).map_err(|_|Error::Approval)?,Decision::Queued|Decision::Duplicate){continue}
+  d.prepare_local(&mut q,&proof,scope,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preparation: {e:?}");Error::Approval})?;
+  if !matches!(g.approve_background(&proof,&mut q,&d,now()?).map_err(|e|{eprintln!("Global approval: {e:?}");Error::Approval})?,Decision::Approved|Decision::Duplicate){continue}
+  if !matches!(g.admit_background(&proof,now()?).map_err(|e|{eprintln!("Global admission: {e:?}");Error::Approval})?,Decision::Queued|Decision::Duplicate){continue}
   // Never begin a new execution when prior delivery for this lane is pending.
   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
   let mut session=Session::open(routes,r.protocol,mode,auth)?;
-  let pre=d.preflight(&mut q,&proof,profile.as_ref()).map_err(|_|Error::Approval)?;
+  let pre=d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?;
   let observation=match session.observe(&proof){Ok(o)=>o,Err(Error::Remote)=>return Ok(Cycle::Deferred),Err(e)=>return Err(e)};
   let Claim::Granted(lease)=g.claim_background(&proof,"native-background-worker",now()?,120).map_err(|_|Error::Lease)? else{continue};
   let rec=match session.dispatch(&mut d,&mut q,&proof,&mut g,&lease,&observation,pre){Ok(v)=>v,Err(_)=>{let _=g.finish_uncertain(&lease,now()?);return Ok(Cycle::UncertainHold)}};
@@ -134,7 +159,7 @@ pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Sc
  let g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
  let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
  let mut lanes=[ui::Lane::empty(),ui::Lane::empty()];
- for proof in q.list_approved().map_err(|_|Error::Approval)? {
+ for proof in q.list_approved().map_err(|e|{eprintln!("Available approval inventory: {e:?}");Error::Approval})? {
   let lane=&mut lanes[usize::from(proof.request().protocol==Protocol::Gemini)];
   match g.state(&proof.request().id).map_err(|_|Error::History)?.as_deref(){
    None|Some("APPROVED"|"QUEUED")=>{lane.waiting+=1;lane.last_event=ui::LastEvent::WaitingForRequest},
@@ -142,7 +167,7 @@ pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Sc
    _=>{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}
   }
  }
- for proof in q.list_reserved().map_err(|_|Error::Approval)? {
+ for proof in q.list_reserved().map_err(|e|{eprintln!("Reserved approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();let lane=&mut lanes[usize::from(r.protocol==Protocol::Gemini)];
   if let Some(t)=g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?{
    if j.is_confirmed(proof.doc_id(),&r.id,&t.receipt_digest).map_err(|_|Error::Receipt)?{
@@ -154,4 +179,21 @@ pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Sc
  }
  let(s,n)=if lanes.iter().any(|x|x.needs_attention>0){(ui::Status::NeedsAttention,ui::NextAction::ReviewNeedsAttention)}else if lanes.iter().any(|x|x.working>0){(ui::Status::Working,ui::NextAction::None)}else if lanes.iter().any(|x|x.waiting>0){(ui::Status::Waiting,ui::NextAction::WaitForRequests)}else if lanes.iter().any(|x|x.completed>0){(ui::Status::Completed,ui::NextAction::CheckResults)}else{(ui::Status::Running,ui::NextAction::WaitForRequests)};
  Ok(ui::Dashboard{status:s,chatgpt:lanes[0],gemini:lanes[1],next_action:n})
+}
+
+#[cfg(test)]
+mod cycle_lock_tests{
+ use super::*;use std::{io::Write,os::unix::fs::{OpenOptionsExt,PermissionsExt}};
+ #[test]fn temporarily_held_review_queue_is_deferred_not_fatal(){
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("rust-background-worker-lock-test-{}",std::process::id()));
+  fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+  let _cleanup=Cleanup(root.clone());let project=root.join("project");fs::DirBuilder::new().mode(0o700).create(&project).unwrap();
+  let rp=root.join("roots.json");let mut f=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&rp).unwrap();
+  f.write_all(&serde_json::to_vec(&serde_json::json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":[]}]})).unwrap()).unwrap();drop(f);
+  fs::set_permissions(&rp,fs::Permissions::from_mode(0o600)).unwrap();
+  let policy=RootPolicy::load_private(&rp).unwrap();let routes=LocalReviewRoutes::new("synthetic-resume-chat-route","synthetic-resume-gem-route").unwrap();let paths=WorkerPaths::under(&root).unwrap();
+  let q=ApprovalQueue::create(&paths.review,&routes,&policy).unwrap();assert!(open_cycle_queue(&paths,&routes,&policy).unwrap().is_none());
+  drop(q);assert!(open_cycle_queue(&paths,&routes,&policy).unwrap().is_some());
+ }
 }

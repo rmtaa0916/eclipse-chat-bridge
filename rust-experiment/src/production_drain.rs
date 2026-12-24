@@ -286,10 +286,22 @@ impl DrainGuard{
  pub fn acquire_production(manifest:&Path,reviewed_digest:&str)->Result<Self>{
   Self::acquire_at(manifest,reviewed_digest,Path::new(OLD_ROOT),Path::new(STATE),Path::new("/proc"))
  }
+ /// Resume an existing verified native installation. A dated initial capture
+ /// is not fresh launch evidence; the durable confirmed receipt permits resume
+ /// only while the same boot, exact persistent fence, sources, and history hold.
+ pub fn acquire_resume(manifest:&Path,reviewed_digest:&str,witness:&crate::production_controller::ResumeWitness,route_digest:&str)->Result<Self>{
+  let m=load_manifest(manifest,reviewed_digest)?;
+  if !witness.matches(&m.history_sha256,route_digest){return Err(Error::HistoryMismatch)}
+  let guard=Self::acquire_existing(manifest,reviewed_digest,Path::new(OLD_ROOT),Path::new(STATE),Path::new("/proc"),true)?;
+  guard.observe()?;Ok(guard)
+ }
  fn acquire_at(manifest:&Path,reviewed_digest:&str,root:&Path,state:&Path,proc_root:&Path)->Result<Self>{
+  Self::acquire_existing(manifest,reviewed_digest,root,state,proc_root,false)
+ }
+ fn acquire_existing(manifest:&Path,reviewed_digest:&str,root:&Path,state:&Path,proc_root:&Path,resume:bool)->Result<Self>{
   let m=load_manifest(manifest,reviewed_digest)?;
   if m.legacy_root!=root||m.state_root!=state||m.capture.boot_sha256!=boot(proc_root)?{return Err(Error::Manifest)}
-  let t=now()?;if m.capture.observed_at>t||t-m.capture.observed_at>900{return Err(Error::Clock)}
+  let t=now()?;if m.capture.observed_at>t||(!resume&&t-m.capture.observed_at>900){return Err(Error::Clock)}
   source_check(&m)?;
   let lock=lock_open(&m)?;
   let guard=Self{manifest:m,manifest_path:manifest.into(),manifest_sha:reviewed_digest.into(),lock,proc_root:proc_root.into(),queue:state.join("bridge_queue.db")};
@@ -373,5 +385,17 @@ mod tests{
  #[test]fn queue_active_or_metadata_changed_refuse(){let f=F::new();let g=f.guard().unwrap();let q=Connection::open(f.state.join("bridge_queue.db")).unwrap();q.execute("UPDATE queue SET status='RUNNING'",[]).unwrap();assert!(matches!(g.observe(),Err(Error::Active)));q.execute("UPDATE queue SET status='FAILED'",[]).unwrap();assert!(matches!(g.observe(),Err(Error::HistoryMismatch)));}
  #[test]fn capture_binds_real_parent_and_descendant_fixture(){let f=F::new();fake_process(&f.proc,9001,1,10,&format!("python\0{}\0",f.legacy.join("bridge_supervisor.py").display()));fake_process(&f.proc,9002,9001,11,&format!("python\0{}\0",f.legacy.join("watch.py").display()));fake_process(&f.proc,9003,9002,12,"sh\0fixture\0");let c=capture_at(&f.legacy,&f.proc,9002,9001).unwrap();assert_eq!(c.descendants.len(),1);assert_eq!(c.descendants[0].pid,9003);assert!(capture_at(&f.legacy,&f.proc,9001,9002).is_err());}
  #[test]fn current_projection_mismatch_refused(){let f=F::new();let g=f.guard().unwrap();fs::write(f.state.join("requests.json"),b"{}").unwrap();assert!(matches!(g.observe(),Err(Error::HistoryMismatch)));}
+
+ #[test]fn prior_capture_age_never_allows_fresh_cutover_but_existing_fence_can_be_revalidated(){
+  let f=F::new();let mut m:FenceManifest=serde_json::from_slice(&fs::read(&f.manifest).unwrap()).unwrap();
+  m.capture.observed_at=now().unwrap()-1000;
+  let data=serde_json::to_vec(&m).unwrap();fs::write(&f.manifest,&data).unwrap();let digest=sha(&data);
+  assert!(matches!(DrainGuard::acquire_at(&f.manifest,&digest,&f.legacy,&f.state,&f.proc),Err(Error::Clock)));
+  let g=DrainGuard::acquire_existing(&f.manifest,&digest,&f.legacy,&f.state,&f.proc,true).unwrap();
+  assert!(g.observe().is_ok());
+  fake_process(&f.proc,5000,1,100,"python\0watch.py\0");assert!(matches!(g.observe(),Err(Error::Active)));
+  drop(g);fs::write(f.state.join(HOLD),b"wrong").unwrap();
+  assert!(DrainGuard::acquire_existing(&f.manifest,&digest,&f.legacy,&f.state,&f.proc,true).is_err());
+ }
 
 }
