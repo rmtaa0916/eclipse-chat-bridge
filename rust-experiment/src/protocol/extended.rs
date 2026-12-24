@@ -12,9 +12,13 @@ pub enum ExtendedAction {
     ContextSearch { root: String, query: Option<String>, max_chars: Option<u64>, max_results: Option<u64> },
 }
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum DeviceRequirement { Background, Awake, Authenticated }
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtendedRequest {
     pub protocol: Protocol,
+    pub device_requirement: DeviceRequirement,
     pub id: String,
     pub action: ExtendedAction,
     pub fingerprint: String,
@@ -23,21 +27,37 @@ pub struct ExtendedRequest {
 /// All variants are inert, including Existing. No conversion into runner jobs.
 pub fn parse_extended_request(p: Protocol, raw: &str) -> Result<ExtendedRequest,Error> {
     match parse_request(p,raw) {
-        Ok(r) => return Ok(ExtendedRequest{protocol:r.protocol,id:r.id, action:ExtendedAction::Existing(r.action),fingerprint:r.fingerprint,payload:r.payload}),
-        Err(Error::UnsupportedAction) => {},
+        Ok(r) => return Ok(ExtendedRequest{protocol:r.protocol,device_requirement:DeviceRequirement::Background,id:r.id, action:ExtendedAction::Existing(r.action),fingerprint:r.fingerprint,payload:r.payload}),
+        Err(Error::UnsupportedAction | Error::UnexpectedField) => {},
         Err(e) => return Err(e),
     }
     let (id,m)=decode_request(p,raw)?;
-    let action=match string(&m,"action")? {
+    let op=string(&m,"action")?;
+    let device_requirement=match m.get("device_requirement"){
+        None=>DeviceRequirement::Background,
+        Some(Value::String(s)) if s=="background"=>DeviceRequirement::Background,
+        Some(Value::String(s)) if s=="awake"&&op=="run"=>DeviceRequirement::Awake,
+        Some(Value::String(s)) if s=="authenticated"&&op=="run"=>DeviceRequirement::Authenticated,
+        _=>return Err(Error::InvalidField),
+    };
+    let action=match op {
+        "read_file"|"list_files"|"read_result"|"find_result"=>{
+            // Original worker parser stays unchanged; for compatibility only,
+            // validate the same scalar schema less the background-only field.
+            let mut data=m.clone();
+            data.remove("device_requirement");
+            let validated=parse_request(p,&Value::Object(data).to_string())?;
+            ExtendedAction::Existing(validated.action)
+        }
         "run"=>{
-            allow_fields(&m,&["script","cwd","timeout_seconds"],p)?;
+            allow_fields(&m,&["script","cwd","timeout_seconds","device_requirement"],p)?;
             let script=string(&m,"script")?;
             if script.trim().is_empty() || script.len()>24_000 || script.contains('\0') { return Err(Error::InvalidField); }
             let cwd=if m.contains_key("cwd"){string(&m,"cwd")?}else{"/root/projects/chat-run-docs"};
             ExtendedAction::Run{script:script.to_owned(),cwd:preflight_path(cwd)?,timeout_seconds:bounded(&m,"timeout_seconds",60,1,120)?}
         }
         "context_snapshot"=>{
-            allow_fields(&m,&["project","goal"],p)?;
+            allow_fields(&m,&["project","goal","device_requirement"],p)?;
             let project=string(&m,"project")?;
             if !name(project,1,64,true) {return Err(Error::InvalidField);}
             let goal=string(&m,"goal")?;
@@ -45,7 +65,7 @@ pub fn parse_extended_request(p: Protocol, raw: &str) -> Result<ExtendedRequest,
             ExtendedAction::ContextSnapshot{project:project.to_owned(),goal:goal.to_owned()}
         }
         op @ ("context_overview"|"context_search")=>{
-            allow_fields(&m,&["cwd","root","query","max_chars","max_results"],p)?;
+            allow_fields(&m,&["cwd","root","query","max_chars","max_results","device_requirement"],p)?;
             // Legacy accepts either path and prioritizes cwd; conflicting
             // inputs are refused because scope must not be ambiguous.
             let root=match (m.get("cwd"),m.get("root")) {
@@ -71,7 +91,7 @@ pub fn parse_extended_request(p: Protocol, raw: &str) -> Result<ExtendedRequest,
         _=>return Err(Error::UnsupportedAction),
     };
     let fingerprint=python_fingerprint(&m)?;
-    Ok(ExtendedRequest{protocol:p,id,action,fingerprint,payload:Value::Object(m)})
+    Ok(ExtendedRequest{protocol:p,device_requirement,id,action,fingerprint,payload:Value::Object(m)})
 }
 pub fn parse_extended_document(text: &str)->Result<Vec<ExtendedRequest>,Error>{
     parse_frames(text,parse_extended_request,|r|(&r.id,r.protocol))
@@ -279,4 +299,20 @@ mod tests {
         assert_eq!(correction_disposition("approve_task"),Err(Error::UnsupportedAction));
         assert_eq!(correction_disposition("retry"),Err(Error::UnsupportedAction));
     }
+    #[test]
+    fn device_requirements_are_inert_and_legacy_bounded(){
+        for (value,expected) in [("background",DeviceRequirement::Background),("awake",DeviceRequirement::Awake),("authenticated",DeviceRequirement::Authenticated)] {
+            let raw=serde_json::json!({"id":"sample-run01","action":"run","script":"echo synthetic","device_requirement":value}).to_string();
+            assert_eq!(parse_extended_request(Protocol::Chatgpt,&raw).unwrap().device_requirement,expected);
+            assert_eq!(parse_request(Protocol::Chatgpt,&raw),Err(Error::UnsupportedAction));
+        }
+        for value in ["awake","authenticated","invalid"]{
+            let raw=serde_json::json!({"id":"sample-run01","action":"list_files","device_requirement":value}).to_string();
+            assert_eq!(parse_extended_request(Protocol::Chatgpt,&raw),Err(Error::InvalidField));
+        }
+        let raw=r#"{"id":"sample-run01","action":"list_files","device_requirement":"background"}"#;
+        assert_eq!(parse_extended_request(Protocol::Chatgpt,raw).unwrap().device_requirement,DeviceRequirement::Background);
+        assert_eq!(parse_request(Protocol::Chatgpt,raw),Err(Error::UnexpectedField));
+    }
+
 }

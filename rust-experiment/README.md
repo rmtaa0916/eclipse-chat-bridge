@@ -47,3 +47,12 @@ capability authorization, atomic queue/receipt ledger, bounded supervisor,
 and scope-limited test procedure. Offline integrated verification: 109 tests,
 three consecutive parallel-scheduled runs. Arbitrary execution and other
 unported production features are still disabled. No production cutover.
+
+## Production migration milestone 4
+
+See [PRODUCTION_PARITY_STAGE4.md](PRODUCTION_PARITY_STAGE4.md). Development
+adds native approved script execution, advanced scheduler, guarded mock
+device lifecycle, staged context operations, provider receipt foundation
+and an integrated harmless output trial. 154 tests passed locally. Live
+script and platform verification, remaining integrations and exact installed
+source compatibility are still release gates; this is not a production deployment.

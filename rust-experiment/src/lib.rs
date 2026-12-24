@@ -24,3 +24,14 @@ pub mod supervisor;
 
 #[cfg(target_os="linux")]
 pub mod read_actions;
+
+#[cfg(target_os="linux")]
+pub mod device_policy;
+pub mod scheduler;
+pub mod receipt_sync;
+#[cfg(target_os="linux")]
+pub mod approved_runner;
+#[cfg(target_os="linux")]
+pub mod staged_script_trial;
+#[cfg(target_os="linux")]
+pub mod context_actions;

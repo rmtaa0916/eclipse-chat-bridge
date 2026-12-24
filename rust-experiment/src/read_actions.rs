@@ -257,6 +257,21 @@ impl ReadWorkspace {
         let (items,truncated)=list(fd)?;
         Ok(json!({"path":virtual_path(&rel),"entries":items,"truncated":truncated}))
     }
+    // Context scans only use these descriptor-safe operations. They never
+    // reopen a resolved host path, and never return unscreened file content.
+    pub(crate) fn context_list(&self,path:&str)->Result<(Vec<String>,bool)>{
+        let rel=valid_relative(path)?;
+        let dir=openat2(&self.workspace,rel.as_bytes(),libc::O_RDONLY|libc::O_DIRECTORY,0,true)?;
+        list(dir)
+    }
+    pub(crate) fn context_read(&self,path:&str,max_bytes:usize)->Result<Vec<u8>>{
+        let rel=valid_relative(path)?;
+        if rel=="." || max_bytes==0 || max_bytes>MAX_FILE{return Err(Error::UnsafeFile);}
+        let data=read_regular(&self.workspace,rel.as_bytes(),max_bytes)?;
+        safe_content(&data)?;
+        if std::str::from_utf8(&data).is_err(){return Err(Error::Binary);}
+        Ok(data)
+    }
     fn load_completed(&self,id:&str)->Result<Vec<u8>>{
         if !protocol::valid_id(id){return Err(Error::InvalidRequest)}
         let state=parse_object(&read_regular(&self.root,b"requests.json",MAX_META)?)?;
