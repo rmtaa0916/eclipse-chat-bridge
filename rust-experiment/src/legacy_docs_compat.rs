@@ -272,6 +272,167 @@ pub fn inspect(route:&Route,doc:&Snapshot)->Result<Inspection>{
     Ok(Inspection{has_latest_slot:span_one(&l.spans,kind)?.is_some(),latest_receipt_id:l.latest.as_ref().and_then(|v|v["id"].as_str()).map(String::from),
         requests:l.requests,historical_response_count:l.history,recovery_ids:l.recovery.keys().cloned().collect(),status_queries:l.queries})
 }
+/// Selection failure is inert, not an executable command or approval.
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]
+pub enum ObservationError{Route,InvalidLayout,LocalSelector,Missing,Foreign,Changed,Unsupported,Historical,Ambiguous,Stale,ReceiptConflict}
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]
+pub enum ObservationOrigin{OfflineSnapshot,NativeRead}
+/// Private fields and no deserialization: proof binds only the *locally
+/// reviewed* selector to an exact full revision. Arbitrary remote payloads
+/// never leave the matching function.
+pub struct ReviewedObservation{doc:String,provider:Protocol,revision:String,snapshot_sha:String,reviewed:extended::ExtendedRequest,origin:ObservationOrigin}
+impl fmt::Debug for ReviewedObservation{
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
+        f.debug_struct("ReviewedObservation").field("provider",&self.provider).field("origin",&self.origin).finish_non_exhaustive()
+    }
+}
+impl ReviewedObservation{
+    pub fn document_id(&self)->&str{&self.doc}
+    pub fn doc_id(&self)->&str{&self.doc}
+    pub fn provider(&self)->Protocol{self.provider}
+    pub fn request_id(&self)->&str{&self.reviewed.id}
+    pub fn fingerprint(&self)->&str{&self.reviewed.fingerprint}
+    pub fn revision(&self)->&str{&self.revision}
+    pub fn snapshot_sha256(&self)->&str{&self.snapshot_sha}
+    pub fn reviewed_request(&self)->&extended::ExtendedRequest{&self.reviewed}
+    pub fn origin(&self)->ObservationOrigin{self.origin}
+    /// Merely checks exact receipt shape/binding; does not prove durable queue
+    /// execution, authorize an action or perform a document write.
+    #[cfg(target_os="linux")]
+    pub fn bind_terminal(&self,receipt:&crate::action_dispatch::DispatchReceipt)->std::result::Result<LocalTerminal,ObservationError>{
+        let route=Route{doc:self.doc.clone(),protocol:self.provider};
+        bind_local_terminal(&route,&self.reviewed,receipt)
+    }
+}
+fn exact_local(route:&Route,reviewed:&extended::ExtendedRequest)->std::result::Result<(),ObservationError>{
+    if reviewed.protocol!=route.protocol{return Err(ObservationError::Foreign);}
+    if reviewed.device_requirement!=extended::DeviceRequirement::Background||!protocol::valid_id(&reviewed.id)||!hex64(&reviewed.fingerprint){return Err(ObservationError::LocalSelector);}
+    let reparsed=extended::parse_extended_request(reviewed.protocol,&reviewed.payload.to_string()).map_err(|_|ObservationError::LocalSelector)?;
+    if reparsed!=*reviewed{return Err(ObservationError::LocalSelector);}
+    Ok(())
+}
+fn observation_layout(route:&Route,doc:&Snapshot)->std::result::Result<Layout,ObservationError>{
+    layout(route,doc).map_err(|e|match e{Error::WrongRoute=>ObservationError::Route,Error::DuplicateId=>ObservationError::Ambiguous,_=>ObservationError::InvalidLayout})
+}
+fn check_remote_request(route:&Route,l:&Layout,reviewed:&extended::ExtendedRequest,require:bool)->std::result::Result<(),ObservationError>{
+    let Some(item)=l.requests.iter().find(|r|r.id==reviewed.id)else{return if require{Err(ObservationError::Missing)}else{Ok(())}};
+    if item.protocol!=route.protocol{return Err(ObservationError::Foreign);}
+    if item.support!=Support::InertCompatible{return Err(ObservationError::Unsupported);}
+    if item.python_fingerprint.as_deref()!=Some(reviewed.fingerprint.as_str())||item.action!=reviewed.payload.get("action").and_then(Value::as_str).unwrap_or(""){return Err(ObservationError::Changed);}
+    // Independently reparse the matching frame with exact schema. Compare to
+    // the caller-reviewed request, not just the claimed remote hash.
+    let mut matched=false;
+    for span in l.spans.iter().filter(|s|matches!(s.kind,Kind::ChatRequest|Kind::GemRequest)){
+        let p=if span.kind==Kind::ChatRequest{Protocol::Chatgpt}else{Protocol::Gemini};
+        if p!=route.protocol{continue;}
+        let raw=de_fence(interior(&l.body,span)).map_err(|_|ObservationError::InvalidLayout)?;
+        if let Ok(parsed)=extended::parse_extended_request(p,&raw){
+            if parsed.id==reviewed.id{
+                if matched||parsed!=*reviewed{return Err(ObservationError::Changed);}
+                matched=true;
+            }
+        }
+    }
+    if !matched{return Err(ObservationError::Unsupported);}Ok(())
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum ReceiptKind{Latest,Historical,Recovery}
+fn receipt_occurrences(l:&Layout,id:&str)->std::result::Result<Vec<(Protocol,ReceiptKind,Value)>,ObservationError>{
+    let mut found=vec![];
+    for span in &l.spans{
+        let (p,k)=match span.kind{
+            Kind::ChatLatest=>(Protocol::Chatgpt,ReceiptKind::Latest),
+            Kind::GemResponse=>(Protocol::Gemini,if span.parent==Some(Kind::GemLatest){ReceiptKind::Latest}else{ReceiptKind::Historical}),
+            Kind::ChatResponse=>(Protocol::Chatgpt,ReceiptKind::Historical),
+            _=>continue,
+        };
+        let raw=interior(&l.body,span).trim();
+        if raw.is_empty()||raw=="{}"{continue;}
+        let v=response(raw).map_err(|_|ObservationError::InvalidLayout)?;
+        if v.get("id").and_then(Value::as_str)==Some(id){found.push((p,k,v));}
+    }
+    if let Some(v)=l.recovery.get(id){found.push((Protocol::Chatgpt,ReceiptKind::Recovery,v.clone()));}
+    Ok(found)
+}
+/// Called only by the independently marker-checked test gate / session.
+/// No action is run and no command is selected from arbitrary document text.
+pub(crate) fn observe_reviewed(route:&Route,doc:&Snapshot,reviewed:&extended::ExtendedRequest,origin:ObservationOrigin)->std::result::Result<ReviewedObservation,ObservationError>{
+    exact_local(route,reviewed)?;
+    let l=observation_layout(route,doc)?;
+    check_remote_request(route,&l,reviewed,true)?;
+    if !receipt_occurrences(&l,&reviewed.id)?.is_empty(){return Err(ObservationError::Historical);}
+    Ok(ReviewedObservation{doc:route.doc.clone(),provider:route.protocol,revision:doc.revision.clone(),snapshot_sha:sha(&l.body),reviewed:reviewed.clone(),origin})
+}
+pub(crate) fn revalidate_reviewed(route:&Route,doc:&Snapshot,proof:&ReviewedObservation,required_origin:ObservationOrigin)->std::result::Result<(),ObservationError>{
+    if proof.doc!=route.doc||proof.provider!=route.protocol||proof.origin!=required_origin{return Err(ObservationError::Route);}
+    let current=observe_reviewed(route,doc,&proof.reviewed,required_origin)?;
+    if current.revision!=proof.revision||current.snapshot_sha!=proof.snapshot_sha{return Err(ObservationError::Stale);}
+    Ok(())
+}
+#[cfg(target_os="linux")]
+fn bind_local_terminal(route:&Route,reviewed:&extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt)->std::result::Result<LocalTerminal,ObservationError>{
+    exact_local(route,reviewed)?;
+    let action=reviewed.payload.get("action").and_then(Value::as_str).ok_or(ObservationError::LocalSelector)?;
+    if receipt.request_id!=reviewed.id||receipt.fingerprint!=reviewed.fingerprint||receipt.action!=action||
+       !matches!(receipt.status.as_str(),"completed"|"failed"){return Err(ObservationError::ReceiptConflict);}
+    // Preserve the full exact native receipt as local evidence (including
+    // request fingerprint, elapsed time and result); formatters may bound the
+    // displayed subset, never run any input.
+    let saved=serde_json::to_value(receipt).map_err(|_|ObservationError::ReceiptConflict)?;
+    LocalTerminal::from_local(route,&reviewed.id,&reviewed.fingerprint,saved).map_err(|_|ObservationError::ReceiptConflict)
+}
+#[cfg(target_os="linux")]
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]
+pub enum ReceiptLocation{Missing,LatestVerified,RecoveryVerified,HistoricalVerified,LatestAndRecoveryVerified}
+/// Separate terminal readback proof. NOT a new-execution observation. Exact
+/// durable local receipt provenance remains the caller/global gate's job.
+#[cfg(target_os="linux")]
+pub struct TerminalObservation{terminal:LocalTerminal,location:ReceiptLocation,revision:String,snapshot_sha:String}
+#[cfg(target_os="linux")]
+impl fmt::Debug for TerminalObservation{
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
+        f.debug_struct("TerminalObservation").field("location",&self.location).finish_non_exhaustive()
+    }
+}
+#[cfg(target_os="linux")]
+impl TerminalObservation{
+    pub fn location(&self)->ReceiptLocation{self.location}
+    pub fn terminal(&self)->&LocalTerminal{&self.terminal}
+    pub fn revision(&self)->&str{&self.revision}
+    pub fn snapshot_sha256(&self)->&str{&self.snapshot_sha}
+}
+#[cfg(target_os="linux")]
+pub(crate) fn observe_terminal(route:&Route,doc:&Snapshot,reviewed:&extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt)->std::result::Result<TerminalObservation,ObservationError>{
+    let terminal=bind_local_terminal(route,reviewed,receipt)?;
+    let l=observation_layout(route,doc)?;
+    // Removal after execution is allowed for exact durable receipt recovery.
+    // A reused ID with changed remaining request is never accepted.
+    check_remote_request(route,&l,reviewed,false)?;
+    let desired=if route.protocol==Protocol::Chatgpt{chat_display(&terminal)}else{gem_display(&terminal)}.map_err(|_|ObservationError::ReceiptConflict)?;
+    let mut latest=false;let mut recovery=false;let mut historic=false;
+    for (p,kind,seen) in receipt_occurrences(&l,&reviewed.id)?{
+        if p!=route.protocol{return Err(ObservationError::ReceiptConflict);}
+        match kind{
+            ReceiptKind::Latest=>{if latest||seen!=desired{return Err(ObservationError::ReceiptConflict);}latest=true;}
+            ReceiptKind::Historical=>{if historic||seen!=desired{return Err(ObservationError::ReceiptConflict);}historic=true;}
+            ReceiptKind::Recovery=>{
+                if recovery||seen!=recovery_envelope(route,&terminal).map_err(|_|ObservationError::ReceiptConflict)?{return Err(ObservationError::ReceiptConflict);}
+                recovery=true;
+            }
+        }
+    }
+    let location=match(latest,recovery,historic){
+        (false,false,false)=>ReceiptLocation::Missing,
+        (true,false,false)=>ReceiptLocation::LatestVerified,
+        (false,true,false)=>ReceiptLocation::RecoveryVerified,
+        (false,false,true)=>ReceiptLocation::HistoricalVerified,
+        // The legacy recovery journal is deliberately independent of the
+        // replaceable latest display; exact matching copies are recognized.
+        (true,true,false)=>ReceiptLocation::LatestAndRecoveryVerified,
+        _=>return Err(ObservationError::Ambiguous),
+    };
+    Ok(TerminalObservation{terminal,location,revision:doc.revision.clone(),snapshot_sha:sha(&l.body)})
+}
 /// Explicit local terminal input for an offline plan. The constructor checks
 /// shape and scope; obtaining it from a verified durable local queue remains
 /// the caller's separate migration responsibility.

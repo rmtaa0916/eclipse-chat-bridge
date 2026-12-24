@@ -10,14 +10,14 @@ use std::{fs::{self,File,OpenOptions},io::{Read,Write,ErrorKind},
  os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt},path::{Path,PathBuf},time::Duration};
 const HISTORY_APP:i64=0x52424841;
 const APP:i64=0x52414754;
-const VERSION:i64=1;
+const VERSION:i64=2;
 const MAX_HISTORY_BYTES:u64=64*1024*1024;
 const MAX_HISTORY_ROWS:i64=100_000;
 const MAX_LIVE_ROWS:i64=100_000;
 const MAX_APPROVAL_TTL:u64=900;
 const MARKER:&str="rust-global-admission-v1\n";
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{Scope,InvalidRequest,InvalidApproval,HistoryChanged,HistorySchema,Storage,Capacity}
+pub enum Error{Scope,InvalidRequest,InvalidApproval,HistoryChanged,HistorySchema,Storage,Capacity,ClockRollback,ReceiptMismatch}
 pub type Result<T>=std::result::Result<T,Error>;
 impl From<rusqlite::Error> for Error{fn from(_:rusqlite::Error)->Self{Self::Storage}}
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -96,7 +96,7 @@ pub enum Decision{Approved,Queued,Duplicate,HistoricalExact,HistoricalConflictOr
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ExecutionLease{
  pub request_id:String,pub provider:String,pub doc_id:String,pub fingerprint:String,pub approval_digest:String,
- pub action:String,pub profile_digest:Option<String>,pub worker:String,pub expires_at:u64,
+ pub action:String,pub grant_id:String,pub profile_digest:Option<String>,pub worker:String,pub expires_at:u64,
  token:String,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -174,11 +174,11 @@ fn new_file(path:&Path,bytes:&[u8])->Result<()>{
  f.write_all(bytes).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)
 }
 #[derive(Debug)]
-struct Row{provider:String,doc:String,fp:String,action:String,digest:Option<String>,profile:Option<String>,issued:Option<u64>,expires:Option<u64>,state:String}
+struct Row{provider:String,doc:String,fp:String,action:String,grant:Option<String>,digest:Option<String>,profile:Option<String>,issued:Option<u64>,expires:Option<u64>,state:String}
 impl Row{fn matches(&self,doc:&str,r:&ExtendedRequest)->bool{self.provider==provider(r.protocol)&&self.doc==doc&&self.fp==r.fingerprint&&self.action==action(r)}}
 fn row(tx:&Connection,id:&str)->Result<Option<Row>>{
- Ok(tx.query_row("SELECT provider,doc,fingerprint,action,approval_digest,profile_digest,issued,expires,state FROM requests WHERE id=?1",[id],
-  |r|Ok(Row{provider:r.get(0)?,doc:r.get(1)?,fp:r.get(2)?,action:r.get(3)?,digest:r.get(4)?,profile:r.get(5)?,issued:r.get(6)?,expires:r.get(7)?,state:r.get(8)?})).optional()?)
+ Ok(tx.query_row("SELECT provider,doc,fingerprint,action,grant_id,approval_digest,profile_digest,issued,expires,state FROM requests WHERE id=?1",[id],
+  |r|Ok(Row{provider:r.get(0)?,doc:r.get(1)?,fp:r.get(2)?,action:r.get(3)?,grant:r.get(4)?,digest:r.get(5)?,profile:r.get(6)?,issued:r.get(7)?,expires:r.get(8)?,state:r.get(9)?})).optional()?)
 }
 fn event(tx:&Transaction<'_>,id:&str,kind:&str,now:u64)->Result<()>{tx.execute("INSERT INTO events(id,kind,at)VALUES(?1,?2,?3)",params![id,kind,now])?;Ok(())}
 fn valid_time(now:u64)->Result<()>{if now>i64::MAX as u64{return Err(Error::InvalidRequest)}Ok(())}
@@ -197,6 +197,8 @@ impl Gate{
     grant_id TEXT UNIQUE,approval_digest TEXT UNIQUE,profile_digest TEXT,issued INTEGER,expires INTEGER,state TEXT NOT NULL,
     lease_token TEXT UNIQUE,worker TEXT,lease_expires INTEGER,receipt_digest TEXT);
    CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL,kind TEXT NOT NULL,at INTEGER NOT NULL);
+   CREATE TABLE clock_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),high_water INTEGER NOT NULL CHECK(high_water>=0)); INSERT INTO clock_state VALUES(1,0);
+   CREATE TABLE dispatch_permits(id TEXT PRIMARY KEY NOT NULL,root_digest TEXT NOT NULL,started_at INTEGER NOT NULL);
    CREATE INDEX states ON requests(state,lease_expires);")?;
   tx.execute("INSERT INTO binding VALUES(?1,?2,?3,?4,?5)",params![scope.epoch,scope.chatgpt_doc,scope.gemini_doc,history.path.to_str().ok_or(Error::Scope)?,history.sha256])?;
   tx.pragma_update(None,"application_id",APP)?;tx.pragma_update(None,"user_version",VERSION)?;tx.commit()?;
@@ -208,7 +210,8 @@ impl Gate{
   let marker=root.join("identity");if private_file(&marker)?.len()!=MARKER.len() as u64||fs::read(&marker).map_err(|_|Error::Scope)?!=MARKER.as_bytes(){return Err(Error::Scope)}
   let path=root.join("global.sqlite");private_file(&path)?;
   let read=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;Self::check_db(&read,&scope,&history)?;drop(read);
-  let c=Self::connection(&path)?;Self::check_db(&c,&scope,&history)?;
+  let mut c=Self::connection(&path)?;Self::check_db(&c,&scope,&history)?;
+  Self::migrate_clock(&mut c)?;Self::clock_floor(&c)?;
   Ok(Self{conn:c,scope,history})
  }
  fn binding(root:&Path,scope:&Scope,history:&HistoryBinding)->Result<()>{
@@ -226,15 +229,53 @@ impl Gate{
   c.busy_timeout(Duration::from_secs(3))?;c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;Ok(c)
  }
  fn check_db(c:&Connection,scope:&Scope,h:&HistoryBinding)->Result<()>{
-  if c.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0))?!=APP||c.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?!=VERSION{return Err(Error::Scope)}
+  if c.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0))?!=APP||!matches!(c.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?,1|VERSION){return Err(Error::Scope)}
   let n:i64=c.query_row("SELECT count(*) FROM binding",[],|r|r.get(0))?;
   let binding:(String,String,String,String,String)=c.query_row("SELECT epoch,chatgpt_doc,gemini_doc,history_path,history_sha FROM binding",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
   if n!=1||binding!=(scope.epoch.clone(),scope.chatgpt_doc.clone(),scope.gemini_doc.clone(),h.path.to_str().ok_or(Error::Scope)?.into(),h.sha256.clone()){return Err(Error::Scope)}Ok(())
  }
+ // Stage10 synthetic v1 migration only. Preserve all IDs and expiries;
+ // derive floor from maximum recorded committed event (no resetting to zero).
+ fn migrate_clock(c:&mut Connection)->Result<()>{
+  let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let v:i64=tx.query_row("PRAGMA user_version",[],|r|r.get(0))?;
+  match v{
+   1=>{
+    tx.execute_batch("CREATE TABLE clock_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),high_water INTEGER NOT NULL CHECK(high_water>=0)); INSERT INTO clock_state SELECT 1,COALESCE(MAX(at),0) FROM events; CREATE TABLE dispatch_permits(id TEXT PRIMARY KEY NOT NULL,root_digest TEXT NOT NULL,started_at INTEGER NOT NULL);")?;
+    tx.pragma_update(None,"user_version",VERSION)?;
+   },
+   VERSION=>(),_=>return Err(Error::Scope),
+  }
+  tx.commit()?;Ok(())
+ }
+ fn clock_floor(c:&Connection)->Result<u64>{
+  let n:i64=c.query_row("SELECT count(*) FROM clock_state",[],|r|r.get(0))?;
+  if n!=1{return Err(Error::Scope)}
+  let floor:u64=c.query_row("SELECT high_water FROM clock_state WHERE singleton=1",[],|r|r.get(0))?;
+  valid_time(floor)?;Ok(floor)
+ }
+ pub fn trusted_clock_floor(&self)->Result<u64>{Self::clock_floor(&self.conn)}
+ /// Trusted local time only, never a request's timestamp. Persist observation
+ /// independently of admission, including requests that later fail checks.
+ /// An earlier value fails closed; it cannot renew or reopen an expiry.
+ pub fn observe_trusted_clock(&mut self,now:u64)->Result<()>{
+  valid_time(now)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let floor=Self::clock_floor(&tx)?;if now<floor{return Err(Error::ClockRollback)}
+  if now>floor{tx.execute("UPDATE clock_state SET high_water=?1 WHERE singleton=1",[now])?;}
+  tx.commit()?;Ok(())
+ }
+ /// The admission transaction must independently recheck the committed floor.
+ /// Another local process may have advanced the clock while history/receipt
+ /// evidence was being read. A stale operation then fails without a write.
+ fn assert_clock(tx:&Transaction<'_>,now:u64)->Result<()>{
+  if now<Self::clock_floor(tx)?{return Err(Error::ClockRollback)}
+  Ok(())
+ }
  fn history(&mut self,doc:&str,r:&ExtendedRequest,now:u64)->Result<Option<Decision>>{
   let found=self.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?;
   let (decision,kind)=match found{HistoryDecision::NotFound=>return Ok(None),HistoryDecision::Exact=>(Decision::HistoricalExact,"HISTORICAL_EXACT"),HistoryDecision::ConflictOrUnknown=>(Decision::HistoricalConflictOrUnknown,"HISTORICAL_CONFLICT")};
-  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
   let exists=row(&tx,&r.id)?.is_some();
   if !exists{
    let n:i64=tx.query_row("SELECT count(*) FROM requests",[],|r|r.get(0))?;if n>=MAX_LIVE_ROWS{return Err(Error::Capacity)}
@@ -246,11 +287,11 @@ impl Gate{
  /// Trusted local operator only. Never invoke from Docs input or synthesize
  /// approval from a selector. Digest must be independently locally reviewed.
  pub fn approve_local(&mut self,binding:&ApprovalBinding,local_digest:&str,r:&ExtendedRequest,now:u64)->Result<Decision>{
-  valid_time(now)?;
+  self.observe_trusted_clock(now)?;
   let expected=ApprovalBinding::reviewed(&self.scope,&binding.doc_id,r,&binding.grant_id,binding.profile_digest.as_deref(),binding.issued_at,binding.expires_at)?;
   if &expected!=binding||binding.digest()?!=local_digest||now<binding.issued_at||now>=binding.expires_at{return Err(Error::InvalidApproval)}
   if let Some(d)=self.history(&binding.doc_id,r,now)?{return Ok(d)}
-  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
   if let Some(old)=row(&tx,&r.id)?{
    if old.matches(&binding.doc_id,r)&&old.digest.as_deref()==Some(local_digest){
     return Ok(match old.state.as_str(){"APPROVED"|"QUEUED"=>Decision::Duplicate,"RUNNING"|"COMPLETED"|"FAILED"=>Decision::Consumed,_=>Decision::Held})
@@ -272,9 +313,9 @@ impl Gate{
  /// unapproved input never reserves fresh IDs; a conflict cannot alter an
  /// approved original identity. No profile digest is accepted from Docs.
  pub fn admit(&mut self,doc:&str,r:&ExtendedRequest,now:u64)->Result<Decision>{
-  valid_time(now)?;check_request(&self.scope,doc,r)?;
+  self.observe_trusted_clock(now)?;check_request(&self.scope,doc,r)?;
   if let Some(d)=self.history(doc,r,now)?{return Ok(d)}
-  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
   let Some(old)=row(&tx,&r.id)?else{return Ok(Decision::MissingApproval)};
   if !old.matches(doc,r){return Ok(Decision::Conflict)}
   if !matches!(old.state.as_str(),"APPROVED"|"QUEUED"){
@@ -289,49 +330,149 @@ impl Gate{
  /// One global claim. No retry/requeue even for reads, and a claim is not
  /// execution authorization beyond independently verified runner policy.
  pub fn claim(&mut self,doc:&str,r:&ExtendedRequest,local_digest:&str,worker:&str,now:u64,ttl:u64)->Result<Claim>{
-  valid_time(now)?;check_request(&self.scope,doc,r)?;
+  self.observe_trusted_clock(now)?;check_request(&self.scope,doc,r)?;
   if !is_digest(local_digest)||!protocol::valid_id(worker)||!(1..=120).contains(&ttl){return Err(Error::InvalidRequest)}
   let expires=now.checked_add(ttl).ok_or(Error::InvalidRequest)?;valid_time(expires)?;
   if let Some(d)=self.history(doc,r,now)?{return Ok(Claim::Denied(d))}
-  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
   let Some(old)=row(&tx,&r.id)?else{return Ok(Claim::Denied(Decision::MissingApproval))};
   if !old.matches(doc,r)||old.digest.as_deref()!=Some(local_digest){return Ok(Claim::Denied(Decision::Conflict))}
   if old.state!="QUEUED"{return Ok(Claim::Denied(match old.state.as_str(){"APPROVED"=>Decision::MissingApproval,"RUNNING"|"COMPLETED"|"FAILED"=>Decision::Consumed,_=>Decision::Held}))}
   if old.issued.is_none_or(|t|now<t)||old.expires.is_none_or(|t|now>=t){
    tx.execute("UPDATE requests SET state='EXPIRED_HOLD' WHERE id=?1",[&r.id])?;event(&tx,&r.id,"APPROVAL_EXPIRED",now)?;tx.commit()?;return Ok(Claim::Denied(Decision::Expired))
   }
+  let grant_id=old.grant.clone().ok_or(Error::Storage)?;
   let mut bytes=[0u8;32];getrandom::getrandom(&mut bytes).map_err(|_|Error::Storage)?;
   let token=bytes.iter().map(|b|format!("{b:02x}")).collect::<String>();
   if tx.execute("UPDATE requests SET state='RUNNING',lease_token=?1,worker=?2,lease_expires=?3 WHERE id=?4 AND state='QUEUED'",params![token,worker,expires,r.id])?!=1{return Err(Error::Storage)}
   event(&tx,&r.id,"CLAIMED",now)?;tx.commit()?;
-  Ok(Claim::Granted(ExecutionLease{request_id:r.id.clone(),provider:old.provider,doc_id:old.doc,fingerprint:old.fp,approval_digest:local_digest.into(),action:old.action,profile_digest:old.profile,worker:worker.into(),expires_at:expires,token}))
+  Ok(Claim::Granted(ExecutionLease{request_id:r.id.clone(),provider:old.provider,doc_id:old.doc,fingerprint:old.fp,approval_digest:local_digest.into(),action:old.action,grant_id,profile_digest:old.profile,worker:worker.into(),expires_at:expires,token}))
  }
  fn owns(tx:&Transaction<'_>,lease:&ExecutionLease,now:u64)->Result<bool>{
-  Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE id=?1 AND provider=?2 AND doc=?3 AND fingerprint=?4 AND approval_digest=?5 AND action=?6 AND profile_digest IS ?7 AND worker=?8 AND lease_token=?9 AND state='RUNNING' AND lease_expires>?10)",
-   params![lease.request_id,lease.provider,lease.doc_id,lease.fingerprint,lease.approval_digest,lease.action,lease.profile_digest,lease.worker,lease.token,now],|r|r.get(0))?)
+  Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE id=?1 AND provider=?2 AND doc=?3 AND fingerprint=?4 AND approval_digest=?5 AND action=?6 AND grant_id=?7 AND profile_digest IS ?8 AND worker=?9 AND lease_token=?10 AND state='RUNNING' AND lease_expires>?11)",
+   params![lease.request_id,lease.provider,lease.doc_id,lease.fingerprint,lease.approval_digest,lease.action,lease.grant_id,lease.profile_digest,lease.worker,lease.token,now],|r|r.get(0))?)
+ }
+ /// Read-only-in-effect lease check immediately after a separate trusted local
+ /// dispatcher has independently verified its approval, grant and profile.
+ /// Gate checks the same exact identity and live fencing token; it does not
+ /// authorize an action on its own.
+ pub fn verify_execution_lease(&mut self,lease:&ExecutionLease,doc:&str,r:&ExtendedRequest,
+       locally_verified_grant_id:&str,locally_verified_approval_digest:&str,
+       locally_verified_profile_digest:Option<&str>,now:u64)->Result<bool>{
+  self.observe_trusted_clock(now)?;check_request(&self.scope,doc,r)?;
+  if lease.request_id!=r.id||lease.provider!=provider(r.protocol)||lease.doc_id!=doc||lease.fingerprint!=r.fingerprint||
+   lease.action!=action(r)||lease.grant_id!=locally_verified_grant_id||
+   lease.approval_digest!=locally_verified_approval_digest||lease.profile_digest.as_deref()!=locally_verified_profile_digest{return Ok(false)}
+  if self.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?!=HistoryDecision::NotFound{return Ok(false)}
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
+  let grant_live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE id=?1 AND issued<=?2 AND expires>?2)",params![lease.request_id,now],|r|r.get(0))?;
+  if !grant_live{return Ok(false)}
+  Self::owns(&tx,lease,now)
+ }
+ /// Durable one-time start permit. Even a copied live lease cannot start
+ /// a second action in the same or a different separately provisioned local
+ /// dispatcher root. Root digest is derived by trusted Dispatcher only.
+ /// Call immediately before dispatch, after all independent grant checks.
+ pub fn consume_dispatch_permit(&mut self,lease:&ExecutionLease,doc:&str,r:&ExtendedRequest,
+      locally_verified_grant_id:&str,locally_verified_approval_digest:&str,
+      locally_verified_profile_digest:Option<&str>,root_digest:&str,now:u64)->Result<bool>{
+  if !is_digest(root_digest){return Err(Error::InvalidRequest)}
+  if !self.verify_execution_lease(lease,doc,r,locally_verified_grant_id,locally_verified_approval_digest,locally_verified_profile_digest,now)?{return Ok(false)}
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
+  if !Self::owns(&tx,lease,now)?{return Ok(false)}
+  let grant_live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE id=?1 AND issued<=?2 AND expires>?2)",params![lease.request_id,now],|r|r.get(0))?;
+  if !grant_live{return Ok(false)}
+  if tx.execute("INSERT OR IGNORE INTO dispatch_permits(id,root_digest,started_at)VALUES(?1,?2,?3)",params![lease.request_id,root_digest,now])?!=1{return Ok(false)}
+  event(&tx,&lease.request_id,"DISPATCH_PERMIT_CONSUMED",now)?;tx.commit()?;Ok(true)
  }
  pub fn renew(&mut self,lease:&ExecutionLease,now:u64,ttl:u64)->Result<bool>{
-  valid_time(now)?;if !(1..=120).contains(&ttl){return Err(Error::InvalidRequest)}
+  self.observe_trusted_clock(now)?;if !(1..=120).contains(&ttl){return Err(Error::InvalidRequest)}
   let expires=now.checked_add(ttl).ok_or(Error::InvalidRequest)?;valid_time(expires)?;
   if self.history.lookup(&lease.request_id,&lease.provider,&lease.fingerprint)?!=HistoryDecision::NotFound{return Ok(false)}
-  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
   if !Self::owns(&tx,lease,now)?{return Ok(false)}
   tx.execute("UPDATE requests SET lease_expires=MAX(lease_expires,?1) WHERE id=?2",params![expires,lease.request_id])?;
   event(&tx,&lease.request_id,"RENEWED",now)?;tx.commit()?;Ok(true)
  }
- /// Caller must independently verify exact terminal runner receipt; only its
- /// digest is stored, not output. Uncertain outcome never becomes retryable.
+ /// Low-level digest-only old fixture/compatibility path for explicit
+ /// rustfixture IDs in synthetic scope epochs only. Actual
+ /// native dispatcher integration MUST use finish_dispatch_receipt below.
+ /// Uncertain outcome is allowed even if the process never started.
  pub fn finish(&mut self,lease:&ExecutionLease,now:u64,outcome:Completion,receipt_digest:Option<&str>)->Result<bool>{
-  valid_time(now)?;
+  self.observe_trusted_clock(now)?;
   if match outcome{Completion::Completed|Completion::Failed=>receipt_digest.is_none_or(|s|!is_digest(s)),Completion::Uncertain=>receipt_digest.is_some()}{return Err(Error::InvalidRequest)}
-  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
   if !Self::owns(&tx,lease,now)?{return Ok(false)}
+  // Old synthetic stage10 fixture-only compatibility route. Ordinary V1
+  // identifiers must use exact separately verified dispatcher receipt, even
+  // with a consumed start permit. No raw terminal digest path for ordinary IDs.
+  if outcome!=Completion::Uncertain&&
+     !(lease.request_id.starts_with("rustfixture-")&&self.scope.epoch.starts_with("synthetic-")){return Ok(false)}
   let state=match outcome{Completion::Completed=>"COMPLETED",Completion::Failed=>"FAILED",Completion::Uncertain=>"UNCERTAIN_HOLD"};
   tx.execute("UPDATE requests SET state=?1,receipt_digest=?2,lease_token=NULL,worker=NULL,lease_expires=NULL WHERE id=?3",params![state,receipt_digest,lease.request_id])?;
   event(&tx,&lease.request_id,state,now)?;tx.commit()?;Ok(true)
  }
+ /// Native terminal completion: require a still-live exact lease, the
+ /// same root that consumed its one-time start permit and a separate durable
+ /// terminal receipt verified by the independently scoped Dispatcher.
+ pub fn finish_dispatch_receipt(&mut self,lease:&ExecutionLease,doc:&str,r:&ExtendedRequest,
+     dispatcher:&crate::action_dispatch::Dispatcher,expected_receipt_digest:&str,now:u64)->Result<bool>{
+  self.observe_trusted_clock(now)?;check_request(&self.scope,doc,r)?;
+  if !is_digest(expected_receipt_digest){return Err(Error::ReceiptMismatch)}
+  if lease.request_id!=r.id||lease.provider!=provider(r.protocol)||lease.doc_id!=doc||
+    lease.fingerprint!=r.fingerprint||lease.action!=action(r){return Ok(false)}
+  let root_digest=dispatcher.dispatch_root_digest().map_err(|_|Error::ReceiptMismatch)?;
+  let permitted:Option<String>=self.conn.query_row("SELECT root_digest FROM dispatch_permits WHERE id=?1",[&r.id],|r|r.get(0)).optional()?;
+  if !is_digest(&root_digest)||permitted.as_deref()!=Some(&root_digest){return Err(Error::ReceiptMismatch)}
+  let receipt=dispatcher.verified_terminal_receipt(doc,r,&lease.grant_id,lease.profile_digest.as_deref(),&lease.approval_digest)
+      .map_err(|_|Error::ReceiptMismatch)?;
+  if receipt.request_id!=r.id||receipt.fingerprint!=r.fingerprint||receipt.action!=action(r){return Err(Error::ReceiptMismatch)}
+  let status=match receipt.status.as_str(){"completed"=>"COMPLETED","failed"=>"FAILED",_=>return Err(Error::ReceiptMismatch)};
+  let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&receipt).map_err(|_|Error::ReceiptMismatch)?));
+  if digest!=expected_receipt_digest{return Err(Error::ReceiptMismatch)}
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
+  if !Self::owns(&tx,lease,now)?{return Ok(false)}
+  let permitted:Option<String>=tx.query_row("SELECT root_digest FROM dispatch_permits WHERE id=?1",[&r.id],|r|r.get(0)).optional()?;
+  if permitted.as_deref()!=Some(&root_digest){return Err(Error::ReceiptMismatch)}
+  tx.execute("UPDATE requests SET state=?1,receipt_digest=?2,lease_token=NULL,worker=NULL,lease_expires=NULL WHERE id=?3",params![status,digest,r.id])?;
+  event(&tx,&r.id,"EXACT_LOCAL_RECEIPT_COMPLETED",now)?;tx.commit()?;Ok(true)
+ }
+ /// Recovery only, never dispatch: the separate, locked legacy-test
+ /// Dispatcher must independently verify the stored exact local approval and
+ /// profile binding, and return an existing durable terminal receipt. Raw Doc
+ /// content or a caller-supplied digest alone cannot release UNCERTAIN_HOLD.
+ pub fn reconcile_dispatch_receipt(&mut self,doc:&str,r:&ExtendedRequest,local_digest:&str,
+     dispatcher:&crate::action_dispatch::Dispatcher,expected_receipt_digest:&str,now:u64)->Result<bool>{
+  self.observe_trusted_clock(now)?;check_request(&self.scope,doc,r)?;
+  if !is_digest(local_digest)||!is_digest(expected_receipt_digest){return Err(Error::ReceiptMismatch)}
+  if self.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?!=HistoryDecision::NotFound{return Ok(false)}
+  let Some(old)=row(&self.conn,&r.id)?else{return Ok(false)};
+  if old.state!="UNCERTAIN_HOLD"||!old.matches(doc,r)||old.digest.as_deref()!=Some(local_digest){return Ok(false)}
+  let grant=old.grant.as_deref().ok_or(Error::ReceiptMismatch)?;
+  let root_digest=dispatcher.dispatch_root_digest().map_err(|_|Error::ReceiptMismatch)?;
+  let permitted:Option<String>=self.conn.query_row("SELECT root_digest FROM dispatch_permits WHERE id=?1",[&r.id],|r|r.get(0)).optional()?;
+  if !is_digest(&root_digest)||permitted.as_deref()!=Some(&root_digest){return Err(Error::ReceiptMismatch)}
+  let receipt=dispatcher.verified_terminal_receipt(doc,r,grant,old.profile.as_deref(),local_digest)
+       .map_err(|_|Error::ReceiptMismatch)?;
+  if receipt.request_id!=r.id||receipt.fingerprint!=r.fingerprint||receipt.action!=action(r){
+   return Err(Error::ReceiptMismatch)
+  }
+  let status=match receipt.status.as_str(){"completed"=>"COMPLETED","failed"=>"FAILED",_=>return Err(Error::ReceiptMismatch)};
+  let encoded=serde_json::to_vec(&receipt).map_err(|_|Error::ReceiptMismatch)?;
+  let digest=format!("{:x}",Sha256::digest(&encoded));
+  if digest!=expected_receipt_digest{return Err(Error::ReceiptMismatch)}
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
+  let Some(current)=row(&tx,&r.id)?else{return Ok(false)};
+  if current.state!="UNCERTAIN_HOLD"||!current.matches(doc,r)||current.digest.as_deref()!=Some(local_digest)||
+      current.grant!=old.grant||current.profile!=old.profile{return Ok(false)}
+  let permitted:Option<String>=tx.query_row("SELECT root_digest FROM dispatch_permits WHERE id=?1",[&r.id],|r|r.get(0)).optional()?;
+  if permitted.as_deref()!=Some(&root_digest){return Err(Error::ReceiptMismatch)}
+  if tx.execute("UPDATE requests SET state=?1,receipt_digest=?2 WHERE id=?3 AND state='UNCERTAIN_HOLD' AND receipt_digest IS NULL AND lease_token IS NULL AND lease_expires IS NULL",
+     params![status,digest,r.id])?!=1{return Ok(false)}
+  event(&tx,&r.id,"EXACT_LOCAL_RECEIPT_RECONCILED",now)?;tx.commit()?;Ok(true)
+ }
  pub fn recover_expired(&mut self,now:u64)->Result<usize>{
-  valid_time(now)?;let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  self.observe_trusted_clock(now)?;let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
   let ids={let mut s=tx.prepare("SELECT id FROM requests WHERE state='RUNNING' AND lease_expires<=?1 ORDER BY id")?;let r=s.query_map([now],|r|r.get::<_,String>(0))?;r.collect::<rusqlite::Result<Vec<_>>>()?};
   let n=tx.execute("UPDATE requests SET state='UNCERTAIN_HOLD',lease_token=NULL,worker=NULL,lease_expires=NULL WHERE state='RUNNING' AND lease_expires<=?1",[now])?;
   for id in ids{event(&tx,&id,"EXPIRED_NEVER_REPLAY",now)?}tx.commit()?;Ok(n)

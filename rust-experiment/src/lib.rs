@@ -82,3 +82,6 @@ pub mod global_admission;
 
 #[cfg(target_os="linux")]
 pub mod legacy_docs_transport;
+
+#[cfg(target_os="linux")]
+pub mod legacy_runtime_stage;

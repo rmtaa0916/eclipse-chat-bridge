@@ -8,7 +8,7 @@ use std::{fs::{self,OpenOptions},os::unix::fs::{MetadataExt,PermissionsExt,OpenO
 pub const NATIVE_TEST_MARKER:&str="RUST_BRIDGE_LEGACY_NATIVE_TEST_V1";
 const APP_ID:i64=0x524c4a4c;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Error {Route,Layout,Journal,Plan,Conflict,Hold,Transport,Uncertain}
+pub enum Error {Route,Layout,Journal,Plan,Conflict,Hold,Transport,Uncertain,Observation(legacy::ObservationError)}
 pub type Result<T>=std::result::Result<T,Error>;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Outcome{Applied,Unchanged,Reconciled}
@@ -27,7 +27,23 @@ impl LegacyTestGate{
         Ok(Self{route,provider})
     }
     pub fn id(&self)->&str{self.route.id()}
+    pub fn provider(&self)->Protocol{self.provider}
     pub fn route(&self)->&Route{&self.route}
+    /// Offline mock/rehearsal observation, clearly distinguished from fresh
+    /// native transport observation. Remote commands are never returned.
+    pub fn observe_reviewed_snapshot(&self,doc:&Snapshot,reviewed:&crate::protocol::extended::ExtendedRequest)->Result<legacy::ReviewedObservation>{
+        self.validate(doc)?;
+        legacy::observe_reviewed(self.route(),doc,reviewed,legacy::ObservationOrigin::OfflineSnapshot).map_err(Error::Observation)
+    }
+    pub fn revalidate_reviewed_snapshot(&self,doc:&Snapshot,proof:&legacy::ReviewedObservation)->Result<()>{
+        self.validate(doc)?;
+        legacy::revalidate_reviewed(self.route(),doc,proof,legacy::ObservationOrigin::OfflineSnapshot).map_err(Error::Observation)
+    }
+    /// Separate offline receipt verification for mock migration checks.
+    pub fn verify_terminal_snapshot(&self,doc:&Snapshot,reviewed:&crate::protocol::extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt)->Result<legacy::TerminalObservation>{
+        self.validate(doc)?;
+        legacy::observe_terminal(self.route(),doc,reviewed,receipt).map_err(Error::Observation)
+    }
     pub(crate) fn validate(&self,doc:&Snapshot)->Result<()>{
         legacy::validate_native_test_marker(&self.route,doc,NATIVE_TEST_MARKER).map_err(|_|Error::Layout)
     }
@@ -132,6 +148,23 @@ impl<W:LegacyWire> Session<W>{
     fn read(&mut self)->Result<Snapshot>{
         let doc=self.wire.fetch(&self.gate).map_err(|_|Error::Transport)?;self.gate.validate(&doc)?;Ok(doc)
     }
+    fn observe_reviewed(&mut self,reviewed:&crate::protocol::extended::ExtendedRequest)->Result<legacy::ReviewedObservation>{
+        if self.journal.pending(&self.gate)?.is_some(){return Err(Error::Hold);}
+        let doc=self.read()?;
+        legacy::observe_reviewed(self.gate.route(),&doc,reviewed,legacy::ObservationOrigin::NativeRead).map_err(Error::Observation)
+    }
+    fn revalidate_observation(&mut self,proof:&legacy::ReviewedObservation)->Result<()>{
+        if self.journal.pending(&self.gate)?.is_some(){return Err(Error::Hold);}
+        let doc=self.read()?;
+        legacy::revalidate_reviewed(self.gate.route(),&doc,proof,legacy::ObservationOrigin::NativeRead).map_err(Error::Observation)
+    }
+    fn verify_terminal_receipt(&mut self,reviewed:&crate::protocol::extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt)->Result<legacy::TerminalObservation>{
+        // Exact snapshot readback alone cannot override an uncertain whole-doc
+        // intent. Reconcile that journal via its separate read-only method.
+        if self.journal.pending(&self.gate)?.is_some(){return Err(Error::Hold);}
+        let doc=self.read()?;
+        legacy::observe_terminal(self.gate.route(),&doc,reviewed,receipt).map_err(Error::Observation)
+    }
     fn reconcile(&mut self)->Result<Outcome>{
         let Some(p)=self.journal.pending(&self.gate)?else{return Ok(Outcome::Unchanged)};
         let doc=self.read().map_err(|_|Error::Hold)?;
@@ -170,10 +203,36 @@ impl NativeLegacySession{
         let wire=LegacyNativeWire::new(&gate,access_token).map_err(|_|Error::Transport)?;
         Ok(Self{inner:Session{gate,journal,wire}})
     }
+    pub fn document_id(&self)->&str{self.inner.gate.id()}
+    pub fn provider(&self)->Protocol{self.inner.gate.provider()}
     pub fn inspect(&mut self)->Result<legacy::Inspection>{
         let doc=self.inner.read()?;legacy::inspect(self.inner.gate.route(),&doc).map_err(|_|Error::Layout)
     }
+    /// Observe only the exact trusted local reviewed selector in a fresh
+    /// full native snapshot. This is NOT approval, execution or mutation.
+    pub fn observe_reviewed(&mut self,reviewed:&crate::protocol::extended::ExtendedRequest)->Result<legacy::ReviewedObservation>{
+        self.inner.observe_reviewed(reviewed)
+    }
+    /// Refresh exact snapshot/revision before a caller's separate claim/gate.
+    pub fn revalidate_observation(&mut self,proof:&legacy::ReviewedObservation)->Result<()>{
+        self.inner.revalidate_observation(proof)
+    }
+    /// Receipt readback is separate from the new-execution observation.
+    pub fn verify_terminal_receipt(&mut self,reviewed:&crate::protocol::extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt)->Result<legacy::TerminalObservation>{
+        self.inner.verify_terminal_receipt(reviewed,receipt)
+    }
     pub fn reconcile(&mut self)->Result<Outcome>{self.inner.reconcile()}
+    /// Publish only a receipt independently verified by the caller against the
+    /// durable local store. Recheck its exact V1 request on the same snapshot
+    /// used to build the revision-guarded plan; a changed request cannot receive
+    /// a stale receipt even if it changes after the preceding observation.
+    pub fn latest_reviewed(&mut self,reviewed:&crate::protocol::extended::ExtendedRequest,receipt:&crate::action_dispatch::DispatchReceipt,previous_display:Option<&Value>)->Result<Outcome>{
+        self.inner.apply(|route,doc|{
+            let verified=legacy::observe_terminal(route,doc,reviewed,receipt).map_err(|_|legacy::Error::InvalidEvidence)?;
+            if verified.location()!=legacy::ReceiptLocation::Missing{return Ok(None)}
+            legacy::plan_latest(route,doc,verified.terminal(),previous_display)
+        })
+    }
     pub fn latest(&mut self,receipt:&LocalTerminal,previous_display:Option<&Value>)->Result<Outcome>{
         self.inner.apply(|route,doc|legacy::plan_latest(route,doc,receipt,previous_display))
     }
@@ -253,6 +312,143 @@ mod tests{
     fn apply(s:&mut Session<MockWire>)->Result<Outcome>{
         let r=fixture_receipt(&s.gate)?;let previous=fixture_previous(s.gate.provider);
         s.apply(|route,doc|legacy::plan_latest(route,doc,&r,previous.as_ref()))
+    }
+    const ORDINARY_ID:&str="ordinary-request-001";
+    fn reviewed(p:Protocol)->crate::protocol::extended::ExtendedRequest{
+        crate::protocol::extended::parse_extended_request(p,&serde_json::json!({"id":ORDINARY_ID,"action":"read_file","path":"synthetic-fixture.txt"}).to_string()).unwrap()
+    }
+    fn request_frame(r:&crate::protocol::extended::ExtendedRequest)->String{
+        let(a,b)=r.protocol.markers();format!("{a}\n{}\n{b}\n",r.payload)
+    }
+    fn append_body(s:&mut Session<MockWire>,text:&str){
+        s.wire.doc.runs[0].text.push_str(text);
+        s.wire.doc.runs[0].end=1+s.wire.doc.runs[0].text.encode_utf16().count();
+        s.wire.doc.revision=format!("{}-changed",s.wire.doc.revision);
+    }
+    fn edit_body(s:&mut Session<MockWire>,old:&str,new:&str){
+        s.wire.doc.runs[0].text=s.wire.doc.runs[0].text.replace(old,new);
+        s.wire.doc.runs[0].end=1+s.wire.doc.runs[0].text.encode_utf16().count();
+        s.wire.doc.revision=format!("{}-edited",s.wire.doc.revision);
+    }
+    fn terminal(r:&crate::protocol::extended::ExtendedRequest)->crate::action_dispatch::DispatchReceipt{
+        crate::action_dispatch::DispatchReceipt{request_id:r.id.clone(),fingerprint:r.fingerprint.clone(),action:"read_file".into(),
+            status:"completed".into(),elapsed_ms:2,result:serde_json::json!({"content":"exact local fixture result"})}
+    }
+    #[test]fn reviewed_observation_both_routes_and_origin_enforced(){
+        for p in [Protocol::Chatgpt,Protocol::Gemini]{
+            let mut s=setup(p);let request=reviewed(p);append_body(&mut s,&request_frame(&request));
+            let proof=s.observe_reviewed(&request).unwrap();
+            assert_eq!(proof.request_id(),ORDINARY_ID);assert_eq!(proof.fingerprint(),request.fingerprint);
+            assert_eq!(proof.reviewed_request(),&request);assert_eq!(proof.provider(),p);assert_eq!(proof.doc_id(),s.gate.id());
+            assert_eq!(proof.origin(),legacy::ObservationOrigin::NativeRead);
+            assert_eq!(s.revalidate_observation(&proof),Ok(()));
+            let offline=s.gate.observe_reviewed_snapshot(&s.wire.doc,&request).unwrap();
+            assert_eq!(offline.origin(),legacy::ObservationOrigin::OfflineSnapshot);
+            assert_eq!(s.revalidate_observation(&offline),Err(Error::Observation(legacy::ObservationError::Route)));
+            assert_eq!(s.gate.revalidate_reviewed_snapshot(&s.wire.doc,&offline),Ok(()));assert_eq!(s.wire.posts,0);
+        }
+    }
+    #[test]fn original_gemini_request_id_alias_normalized_exactly(){
+        let mut s=setup(Protocol::Gemini);
+        let raw=serde_json::json!({"request_id":ORDINARY_ID,"action":"read_file","path":"synthetic-fixture.txt"}).to_string();
+        let local=crate::protocol::extended::parse_extended_request(Protocol::Gemini,&raw).unwrap();
+        let(a,b)=Protocol::Gemini.markers();append_body(&mut s,&format!("{a}\n{raw}\n{b}\n"));
+        let proof=s.observe_reviewed(&local).unwrap();assert_eq!(proof.fingerprint(),local.fingerprint);
+        assert_eq!(proof.reviewed_request(),&local);assert_eq!(s.wire.posts,0);
+    }
+    #[test]fn reviewed_missing_foreign_changed_unsupported_and_local_forgery(){
+        let mut s=setup(Protocol::Chatgpt);let local=reviewed(Protocol::Chatgpt);
+        assert_eq!(s.observe_reviewed(&local).unwrap_err(),Error::Observation(legacy::ObservationError::Missing));
+        append_body(&mut s,&request_frame(&reviewed(Protocol::Gemini)));
+        assert_eq!(s.observe_reviewed(&local).unwrap_err(),Error::Observation(legacy::ObservationError::Foreign));
+        let mut s=setup(Protocol::Chatgpt);
+        let changed=crate::protocol::extended::parse_extended_request(Protocol::Chatgpt,&serde_json::json!({"id":ORDINARY_ID,"action":"read_file","path":"changed.txt"}).to_string()).unwrap();
+        append_body(&mut s,&request_frame(&changed));
+        assert_eq!(s.observe_reviewed(&local).unwrap_err(),Error::Observation(legacy::ObservationError::Changed));
+        let mut s=setup(Protocol::Chatgpt);let(a,b)=Protocol::Chatgpt.markers();
+        append_body(&mut s,&format!("{a}\n{}\n{b}\n",serde_json::json!({"id":ORDINARY_ID,"action":"unsupported"})));
+        assert_eq!(s.observe_reviewed(&local).unwrap_err(),Error::Observation(legacy::ObservationError::Unsupported));
+        let mut forged=local.clone();forged.fingerprint="a".repeat(64);
+        assert_eq!(s.observe_reviewed(&forged).unwrap_err(),Error::Observation(legacy::ObservationError::LocalSelector));
+        let auth=crate::protocol::extended::parse_extended_request(Protocol::Chatgpt,&serde_json::json!({"id":ORDINARY_ID,"action":"run","script":"printf 'fixture'","cwd":"trial","timeout_seconds":3,"device_requirement":"authenticated"}).to_string()).unwrap();
+        assert_eq!(s.observe_reviewed(&auth).unwrap_err(),Error::Observation(legacy::ObservationError::LocalSelector));
+        assert_eq!(s.wire.posts,0);
+    }
+    #[test]fn duplicate_historical_and_stale_revision_refused(){
+        let mut s=setup(Protocol::Chatgpt);let local=reviewed(Protocol::Chatgpt);let f=request_frame(&local);
+        append_body(&mut s,&f);append_body(&mut s,&f);
+        assert!(s.observe_reviewed(&local).is_err());assert_eq!(s.wire.posts,0);
+        let mut s=setup(Protocol::Chatgpt);append_body(&mut s,&f);
+        let proof=s.observe_reviewed(&local).unwrap();
+        append_body(&mut s,"unrelated revision change\n");
+        assert_eq!(s.revalidate_observation(&proof),Err(Error::Observation(legacy::ObservationError::Stale)));
+        append_body(&mut s,&format!("<<<ECLIPSE_BRIDGE_RESPONSE_V1>>>\n{}\n<<<END_ECLIPSE_BRIDGE_RESPONSE_V1>>>\n",serde_json::json!({"id":ORDINARY_ID,"result":{"status":"completed"}})));
+        assert_eq!(s.observe_reviewed(&local).unwrap_err(),Error::Observation(legacy::ObservationError::Historical));assert_eq!(s.wire.posts,0);
+    }
+    #[test]fn missing_marker_rejects_offline_and_native_observation(){
+        let mut s=setup(Protocol::Chatgpt);let local=reviewed(Protocol::Chatgpt);append_body(&mut s,&request_frame(&local));
+        edit_body(&mut s,NATIVE_TEST_MARKER,"wrong marker");
+        assert!(s.observe_reviewed(&local).is_err());
+        assert!(s.gate.observe_reviewed_snapshot(&s.wire.doc,&local).is_err());assert_eq!(s.wire.posts,0);
+    }
+    #[test]fn exact_bound_receipt_and_readback_separate_from_new_execution(){
+        for p in [Protocol::Chatgpt,Protocol::Gemini]{
+            let mut s=setup(p);let request=reviewed(p);let frame=request_frame(&request);append_body(&mut s,&frame);
+            let proof=s.observe_reviewed(&request).unwrap();let receipt=terminal(&request);
+            let mut wrong=receipt.clone();wrong.fingerprint="f".repeat(64);
+            assert!(matches!(proof.bind_terminal(&wrong),Err(legacy::ObservationError::ReceiptConflict)));
+            let bound=proof.bind_terminal(&receipt).unwrap();
+            let previous=fixture_previous(p);
+            assert_eq!(s.apply(|r,d|legacy::plan_latest(r,d,&bound,previous.as_ref())),Ok(Outcome::Applied));
+            let evidence=s.verify_terminal_receipt(&request,&receipt).unwrap();
+            assert_eq!(evidence.location(),legacy::ReceiptLocation::LatestVerified);
+            assert_eq!(s.observe_reviewed(&request).unwrap_err(),Error::Observation(legacy::ObservationError::Historical));
+            edit_body(&mut s,&frame,"");
+            // Request removal after execution is compatible with exact
+            // durable terminal readback, but never with a new execution.
+            assert_eq!(s.verify_terminal_receipt(&request,&receipt).unwrap().location(),legacy::ReceiptLocation::LatestVerified);
+            assert_eq!(s.observe_reviewed(&request).unwrap_err(),Error::Observation(legacy::ObservationError::Missing));
+            assert_eq!(s.wire.posts,1);
+        }
+    }
+    #[test]fn terminal_evidence_recovery_copy_and_forged_receipt_hold(){
+        let mut s=setup(Protocol::Chatgpt);let request=reviewed(Protocol::Chatgpt);append_body(&mut s,&request_frame(&request));
+        let proof=s.observe_reviewed(&request).unwrap();let receipt=terminal(&request);
+        assert_eq!(s.verify_terminal_receipt(&request,&receipt).unwrap().location(),legacy::ReceiptLocation::Missing);
+        let bound=proof.bind_terminal(&receipt).unwrap();
+        assert_eq!(s.apply(|r,d|legacy::plan_latest(r,d,&bound,None)),Ok(Outcome::Applied));
+        assert_eq!(s.apply(|r,d|legacy::plan_recovery(r,d,&bound,&[])),Ok(Outcome::Applied));
+        assert_eq!(s.verify_terminal_receipt(&request,&receipt).unwrap().location(),legacy::ReceiptLocation::LatestAndRecoveryVerified);
+        let mut wrong=receipt.clone();wrong.result=serde_json::json!({"content":"forged"});
+        assert_eq!(s.verify_terminal_receipt(&request,&wrong).unwrap_err(),Error::Observation(legacy::ObservationError::ReceiptConflict));
+        assert_eq!(s.wire.posts,2);
+    }
+    #[test]fn exact_historical_copy_is_readback_only_and_duplicate_history_holds(){
+        let mut s=setup(Protocol::Chatgpt);let request=reviewed(Protocol::Chatgpt);append_body(&mut s,&request_frame(&request));
+        let receipt=terminal(&request);let bound=s.observe_reviewed(&request).unwrap().bind_terminal(&receipt).unwrap();
+        assert_eq!(s.apply(|r,d|legacy::plan_latest(r,d,&bound,None)),Ok(Outcome::Applied));
+        let body=s.wire.doc.runs[0].text.clone();
+        let exact=body.split_once(crate::docs_sync::CHAT_START).unwrap().1.split_once(crate::docs_sync::CHAT_END).unwrap().0.to_owned();
+        edit_body(&mut s,&format!("{}{exact}{}",crate::docs_sync::CHAT_START,crate::docs_sync::CHAT_END),
+            &format!("{}\n{{}}\n{}",crate::docs_sync::CHAT_START,crate::docs_sync::CHAT_END));
+        let archived=format!("<<<ECLIPSE_BRIDGE_RESPONSE_V1>>>{exact}<<<END_ECLIPSE_BRIDGE_RESPONSE_V1>>>\n");
+        append_body(&mut s,&archived);
+        assert_eq!(s.verify_terminal_receipt(&request,&receipt).unwrap().location(),legacy::ReceiptLocation::HistoricalVerified);
+        assert_eq!(s.observe_reviewed(&request).unwrap_err(),Error::Observation(legacy::ObservationError::Historical));
+        append_body(&mut s,&archived);
+        assert_eq!(s.verify_terminal_receipt(&request,&receipt).unwrap_err(),Error::Observation(legacy::ObservationError::ReceiptConflict));
+        assert_eq!(s.wire.posts,1);
+    }
+    #[test]fn unknown_intent_blocks_observation_and_terminal_readback_until_reconcile(){
+        let mut s=setup(Protocol::Chatgpt);let request=reviewed(Protocol::Chatgpt);append_body(&mut s,&request_frame(&request));
+        let bound=s.observe_reviewed(&request).unwrap().bind_terminal(&terminal(&request)).unwrap();
+        s.wire.unknown=true;s.wire.apply_unknown=true;
+        assert_eq!(s.apply(|r,d|legacy::plan_latest(r,d,&bound,None)),Err(Error::Uncertain));
+        assert_eq!(s.observe_reviewed(&request).unwrap_err(),Error::Hold);
+        assert_eq!(s.verify_terminal_receipt(&request,&terminal(&request)).unwrap_err(),Error::Hold);
+        assert_eq!(s.reconcile(),Ok(Outcome::Reconciled));
+        assert_eq!(s.verify_terminal_receipt(&request,&terminal(&request)).unwrap().location(),legacy::ReceiptLocation::LatestVerified);
+        assert_eq!(s.wire.posts,1);
     }
     #[test]fn both_providers_mock_roundtrip(){mock_smoke().unwrap();}
     #[test]fn live_ids_and_missing_marker_denied(){

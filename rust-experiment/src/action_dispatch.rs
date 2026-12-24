@@ -7,6 +7,9 @@ use crate::{
     protocol::{self,Action,Protocol,Request,extended::{self,DeviceRequirement,ExtendedAction,ExtendedRequest}},
     read_actions::ReadWorkspace,
     runtime_profile::RuntimeProfile,
+    global_admission::{self,ApprovalBinding,ExecutionLease},
+    legacy_docs_transport::LegacyTestGate,
+    legacy_docs_compat::{ReviewedObservation,ObservationOrigin},
 };
 use rusqlite::{params,Connection,OptionalExtension,TransactionBehavior};
 use serde::{Deserialize,Serialize};
@@ -17,6 +20,8 @@ use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},
     path::{Path,PathBuf},time::{Duration,Instant}};
 
 const VERSION:&str="rust-unified-dispatch-staging-v1";
+const LEGACY_PREFIX:&str="rust-stage-legacy-dispatch-";
+const LEGACY_VERSION:&str="rust-unified-dispatch-legacy-test-v1";
 const DB:&str="dispatch.sqlite";
 const MAX_GRANTS:i64=128;
 const MAX_TTL:u64=900;
@@ -129,9 +134,12 @@ fn operation(action:&ExtendedAction)->&'static str{
         ExtendedAction::Run{..}=>"run",ExtendedAction::ContextSnapshot{..}=>"context_snapshot",
         ExtendedAction::ContextOverview{..}=>"context_overview",ExtendedAction::ContextSearch{..}=>"context_search"}
 }
-fn validate(req:&ExtendedRequest)->Result<()>{
+fn validate(req:&ExtendedRequest,scope:DispatchScope)->Result<()>{
     let parsed=extended::parse_extended_request(req.protocol,&req.payload.to_string()).map_err(|_|Error::InvalidRequest)?;
-    if &parsed!=req||!valid_id(&req.id){return Err(Error::InvalidRequest)}
+    if &parsed!=req||!scope.valid_id(&req.id){return Err(Error::InvalidRequest)}
+    if let DispatchScope::Legacy(p)=scope{
+        if req.protocol!=p||!matches!(&req.action,ExtendedAction::Existing(_)|ExtendedAction::Run{..}){return Err(Error::InvalidRequest)}
+    }
     if req.device_requirement!=DeviceRequirement::Background{return Err(Error::DeviceDenied)}
     Ok(())
 }
@@ -160,22 +168,49 @@ fn profile_error(e:approved_runner::Error)->Error{
         _=>Error::GrantMismatch,
     }
 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum DispatchScope{Fixture,Legacy(Protocol)}
+impl DispatchScope{
+    fn valid_id(self,id:&str)->bool{match self{Self::Fixture=>valid_id(id),Self::Legacy(_)=>protocol::valid_id(id)}}
+    fn valid_root(self,path:&Path)->bool{
+        path.file_name().and_then(|x|x.to_str()).is_some_and(|s|match self{
+            Self::Fixture=>s.starts_with("rust-stage-")&&!s.starts_with(LEGACY_PREFIX),
+            Self::Legacy(_)=>s.starts_with(LEGACY_PREFIX),
+        })
+    }
+    fn version(self,root:&Path)->Result<String>{match self{
+        Self::Fixture=>Ok(VERSION.into()),
+        Self::Legacy(p)=>{
+            let md=fs::symlink_metadata(root).map_err(|_|Error::UnsafeState)?;
+            Ok(format!("{LEGACY_VERSION}:{}:{}:{}:{:x}",provider(p),md.dev(),md.ino(),Sha256::digest(root.as_os_str().as_encoded_bytes())))
+        }
+    }}
+}
 pub struct Dispatcher{
-    root:PathBuf,doc_id:String,conn:Connection,read:ReadWorkspace,policy:Policy,scripts:ApprovedRunner,_lock:File
+    root:PathBuf,doc_id:String,scope:DispatchScope,conn:Connection,read:ReadWorkspace,policy:Policy,scripts:ApprovedRunner,_lock:File
 }
 impl Dispatcher{
     /// Explicit local initialization only; requires a new, private staging root.
     pub fn create(root:&Path,expected_doc_id:&str)->Result<Self>{
+        Self::create_scoped(root,expected_doc_id,DispatchScope::Fixture)
+    }
+    /// A separate local test-only identity. The gate must be provisioned from
+    /// separately supplied live-ID deny list and test-ID configuration.
+    pub fn create_legacy_test(root:&Path,gate:&LegacyTestGate)->Result<Self>{
+        Self::create_scoped(root,gate.id(),DispatchScope::Legacy(gate.provider()))
+    }
+    fn create_scoped(root:&Path,expected_doc_id:&str,scope:DispatchScope)->Result<Self>{
         if !valid_doc(expected_doc_id){return Err(Error::WrongDocument)}
-        if !root.is_absolute()||!root.file_name().and_then(|x|x.to_str()).is_some_and(|s|s.starts_with("rust-stage-"))
+        if !root.is_absolute()||!scope.valid_root(root)
             ||root.parent().ok_or(Error::UnsafeState)?.canonicalize().map_err(|_|Error::UnsafeState)?!=root.parent().unwrap(){
             return Err(Error::UnsafeState)
         }
         fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::UnsafeState)?;
         safe_dir(root)?;
         let lock=lock(root,true)?;
+        let version=scope.version(root)?;
         let mut marker=new_private(&root.join("dispatch-identity"))?;
-        writeln!(marker,"{VERSION}\n{expected_doc_id}").and_then(|_|marker.sync_all()).map_err(|_|Error::Storage)?;
+        writeln!(marker,"{version}\n{expected_doc_id}").and_then(|_|marker.sync_all()).map_err(|_|Error::Storage)?;
         let read=ReadWorkspace::create(&root.join(READ_DIR)).map_err(|_|Error::UnsafeState)?;
         let scripts=ApprovedRunner::create(&root.join(SCRIPT_DIR),expected_doc_id).map_err(|_|Error::UnsafeState)?;
         let policy=Policy::open(root,expected_doc_id,&root.join(READ_DIR).join("workspace")).map_err(|_|Error::UnsafeState)?;
@@ -187,16 +222,24 @@ impl Dispatcher{
             CREATE TABLE grants(grant_id TEXT UNIQUE NOT NULL,id TEXT PRIMARY KEY,provider TEXT NOT NULL,
                 fingerprint TEXT NOT NULL,operation TEXT NOT NULL,issued INTEGER NOT NULL,expires INTEGER NOT NULL,
                 state TEXT NOT NULL CHECK(state IN ('PREPARING','APPROVED','RUNNING','TERMINAL')),receipt TEXT);")?;
-        conn.execute("INSERT INTO identity VALUES (?1,?2)",params![VERSION,expected_doc_id])?;
+        conn.execute("INSERT INTO identity VALUES (?1,?2)",params![version,expected_doc_id])?;
+        if matches!(scope,DispatchScope::Legacy(_)){conn.execute_batch("CREATE TABLE legacy_approval_bindings(id TEXT PRIMARY KEY,digest TEXT NOT NULL);")?;}
         sync_dir(root)?;
-        Ok(Self{root:root.to_owned(),doc_id:expected_doc_id.to_owned(),conn,read,policy,scripts,_lock:lock})
+        Ok(Self{root:root.to_owned(),doc_id:expected_doc_id.to_owned(),scope,conn,read,policy,scripts,_lock:lock})
     }
     pub fn open(root:&Path,expected_doc_id:&str)->Result<Self>{
+        Self::open_scoped(root,expected_doc_id,DispatchScope::Fixture)
+    }
+    pub fn open_legacy_test(root:&Path,gate:&LegacyTestGate)->Result<Self>{
+        Self::open_scoped(root,gate.id(),DispatchScope::Legacy(gate.provider()))
+    }
+    fn open_scoped(root:&Path,expected_doc_id:&str,scope:DispatchScope)->Result<Self>{
         if !valid_doc(expected_doc_id){return Err(Error::WrongDocument)}
         safe_dir(root)?;
-        if !root.file_name().and_then(|x|x.to_str()).is_some_and(|s|s.starts_with("rust-stage-")){return Err(Error::UnsafeState)}
+        if !scope.valid_root(root){return Err(Error::UnsafeState)}
         let lock=lock(root,false)?;
-        if read_private(&root.join("dispatch-identity"),512)?!=format!("{VERSION}\n{expected_doc_id}\n").as_bytes(){
+        let version=scope.version(root)?;
+        if read_private(&root.join("dispatch-identity"),512)?!=format!("{version}\n{expected_doc_id}\n").as_bytes(){
             return Err(Error::WrongDocument)
         }
         safe_file(&root.join(DB))?;
@@ -206,13 +249,25 @@ impl Dispatcher{
         }
         let conn=Connection::open_with_flags(root.join(DB),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         prep_db(&conn)?;
-        let matches:i64=conn.query_row("SELECT count(*) FROM identity WHERE version=?1 AND doc=?2",params![VERSION,expected_doc_id],|r|r.get(0))?;
+        let matches:i64=conn.query_row("SELECT count(*) FROM identity WHERE version=?1 AND doc=?2",params![version,expected_doc_id],|r|r.get(0))?;
         let total:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;
         if matches!=1||total!=1{return Err(Error::WrongDocument)}
         let read=ReadWorkspace::open(&root.join(READ_DIR)).map_err(|_|Error::UnsafeState)?;
         let policy=Policy::open(root,expected_doc_id,&root.join(READ_DIR).join("workspace")).map_err(|_|Error::UnsafeState)?;
         let scripts=ApprovedRunner::open(&root.join(SCRIPT_DIR),expected_doc_id).map_err(|_|Error::UnsafeState)?;
-        Ok(Self{root:root.to_owned(),doc_id:expected_doc_id.to_owned(),conn,read,policy,scripts,_lock:lock})
+        Ok(Self{root:root.to_owned(),doc_id:expected_doc_id.to_owned(),scope,conn,read,policy,scripts,_lock:lock})
+    }
+    /// Stable identity for one independently provisioned legacy test root.
+    /// Checked against private filesystem identity and durable DB identity.
+    pub fn dispatch_root_digest(&self)->Result<String>{
+        if !matches!(self.scope,DispatchScope::Legacy(_)){return Err(Error::UnsafeState)}
+        safe_dir(&self.root)?;let version=self.scope.version(&self.root)?;
+        let marker=format!("{version}\n{}\n",self.doc_id);
+        if read_private(&self.root.join("dispatch-identity"),512)?!=marker.as_bytes(){return Err(Error::UnsafeState)}
+        let count:i64=self.conn.query_row("SELECT count(*) FROM identity WHERE version=?1 AND doc=?2",params![version,self.doc_id],|r|r.get(0))?;
+        let total:i64=self.conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;
+        if count!=1||total!=1{return Err(Error::UnsafeState)}
+        Ok(format!("{:x}",Sha256::digest(marker.as_bytes())))
     }
     pub fn read_workspace_path(&self)->PathBuf{self.root.join(READ_DIR).join("workspace")}
     pub fn script_workspace_path(&self)->PathBuf{self.root.join(SCRIPT_DIR).join("workspace")}
@@ -220,7 +275,8 @@ impl Dispatcher{
     /// call it automatically from Docs or remote intake. Store exact canonical
     /// fingerprint and no untrusted script bytes in the dispatcher database.
     pub fn approve_local(&mut self,grant_id:&str,reviewed:&ExtendedRequest,expires_at:u64)->Result<()>{
-        self.approve_with_profile(grant_id,reviewed,expires_at,None)
+        if self.scope!=DispatchScope::Fixture{return Err(Error::InvalidGrant)}
+        self.approve_with_profile(grant_id,reviewed,expires_at,None,None)
     }
     /// Trusted LOCAL provisioning only. Store immutable profile JSON keyed by
     /// exact digest. Approval independently verifies all reviewed executable hashes.
@@ -250,12 +306,26 @@ impl Dispatcher{
     /// Separate locally approved profiled script. Digests never retrieved from
     /// a remote request field and cannot authorize by themselves.
     pub fn approve_local_profiled(&mut self,grant_id:&str,reviewed:&ExtendedRequest,expires_at:u64,digest:&str)->Result<()>{
-        if !matches!(&reviewed.action,ExtendedAction::Run{..}){return Err(Error::InvalidGrant)}
+        if self.scope!=DispatchScope::Fixture||!matches!(&reviewed.action,ExtendedAction::Run{..}){return Err(Error::InvalidGrant)}
         let profile=self.load_local_profile(digest)?;
-        self.approve_with_profile(grant_id,reviewed,expires_at,Some((digest,&profile)))
+        self.approve_with_profile(grant_id,reviewed,expires_at,Some((digest,&profile)),None)
     }
-    fn approve_with_profile(&mut self,grant_id:&str,reviewed:&ExtendedRequest,expires_at:u64,profile:Option<(&str,&RuntimeProfile)>)->Result<()>{
-        validate(reviewed)?;
+    /// Trusted LOCAL review only; independent of the global admission token
+    /// and remotely observed text. Same immutable binding is stored separately.
+    pub fn approve_legacy_local(&mut self,binding:&ApprovalBinding,reviewed:&ExtendedRequest)->Result<()> {
+        if !matches!(self.scope,DispatchScope::Legacy(_)){return Err(Error::InvalidGrant)}
+        validate(reviewed,self.scope)?;
+        if binding.doc_id!=self.doc_id||binding.provider!=provider(reviewed.protocol)||binding.request_id!=reviewed.id||
+           binding.fingerprint!=reviewed.fingerprint||binding.action!=operation(&reviewed.action)||!protocol::valid_id(&binding.epoch)||
+           binding.issued_at>now()?||binding.expires_at<=binding.issued_at||binding.expires_at-binding.issued_at>MAX_TTL{return Err(Error::GrantMismatch)}
+        let digest=binding.digest().map_err(|_|Error::InvalidGrant)?;
+        let profile=binding.profile_digest.as_deref().map(|d|self.load_local_profile(d)).transpose()?;
+        if profile.is_some()&&!matches!(reviewed.action,ExtendedAction::Run{..}){return Err(Error::InvalidGrant)}
+        self.approve_with_profile(&binding.grant_id,reviewed,binding.expires_at,
+            binding.profile_digest.as_deref().zip(profile.as_ref()),Some(&digest))
+    }
+    fn approve_with_profile(&mut self,grant_id:&str,reviewed:&ExtendedRequest,expires_at:u64,profile:Option<(&str,&RuntimeProfile)>,legacy_digest:Option<&str>)->Result<()>{
+        validate(reviewed,self.scope)?;
         let issued=now()?;
         if !protocol::valid_id(grant_id)||expires_at<=issued||expires_at-issued>MAX_TTL{return Err(Error::InvalidGrant)}
         let op=operation(&reviewed.action);
@@ -271,6 +341,11 @@ impl Dispatcher{
         if let Some((digest,_))=profile{
             tx.execute_batch("CREATE TABLE IF NOT EXISTS dispatch_profile_bindings(id TEXT PRIMARY KEY,digest TEXT NOT NULL);")?;
             tx.execute("INSERT INTO dispatch_profile_bindings VALUES (?1,?2)",params![reviewed.id,digest])?;
+        }
+        if let Some(digest)=legacy_digest{
+            if !valid_profile_digest(digest){return Err(Error::InvalidGrant)}
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS legacy_approval_bindings(id TEXT PRIMARY KEY,digest TEXT NOT NULL);")?;
+            tx.execute("INSERT INTO legacy_approval_bindings VALUES (?1,?2)",params![reviewed.id,digest])?;
         }
         tx.commit()?;
         match &reviewed.action{
@@ -310,7 +385,7 @@ impl Dispatcher{
         atomic_private(&self.root.join(MANIFEST),&bytes)
     }
     pub fn receipt(&self,request_id:&str)->Result<Option<DispatchReceipt>>{
-        if !valid_id(request_id){return Err(Error::InvalidRequest)}
+        if !self.scope.valid_id(request_id){return Err(Error::InvalidRequest)}
         let row:Option<(String,Option<String>)>=self.conn.query_row("SELECT state,receipt FROM grants WHERE id=?1",[request_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         match row{
             Some((s,Some(raw))) if s=="TERMINAL"=>{
@@ -327,7 +402,7 @@ impl Dispatcher{
     /// consume or execute a grant; dispatch independently repeats all checks.
     pub fn verify_approved(&self,doc_id:&str,request:&ExtendedRequest)->Result<()> {
         if doc_id!=self.doc_id{return Err(Error::WrongDocument)}
-        validate(request)?;
+        validate(request,self.scope)?;
         let row:Option<(String,String,String,u64,String)>=self.conn.query_row(
             "SELECT provider,fingerprint,operation,expires,state FROM grants WHERE id=?1",
             [&request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
@@ -346,11 +421,61 @@ impl Dispatcher{
         if let Some(d)=digest.as_deref(){self.load_local_profile(d)?;}
         Ok(digest)
     }
+    fn verify_legacy_binding(&self,doc:&str,request:&ExtendedRequest,grant_id:&str,profile_digest:Option<&str>,approval_digest:&str)->Result<()> {
+        if !matches!(self.scope,DispatchScope::Legacy(_))||doc!=self.doc_id{return Err(Error::WrongDocument)}
+        validate(request,self.scope)?;
+        if !valid_profile_digest(approval_digest){return Err(Error::GrantMismatch)}
+        let row:Option<(String,String,String,String,String)>=self.conn.query_row(
+            "SELECT g.grant_id,g.provider,g.fingerprint,g.operation,b.digest FROM grants g JOIN legacy_approval_bindings b ON g.id=b.id WHERE g.id=?1",
+            [&request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let (grant,p,fp,op,digest)=row.ok_or(Error::MissingApproval)?;
+        if grant!=grant_id||p!=provider(request.protocol)||fp!=request.fingerprint||op!=operation(&request.action)||digest!=approval_digest||
+            optional_profile_binding(&self.conn,&request.id)?.as_deref()!=profile_digest{return Err(Error::GrantMismatch)}
+        Ok(())
+    }
+    pub fn verify_approved_binding(&self,doc:&str,request:&ExtendedRequest,grant_id:&str,profile_digest:Option<&str>,approval_digest:&str)->Result<()> {
+        self.verify_legacy_binding(doc,request,grant_id,profile_digest,approval_digest)?;
+        self.verify_approved(doc,request)?;
+        if let Some(d)=profile_digest{self.load_local_profile(d)?;}
+        Ok(())
+    }
+    pub fn verified_terminal_receipt(&self,doc:&str,request:&ExtendedRequest,grant_id:&str,profile_digest:Option<&str>,approval_digest:&str)->Result<DispatchReceipt>{
+        self.verify_legacy_binding(doc,request,grant_id,profile_digest,approval_digest)?;
+        let receipt=self.receipt(&request.id)?.ok_or(Error::Uncertain)?;
+        if receipt.fingerprint!=request.fingerprint||receipt.action!=operation(&request.action){return Err(Error::GrantMismatch)}
+        if matches!(&request.action,ExtendedAction::Run{..})&&receipt.status=="completed"&&receipt.result.get("profile_digest").and_then(Value::as_str)!=profile_digest{return Err(Error::GrantMismatch)}
+        Ok(receipt)
+    }
+    /// Orchestrator revalidates the fresh transport observation immediately
+    /// before this call. Opaque observation never grants local approval.
+    pub fn dispatch_legacy_test(&mut self,observation:&ReviewedObservation,global:&mut global_admission::Gate,lease:&ExecutionLease)->Result<DispatchReceipt>{
+        if observation.origin()!=ObservationOrigin::NativeRead{return Err(Error::InvalidRequest)}
+        self.dispatch_legacy_observation(observation,global,lease)
+    }
+    /// Explicit offline synthetic rehearsal route; cannot be used by native
+    /// transport orchestration. Never accepts a native proof or production ID.
+    pub fn dispatch_legacy_fixture_snapshot(&mut self,observation:&ReviewedObservation,global:&mut global_admission::Gate,lease:&ExecutionLease)->Result<DispatchReceipt>{
+        if observation.origin()!=ObservationOrigin::OfflineSnapshot{return Err(Error::InvalidRequest)}
+        self.dispatch_legacy_observation(observation,global,lease)
+    }
+    fn dispatch_legacy_observation(&mut self,observation:&ReviewedObservation,global:&mut global_admission::Gate,lease:&ExecutionLease)->Result<DispatchReceipt>{
+        let request=observation.reviewed_request();let doc=observation.document_id();
+        if self.scope!=DispatchScope::Legacy(observation.provider())||observation.request_id()!=request.id||observation.fingerprint()!=request.fingerprint{return Err(Error::WrongDocument)}
+        self.verify_approved_binding(doc,request,&lease.grant_id,lease.profile_digest.as_deref(),&lease.approval_digest)?;
+        if !global.verify_execution_lease(lease,doc,request,&lease.grant_id,&lease.approval_digest,lease.profile_digest.as_deref(),now()?).map_err(|_|Error::GrantMismatch)?{
+            return Err(Error::GrantMismatch)
+        }
+        self.dispatch_scoped(doc,request,Some((global,lease)))
+    }
     /// A remote request is a selector only. Grant ID is looked up locally; it
     /// never comes from document text. Every action is at most once, even reads.
     pub fn dispatch(&mut self,doc_id:&str,request:&ExtendedRequest)->Result<DispatchReceipt>{
+        if self.scope!=DispatchScope::Fixture{return Err(Error::InvalidRequest)}
+        self.dispatch_scoped(doc_id,request,None)
+    }
+    fn dispatch_scoped(&mut self,doc_id:&str,request:&ExtendedRequest,legacy_lease:Option<(&mut global_admission::Gate,&ExecutionLease)>)->Result<DispatchReceipt>{
         if doc_id!=self.doc_id{return Err(Error::WrongDocument)}
-        validate(request)?;
+        validate(request,self.scope)?;
         let op=operation(&request.action);
         let local_profile=self.approved_profile_digest(doc_id,request)?;
         // Full profile preflight can take time (e.g. 348MB executable). Do it
@@ -363,6 +488,13 @@ impl Dispatcher{
             Some(self.scripts.prepare_profiled(doc_id,&selector,digest).map_err(profile_error)?)
         }else{None};
         let current=now()?;
+        // Preflight can outlast a lease. Recheck the exact durable global
+        // claim immediately before the irreversible local RUNNING transition.
+        if let Some((global,lease))=legacy_lease{
+            if !global.consume_dispatch_permit(lease,doc_id,request,&lease.grant_id,&lease.approval_digest,local_profile.as_deref(),&self.dispatch_root_digest()?,current).map_err(|_|Error::GrantMismatch)?{
+                return Err(Error::GrantMismatch)
+            }
+        }
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior:Option<(String,String,String,String,u64,String)>=tx.query_row(
             "SELECT grant_id,provider,fingerprint,operation,expires,state FROM grants WHERE id=?1",
@@ -483,7 +615,7 @@ mod tests{
         extended::parse_extended_request(Protocol::Chatgpt,&p.to_string()).unwrap()
     }
     fn grant(d:&mut Dispatcher,id:&str,request:&ExtendedRequest){d.approve_local(id,request,now().unwrap()+300).unwrap();}
-    fn profile_for_dispatch(root:&Path)->RuntimeProfile{
+    pub(super) fn profile_for_dispatch(root:&Path)->RuntimeProfile{
         use crate::runtime_profile::{ReviewedPath,ReviewedTool};
         let bin=root.join("reviewed-bin");let imports=root.join("reviewed-imports");
         fs::DirBuilder::new().mode(0o700).create(&bin).unwrap();
@@ -625,5 +757,91 @@ mod tests{
         assert_eq!(d.dispatch(DOC,&r).unwrap_err(),Error::Consumed);
         drop(d);
         assert!(matches!(Dispatcher::open(&tmp.0,"different-staging-doc-123"),Err(Error::WrongDocument)));
+    }
+}
+
+#[cfg(test)]
+mod legacy_dispatch_tests{
+    use super::*;
+    use crate::{actual_history,docs_sync::{Snapshot,TextRun,MANAGED_START,MANAGED_END,CHAT_START,CHAT_END,GEM_START,GEM_END},global_admission::{Gate,Scope,HistoryBinding,Decision,Claim},legacy_docs_transport::NATIVE_TEST_MARKER};
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    const CHAT:&str="synthetic-legacy-chat-stage11-001";
+    const GEM:&str="synthetic-legacy-gem-stage11-002";
+    const LIVE_C:&str="synthetic-deny-chat-live-001";
+    const LIVE_G:&str="synthetic-deny-gem-live-002";
+    static SERIAL:AtomicUsize=AtomicUsize::new(0);
+    struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    fn init()->(Temp,Gate,Scope){
+        let root=std::env::temp_dir().canonicalize().unwrap().join(format!("rust-legacy-dispatch-tests-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let source_dir=root.join("source");fs::DirBuilder::new().mode(0o700).create(&source_dir).unwrap();
+        let source=source_dir.join("queue.sqlite");let c=Connection::open(&source).unwrap();fs::set_permissions(&source,fs::Permissions::from_mode(0o600)).unwrap();
+        c.execute_batch("CREATE TABLE queue(id TEXT PRIMARY KEY,protocol TEXT NOT NULL,doc_id TEXT NOT NULL,sha256 TEXT NOT NULL,action TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,result TEXT,error_msg TEXT,enqueued_at REAL NOT NULL,started_at REAL,completed_at REAL,doc_synced INTEGER NOT NULL DEFAULT 0,delivery_channel TEXT); CREATE TABLE authentication_wait(request_id TEXT PRIMARY KEY,user_id TEXT,attempted_at REAL NOT NULL); CREATE INDEX idx_queue_status_enqueued ON queue(status,enqueued_at);").unwrap();drop(c);
+        let hroot=root.join("rust-stage-history-rehearsal-fixture");actual_history::rehearse(&source,&hroot,None).unwrap();
+        let path=hroot.join("history-rehearsal.sqlite");let history=HistoryBinding::new(&path,&format!("{:x}",Sha256::digest(fs::read(&path).unwrap()))).unwrap();
+        let scope=Scope::new("synthetic-v1-epoch",CHAT,GEM).unwrap();let gate=Gate::create(&root.join("rust-global-admission-fixture"),scope.clone(),history).unwrap();
+        (Temp(root),gate,scope)
+    }
+    fn route(p:Protocol)->LegacyTestGate{LegacyTestGate::new(Some(CHAT),Some(GEM),LIVE_C,LIVE_G,if p==Protocol::Chatgpt{CHAT}else{GEM},p).unwrap()}
+    fn snapshot(g:&LegacyTestGate,r:&ExtendedRequest,marker:bool)->Snapshot{
+        let latest=if r.protocol==Protocol::Chatgpt{format!("{CHAT_START}\n{{}}\n{CHAT_END}\n")}else{format!("{GEM_START}\nLATEST DIAGNOSTIC RESULT\n<<<ECLIPSE_GEMINI_RESPONSE_V1>>>\n{}\n<<<END_ECLIPSE_GEMINI_RESPONSE_V1>>>\n{GEM_END}\n",crate::legacy_docs_transport::fixture_previous(Protocol::Gemini).unwrap())};
+        let (a,b)=r.protocol.markers();let text=format!("{MANAGED_START}\nProvider: {}\nTest fixture only\n{MANAGED_END}\n{}\n{latest}{a}\n{}\n{b}\n",provider(r.protocol),if marker{NATIVE_TEST_MARKER}else{"missing-marker"},r.payload);
+        Snapshot{id:g.id().into(),title:g.route().expected_title().into(),revision:"fixture-rev-001".into(),runs:vec![TextRun{start:1,end:1+text.encode_utf16().count(),text}]}
+    }
+    fn request(p:Protocol,id:&str,payload:Value)->ExtendedRequest{let mut v=json!({"id":id});v.as_object_mut().unwrap().extend(payload.as_object().unwrap().clone());extended::parse_extended_request(p,&v.to_string()).unwrap()}
+    fn approve(d:&mut Dispatcher,gate:&mut Gate,scope:&Scope,doc:&str,r:&ExtendedRequest,grant:&str,profile:Option<&str>)->(ApprovalBinding,ExecutionLease){
+        let now=now().unwrap();let b=ApprovalBinding::reviewed(scope,doc,r,grant,profile,now,now+90).unwrap();let digest=b.digest().unwrap();
+        d.approve_legacy_local(&b,r).unwrap();assert_eq!(gate.approve_local(&b,&digest,r,now).unwrap(),Decision::Approved);assert_eq!(gate.admit(doc,r,now).unwrap(),Decision::Queued);
+        let Claim::Granted(lease)=gate.claim(doc,r,&digest,"synthetic-worker",now,60).unwrap() else {panic!("expected exact claim")};(b,lease)
+    }
+    #[test]fn ordinary_v1_both_providers_and_bound_receipts(){
+        let (t,mut global,scope)=init();
+        for p in [Protocol::Chatgpt,Protocol::Gemini]{
+            let g=route(p);let root=t.0.join(format!("{LEGACY_PREFIX}{}",provider(p)));let mut d=Dispatcher::create_legacy_test(&root,&g).unwrap();
+            fs::write(d.read_workspace_path().join("demo.txt"),"ordinary V1 exact local read\n").unwrap();
+            let r=request(p,&format!("ordinary-{}-read-001",provider(p)),json!({"action":"read_file","path":"demo.txt","start_line":1,"line_count":1}));
+            assert!(g.observe_reviewed_snapshot(&snapshot(&g,&r,false),&r).is_err());
+            let ob=g.observe_reviewed_snapshot(&snapshot(&g,&r,true),&r).unwrap();
+            assert_eq!(d.dispatch(g.id(),&r).unwrap_err(),Error::InvalidRequest);
+            assert_eq!(d.approve_local("legacy-local-plain",&r,now().unwrap()+60).unwrap_err(),Error::InvalidGrant);
+            let grant=format!("legacy-grant-{}-001",provider(p));let (b,lease)=approve(&mut d,&mut global,&scope,g.id(),&r,&grant,None);
+            let digest=b.digest().unwrap();
+            let cloned_root=t.0.join(format!("{LEGACY_PREFIX}duplicate-{}",provider(p)));
+            let mut duplicate=Dispatcher::create_legacy_test(&cloned_root,&g).unwrap();
+            duplicate.approve_legacy_local(&b,&r).unwrap();assert_ne!(duplicate.dispatch_root_digest().unwrap(),d.dispatch_root_digest().unwrap());
+            assert_eq!(d.verify_approved_binding(g.id(),&r,&grant,None,&"f".repeat(64)).unwrap_err(),Error::GrantMismatch);
+            assert_eq!(d.dispatch_legacy_test(&ob,&mut global,&lease).unwrap_err(),Error::InvalidRequest);
+            let receipt=d.dispatch_legacy_fixture_snapshot(&ob,&mut global,&lease).unwrap();assert_eq!(receipt.status,"completed");assert_eq!(receipt.result["content"],"1: ordinary V1 exact local read");
+            assert_eq!(duplicate.dispatch_legacy_fixture_snapshot(&ob,&mut global,&lease).unwrap_err(),Error::GrantMismatch);
+            assert_eq!(duplicate.receipt(&r.id).unwrap(),None);
+            let sha=format!("{:x}",Sha256::digest(serde_json::to_vec(&receipt).unwrap()));assert!(global.finish_dispatch_receipt(&lease,g.id(),&r,&d,&sha,now().unwrap()).unwrap());
+            assert_eq!(d.dispatch_legacy_fixture_snapshot(&ob,&mut global,&lease).unwrap_err(),Error::Consumed);
+            drop(d);assert!(Dispatcher::open(&root,g.id()).is_err());
+            let d=Dispatcher::open_legacy_test(&root,&g).unwrap();assert_eq!(d.verified_terminal_receipt(g.id(),&r,&grant,None,&digest).unwrap(),receipt);
+            assert_eq!(d.verified_terminal_receipt(g.id(),&r,"wrong-local-grant",None,&digest).unwrap_err(),Error::GrantMismatch);
+            let other=request(if p==Protocol::Chatgpt{Protocol::Gemini}else{Protocol::Chatgpt},&r.id,r.payload.clone());assert!(d.verified_terminal_receipt(g.id(),&other,&grant,None,&digest).is_err());
+        }
+        let fixture=Dispatcher::create(&t.0.join("rust-stage-fixture-unchanged"),CHAT).unwrap();
+        let r=request(Protocol::Chatgpt,"ordinary-fixture-denied",json!({"action":"read_file","path":"demo.txt"}));assert_eq!(fixture.verify_approved(CHAT,&r).unwrap_err(),Error::InvalidRequest);
+        assert!(LegacyTestGate::new(Some(LIVE_C),Some(GEM),LIVE_C,LIVE_G,LIVE_C,Protocol::Chatgpt).is_err());
+    }
+    #[test]fn scoped_run_profile_and_path_policy_and_cross_provider(){
+        let (t,mut global,scope)=init();let g=route(Protocol::Chatgpt);let root=t.0.join(format!("{LEGACY_PREFIX}fixture"));let mut d=Dispatcher::create_legacy_test(&root,&g).unwrap();
+        let r=request(Protocol::Chatgpt,"ordinary-run-001",json!({"action":"run","script":"printf legacy-local-test","cwd":"trial","timeout_seconds":5}));
+        fs::DirBuilder::new().mode(0o700).create(d.script_workspace_path().join("trial")).unwrap();
+        let profile=super::tests::profile_for_dispatch(&root);let digest=d.install_local_profile(&profile).unwrap();
+        let (b,lease)=approve(&mut d,&mut global,&scope,g.id(),&r,"legacy-run-grant",Some(&digest));
+        let ob=g.observe_reviewed_snapshot(&snapshot(&g,&r,true),&r).unwrap();
+        assert_eq!(d.verify_approved_binding(g.id(),&r,"legacy-run-grant",None,&b.digest().unwrap()).unwrap_err(),Error::GrantMismatch);
+        let result=d.dispatch_legacy_fixture_snapshot(&ob,&mut global,&lease).unwrap();assert_eq!(result.status,"completed");assert_eq!(result.result["profile_digest"],digest);
+        assert_eq!(result.result["stdout"],"legacy-local-test");
+        assert!(extended::parse_extended_request(Protocol::Chatgpt,&json!({"id":"ordinary-path-traversal","action":"read_file","path":"../outside.txt"}).to_string()).is_err());
+        let outside=t.0.join("outside.txt");fs::write(&outside,"not in approved private read workspace").unwrap();
+        std::os::unix::fs::symlink(&outside,d.read_workspace_path().join("link.txt")).unwrap();
+        let r=request(Protocol::Chatgpt,"ordinary-path-escape",json!({"action":"read_file","path":"link.txt"}));
+        let (_,lease)=approve(&mut d,&mut global,&scope,g.id(),&r,"legacy-path-grant",None);
+        let ob=g.observe_reviewed_snapshot(&snapshot(&g,&r,true),&r).unwrap();let receipt=d.dispatch_legacy_fixture_snapshot(&ob,&mut global,&lease).unwrap();assert_eq!(receipt.status,"failed");
+        let r=request(Protocol::Chatgpt,"ordinary-context-denied",json!({"action":"context_snapshot","project":"demo","goal":"fixture"}));let b=ApprovalBinding::reviewed(&scope,g.id(),&r,"legacy-context-denied",None,now().unwrap(),now().unwrap()+60).unwrap();assert_eq!(d.approve_legacy_local(&b,&r).unwrap_err(),Error::InvalidRequest);
+        drop(d);assert!(Dispatcher::open_legacy_test(&root,&route(Protocol::Gemini)).is_err());
     }
 }
