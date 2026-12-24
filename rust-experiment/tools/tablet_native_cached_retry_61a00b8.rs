@@ -342,32 +342,65 @@ fn probe(label:&str,base:&Path)->Res<()>{
 }
 
 const TEST_PREFIX:&str="eclipse_bridge_rust_experiment-";
-fn exact_test_binary(line:&str,trial:&Path)->Result<Option<PathBuf>>{
+fn exact_test_binary(line:&str)->Result<Option<String>>{
  let l=line.trim();
  let Some(p)=l.strip_prefix("Running unittests src/lib.rs (").and_then(|v|v.strip_suffix(')')) else{return Ok(None)};
- let path=PathBuf::from(p);
- let parent=trial.join("target/debug/deps");
- // Cargo can print a relative path or a PRoot host-qualified path. Treat
- // display text only as an exact crate basename selector; never execute
- // the displayed directory. Any executable is resolved exclusively into
- // the independently fixed, owner-validated private trial target.
- if !path.parent().is_some_and(|v|v.ends_with("target/debug/deps")){
-  return Err(fail("cargo manifest does not name a target/debug/deps test"))
- }
+ // Cargo's display path is not an authority. Extract only exact known
+ // crate basename, irrespective of relative, host, triple, or abbreviated
+ // directories; never trust or execute the displayed path.
+ let path=Path::new(p);
  let name=path.file_name().and_then(|s|s.to_str()).ok_or_else(||fail("invalid test binary name"))?;
  let hash=name.strip_prefix(TEST_PREFIX).ok_or_else(||fail("unexpected test binary name"))?;
  if hash.len()!=16||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(fail("unexpected test binary hash name"))}
- Ok(Some(parent.join(name)))
+ Ok(Some(name.to_owned()))
+}
+fn known_target_binary(trial:&Path,name:&str)->Result<PathBuf>{
+ let target=trial.join("target");safe_dir(&target)?;
+ println!("cached test basename: {name}");
+ let mut relatives=vec![PathBuf::from("debug/deps").join(name)];
+ // Fixed standard host triples. Also permit a bounded existing Linux host
+ // triple directory matching our actual architecture and lexical format.
+ let arch=std::env::consts::ARCH;
+ let prefix=format!("{arch}-");
+ let mut count=0usize;
+ for entry in fs::read_dir(&target).map_err(|_|fail("target inventory unavailable"))?{
+  count+=1;if count>128{return Err(fail("target inventory exceeded bound"))}
+  let entry=entry.map_err(|_|fail("target inventory unavailable"))?;
+  let Some(triple)=entry.file_name().to_str().map(str::to_owned) else{continue};
+  if triple.len()>64||!triple.starts_with(&prefix)||!triple.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')||
+    !(triple.contains("-linux-")||triple.ends_with("-linux-android")){continue}
+  if !entry.file_type().map_err(|_|fail("target triple type unavailable"))?.is_dir(){continue}
+  if relatives.len()>=16{return Err(fail("too many target triple layouts"))}
+  relatives.push(PathBuf::from(triple).join("debug/deps").join(name));
+ }
+ relatives.sort();relatives.dedup();
+ let mut found=Vec::new();
+ for relative in relatives{
+  let candidate=target.join(&relative);
+  match fs::symlink_metadata(&candidate){
+   Ok(_)=>{
+    safe_dir(candidate.parent().ok_or_else(||fail("test parent unavailable"))?)?;
+    check_file(&candidate)?;
+    if candidate.canonicalize().map_err(|_|fail("candidate identity unavailable"))?!=candidate||!candidate.starts_with(&target){return Err(fail("target candidate escaped"))}
+    println!("cached test candidate: {}",relative.display());
+    found.push(candidate)
+   },
+   Err(e)if e.kind()==io::ErrorKind::NotFound=>println!("not present: {}",relative.display()),
+   Err(_)=>return Err(fail("target candidate unavailable"))
+  }
+ }
+ if found.len()!=1{return Err(fail("exact cached test candidate missing or ambiguous"))}
+ Ok(found.remove(0))
 }
 fn validate_cached_binary(trial:&Path)->Result<(PathBuf,fs::Metadata)>{
  let dir=diag_dir(trial,true)?;
  let commit=read_diag_log(&dir,"commit.out")?.ok_or_else(||fail("prior commit evidence absent"))?;
  if commit.trim()!=COMMIT{return Err(fail("wrong cached trial commit"))}
  let log=read_diag_log(&dir,"cargo-native-test.err")?.ok_or_else(||fail("prior cargo log absent"))?;
- let mut paths=Vec::new();
- for line in log.lines(){if let Some(p)=exact_test_binary(line,trial)?{if !paths.contains(&p){paths.push(p)}}}
- if paths.len()!=1{return Err(fail("exact prior test binary manifest missing/ambiguous; no glob used"))}
- let binary=paths.remove(0);safe_dir(binary.parent().ok_or_else(||fail("test parent unavailable"))?)?;check_file(&binary)?;
+ let mut names=Vec::new();
+ for line in log.lines(){if let Some(p)=exact_test_binary(line)?{if !names.contains(&p){names.push(p)}}}
+ if names.len()!=1{return Err(fail("exact prior test binary manifest missing/ambiguous; no glob used"))}
+ let binary=known_target_binary(trial,&names.remove(0))?;safe_dir(binary.parent().ok_or_else(||fail("test parent unavailable"))?)?;check_file(&binary)?;
  let meta=fs::symlink_metadata(&binary).map_err(|e|err_code("test binary stat refused",e))?;
  if meta.nlink()!=1||meta.len()<4||meta.len()>512*1024*1024{return Err(fail("test binary type/size refused"))}
  let f=OpenOptions::new().read(true).custom_flags(O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK).open(&binary).map_err(|e|err_code("test binary open refused",e))?;
@@ -379,17 +412,14 @@ fn validate_cached_binary(trial:&Path)->Result<(PathBuf,fs::Metadata)>{
 }
 fn retry_fixture_test()->Result<()>{
  diagnostic_self_test()?;
- let trial=Path::new(TRIAL);
- let good=format!(" Running unittests src/lib.rs ({TRIAL}/target/debug/deps/{TEST_PREFIX}0123456789abcdef)");
- let expected=trial.join("target/debug/deps").join(format!("{TEST_PREFIX}0123456789abcdef"));
- let relative=format!("Running unittests src/lib.rs (../../target/debug/deps/{TEST_PREFIX}0123456789abcdef)");
- let host=format!("Running unittests src/lib.rs (/synthetic/host/root/target/debug/deps/{TEST_PREFIX}0123456789abcdef)");
- if exact_test_binary(&good,trial)?.as_ref()!=Some(&expected)||
-    exact_test_binary(&relative,trial)?.as_ref()!=Some(&expected)||
-    exact_test_binary(&host,trial)?.as_ref()!=Some(&expected)||
-    exact_test_binary(" Running unittests src/lib.rs (/tmp/unrelated)",trial).is_ok()||
-    exact_test_binary(&good.replace("0123456789abcdef","bad"),trial).is_ok()||
-    exact_test_binary("not a manifest",trial)?.is_some(){return Err(fail("binary manifest parsing test failed"))}
+ let expected=format!("{TEST_PREFIX}0123456789abcdef");
+ for displayed in [expected.clone(),format!("{TRIAL}/target/debug/deps/{expected}"),format!("../../target/debug/deps/{expected}"),format!("/synthetic/host/root/target/aarch64-unknown-linux-gnu/debug/deps/{expected}")]{
+  let line=format!(" Running unittests src/lib.rs ({displayed})");
+  if exact_test_binary(&line)?.as_deref()!=Some(expected.as_str()){return Err(fail("binary manifest parsing test failed"))}
+ }
+ if exact_test_binary(" Running unittests src/lib.rs (/tmp/unrelated)").is_ok()||
+  exact_test_binary("Running unittests src/lib.rs (eclipse_bridge_rust_experiment-../../bad)").is_ok()||
+  exact_test_binary("not a manifest")?.is_some(){return Err(fail("hostile binary manifest accepted"))}
  println!("Cached test manifest parser: PASS");probe("synthetic-visible",&std::env::temp_dir())?;Ok(())
 }
 fn retry()->Result<()>{
