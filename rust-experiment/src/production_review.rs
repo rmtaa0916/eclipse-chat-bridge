@@ -49,6 +49,16 @@ impl RootIdentity{
 impl RootPolicy{
  pub fn load_private(path:&Path)->Result<Self>{let bytes=read_local(path)?;let file:PolicyFile=serde_json::from_slice(&bytes).map_err(|_|Error::Root)?;if file.schema_version!=1||file.roots.is_empty()||file.roots.len()>MAX_ROOTS{return Err(Error::Root)}let mut roots=file.roots.into_iter().map(RootIdentity::from_input).collect::<Result<Vec<_>>>()?;roots.sort_by(|a,b|a.alias.cmp(&b.alias));for(i,a)in roots.iter().enumerate(){for b in &roots[i+1..]{if a.alias==b.alias||a.path.starts_with(&b.path)||b.path.starts_with(&a.path)||Path::new(&a.virtual_root).starts_with(&b.virtual_root)||Path::new(&b.virtual_root).starts_with(&a.virtual_root){return Err(Error::Root)}}}let digest=sha(&serde_json::to_vec(&roots).map_err(|_|Error::Root)?);Ok(Self{roots,digest})}
  pub fn digest(&self)->&str{&self.digest}
+ /// Binds an installed recipe's private runner workspace to an explicitly
+ /// enrolled physical root and exact profile. No remote path input.
+ pub(crate) fn recipe_workspace_binding(&self,alias:&str,workspace:&Path,profile:&str)->Result<String>{
+  let root=self.root(alias)?;
+  if root.path!=workspace||!root.profile_digests.iter().any(|d|d==profile){return Err(Error::Root)}
+  let pinned=crate::read_actions::production_pin_root(&root.path,root.device,root.inode).map_err(|_|Error::Root)?;
+  let meta=pinned.metadata().map_err(|_|Error::Root)?;
+  if meta.dev()!=root.device||meta.ino()!=root.inode{return Err(Error::Root)}
+  Ok(sha(format!("registered-recipe-workspace-v1\n{}\n{}\n{}",self.digest(),root.digest()?,profile).as_bytes()))
+ }
  fn root(&self,alias:&str)->Result<&RootIdentity>{let r=self.roots.iter().find(|r|r.alias==alias).ok_or(Error::Root)?;r.verify()?;Ok(r)}
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct RequestFile{schema_version:u32,provider:String,doc_id:String,grant_id:String,root_alias:String,profile_digest:Option<String>,issued_at:u64,expires_at:u64,request_json:String}

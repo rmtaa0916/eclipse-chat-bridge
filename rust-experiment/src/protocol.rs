@@ -370,3 +370,5 @@ mod tests {
         assert_eq!(format_offline_response(Protocol::Gemini,"bad",&Value::Null),Err(Error::InvalidId));
     }
 }
+
+pub mod registered;
