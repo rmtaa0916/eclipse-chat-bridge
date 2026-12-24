@@ -72,11 +72,11 @@ fn config(cmd:&mut Command,root:&Path,bin:&Path){
         .env("HOME",root.join("home")).env("XDG_CONFIG_HOME",root.join("home"))
         .env("TMPDIR",root.join("tmp")).env("LC_ALL","C")
         .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
-        .env("GIT_CONFIG_COUNT","0").env("GIT_TERMINAL_PROMPT","0")
-        .env("CARGO_HOME",root.join("cargo-home")).env("CARGO_NET_OFFLINE","true")
+        .env("GIT_CONFIG_COUNT","0").env("GIT_TERMINAL_PROMPT","0").env("GIT_OPTIONAL_LOCKS","0")
+        .env("CARGO_HOME",Path::new(TRIAL).join("cargo-home")).env("CARGO_NET_OFFLINE","true")
         .env("RUSTUP_HOME",Path::new(TOOL).join("rustup"))
         .env("RUSTC",bin.join("rustc")).env("RUSTDOC",bin.join("rustdoc"))
-        .env("CARGO_TARGET_DIR",root.join("target")).env("CARGO_BUILD_JOBS","2")
+        .env("CARGO_TARGET_DIR",Path::new(TRIAL).join("target")).env("CARGO_BUILD_JOBS","2")
         .env("CARGO_INCREMENTAL","0").env("CARGO_PROFILE_DEV_DEBUG","0")
         .env("CARGO_PROFILE_TEST_DEBUG","0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
 }
@@ -154,7 +154,7 @@ fn run(root:&Path,bin:&Path,label:&str,cmd:&mut Command,limit:Duration)->Result<
 const DIAG_DEST:&str="/root/projects/fixture-root";
 const DIAG_NAME:&str="native-rehearsal-diagnostics-61a00b8.txt";
 const DIAG_LIMIT:usize=12_000;
-const STAGES:&[&str]=&["cargo-native-test","checkout","fetch","clone","commit"];
+const STAGES:&[&str]=&["cargo-native-test","source-status","commit"];
 unsafe extern "C" {
  fn openat(dirfd:i32,path:*const std::ffi::c_char,flags:i32,...)->i32;
  fn linkat(olddir:i32,old:*const std::ffi::c_char,newdir:i32,new:*const std::ffi::c_char,flags:i32)->i32;
@@ -341,115 +341,85 @@ fn probe(label:&str,base:&Path)->Res<()>{
  Ok(())
 }
 
-const TEST_PREFIX:&str="eclipse_bridge_rust_experiment-";
-fn exact_test_binary(line:&str)->Result<Option<String>>{
- let l=line.trim();
- let Some(p)=l.strip_prefix("Running unittests src/lib.rs (").and_then(|v|v.strip_suffix(')')) else{return Ok(None)};
- // Cargo's display path is not an authority. Extract only exact known
- // crate basename, irrespective of relative, host, triple, or abbreviated
- // directories; never trust or execute the displayed path.
- let path=Path::new(p);
- let name=path.file_name().and_then(|s|s.to_str()).ok_or_else(||fail("invalid test binary name"))?;
- let hash=name.strip_prefix(TEST_PREFIX).ok_or_else(||fail("unexpected test binary name"))?;
- if hash.len()!=16||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(fail("unexpected test binary hash name"))}
- Ok(Some(name.to_owned()))
-}
-fn known_target_binary(trial:&Path,name:&str)->Result<PathBuf>{
- let target=trial.join("target");safe_dir(&target)?;
- println!("cached test basename: {name}");
- let mut relatives=vec![PathBuf::from("debug/deps").join(name)];
- // Fixed standard host triples. Also permit a bounded existing Linux host
- // triple directory matching our actual architecture and lexical format.
- let arch=std::env::consts::ARCH;
- let prefix=format!("{arch}-");
- let mut count=0usize;
- for entry in fs::read_dir(&target).map_err(|_|fail("target inventory unavailable"))?{
-  count+=1;if count>128{return Err(fail("target inventory exceeded bound"))}
-  let entry=entry.map_err(|_|fail("target inventory unavailable"))?;
-  let Some(triple)=entry.file_name().to_str().map(str::to_owned) else{continue};
-  if triple.len()>64||!triple.starts_with(&prefix)||!triple.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')||
-    !(triple.contains("-linux-")||triple.ends_with("-linux-android")){continue}
-  if !entry.file_type().map_err(|_|fail("target triple type unavailable"))?.is_dir(){continue}
-  if relatives.len()>=16{return Err(fail("too many target triple layouts"))}
-  relatives.push(PathBuf::from(triple).join("debug/deps").join(name));
+
+fn safe_cache(trial:&Path)->Result<()>{
+ let cargo_home=trial.join("cargo-home");safe_dir(&cargo_home)?;safe_dir(&trial.join("target"))?;
+ // Original rehearsal created an empty private cargo-home with at most
+ // explicit links to the existing registry/git caches, never credentials.
+ for n in ["config","config.toml","credentials","credentials.toml"]{
+  match fs::symlink_metadata(cargo_home.join(n)){Err(e)if e.kind()==io::ErrorKind::NotFound=>(),_=>return Err(fail("unexpected prior Cargo configuration or credential file; refusing"))}
  }
- relatives.sort();relatives.dedup();
- let mut found=Vec::new();
- for relative in relatives{
-  let candidate=target.join(&relative);
-  match fs::symlink_metadata(&candidate){
-   Ok(_)=>{
-    safe_dir(candidate.parent().ok_or_else(||fail("test parent unavailable"))?)?;
-    check_file(&candidate)?;
-    if candidate.canonicalize().map_err(|_|fail("candidate identity unavailable"))?!=candidate||!candidate.starts_with(&target){return Err(fail("target candidate escaped"))}
-    println!("cached test candidate: {}",relative.display());
-    found.push(candidate)
+ for n in ["registry","git"]{
+  let p=cargo_home.join(n);
+  match fs::symlink_metadata(&p){
+   Err(e)if e.kind()==io::ErrorKind::NotFound=>(),
+   Ok(m)if m.file_type().is_symlink()=>{
+    let expected=Path::new(TOOL).join("cargo").join(n);safe_dir(&expected)?;
+    if p.canonicalize().map_err(|_|fail("prior cache link unavailable"))?!=expected{return Err(fail("prior cache link changed"))}
    },
-   Err(e)if e.kind()==io::ErrorKind::NotFound=>println!("not present: {}",relative.display()),
-   Err(_)=>return Err(fail("target candidate unavailable"))
+   Ok(m)if m.is_dir()=>safe_dir(&p)?,
+   _=>return Err(fail("prior cache identity refused"))
   }
  }
- if found.len()!=1{return Err(fail("exact cached test candidate missing or ambiguous"))}
- Ok(found.remove(0))
+ Ok(())
 }
-fn validate_cached_binary(trial:&Path)->Result<(PathBuf,fs::Metadata)>{
- let dir=diag_dir(trial,true)?;
- let commit=read_diag_log(&dir,"commit.out")?.ok_or_else(||fail("prior commit evidence absent"))?;
- if commit.trim()!=COMMIT{return Err(fail("wrong cached trial commit"))}
- let log=read_diag_log(&dir,"cargo-native-test.err")?.ok_or_else(||fail("prior cargo log absent"))?;
- let mut names=Vec::new();
- for line in log.lines(){if let Some(p)=exact_test_binary(line)?{if !names.contains(&p){names.push(p)}}}
- if names.len()!=1{return Err(fail("exact prior test binary manifest missing/ambiguous; no glob used"))}
- let binary=known_target_binary(trial,&names.remove(0))?;safe_dir(binary.parent().ok_or_else(||fail("test parent unavailable"))?)?;check_file(&binary)?;
- let meta=fs::symlink_metadata(&binary).map_err(|e|err_code("test binary stat refused",e))?;
- if meta.nlink()!=1||meta.len()<4||meta.len()>512*1024*1024{return Err(fail("test binary type/size refused"))}
- let f=OpenOptions::new().read(true).custom_flags(O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK).open(&binary).map_err(|e|err_code("test binary open refused",e))?;
- let m=f.metadata().map_err(|e|err_code("test binary metadata refused",e))?;
- if !same_meta(&meta,&m){return Err(fail("test binary changed before verification"))}
- let mut header=[0u8;4];(&f).read_exact(&mut header).map_err(|_|fail("test binary ELF header unavailable"))?;
- if &header!=b"\x7fELF"||!same_meta(&m,&f.metadata().map_err(|e|err_code("test binary metadata refused",e))?){return Err(fail("cached test is not the verified native ELF"))}
- Ok((binary,m))
+fn git_read_only()->Command{
+ let mut c=Command::new("/usr/bin/git");
+ c.args(["-c","core.hooksPath=/dev/null","-c","credential.helper=","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.fsmonitor=false"]);
+ c
+}
+fn clean_checkout(trial:&Path,root:&Path,bin:&Path)->Result<PathBuf>{
+ let repo=trial.join("repo");safe_dir(&repo)?;safe_dir(&repo.join(".git"))?;
+ let project=repo.join("rust-experiment");safe_dir(&project)?;
+ let original=read_diag_log(&diag_dir(trial,true)?,"commit.out")?.ok_or_else(||fail("prior commit evidence absent"))?;
+ if original.trim()!=COMMIT{return Err(fail("wrong prior trial commit evidence"))}
+ let mut c=git_read_only();c.arg("-C").arg(&repo).args(["rev-parse","HEAD"]);
+ run(root,bin,"commit",&mut c,Duration::from_secs(15))?;
+ let check=read_diag_log(&diag_dir(root,true)?,"commit.out")?.ok_or_else(||fail("HEAD evidence missing"))?;
+ if check.trim()!=COMMIT{return Err(fail("exact prior checkout HEAD changed; refusing"))}
+ let mut c=git_read_only();c.arg("-C").arg(&repo).args(["status","--porcelain=v1","--untracked-files=all","--ignore-submodules=none"]);
+ run(root,bin,"source-status",&mut c,Duration::from_secs(30))?;
+ let status=read_diag_log(&diag_dir(root,true)?,"source-status.out")?.ok_or_else(||fail("source status missing"))?;
+ if !status.trim().is_empty(){return Err(fail("prior source checkout not clean; no source modifications allowed"))}
+ Ok(project)
 }
 fn retry_fixture_test()->Result<()>{
  diagnostic_self_test()?;
- let expected=format!("{TEST_PREFIX}0123456789abcdef");
- for displayed in [expected.clone(),format!("{TRIAL}/target/debug/deps/{expected}"),format!("../../target/debug/deps/{expected}"),format!("/synthetic/host/root/target/aarch64-unknown-linux-gnu/debug/deps/{expected}")]{
-  let line=format!(" Running unittests src/lib.rs ({displayed})");
-  if exact_test_binary(&line)?.as_deref()!=Some(expected.as_str()){return Err(fail("binary manifest parsing test failed"))}
- }
- if exact_test_binary(" Running unittests src/lib.rs (/tmp/unrelated)").is_ok()||
-  exact_test_binary("Running unittests src/lib.rs (eclipse_bridge_rust_experiment-../../bad)").is_ok()||
-  exact_test_binary("not a manifest")?.is_some(){return Err(fail("hostile binary manifest accepted"))}
- println!("Cached test manifest parser: PASS");probe("synthetic-visible",&std::env::temp_dir())?;Ok(())
+ probe("synthetic-visible",&std::env::temp_dir())?;
+ println!("Retry fixture checks: PASS");Ok(())
 }
 fn retry()->Result<()>{
+ // Probe first, even if prior cache, checkout, or Cargo subsequently fails.
  let trial=Path::new(TRIAL);
- let (binary,identity)=validate_cached_binary(trial)?;
  let root=Path::new("/tmp").canonicalize().map_err(|_|fail("visible temp root unavailable"))?.join(format!("eclipse-rust-native-retry-61a00b8-{}",SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|fail("clock"))?.as_nanos()));
  if root.components().any(|x|x.as_os_str().to_str().is_some_and(|s|s.starts_with('.')&&s!=".")){return Err(fail("visible fixture root contains hidden component"))}
- make_dir(&root)?;
- for d in ["tmp","home","cargo-home","target"]{make_dir(&root.join(d))?}
+ make_dir(&root)?;for d in ["tmp","home"]{make_dir(&root.join(d))?}
  for (label,path) in [("visible",root.join("tmp")),("previous-hidden",trial.join("tmp"))]{
   if let Err(e)=probe(label,&path){println!("scope={label} identity probe failed: {e}")}
  }
- let bin=installed_toolchain()?.join("bin");
- if !same_meta(&identity,&fs::symlink_metadata(&binary).map_err(|_|fail("test binary unavailable"))?){return Err(fail("cached test identity changed before launch"))}
- let mut c=Command::new(&binary);c.current_dir(trial.join("repo/rust-experiment")).args(["native_","--nocapture","--test-threads=1"]);
- let result=run(&root,&bin,"cargo-native-test",&mut c,Duration::from_secs(300));
- let report=report_text(&diag_dir(&root,true)?,if result.is_ok(){"cached native test process exited zero"}else{"cached native test process failed"});
+ let result=(||->Result<()>{
+  diag_dir(trial,true)?;safe_cache(trial)?;
+  let bin=installed_toolchain()?.join("bin");
+  let project=clean_checkout(trial,&root,&bin)?;
+  println!("Reusing exact prior Rust checkout, existing installed toolchain, existing private Cargo cache and target. No reinstall.");
+  // Let Cargo resolve its own artifact path and rerun only missing work.
+  let mut c=Command::new(bin.join("cargo"));
+  c.current_dir(project).args(["test","--offline","--locked","--lib","native_","-j","2","--","--test-threads=1"]);
+  run(&root,&bin,"cargo-native-test",&mut c,Duration::from_secs(1200))?;
+  let log=read_diag_log(&diag_dir(&root,true)?,"cargo-native-test.out")?.ok_or_else(||fail("native test output absent"))?;
+  let summary=log.lines().filter(|l|l.starts_with("test result: ok.")).last().ok_or_else(||fail("explicit success summary absent"))?;
+  let passed=summary.strip_prefix("test result: ok. ").and_then(|v|v.split_whitespace().next()).and_then(|v|v.parse::<usize>().ok()).unwrap_or(0);
+  if passed<19||!summary.contains(" passed; 0 failed;"){return Err(fail("native result below expected coverage"))}
+  println!("{summary}");Ok(())
+ })();
+ let result_text=match &result{Ok(())=>"native test process passed".to_owned(),Err(e)=>format!("native retry stopped: {e}")};
+ let report=report_text(&diag_dir(&root,true)?,&result_text);
  print!("{report}");
- let unchanged=same_meta(&identity,&fs::symlink_metadata(&binary).map_err(|_|fail("cached test binary unavailable after run"))?);
- println!("cached binary unchanged: {unchanged}");
- if !unchanged{return Err(fail("cached test identity changed"))}
- result?;
- let log=read_diag_log(&diag_dir(&root,true)?,"cargo-native-test.out")?.ok_or_else(||fail("cached test output absent"))?;
- let summary=log.lines().filter(|l|l.starts_with("test result: ok.")).last().ok_or_else(||fail("explicit success summary absent"))?;
- let passed=summary.strip_prefix("test result: ok. ").and_then(|v|v.split_whitespace().next()).and_then(|v|v.parse::<usize>().ok()).unwrap_or(0);
- if passed<19||!summary.contains(" passed; 0 failed;"){return Err(fail("cached native result below expected coverage"))}
- println!("{summary}");println!("Cached native retry complete; no rebuild or production change.");Ok(())
+ println!("Production Bridge unchanged. Private retry logs retained in visible temp directory.");
+ result
 }
 fn main(){
  let a:Vec<_>=env::args_os().skip(1).collect();
  let r=if a.is_empty(){retry()}else if a.as_slice()==["--self-test"]{retry_fixture_test()}else{Err(fail("only fixed retry or --self-test is supported"))};
- if let Err(e)=r{eprintln!("Cached native retry stopped: {e}");std::process::exit(1)}
+ if let Err(e)=r{eprintln!("Native retry stopped: {e}");std::process::exit(1)}
 }
