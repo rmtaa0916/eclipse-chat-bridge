@@ -3,11 +3,13 @@
 This is an isolated development-framework upgrade based on the running Rust Eclipse commit `db74b26e92c8ab7692275b8309784e47e0e24aae`. No production files, dependencies, permissions, or workflows were switched. Scope follows the repository's real risk boundaries rather than migrating to another architecture.
 
 ## One command, every agent
-- Preview a plan: `python3 -B verification/verify.py --phase dev --plan`.
-- Development: `python3 -B verification/verify.py --phase dev --jobs 2`.
-- Merge: `python3 -B verification/verify.py --phase merge --base <trusted-base-sha> --jobs 2` (or CI-selected lanes).
-- Production gate: `python3 -B verification/verify.py --phase production --all --jobs 2` in compatible CI.
-- Post-deploy: `python3 -B verification/verify.py --phase post-deploy --all` blocks until an explicitly authorized live fixture is provided.
+
+Build once with `cargo build --locked --manifest-path verification/runner/Cargo.toml --bins`. Use the compiled Rust binary rather than a Python or Bash task runner. The CLI invokes existing tools directly. All task automation is Rust; GitHub's YAML performs only checkout, tool provisioning and invocation. See [actual initial trial results](TRIAL_RESULTS.md).
+- Preview a plan: `verification/runner/target/debug/verify --phase dev --plan`.
+- Development: `verification/runner/target/debug/verify --phase dev --jobs 2`.
+- Merge: `verification/runner/target/debug/verify --phase merge --base <trusted-base-sha> --jobs 2` (or CI-selected lanes).
+- Production gate: `verification/runner/target/debug/verify --phase production --all --jobs 2` in compatible CI.
+- Post-deploy: `verification/runner/target/debug/verify --phase post-deploy --all` blocks until an explicitly authorized live fixture is provided.
 
 The selector expands dependency edges, fails conservatively for unknown inputs, removes targeted tests covered by a selected complete suite, and isolates lanes. The static dependency map and Graphify-compatible evidence graph are versioned in this directory. They are not a claim that a native Graphify scan ran. Optional upstream graph refresh can enrich path/edge evidence after review; it cannot lower critical coverage. Codex, Gemini and Antigravity use the same repository policy and check results.
 
@@ -27,7 +29,7 @@ Primary references: [Kani releases](https://github.com/model-checking/kani/relea
 
 ## Measurement and safety
 
-The existing base has 409 tests verified on GitHub CI. The one-off trial compiles the base, runs warm tests, then builds the candidate with a shared dependency cache on the same standard x64 runner. Record wall time, child CPU seconds, peak child RSS (not aggregate process-tree memory), test counts and target bytes. Compare warm test times separately from builds; candidate cache reuse is intentional. Formal checks operate on explicit abstract specifications unless a proof harness directly invokes a production function. Never conflate a one-shot local durable permit with exactly-once external execution.
+The existing base has 409 tests verified on GitHub CI. The one-off trial compiles the base, runs warm tests, builds the candidate, then immediately runs candidate warm tests with a shared dependency cache on the same standard x64 runner. Record wall time, child CPU seconds, peak child RSS (not aggregate process-tree memory), test counts and target bytes. Compare warm test times separately from builds; candidate cache reuse is intentional. Formal checks operate on explicit abstract specifications unless a proof harness directly invokes a production function. Never conflate a one-shot local durable permit with exactly-once external execution.
 
 The standard public-repository hosted runner is free ([GitHub runner billing](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)); no paid API costs or new tablet dependencies. Two Cargo build jobs, independent CI lanes, fixed timeouts, per-process memory caps (except ASan which uses its own RSS cap due virtual-memory requirements), bounded logs and artifact retention. The repository's production Cargo.lock is not altered. Fuzz/concurrency dependencies live in separate checks/fuzz crates; pinned lockfiles must remain unchanged for checks. No credentials, live docs, clinical records or production queues belong in the fixtures or CI.
 

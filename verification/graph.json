@@ -344,6 +344,28 @@
         "merge",
         "production"
       ]
+    },
+    {
+      "id": "tool:rust-verification-runner",
+      "type": "tool",
+      "source": "verification/runner/src/bin/verify.rs",
+      "evidence": "isolated native Rust candidate; CI required"
+    },
+    {
+      "id": "tool:rust-fuzz-helper",
+      "type": "tool",
+      "source": "verification/runner/src/bin/fuzz_smoke.rs"
+    },
+    {
+      "id": "tool:rust-benchmark-helper",
+      "type": "tool",
+      "source": "verification/runner/src/bin/measure_trial.rs"
+    },
+    {
+      "id": "evidence:initial-controlled-trial",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51597634373",
+      "result": "6 lanes passed; 414 native tests, 2402003 fuzz inputs"
     }
   ],
   "edges": [
@@ -636,6 +658,26 @@
       "source": "component:documentation",
       "target": "check:selector-tests",
       "type": "requires"
+    },
+    {
+      "source": "tool:rust-verification-runner",
+      "target": "check:selector-tests",
+      "type": "runs"
+    },
+    {
+      "source": "tool:rust-fuzz-helper",
+      "target": "check:fuzz-protocol",
+      "type": "runs"
+    },
+    {
+      "source": "tool:rust-benchmark-helper",
+      "target": "check:rust-baseline",
+      "type": "measures"
+    },
+    {
+      "source": "evidence:initial-controlled-trial",
+      "target": "component:verification",
+      "type": "supports"
     }
   ]
 }

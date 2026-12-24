@@ -470,22 +470,19 @@
       "kind": "regression-tests",
       "component": "verification",
       "argv": [
-        "python3",
-        "-B",
-        "-m",
-        "unittest",
-        "discover",
-        "-s",
-        "verification",
-        "-p",
-        "test_verify.py"
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "verification/runner/Cargo.toml"
       ],
-      "timeout_s": 180,
+      "timeout_s": 300,
       "required": true,
       "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
       "invariant": "Change selection and resource bounds",
-      "memory_mb": 512,
-      "lane": "native"
+      "memory_mb": 2048,
+      "lane": "native",
+      "lock": "cargo"
     },
     {
       "id": "verification-property",
@@ -564,16 +561,19 @@
       "kind": "live-integration",
       "component": "bridge",
       "argv": [
-        "python3",
-        "-c",
-        "raise SystemExit('BLOCKED: no authorized and isolated post-deployment fixture configured; validate approved receipts separately')"
+        "@verify",
+        "blocked"
       ],
       "timeout_s": 180,
       "required": true,
       "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
       "invariant": "Live integration evidence",
       "memory_mb": 512,
-      "lane": "native"
+      "lane": "native",
+      "version_argv": [
+        "@verify",
+        "--version"
+      ]
     },
     {
       "required": true,
@@ -732,8 +732,7 @@
       "kind": "fuzz-tests",
       "component": "docs",
       "argv": [
-        "bash",
-        "verification/fuzz_smoke.sh"
+        "@fuzz_smoke"
       ],
       "phases": [
         "merge",

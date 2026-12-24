@@ -23,7 +23,7 @@ env:
 jobs:
   plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 5
     outputs:
       lanes: ${{ steps.select.outputs.lanes }}
       phase: ${{ steps.select.outputs.phase }}
@@ -34,35 +34,25 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: eclipse-verification-planner-${{ runner.os }}-${{ hashFiles('verification/runner/Cargo.lock') }}
+          restore-keys: eclipse-verification-planner-${{ runner.os }}-
+      - name: Build native Rust verification tools
+        run: cargo build --locked --manifest-path verification/runner/Cargo.toml --bins
       - id: select
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
           PHASE: ${{ inputs.phase || 'merge' }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          opts=(--phase "$PHASE" --plan)
-          if [ "$EVENT" = workflow_dispatch ] || [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            opts+=(--all)
-            BASE=
-          else
-            opts+=(--base "$BASE")
-          fi
-          python3 -B verification/verify.py "${opts[@]}" > /tmp/verify-plan.json
-          cat /tmp/verify-plan.json
-          lanes=$(python3 -c 'import json; p=json.load(open("/tmp/verify-plan.json")); print(json.dumps(sorted({c["lane"] for c in p["checks"]})))')
-          echo "lanes=$lanes" >> "$GITHUB_OUTPUT"
-          echo "phase=$PHASE" >> "$GITHUB_OUTPUT"
-          echo "base=$BASE" >> "$GITHUB_OUTPUT"
-          if [ "$EVENT" = push ] && [ "$BASE" = d9f8861b3bb2c52ae4db4ed27a528cd2e880d0fa ]; then
-            echo 'trial=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'trial=false' >> "$GITHUB_OUTPUT"
-          fi
+          BASELINE_TRIAL: ${{ github.event.before == 'eb7cd9f9d1669816bd6e4223902d11c470431fbd' }}
+        run: verification/runner/target/debug/verify ci-plan
   checks:
     needs: plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -87,7 +77,10 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: eclipse-verify-${{ runner.os }}-${{ matrix.lane }}-${{ hashFiles('rust-experiment/Cargo.lock','verification/checks/Cargo.lock','verification/fuzz/Cargo.lock') }}
+          key: eclipse-verify-${{ runner.os }}-${{ matrix.lane }}-${{ hashFiles('rust-experiment/Cargo.lock','verification/checks/Cargo.lock','verification/fuzz/Cargo.lock','verification/runner/Cargo.lock') }}
+          restore-keys: eclipse-verify-${{ runner.os }}-${{ matrix.lane }}-
+      - name: Build native Rust verification tools
+        run: cargo build --locked --manifest-path verification/runner/Cargo.toml --bins
       - name: Prepare Kani (compatible free runner only)
         if: matrix.lane == 'kani'
         run: |
@@ -122,38 +115,11 @@ jobs:
           timeout 240 rustup toolchain install nightly-2026-12-20 --profile minimal
           if ! command -v cargo-fuzz >/dev/null || ! cargo fuzz --version | grep -q '0.13.2'; then timeout 360 cargo install --locked cargo-fuzz --version 0.13.2; fi
           cargo +nightly-2026-12-20 fuzz --version
-      - name: Measure one-off baseline and candidate build on same machine
+      - name: Measure matched baseline and candidate warm tests
         if: matrix.lane == 'native' && needs.plan.outputs.trial == 'true'
-        run: python3 -B verification/measure_trial.py
+        run: '"$CARGO_TARGET_DIR/debug/measure_trial"'
       - name: Run selected lane and report actual evidence
-        shell: bash
-        run: |
-          set -uo pipefail
-          mkdir -p "$REPORT_ROOT"
-          opts=(--phase "$PHASE" --lane "$LANE" --jobs 2 --report-root "$REPORT_ROOT")
-          if [ -n "$BASE" ]; then opts+=(--base "$BASE"); else opts+=(--all); fi
-          python3 -B verification/verify.py "${opts[@]}" | tee "$REPORT_ROOT/lane-summary.json"
-          rc=${PIPESTATUS[0]}
-          python3 - "$REPORT_ROOT" <<'PY'
-          import json,pathlib,re,sys
-          root=pathlib.Path(sys.argv[1]); file=root/"lane-summary.json"
-          if not file.exists(): raise SystemExit(0)
-          try: summary=json.loads(file.read_text())
-          except Exception: raise SystemExit(0)
-          loc=pathlib.Path(summary.get("report_path","")).parent
-          for row in summary.get("results",[]):
-              print("CHECK_METRIC "+json.dumps({k:row.get(k) for k in ("id","status","duration_seconds","cpu_seconds","peak_child_rss_kib","version","retries","error","invariant")}))
-              log=loc/(row.get("log") or "missing")
-              if not log.is_file(): continue
-              raw=log.read_text(errors="replace").splitlines()
-              wanted=[x for x in raw if any(k.lower() in x.lower() for k in ("test result:","abstract states=","VERIFICATION:-","verification results::","verified,","DONE","stat::","counterexample","panicked at","error:"))]
-              for line in wanted[-65:]: print(line[:800])
-              if row.get("status")!="passed":
-                  print("FAILURE_TAIL", "\n".join(raw)[-6000:])
-          if root.joinpath("trial-baseline/comparison.json").is_file():
-              print("BASELINE_COMPARISON "+root.joinpath("trial-baseline/comparison.json").read_text())
-          PY
-          exit "$rc"
+        run: '"$CARGO_TARGET_DIR/debug/verify" ci-run'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
