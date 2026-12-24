@@ -106,6 +106,17 @@ impl Scheduler{
   let mut want:Vec<_>=items.iter().map(|x|x.to_string()).collect();want.sort();want.dedup();Ok(got==want)
  }
  pub fn enqueue(&mut self,i:TaskInput<'_>)->Result<Admission>{
+  // Generic queue retains its existing unbounded admission semantics.
+  self.enqueue_inner(i,None)?.ok_or(rusqlite::Error::InvalidQuery)
+ }
+ /// Bounded objective admission for the dispatch pool's lifetime selector scan.
+ /// None means capacity exhausted; exact duplicates and conflicts are evaluated
+ /// first, inside the same BEGIN IMMEDIATE transaction.
+ pub(crate) fn enqueue_bounded(&mut self,i:TaskInput<'_>,max:usize)->Result<Option<Admission>>{
+  if max==0||max>256{return Err(rusqlite::Error::InvalidQuery)}
+  self.enqueue_inner(i,Some(max))
+ }
+ fn enqueue_inner(&mut self,i:TaskInput<'_>,max:Option<usize>)->Result<Option<Admission>>{
   if ![i.objective,i.id,i.fingerprint,i.capability].iter().all(|s|valid(s))||!time_valid(i.now)||!(-100..=100).contains(&i.priority)||!(1..=100).contains(&i.max_attempts)||i.dependencies.iter().chain(i.resources.iter()).any(|s|!valid(s))||i.payload.len()>1_048_576{return Err(rusqlite::Error::InvalidQuery)}
   let tx=self.tx()?;
   let old:Option<(String,String,i64,String,i64,bool,i64)>=tx.query_row("SELECT fingerprint,payload,lane,capability,priority,retry,max_attempts FROM tasks WHERE objective=?1 AND id=?2",params![i.objective,i.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
@@ -113,13 +124,27 @@ impl Scheduler{
    let same=old==(i.fingerprint.into(),i.payload.into(),i.lane as i64,i.capability.into(),i.priority,i.retry_allowed,i.max_attempts)
     &&Self::same_set(&tx,"SELECT p FROM deps WHERE o=?1 AND id=?2 ORDER BY p",i.objective,i.id,i.dependencies)?
     &&Self::same_set(&tx,"SELECT r FROM resources WHERE o=?1 AND id=?2 ORDER BY r",i.objective,i.id,i.resources)?;
-   return Ok(if same{Admission::Duplicate}else{Admission::Conflict})
+   return Ok(Some(if same{Admission::Duplicate}else{Admission::Conflict}))
+  }
+  if let Some(max)=max{
+   let count:i64=tx.query_row("SELECT COUNT(*) FROM tasks WHERE objective=?1",[i.objective],|r|r.get(0))?;
+   if count>=max as i64{return Ok(None)}
   }
   tx.execute("INSERT INTO tasks(objective,id,fingerprint,payload,lane,capability,priority,retry,max_attempts,created,status)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'QUEUED')",params![i.objective,i.id,i.fingerprint,i.payload,i.lane as i64,i.capability,i.priority,i.retry_allowed,i.max_attempts,i.now])?;
   for d in i.dependencies{tx.execute("INSERT OR IGNORE INTO deps VALUES(?1,?2,?3)",params![i.objective,i.id,d])?;}
   for r in i.resources{tx.execute("INSERT OR IGNORE INTO resources VALUES(?1,?2,?3)",params![i.objective,i.id,r])?;}
   let cycle:bool=tx.query_row("WITH RECURSIVE reach(x) AS(SELECT p FROM deps WHERE o=?1 AND id=?2 UNION SELECT d.p FROM deps d JOIN reach y ON d.id=y.x WHERE d.o=?1) SELECT EXISTS(SELECT 1 FROM reach WHERE x=?2)",params![i.objective,i.id],|r|r.get(0))?;
-  if cycle{return Err(rusqlite::Error::InvalidQuery)}Self::event(&tx,i.objective,i.id,0,"QUEUED",i.now)?;tx.commit()?;Ok(Admission::Inserted)
+  if cycle{return Err(rusqlite::Error::InvalidQuery)}Self::event(&tx,i.objective,i.id,0,"QUEUED",i.now)?;tx.commit()?;Ok(Some(Admission::Inserted))
+ }
+ /// Bounded objective-scoped read snapshot for delivery reconciliation.
+ pub fn identities(&self,o:&str,max:usize)->Result<Vec<(String,String,String)>>{
+  if max==0||max>256{return Err(rusqlite::Error::InvalidQuery)}
+  retry_before_admission(||{
+   let mut st=self.conn.prepare("SELECT id,fingerprint,status FROM tasks WHERE objective=?1 ORDER BY seq LIMIT ?2")?;
+   let rows=st.query_map(params![o,max+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
+   let mut found=Vec::new();for row in rows{found.push(row?);}
+   if found.len()>max{return Err(rusqlite::Error::InvalidQuery)}Ok(found)
+  })
  }
  pub fn status(&self,o:&str,id:&str)->Result<Option<String>>{retry_before_admission(||self.conn.query_row("SELECT status FROM tasks WHERE objective=?1 AND id=?2",params![o,id],|r|r.get(0)).optional())}
  fn usage_c(c:&Connection)->Result<Usage>{c.query_row("SELECT COUNT(*),COALESCE(SUM(mem),0),COALESCE(SUM(state='HOLD'),0) FROM reservations",[],|r|Ok(Usage{active:r.get(0)?,reserved_kib:r.get(1)?,held:r.get(2)?}))}

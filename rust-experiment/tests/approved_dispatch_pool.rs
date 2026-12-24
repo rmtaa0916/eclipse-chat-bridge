@@ -158,3 +158,31 @@ fn fresh_wave_metric_failure_closes_admission_and_keeps_prior_receipt(){
  assert_eq!(p.terminal_receipt(&a.id).unwrap().unwrap().status,"completed");
  assert_eq!(p.status(&b.id).unwrap().as_deref(),Some("QUEUED"));assert!(p.terminal_receipt(&b.id).unwrap().is_none());
 }
+#[test]
+fn lifetime_capacity_atomic_with_concurrent_final_slot_and_exact_duplicate(){
+ let temp=Temp::new();let p=ApprovedDispatchPool::create(&temp.0,config(),4).unwrap();
+ for i in 0..255{
+  let r=approve_read(&p,&format!("rustfixture-cap-{i:03}"));
+  assert_eq!(p.submit_approved(&r,&[],&[],0,0).unwrap(),Admission::Inserted);
+ }
+ let a=approve_read(&p,"rustfixture-cap-final-a");let b=approve_read(&p,"rustfixture-cap-final-b");
+ let barrier=std::sync::Barrier::new(2);
+ let (ra,rb)=std::thread::scope(|scope|{
+    let h=scope.spawn(||{barrier.wait();p.submit_approved(&a,&[],&[],0,0)});
+    barrier.wait();let rb=p.submit_approved(&b,&[],&[],0,0);
+    (h.join().unwrap(),rb)
+ });
+ let (winner,loser)=match (ra,rb){
+    (Ok(Admission::Inserted),Err(Error::Capacity))=>(&a,&b),
+    (Err(Error::Capacity),Ok(Admission::Inserted))=>(&b,&a),
+    other=>panic!("unexpected final admissions: {other:?}"),
+ };
+ assert_eq!(p.submit_approved(winner,&[],&[],0,0).unwrap(),Admission::Duplicate);
+ assert_eq!(p.submit_approved(winner,&[],&[],1,0).unwrap(),Admission::Conflict);
+ assert!(matches!(p.submit_approved(loser,&[],&[],0,0),Err(Error::Capacity)));
+ let admitted=p.admitted_requests().unwrap();assert_eq!(admitted.len(),256);
+ assert_eq!(p.status(&winner.id).unwrap().as_deref(),Some("QUEUED"));
+ assert!(p.status(&loser.id).unwrap().is_none());
+ assert!(admitted.iter().any(|(r,_)|r.id==winner.id));
+ assert!(!admitted.iter().any(|(r,_)|r.id==loser.id));
+}

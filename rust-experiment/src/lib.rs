@@ -57,3 +57,9 @@ pub mod approved_dispatch_pool;
 
 #[cfg(target_os="linux")]
 pub mod telegram_http;
+
+#[cfg(target_os="linux")]
+pub mod pool_docs_stage;
+
+#[cfg(target_os="linux")]
+pub mod pool_binding;

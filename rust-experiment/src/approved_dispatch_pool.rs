@@ -14,9 +14,10 @@ const REG:&[Capability<'static>]=&[
  Capability{name:"approved_dispatch_script",lane:Lane::Lightweight,authorized:true,available:true,idempotent:false,side_effects:true,requires_approval:false,estimated_mem_kib:262144},
 ];
 const VERSION:&str="rust-approved-dispatch-pool-v1";
+const MAX_ADMITTED:usize=256;
 const SELECTOR:&str="pool-selection.json";
 static INSTANCE:AtomicU64=AtomicU64::new(1);
-#[derive(Debug)] pub enum Error{UnsafeState,InvalidInput,Storage,Dispatcher(DispatchError),Scheduler(rusqlite::Error)}
+#[derive(Debug)] pub enum Error{UnsafeState,InvalidInput,Storage,Capacity,Dispatcher(DispatchError),Scheduler(rusqlite::Error)}
 impl From<DispatchError> for Error{fn from(e:DispatchError)->Self{Self::Dispatcher(e)}}
 impl From<rusqlite::Error> for Error{fn from(e:rusqlite::Error)->Self{Self::Scheduler(e)}}
 pub type Result<T>=std::result::Result<T,Error>;
@@ -129,9 +130,30 @@ impl ApprovedDispatchPool{
   drop(dispatcher); // release request lock before publishing QUEUED admission
   // Keep only fingerprint in the shared scheduler; actual private selector in
   // the request root. Existing dispatcher grant independently binds it.
-  Ok(Scheduler::reopen(&self.db())?.enqueue(scheduler::TaskInput{
+  Scheduler::reopen(&self.db())?.enqueue_bounded(scheduler::TaskInput{
    objective:&self.config.doc,id:&request.id,fingerprint:&request.fingerprint,payload:&request.fingerprint,lane,capability,
-   dependencies:deps,resources,priority,retry_allowed:false,max_attempts:1,now})?)
+   dependencies:deps,resources,priority,retry_allowed:false,max_attempts:1,now},MAX_ADMITTED)?.ok_or(Error::Capacity)
+ }
+ /// Enumerate every admitted selector, including terminal results whose
+ /// request frame was removed from Docs. Validate exact stored fingerprint.
+ pub fn admitted_requests(&self)->Result<Vec<(ExtendedRequest,String)>>{
+  private_dir(&self.root)?;
+  let mut out=Vec::new();
+  for (id,fp,status) in Scheduler::reopen(&self.db())?.identities(&self.config.doc,MAX_ADMITTED)?{
+   let request=read_selector(&self.job_root(&id)?.join(SELECTOR),&id,&fp)?;
+   out.push((request,status));
+  }
+  Ok(out)
+ }
+ /// An absent per-request root means no locally prepared grant. A malformed
+ /// or unsafe existing path is an error rather than silently ignored.
+ pub fn has_prepared_dispatcher(&self,id:&str)->Result<bool>{
+  let path=self.job_root(id)?;
+  match fs::symlink_metadata(&path){
+   Ok(_)=>{private_dir(&path)?;Ok(true)},
+   Err(e) if e.kind()==ErrorKind::NotFound=>Ok(false),
+   Err(_)=>Err(Error::UnsafeState),
+  }
  }
  pub fn status(&self,id:&str)->Result<Option<String>>{Ok(Scheduler::reopen(&self.db())?.status(&self.config.doc,id)?)}
  pub fn terminal_receipt(&self,id:&str)->Result<Option<DispatchReceipt>>{

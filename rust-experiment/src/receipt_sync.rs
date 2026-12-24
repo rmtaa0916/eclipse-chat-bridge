@@ -361,6 +361,91 @@ fn validate_write_inner(doc:&Snapshot,write:&ReceiptWrite<'_>)->Result<()>{
     if &patch(doc,&body,range,desired)?!=write.patch{return Err(Error::Invalid);}
     Ok(())
 }
+/// Read-only staging preflight. Verify receipt, archive and status sections
+/// before any locally authorized action may be admitted.
+pub fn validate_staging_layout(scope:&Scope,doc:&Snapshot)->Result<()>{
+    let body=text(scope,doc)?;
+    let active=span(&body,scope.markers(false))?;
+    let archive=span(&body,scope.markers(true))?;
+    let q=span(&body,(QS,QE))?;
+    let r=span(&body,(RS,RE))?;
+    if q.1>=r.0||overlap(active,archive)||overlap(active,q)||overlap(archive,q)||
+       overlap(active,r)||overlap(archive,r){return Err(Error::Invalid);}
+    protect_ranges(&body,&[active,archive,r])?;
+    entries(scope,&body,active)?;
+    entries(scope,&body,archive)?;
+    let old:Value=serde_json::from_str(body[r.0..r.1].trim()).map_err(|_|Error::Invalid)?;
+    if !old.is_object(){return Err(Error::Invalid);}
+    let raw=body[q.0..q.1].trim();
+    if raw.len()>8192{return Err(Error::Capacity);}
+    let queries:Vec<Value>=serde_json::from_str(raw).map_err(|_|Error::Invalid)?;
+    if queries.len()>8{return Err(Error::Capacity);}
+    let mut ids=std::collections::BTreeSet::new();
+    for query in queries{
+        let v=query.as_object().ok_or(Error::Invalid)?;
+        let id=v.get("id").and_then(Value::as_str).filter(|s|valid_id(s)).ok_or(Error::Invalid)?;
+        if !ids.insert(id.to_owned()){return Err(Error::Conflict);}
+        match v.get("action").and_then(Value::as_str){
+            Some("queue_status") if v.len()==2=>{},
+            Some("request_status") if v.len()==3&&v.get("request_id").and_then(Value::as_str).is_some_and(id_ok)=>{},
+            _=>return Err(Error::Invalid),
+        }
+    }
+    Ok(())
+}
+/// Strict evidence matching against the immutable local ledger before any
+/// new dispatch. Transitional archive states may exist only when both exact
+/// copies/proofs agree; they HOLD execution until explicitly reconciled.
+/// Missing confirmed evidence is an error, never repaired automatically.
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]
+pub enum LedgerEvidence{Clean,ReceiptReconcile,ArchiveHold}
+pub fn validate_ledger_evidence(ledger:&Ledger,scope:&Scope,doc:&Snapshot)->Result<LedgerEvidence>{
+    validate_staging_layout(scope,doc)?;
+    let body=text(scope,doc)?;
+    let active=entries(scope,&body,span(&body,scope.markers(false))?)?;
+    let archive=entries(scope,&body,span(&body,scope.markers(true))?)?;
+    let mut stmt=ledger.db.prepare("SELECT id,state,fingerprint,full FROM receipt WHERE provider=?1 AND doc=?2 ORDER BY id LIMIT ?3")?;
+    let rows=stmt.query_map(params![provider(scope.protocol),scope.id,MAX_ITEMS+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
+    let mut expected=BTreeMap::new();
+    for row in rows{
+        let (id,state,fp,full)=row?;
+        if expected.len()>=MAX_ITEMS||!id_ok(&id)||!fingerprint(&fp)||full.len()>MAX_LOCAL{return Err(Error::Invalid);}
+        expected.insert(id.clone(),(State::parse(&state)?,receipt_entry(scope,&id,&fp,&full)?));
+    }
+    // Every remote frame must be known and byte-for-byte canonical, not just
+    // a matching ID or claimed hash supplied by the document.
+    for e in active.iter().chain(archive.iter()){
+        let (_,local)=expected.get(&e.id).ok_or(Error::Conflict)?;
+        if e.frame!=local.frame{return Err(Error::Conflict);}
+    }
+    let mut evidence=LedgerEvidence::Clean;
+    for (_, (state,entry)) in expected{
+        let a=current(&active,&entry)?;let b=current(&archive,&entry)?;
+        match state{
+            State::Pending if !a&&!b=>{},
+            State::Inflight if !b=>{
+                // The recovery path may inspect exact active readback. If
+                // absent, keep INFLIGHT and HOLD; never send again.
+                if evidence==LedgerEvidence::Clean{evidence=LedgerEvidence::ReceiptReconcile;}
+            }
+            State::Confirmed if a&&!b=>{},
+            State::ArchiveCopyInflight if a=>{
+                evidence=LedgerEvidence::ArchiveHold;
+            }
+            State::ArchiveCopied if a&&b=>{
+                evidence=LedgerEvidence::ArchiveHold;
+            }
+            State::ArchiveRemoveInflight if b=>{
+                evidence=LedgerEvidence::ArchiveHold;
+            }
+            State::Archived if !a&&b=>{},
+            // Includes unexpected duplicate across the two sections and
+            // missing confirmed/archived evidence. Never restore/replay it.
+            _=>return Err(Error::Uncertain),
+        }
+    }
+    Ok(evidence)
+}
 pub(crate) fn validate_receipt_write(doc:&Snapshot,write:&ReceiptWrite<'_>)->docs_sync::Result<()>{
     if doc.revision!=write.patch.required_revision{return Err(docs_sync::Error::Conflict);}
     validate_write_inner(doc,write).map_err(|e|match e{
@@ -391,9 +476,10 @@ pub(crate) fn verify_receipt_readback(doc:&Snapshot,write:&ReceiptWrite<'_>)->do
     })();
     check.map_err(|_|docs_sync::Error::AmbiguousAcknowledgment)
 }
-fn change<T:ReceiptTransport>(t:&mut T,scope:&Scope,archive:bool,expected:&Entry,remove:bool)->Result<()>{
+fn change<T:ReceiptTransport>(ledger:&Ledger,t:&mut T,scope:&Scope,archive:bool,expected:&Entry,remove:bool)->Result<()>{
     for _ in 0..3{
         let (doc,body,range,mut records)=load(t,scope,archive)?;
+        validate_ledger_evidence(ledger,scope,&doc)?;
         let present=current(&records,expected)?;
         if !archive&&!remove {
             let other=span(&body,scope.markers(true))?;
@@ -433,6 +519,8 @@ fn change<T:ReceiptTransport>(t:&mut T,scope:&Scope,archive:bool,expected:&Entry
 /// reads, never resends without exact evidence. Local full receipt is retained.
 pub fn deliver<T:ReceiptTransport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,id:&str)->Result<Sync>{
     let (state,fp,full)=ledger.row(scope,id)?;
+    let doc=t.fetch(&scope.id)?;
+    validate_ledger_evidence(ledger,scope,&doc)?;
     if matches!(state,State::Confirmed|State::ArchiveCopyInflight|State::ArchiveCopied|State::ArchiveRemoveInflight|State::Archived){return Ok(Sync::AlreadyConfirmed);}
     let expected=receipt_entry(scope,id,&fp,&full)?;
     let (_,_,_,records)=load(t,scope,false)?;
@@ -444,7 +532,7 @@ pub fn deliver<T:ReceiptTransport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,id:&
     if records.len()>=MAX_ITEMS{return Err(Error::Capacity);}
     // Persist intention before any potential update.
     ledger.transition(scope,id,State::Pending,State::Inflight)?;
-    match change(t,scope,false,&expected,false){
+    match change(ledger,t,scope,false,&expected,false){
         Ok(())=>{ledger.transition(scope,id,State::Inflight,State::Confirmed)?;Ok(Sync::Applied)},
         // A known conflict never applied the write; safe to retry later.
         Err(Error::Docs(docs_sync::Error::Conflict))=>{ledger.transition(scope,id,State::Inflight,State::Pending)?;Err(Error::Conflict)},
@@ -457,6 +545,8 @@ pub fn deliver<T:ReceiptTransport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,id:&
 pub fn archive_confirmed<T:ReceiptTransport>(ledger:&mut Ledger,t:&mut T,scope:&Scope,id:&str,permit:bool)->Result<Sync>{
     if !permit{return Err(Error::Scope);}
     let (mut state,fp,full)=ledger.row(scope,id)?;
+    let doc=t.fetch(&scope.id)?;
+    validate_ledger_evidence(ledger,scope,&doc)?;
     let expected=receipt_entry(scope,id,&fp,&full)?;
     if state==State::Archived{return Ok(Sync::AlreadyConfirmed);}
     if !matches!(state,State::Confirmed|State::ArchiveCopyInflight|State::ArchiveCopied|State::ArchiveRemoveInflight){return Err(Error::Conflict);}
@@ -467,7 +557,7 @@ pub fn archive_confirmed<T:ReceiptTransport>(ledger:&mut Ledger,t:&mut T,scope:&
         if !current(&active,&expected)?{return Err(Error::Uncertain);}
         ledger.transition(scope,id,state,State::ArchiveCopyInflight)?;state=State::ArchiveCopyInflight;
         if !archived{
-            match change(t,scope,true,&expected,false){
+            match change(ledger,t,scope,true,&expected,false){
                 Ok(())=>{},
                 Err(Error::Docs(docs_sync::Error::Conflict))=>{ledger.transition(scope,id,state,State::Confirmed)?;return Err(Error::Conflict);},
                 Err(e)=>return Err(e),
@@ -489,7 +579,7 @@ pub fn archive_confirmed<T:ReceiptTransport>(ledger:&mut Ledger,t:&mut T,scope:&
     }
     if !still{return Err(Error::Uncertain);}
     ledger.transition(scope,id,State::ArchiveCopied,State::ArchiveRemoveInflight)?;
-    match change(t,scope,false,&expected,true){
+    match change(ledger,t,scope,false,&expected,true){
         Ok(())=>{ledger.transition(scope,id,State::ArchiveRemoveInflight,State::Archived)?;Ok(Sync::Applied)},
         Err(Error::Docs(docs_sync::Error::Conflict))=>{ledger.transition(scope,id,State::ArchiveRemoveInflight,State::ArchiveCopied)?;Err(Error::Conflict)},
         Err(e)=>Err(e),
