@@ -455,6 +455,35 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51617030986",
       "result": "377 library tests, 4 ignored child helpers, all six verification lanes and gate passed. Real local Git recipe and exact grant/root/profile/recipe receipt tests; no actual Docs dispatch or Android recipe execution tested."
+    },
+    {
+      "id": "component:registered-private-docs-transport",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/protocol/extended.rs",
+        "rust-experiment/src/protocol/registered.rs",
+        "rust-experiment/src/global_admission.rs",
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/production_dispatch.rs",
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/production_receipts.rs",
+        "rust-experiment/src/legacy_docs_compat.rs",
+        "rust-experiment/src/bin/registered_fixture_worker.rs",
+        "rust-experiment/src/bin/registered_fixture_trial.rs"
+      ]
+    },
+    {
+      "id": "evidence:registered-private-docs-native",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51679223950",
+      "result": "07233a6 all six selected CI lanes and release gate passed; 379 library tests, zero failures, four ignored child helpers; actual Git version invocation in synthetic Linux fixture, both provider fingerprints, one-use permit, exact pre-dispatch retry, revoked-recipe terminal recovery, mock Docs CAS and duplicate no-write. Real Android/actual Docs trial pending; production serve explicitly refuses run_registered."
+    },
+    {
+      "id": "evidence:registered-fixture-bootstrap",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51679691611",
+      "result": "Standalone Rust bootstrap source cafa875d compiled with warnings-as-errors and checksum verified; exact isolated tablet trial late-binding, no live target writes. Device execution not established."
     }
   ],
   "edges": [
@@ -851,6 +880,36 @@
     {
       "source": "evidence:registered-recipe-stage-ci",
       "target": "component:owner-registered-recipes",
+      "type": "supports"
+    },
+    {
+      "source": "component:registered-private-docs-transport",
+      "target": "component:owner-registered-recipes",
+      "type": "depends_on"
+    },
+    {
+      "source": "component:registered-private-docs-transport",
+      "target": "component:authorization",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-private-docs-transport",
+      "target": "component:dispatch",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-private-docs-transport",
+      "target": "component:docs",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:registered-private-docs-native",
+      "target": "component:registered-private-docs-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-fixture-bootstrap",
+      "target": "component:registered-private-docs-transport",
       "type": "supports"
     }
   ]
