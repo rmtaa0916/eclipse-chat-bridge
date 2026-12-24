@@ -231,10 +231,17 @@ fn layout(route:&Route,doc:&Snapshot)->Result<Layout>{
     }else{None};
     let gem_latest=if let Some(s)=gem{
         let children:Vec<_>=spans.iter().filter(|x|x.parent==Some(Kind::GemLatest)&&s.start<x.start&&x.end<=s.end).collect();
-        if children.len()!=1{return Err(Error::InvalidStructure);}
-        let c=children[0];
-        if body[s.inner_start..c.start].trim()!=GEM_HEADING||!body[c.end..s.inner_end].trim().is_empty(){return Err(Error::InvalidStructure);}
-        Some(response(interior(&body,c))?)
+        // A freshly prepared lane has the exact heading and an empty result
+        // slot. It is not a fabricated terminal receipt. Never accept other
+        // empty, malformed or multiple nested response shapes.
+        if children.is_empty() && interior(&body,s).trim()==GEM_HEADING {
+            None
+        } else {
+            if children.len()!=1{return Err(Error::InvalidStructure);}
+            let c=children[0];
+            if body[s.inner_start..c.start].trim()!=GEM_HEADING||!body[c.end..s.inner_end].trim().is_empty(){return Err(Error::InvalidStructure);}
+            Some(response(interior(&body,c))?)
+        }
     }else{None};
     let (queries,prior_replies)=match(span_one(&spans,Kind::Query)?,span_one(&spans,Kind::Reply)?){
         (None,None)=>(vec![],None),
@@ -774,6 +781,23 @@ mod tests{
         let out=inspect(&r,&changed).unwrap();
         assert_eq!(out.latest_receipt_id.as_deref(),Some("gemini-001"));assert_eq!(out.historical_response_count,1);
         assert!(changed.runs[0].text.contains(GEM_HEADING));
+    }
+    #[test] fn clean_gemini_latest_empty_no_fabricated_receipt_and_first_real_result(){
+        let r=route(Protocol::Gemini);
+        let body=format!("{}{GEM_START}\n{GEM_HEADING}\n{GEM_END}\n{QUERY_START}\n[]\n{QUERY_END}\n{REPLY_START}\n{{}}\n{REPLY_END}\n",header(&r));
+        let d=fake(&r,body.clone(),"r1");
+        let i=inspect(&r,&d).unwrap();
+        assert!(i.has_latest_slot && i.latest_receipt_id.is_none());
+        assert!(i.requests.is_empty()&&i.historical_response_count==0);
+        let receipt=terminal(&r,"gemini-first-001");
+        let p=plan_latest(&r,&d,&receipt,None).unwrap().unwrap();
+        let after=p.mock_compare_apply(&r,&d,"r2").unwrap();
+        p.verify_readback(&r,&after).unwrap();
+        assert_eq!(inspect(&r,&after).unwrap().latest_receipt_id.as_deref(),Some("gemini-first-001"));
+        let bad=fake(&r,body.replace(GEM_HEADING,"Unknown status"),"r1");
+        assert!(matches!(inspect(&r,&bad),Err(Error::InvalidStructure)));
+        let bad=fake(&r,body.replace(GEM_HEADING,&format!("{GEM_HEADING}\nUnverified receipt")),"r1");
+        assert!(matches!(inspect(&r,&bad),Err(Error::InvalidStructure)));
     }
     #[test] fn missing_latest_slot_never_bootstraps_implicitly(){
         let r=route(Protocol::Chatgpt);
