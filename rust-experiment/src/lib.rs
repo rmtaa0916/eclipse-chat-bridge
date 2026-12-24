@@ -63,3 +63,10 @@ pub mod pool_docs_stage;
 
 #[cfg(target_os="linux")]
 pub mod pool_binding;
+
+#[cfg(target_os="linux")]
+pub mod runtime_profile;
+
+pub mod legacy_docs_compat;
+#[cfg(target_os="linux")]
+pub mod legacy_history;

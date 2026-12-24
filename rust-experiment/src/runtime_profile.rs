@@ -1,0 +1,607 @@
+//! Opt-in local reviewed installed-runtime profile. No installer, discovery,
+//! credential inheritance or document dispatch. The existing approved script
+//! runner's strict environment is unchanged. This is not an OS sandbox.
+use crate::protocol::valid_id;
+use rusqlite::{params,Connection,OptionalExtension,TransactionBehavior};
+use serde::{Deserialize,Serialize};
+use sha2::{Digest,Sha256};
+use std::{
+    ffi::CString,fs::{self,File,OpenOptions},io::{self,Read,Write},
+    os::unix::{ffi::OsStrExt,fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt},
+        io::{AsRawFd,FromRawFd},process::{CommandExt,ExitStatusExt}},
+    path::{Path,PathBuf},process::{Command,Stdio,Child},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH},
+};
+
+const VERSION:u32=1;
+const MAX_TOOLS:usize=64;
+const MAX_PATHS:usize=32;
+const MAX_BINARY:u64=512*1024*1024;
+const MAX_PROFILE:usize=128*1024;
+const MAX_GRANTS:i64=128;
+const MAX_TTL:u64=900;
+const MAX_OUTPUT:usize=24_000;
+const HARD_OUTPUT:usize=1_000_000;
+const DB:&str="runtime-grants.sqlite";
+const MARKER:&str="rust-installed-runtime-stage-v1";
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum Error {InvalidProfile,UnsafePath,Changed,UnsupportedKernel,Storage,UnsafeState,
+    WrongDocument,InvalidRequest,MissingApproval,GrantMismatch,Expired,Consumed,Uncertain,Capacity}
+pub type Result<T>=std::result::Result<T,Error>;
+impl From<rusqlite::Error> for Error{fn from(_:rusqlite::Error)->Self{Self::Storage}}
+fn owner()->u32{unsafe{libc::geteuid()}}
+pub fn unix_now()->Result<u64>{SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs()).map_err(|_|Error::Storage)}
+fn sha(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
+fn valid_hash(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn valid_doc(s:&str)->bool{(20..=128).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
+fn alias_ok(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.as_bytes()[0].is_ascii_alphanumeric()&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'||b==b'.')}
+fn reviewed_path(path:&Path)->bool{
+    let Some(text)=path.to_str()else{return false};
+    path.is_absolute()&&text.len()<=4096&&!text.contains(':')&&!text.chars().any(char::is_control)
+        &&text.split('/').all(|c|c!="."&&c!=".."&&!matches!(c.to_ascii_lowercase().as_str(),
+            ".ssh"|".gnupg"|".aws"|".kube"|".env"|"credentials.json"|"token.json"|".clasprc.json"))
+}
+/// Both lexical path (important for virtualenv and package launchers) and exact
+/// expected canonical target must be supplied by the trusted local reviewer.
+#[derive(Clone,Debug)]
+pub struct ReviewedPath {pub path:PathBuf,pub canonical:PathBuf}
+#[derive(Clone,Debug)]
+pub struct ReviewedTool {pub alias:String,pub executable:ReviewedPath}
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Identity{
+    dev:u64,ino:u64,len:u64,mode:u32,uid:u32,nlink:u64,mtime:i64,mtime_ns:i64,ctime:i64,ctime_ns:i64,
+}
+impl Identity{fn from(m:&fs::Metadata)->Self{
+    Self{dev:m.dev(),ino:m.ino(),len:m.len(),mode:m.mode(),uid:m.uid(),nlink:m.nlink(),
+        mtime:m.mtime(),mtime_ns:m.mtime_nsec(),ctime:m.ctime(),ctime_ns:m.ctime_nsec()}
+}}
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+struct BoundPath{path:PathBuf,canonical:PathBuf,identity:Identity}
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+struct BoundTool{alias:String,file:BoundPath,sha256:String}
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+struct BoundVenv {root:BoundPath,config:BoundPath,config_sha256:String}
+
+/// No arbitrary environment map is accepted. PATH and optional PYTHONPATH are
+/// explicit locally reviewed directories; VIRTUAL_ENV is derived from an
+/// explicitly reviewed existing venv root and its exact pyvenv.cfg identity.
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeProfile {
+    version:u32,id:String,path:Vec<BoundPath>,pythonpath:Vec<BoundPath>,venv:Option<BoundVenv>,tools:Vec<BoundTool>,
+}
+#[repr(C)]struct OpenHow {flags:u64,mode:u64,resolve:u64}
+fn pin_absolute(path:&Path,directory:bool)->Result<File>{
+    if !reviewed_path(path){return Err(Error::UnsafePath)}
+    let root=File::open("/").map_err(|_|Error::UnsafePath)?;
+    let rel=path.strip_prefix("/").map_err(|_|Error::UnsafePath)?;
+    if rel.as_os_str().is_empty(){return Err(Error::UnsafePath)}
+    let path=CString::new(rel.as_os_str().as_bytes()).map_err(|_|Error::UnsafePath)?;
+    // Allow installed runtime mount points; canonical path itself has no
+    // symlinks. Pin the full path atomically before inspecting or hashing.
+    let how=OpenHow{flags:(libc::O_PATH|libc::O_CLOEXEC|if directory{libc::O_DIRECTORY}else{0}) as u64,mode:0,resolve:0x02|0x04|0x08};
+    let raw=unsafe{libc::syscall(libc::SYS_openat2,root.as_raw_fd(),path.as_ptr(),&how,std::mem::size_of::<OpenHow>())};
+    if raw<0{
+        return Err(if matches!(io::Error::last_os_error().raw_os_error(),Some(libc::ENOSYS|libc::EINVAL)){Error::UnsupportedKernel}else{Error::UnsafePath})
+    }
+    Ok(unsafe{File::from_raw_fd(raw as i32)})
+}
+fn allowed_owner(m:&fs::Metadata)->bool{(m.uid()==0||m.uid()==owner())&&m.mode()&0o022==0}
+fn bound_pin(candidate:&ReviewedPath,directory:bool)->Result<(BoundPath,File)>{
+    if !reviewed_path(&candidate.path)||!reviewed_path(&candidate.canonical)
+        ||candidate.path.canonicalize().map_err(|_|Error::UnsafePath)?!=candidate.canonical{return Err(Error::UnsafePath)}
+    let fd=pin_absolute(&candidate.canonical,directory)?;
+    let md=fd.metadata().map_err(|_|Error::UnsafePath)?;
+    if !allowed_owner(&md)||if directory{!md.is_dir()}else{!md.is_file()} {return Err(Error::UnsafePath)}
+    Ok((BoundPath{path:candidate.path.clone(),canonical:candidate.canonical.clone(),identity:Identity::from(&md)},fd))
+}
+fn reopen(bound:&BoundPath,directory:bool)->Result<File>{
+    let candidate=ReviewedPath{path:bound.path.clone(),canonical:bound.canonical.clone()};
+    let (fresh,fd)=bound_pin(&candidate,directory)?;
+    if &fresh!=bound{return Err(Error::Changed)}
+    Ok(fd)
+}
+fn hash_pinned(fd:&File,expected:&Identity,limit:u64)->Result<String>{
+    if expected.len>limit{return Err(Error::Capacity)}
+    let mut f=File::open(format!("/proc/self/fd/{}",fd.as_raw_fd())).map_err(|_|Error::UnsafePath)?;
+    if Identity::from(&f.metadata().map_err(|_|Error::UnsafePath)?)!=*expected{return Err(Error::Changed)}
+    let mut hash=Sha256::new();let mut count=0u64;let mut buf=[0u8;65536];
+    loop{let n=f.read(&mut buf).map_err(|_|Error::Storage)?;if n==0{break}
+        count+=n as u64;if count>limit{return Err(Error::Capacity)}hash.update(&buf[..n]);}
+    if count!=expected.len||Identity::from(&f.metadata().map_err(|_|Error::Storage)?)!=*expected{return Err(Error::Changed)}
+    Ok(format!("{:x}",hash.finalize()))
+}
+fn bind_dir(v:&ReviewedPath)->Result<BoundPath>{Ok(bound_pin(v,true)?.0)}
+fn bind_dirs(values:&[ReviewedPath])->Result<Vec<BoundPath>>{
+    if values.len()>MAX_PATHS{return Err(Error::Capacity)}
+    let mut paths=Vec::new();let mut seen=std::collections::BTreeSet::new();
+    for v in values{if !seen.insert(v.path.clone()){return Err(Error::InvalidProfile)}paths.push(bind_dir(v)?);}
+    Ok(paths)
+}
+impl RuntimeProfile{
+    /// Trusted local review only. No filesystem search or PATH discovery.
+    pub fn review_local(id:&str,paths:&[ReviewedPath],pythonpath:&[ReviewedPath],venv:Option<&ReviewedPath>,tools:&[ReviewedTool])->Result<Self>{
+        if !valid_id(id)||paths.is_empty()||tools.is_empty()||tools.len()>MAX_TOOLS{return Err(Error::InvalidProfile)}
+        let path=bind_dirs(paths)?;let pythonpath=bind_dirs(pythonpath)?;
+        let venv=if let Some(candidate)=venv{
+            let root=bind_dir(candidate)?;
+            let cfg=ReviewedPath{path:root.path.join("pyvenv.cfg"),canonical:root.canonical.join("pyvenv.cfg")};
+            let (config,fd)=bound_pin(&cfg,false)?;
+            let config_sha256=hash_pinned(&fd,&config.identity,64*1024)?;
+            Some(BoundVenv{root,config,config_sha256})
+        }else{None};
+        let mut aliases=std::collections::BTreeSet::new();let mut reviewed=Vec::new();
+        for t in tools{
+            if !alias_ok(&t.alias)||!aliases.insert(t.alias.clone()){return Err(Error::InvalidProfile)}
+            let (file,fd)=bound_pin(&t.executable,false)?;
+            if file.identity.mode&0o111==0||file.identity.mode&0o6000!=0{return Err(Error::UnsafePath)}
+            let sha256=hash_pinned(&fd,&file.identity,MAX_BINARY)?;
+            reviewed.push(BoundTool{alias:t.alias.clone(),file,sha256});
+        }
+        let profile=Self{version:VERSION,id:id.into(),path,pythonpath,venv,tools:reviewed};
+        profile.verify_identities()?;
+        Ok(profile)
+    }
+    pub fn digest(&self)->Result<String>{
+        let serialized=serde_json::to_vec(self).map_err(|_|Error::Storage)?;
+        if serialized.len()>MAX_PROFILE{return Err(Error::Capacity)}
+        Ok(sha(&serialized))
+    }
+    pub fn verify_identities(&self)->Result<()>{
+        if self.version!=VERSION||!valid_id(&self.id)||self.path.is_empty()||self.path.len()>MAX_PATHS
+            ||self.pythonpath.len()>MAX_PATHS||self.tools.is_empty()||self.tools.len()>MAX_TOOLS{return Err(Error::InvalidProfile)}
+        let mut aliases=std::collections::BTreeSet::new();
+        for dirs in [&self.path,&self.pythonpath]{
+            let mut seen=std::collections::BTreeSet::new();
+            for path in dirs{if !seen.insert(&path.path){return Err(Error::InvalidProfile)}reopen(path,true)?;}
+        }
+        if let Some(v)=&self.venv{
+            reopen(&v.root,true)?;
+            if v.config.path!=v.root.path.join("pyvenv.cfg")||v.config.canonical!=v.root.canonical.join("pyvenv.cfg"){
+                return Err(Error::InvalidProfile)
+            }
+            let fd=reopen(&v.config,false)?;
+            if hash_pinned(&fd,&v.config.identity,64*1024)?!=v.config_sha256{return Err(Error::Changed)}
+        }
+        for t in &self.tools{
+            if !alias_ok(&t.alias)||!aliases.insert(&t.alias)||!valid_hash(&t.sha256)
+                ||t.file.identity.mode&0o111==0||t.file.identity.mode&0o6000!=0{return Err(Error::InvalidProfile)}
+            reopen(&t.file,false)?;
+        }
+        Ok(())
+    }
+    fn tool_pin(&self,alias:&str)->Result<(&BoundTool,File)>{
+        self.verify_identities()?;
+        let t=self.tools.iter().find(|t|t.alias==alias).ok_or(Error::InvalidRequest)?;
+        let pin=reopen(&t.file,false)?;
+        if hash_pinned(&pin,&t.file.identity,MAX_BINARY)?!=t.sha256{return Err(Error::Changed)}
+        Ok((t,pin))
+    }
+    fn apply_env(&self,cmd:&mut Command)->Result<()>{
+        let join=|items:&[BoundPath]|std::env::join_paths(items.iter().map(|p|&p.path)).map_err(|_|Error::InvalidProfile);
+        cmd.env_clear().env("PATH",join(&self.path)?).env("LC_ALL","C");
+        if !self.pythonpath.is_empty(){cmd.env("PYTHONPATH",join(&self.pythonpath)?);}
+        if let Some(v)=&self.venv{cmd.env("VIRTUAL_ENV",&v.root.path);}
+        // No HOME, CLASP credentials, tokens, arbitrary inherited environment,
+        // shell rc, LD_LIBRARY_PATH or generic provider config.
+        Ok(())
+    }
+}
+
+/// Exact local-reviewed per-tool request. There is no protocol mapping or
+/// automatic remote admission. Canonical fingerprint includes profile digest,
+/// tool, all arguments, initial cwd, timeout, and unique ID.
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolRequest {
+    pub id:String,pub profile_digest:String,pub tool:String,pub args:Vec<String>,
+    pub cwd:String,pub timeout_seconds:u64,
+}
+fn cwd_ok(s:&str)->bool{
+    if s=="."{return true}
+    !s.is_empty()&&s.len()<=1024&&!s.starts_with('/')&&!s.contains('\\')&&!s.chars().any(char::is_control)
+        &&s.split('/').all(|part|!part.is_empty()&&!part.starts_with('.')&&!part.contains(':'))
+}
+impl ToolRequest{
+    fn validate(&self)->Result<()>{
+        if !valid_id(&self.id)||!valid_hash(&self.profile_digest)||!alias_ok(&self.tool)||!cwd_ok(&self.cwd)
+            ||!(1..=120).contains(&self.timeout_seconds)||self.args.len()>32||self.args.iter().any(|a|a.len()>4096||a.chars().any(char::is_control))
+            ||self.args.iter().map(String::len).sum::<usize>()>16_384{return Err(Error::InvalidRequest)}
+        Ok(())
+    }
+    pub fn fingerprint(&self)->Result<String>{
+        self.validate()?;Ok(sha(&serde_json::to_vec(self).map_err(|_|Error::Storage)?))
+    }
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub enum Stop{Completed,Timeout,OutputLimit,SpawnError,SupervisionError}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub struct ToolReceipt{
+    pub id:String,pub fingerprint:String,pub profile_digest:String,pub tool:String,pub stop:Stop,
+    pub exit_code:Option<i32>,pub signal:Option<i32>,pub elapsed_ms:u64,pub stdout:String,pub stderr:String,
+    pub bytes_observed:usize,pub truncated:bool,pub redacted:bool,pub cleanup_incomplete:bool,
+}
+fn private_dir(path:&Path)->Result<()>{
+    let m=fs::symlink_metadata(path).map_err(|_|Error::UnsafeState)?;
+    if !path.is_absolute()||path.canonicalize().map_err(|_|Error::UnsafeState)?!=path||!m.is_dir()||m.uid()!=owner()
+        ||m.permissions().mode()&0o777!=0o700{return Err(Error::UnsafeState)}
+    Ok(())
+}
+fn private_file(path:&Path)->Result<()>{
+    let m=fs::symlink_metadata(path).map_err(|_|Error::UnsafeState)?;
+    if !m.is_file()||m.uid()!=owner()||m.nlink()!=1||m.permissions().mode()&0o777!=0o600{return Err(Error::UnsafeState)}
+    Ok(())
+}
+fn new_private(path:&Path,data:&[u8])->Result<()>{
+    let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC)
+        .open(path).map_err(|_|Error::Storage)?;
+    f.write_all(data).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)
+}
+fn read_private(path:&Path,limit:usize)->Result<Vec<u8>>{
+    private_file(path)?;
+    let before=fs::symlink_metadata(path).map_err(|_|Error::UnsafeState)?;
+    if before.len()>limit as u64{return Err(Error::Capacity)}
+    let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC)
+        .open(path).map_err(|_|Error::UnsafeState)?;
+    if Identity::from(&f.metadata().map_err(|_|Error::UnsafeState)?)!=Identity::from(&before){return Err(Error::Changed)}
+    let mut data=Vec::new();f.take((limit+1) as u64).read_to_end(&mut data).map_err(|_|Error::Storage)?;
+    if data.len()>limit{return Err(Error::Capacity)}Ok(data)
+}
+fn prep(conn:&Connection)->Result<()>{
+    conn.busy_timeout(Duration::from_secs(3))?;conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;Ok(())
+}
+pub struct ProfileRunner{root:PathBuf,doc:String,digest:String,profile:RuntimeProfile,conn:Connection}
+impl ProfileRunner{
+    pub fn create(root:&Path,expected_doc:&str,profile:RuntimeProfile)->Result<Self>{
+        if !valid_doc(expected_doc){return Err(Error::WrongDocument)}
+        if !root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|v|v.starts_with("rust-runtime-"))
+            ||root.parent().ok_or(Error::UnsafeState)?.canonicalize().map_err(|_|Error::UnsafeState)?!=root.parent().unwrap(){
+            return Err(Error::UnsafeState)
+        }
+        profile.verify_identities()?;let digest=profile.digest()?;
+        fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::UnsafeState)?;
+        private_dir(root)?;
+        fs::DirBuilder::new().mode(0o700).create(root.join("workspace")).map_err(|_|Error::Storage)?;
+        new_private(&root.join("identity"),format!("{MARKER}\n{expected_doc}\n{digest}\n").as_bytes())?;
+        let raw=serde_json::to_vec(&profile).map_err(|_|Error::Storage)?;
+        new_private(&root.join("profile.json"),&raw)?;
+        new_private(&root.join(DB),b"")?;
+        let conn=Connection::open(root.join(DB))?;prep(&conn)?;
+        conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE identity(marker TEXT NOT NULL,doc TEXT NOT NULL,profile TEXT NOT NULL);
+          CREATE TABLE grants(grant_id TEXT UNIQUE NOT NULL,id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,request TEXT NOT NULL,
+            expires INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('APPROVED','RUNNING','TERMINAL')),receipt TEXT);")?;
+        conn.execute("INSERT INTO identity VALUES (?1,?2,?3)",params![MARKER,expected_doc,digest])?;
+        File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+        Ok(Self{root:root.to_owned(),doc:expected_doc.into(),digest,profile,conn})
+    }
+    pub fn open(root:&Path,expected_doc:&str,expected_digest:&str)->Result<Self>{
+        if !valid_doc(expected_doc)||!valid_hash(expected_digest){return Err(Error::WrongDocument)}
+        private_dir(root)?;
+        if read_private(&root.join("identity"),512)?!=format!("{MARKER}\n{expected_doc}\n{expected_digest}\n").as_bytes(){return Err(Error::WrongDocument)}
+        let profile:RuntimeProfile=serde_json::from_slice(&read_private(&root.join("profile.json"),MAX_PROFILE)?).map_err(|_|Error::InvalidProfile)?;
+        if profile.digest()?!=expected_digest{return Err(Error::Changed)}profile.verify_identities()?;
+        private_file(&root.join(DB))?;
+        for suffix in ["-journal","-wal","-shm"]{
+            let p=root.join(format!("{DB}{suffix}"));
+            match fs::symlink_metadata(&p){Ok(_)=>private_file(&p)?,Err(e) if e.kind()==io::ErrorKind::NotFound=>(),Err(_)=>return Err(Error::UnsafeState)}
+        }
+        let conn=Connection::open_with_flags(root.join(DB),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        prep(&conn)?;
+        let count:i64=conn.query_row("SELECT count(*) FROM identity WHERE marker=?1 AND doc=?2 AND profile=?3",params![MARKER,expected_doc,expected_digest],|r|r.get(0))?;
+        let total:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;
+        if count!=1||total!=1{return Err(Error::WrongDocument)}
+        private_dir(&root.join("workspace"))?;
+        Ok(Self{root:root.to_owned(),doc:expected_doc.into(),digest:expected_digest.into(),profile,conn})
+    }
+    pub fn workspace(&self)->PathBuf{self.root.join("workspace")}
+    pub fn profile_digest(&self)->&str{&self.digest}
+    fn checked_profile(&self)->Result<()>{
+        private_dir(&self.root)?;
+        if read_private(&self.root.join("identity"),512)?!=format!("{MARKER}\n{}\n{}\n",self.doc,self.digest).as_bytes(){return Err(Error::Changed)}
+        let current:RuntimeProfile=serde_json::from_slice(&read_private(&self.root.join("profile.json"),MAX_PROFILE)?).map_err(|_|Error::InvalidProfile)?;
+        if current.digest()?!=self.digest||current!=self.profile{return Err(Error::Changed)}
+        current.verify_identities()
+    }
+    fn cwd_pin(&self,cwd:&str)->Result<File>{
+        if !cwd_ok(cwd){return Err(Error::UnsafePath)}
+        let root=self.workspace();private_dir(&root)?;
+        let base=pin_absolute(&root,true)?;
+        let relative=CString::new(cwd).map_err(|_|Error::UnsafePath)?;
+        // Staging cwd must not traverse mounts, symlinks or magic links.
+        let how=OpenHow{flags:(libc::O_PATH|libc::O_DIRECTORY|libc::O_CLOEXEC) as u64,mode:0,resolve:0x01|0x02|0x04|0x08};
+        let raw=unsafe{libc::syscall(libc::SYS_openat2,base.as_raw_fd(),relative.as_ptr(),&how,std::mem::size_of::<OpenHow>())};
+        if raw<0{return Err(Error::UnsafePath)}
+        let pin=unsafe{File::from_raw_fd(raw as i32)};
+        let md=pin.metadata().map_err(|_|Error::UnsafePath)?;
+        if md.uid()!=owner()||md.mode()&0o022!=0{return Err(Error::UnsafePath)}
+        Ok(pin)
+    }
+    /// Trusted local approval only; never create a grant from a Doc automatically.
+    pub fn approve_local(&mut self,grant_id:&str,reviewed:&ToolRequest,expires_at:u64)->Result<()>{
+        let now=unix_now()?;let fp=reviewed.fingerprint()?;
+        if !valid_id(grant_id)||reviewed.profile_digest!=self.digest||expires_at<=now||expires_at-now>MAX_TTL{return Err(Error::InvalidRequest)}
+        self.checked_profile()?;self.profile.tool_pin(&reviewed.tool)?;self.cwd_pin(&reviewed.cwd)?;
+        let payload=serde_json::to_string(reviewed).map_err(|_|Error::Storage)?;
+        let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let used:i64=tx.query_row("SELECT count(*) FROM grants",[],|r|r.get(0))?;
+        if used>=MAX_GRANTS{return Err(Error::Capacity)}
+        let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE grant_id=?1 OR id=?2)",params![grant_id,reviewed.id],|r|r.get(0))?;
+        if exists{return Err(Error::Consumed)}
+        tx.execute("INSERT INTO grants VALUES (?1,?2,?3,?4,?5,'APPROVED',NULL)",params![grant_id,reviewed.id,fp,payload,expires_at])?;
+        tx.commit()?;Ok(())
+    }
+    pub fn receipt(&self,id:&str)->Result<Option<ToolReceipt>>{
+        if !valid_id(id){return Err(Error::InvalidRequest)}
+        let row:Option<(String,Option<String>)>=self.conn.query_row("SELECT state,receipt FROM grants WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        match row{
+            Some((s,Some(raw))) if s=="TERMINAL"=>serde_json::from_str(&raw).map(Some).map_err(|_|Error::Storage),
+            Some((s,None)) if s=="APPROVED"=>Ok(None),Some((s,_)) if s=="RUNNING"=>Err(Error::Uncertain),
+            None=>Err(Error::MissingApproval),_=>Err(Error::Storage)
+        }
+    }
+    pub fn execute(&mut self,doc:&str,request:&ToolRequest)->Result<ToolReceipt>{
+        if doc!=self.doc{return Err(Error::WrongDocument)}
+        let fp=request.fingerprint()?;
+        if request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
+        self.checked_profile()?;
+        let (tool,pin)=self.profile.tool_pin(&request.tool)?;
+        let cwd=self.cwd_pin(&request.cwd)?;
+        let now=unix_now()?;
+        let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous:Option<(String,String,u64,String)>=tx.query_row("SELECT fingerprint,request,expires,state FROM grants WHERE id=?1",[&request.id],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let (bound_fp,local_raw,expires,state)=previous.ok_or(Error::MissingApproval)?;
+        let local:ToolRequest=serde_json::from_str(&local_raw).map_err(|_|Error::Storage)?;
+        if state=="RUNNING"{return Err(Error::Uncertain)}if state!="APPROVED"{return Err(Error::Consumed)}
+        if expires<=now{return Err(Error::Expired)}
+        if &local!=request||bound_fp!=fp||local.fingerprint()?!=fp{return Err(Error::GrantMismatch)}
+        if tx.execute("UPDATE grants SET state='RUNNING' WHERE id=?1 AND state='APPROVED'",[&request.id])?!=1{return Err(Error::Consumed)}
+        tx.commit()?;
+        // Actual command arguments are loaded from the local stored approval.
+        let receipt=supervise(&self.profile,tool,&pin,&cwd,&local,&fp);
+        let raw=serde_json::to_string(&receipt).map_err(|_|Error::Uncertain)?;
+        let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("UPDATE grants SET state='TERMINAL',receipt=?1 WHERE id=?2 AND state='RUNNING'",params![raw,request.id])?!=1{return Err(Error::Uncertain)}
+        tx.commit()?;Ok(receipt)
+    }
+}
+
+fn kill_group(pid:u32)->io::Result<()>{
+    let rc=unsafe{libc::kill(-(pid as i32),libc::SIGKILL)};
+    if rc==0||io::Error::last_os_error().raw_os_error()==Some(libc::ESRCH){Ok(())}else{Err(io::Error::last_os_error())}
+}
+fn exited_unreaped(pid:u32)->io::Result<bool>{
+    let mut info=std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    if unsafe{libc::waitid(libc::P_PID,pid as libc::id_t,info.as_mut_ptr(),libc::WEXITED|libc::WNOHANG|libc::WNOWAIT)}==0{
+        Ok(unsafe{info.assume_init().si_pid()}!=0)
+    }else{Err(io::Error::last_os_error())}
+}
+fn nonblocking<T:AsRawFd>(s:&T)->io::Result<()>{
+    let fd=s.as_raw_fd();let flags=unsafe{libc::fcntl(fd,libc::F_GETFL)};
+    if flags<0||unsafe{libc::fcntl(fd,libc::F_SETFL,flags|libc::O_NONBLOCK)}<0{Err(io::Error::last_os_error())}else{Ok(())}
+}
+fn drain<R:Read>(pipe:&mut R,out:&mut Vec<u8>,count:&mut usize)->io::Result<bool>{
+    let mut buf=[0u8;4096];
+    for _ in 0..8{match pipe.read(&mut buf){
+        Ok(0)=>return Ok(true),Ok(n)=>{let keep=MAX_OUTPUT.saturating_sub(*count).min(n);out.extend_from_slice(&buf[..keep]);*count+=n;if *count>HARD_OUTPUT{return Ok(false)}},
+        Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(false),Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,Err(e)=>return Err(e),
+    }}
+    Ok(false)
+}
+fn terminate(child:&mut Child)->(Option<i32>,Option<i32>,bool){
+    let group=kill_group(child.id()).is_ok();if !group{let _=child.kill();}
+    match child.wait(){Ok(s)=>(s.code(),s.signal(),group),Err(_)=>(None,None,false)}
+}
+fn credential_marker(bytes:&[u8])->bool{
+    let lower=bytes.to_ascii_lowercase();
+    [b"private key-----".as_slice(),b"refresh_token",b"access_token",b"client_secret",b"authorization: bearer",
+        b"api_key",b"password=",b"github_pat_",b"ghp_",b"ya29."].iter().any(|x|lower.windows(x.len()).any(|w|w==*x))
+}
+fn bounded_lossy(data:&[u8],max:usize)->(String,bool){
+    let mut s=String::from_utf8_lossy(data).into_owned();let truncated=s.len()>max;
+    if truncated{let mut n=max;while !s.is_char_boundary(n){n-=1}s.truncate(n)}
+    (s,truncated)
+}
+fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str)->ToolReceipt{
+    let start=Instant::now();
+    let mut receipt=ToolReceipt{id:local.id.clone(),fingerprint:fp.into(),profile_digest:local.profile_digest.clone(),
+        tool:local.tool.clone(),stop:Stop::SpawnError,exit_code:None,signal:None,elapsed_ms:0,stdout:String::new(),stderr:String::new(),
+        bytes_observed:0,truncated:false,redacted:false,cleanup_incomplete:false};
+    // Pinned fd path prevents swapping the executable between validation and
+    // exec. Lexical argv[0] is supplied when possible for interpreter semantics.
+    // Shebang interpreter needs the pinned descriptor to survive exec; this
+    // intentionally leaks ONLY the approved executable descriptor to the child.
+    let execfd=pin.as_raw_fd();let cwd_fd=cwd.as_raw_fd();
+    let mut cmd=Command::new(format!("/proc/self/fd/{execfd}"));
+    cmd.arg0(&tool.file.path).args(&local.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    if profile.apply_env(&mut cmd).is_err(){return receipt}
+    unsafe{cmd.pre_exec(move||{
+        if libc::fchdir(cwd_fd)!=0{return Err(io::Error::last_os_error())}
+        let flags=libc::fcntl(execfd,libc::F_GETFD);
+        if flags<0||libc::fcntl(execfd,libc::F_SETFD,flags&!libc::FD_CLOEXEC)<0{return Err(io::Error::last_os_error())}
+        Ok(())
+    });}
+    let mut child=match cmd.spawn(){Ok(c)=>c,Err(_)=>return receipt};
+    let mut stdout=child.stdout.take().expect("stdout configured");let mut stderr=child.stderr.take().expect("stderr configured");
+    if nonblocking(&stdout).is_err()||nonblocking(&stderr).is_err(){
+        let (code,signal,_)=terminate(&mut child);receipt.exit_code=code;receipt.signal=signal;receipt.stop=Stop::SupervisionError;return receipt
+    }
+    let mut out=Vec::new();let mut err=Vec::new();let mut count=0;let mut oe=false;let mut ee=false;
+    let stop=loop{
+        if start.elapsed()>=Duration::from_secs(local.timeout_seconds){break Stop::Timeout}
+        if !oe{match drain(&mut stdout,&mut out,&mut count){Ok(v)=>oe=v,Err(_)=>break Stop::SupervisionError}}
+        if count>HARD_OUTPUT{break Stop::OutputLimit}
+        if !ee{match drain(&mut stderr,&mut err,&mut count){Ok(v)=>ee=v,Err(_)=>break Stop::SupervisionError}}
+        if count>HARD_OUTPUT{break Stop::OutputLimit}
+        match exited_unreaped(child.id()){Ok(true)=>break Stop::Completed,Ok(false)=>thread::sleep(Duration::from_millis(2)),
+            Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,Err(_)=>break Stop::SupervisionError}
+    };
+    let (code,signal,group)=terminate(&mut child);
+    receipt.exit_code=code;receipt.signal=signal;receipt.stop=if group{stop}else{Stop::SupervisionError};
+    let cleanup=Instant::now();
+    while (!oe||!ee)&&count<=HARD_OUTPUT&&cleanup.elapsed()<Duration::from_millis(100){
+        if !oe{match drain(&mut stdout,&mut out,&mut count){Ok(v)=>oe=v,Err(_)=>break}}
+        if count>HARD_OUTPUT{break}
+        if !ee{match drain(&mut stderr,&mut err,&mut count){Ok(v)=>ee=v,Err(_)=>break}}
+        if !oe||!ee{thread::sleep(Duration::from_millis(1))}
+    }
+    if count>HARD_OUTPUT{receipt.stop=Stop::OutputLimit}
+    receipt.cleanup_incomplete=(!oe||!ee)&&count<=HARD_OUTPUT;
+    receipt.elapsed_ms=start.elapsed().as_millis().min(u64::MAX as u128) as u64;receipt.bytes_observed=count;
+    receipt.truncated=count>MAX_OUTPUT||receipt.cleanup_incomplete;
+    receipt.redacted=credential_marker(&[out.as_slice(),err.as_slice()].concat());
+    if receipt.redacted{receipt.stdout="[output suppressed: credential-like marker]".into();}
+    else{
+        let (a,ta)=bounded_lossy(&out,MAX_OUTPUT);let (b,tb)=bounded_lossy(&err,MAX_OUTPUT-a.len());
+        receipt.stdout=a;receipt.stderr=b;receipt.truncated|=ta||tb;
+    }
+    receipt
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::{os::unix::fs::symlink,sync::atomic::{AtomicUsize,Ordering}};
+    static NEXT:AtomicUsize=AtomicUsize::new(0);
+    const DOC:&str="synthetic-runtime-profile-doc";
+    struct Temp(PathBuf);
+    impl Temp{
+        fn new()->Self{
+            let n=NEXT.fetch_add(1,Ordering::Relaxed);
+            let root=std::env::temp_dir().canonicalize().unwrap().join(format!("runtime-profile-tests-{}-{n}",std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            Self(root)
+        }
+        fn mkdir(&self,name:&str)->PathBuf{
+            let p=self.0.join(name);fs::DirBuilder::new().mode(0o700).create(&p).unwrap();p
+        }
+        fn executable(&self,name:&str,script:&str)->PathBuf{
+            let p=self.0.join(name);fs::write(&p,script).unwrap();fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();p
+        }
+        fn profile(&self)->RuntimeProfile{
+            let bin=self.mkdir("bin");
+            let script=self.executable("bin/fake-tool","#!/bin/sh\nprintf '%s|%s|%s' \"$1\" \"${HOME-unset}\" \"${GOOGLE_APPLICATION_CREDENTIALS-unset}\"\n");
+            RuntimeProfile::review_local("profile-test01",&[review(&bin)],&[],None,
+              &[ReviewedTool{alias:"fake".into(),executable:review(&script)}]).unwrap()
+        }
+        fn runner(&self,p:RuntimeProfile)->ProfileRunner{
+            ProfileRunner::create(&self.0.join("rust-runtime-stage"),DOC,p).unwrap()
+        }
+    }
+    impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    fn review(p:&Path)->ReviewedPath{ReviewedPath{path:p.to_owned(),canonical:p.canonicalize().unwrap()}}
+    fn request(r:&ProfileRunner,id:&str,arg:&str)->ToolRequest{
+        ToolRequest{id:id.into(),profile_digest:r.profile_digest().into(),tool:"fake".into(),
+            args:vec![arg.into()],cwd:".".into(),timeout_seconds:5}
+    }
+    #[test]
+    fn exact_tool_profile_argv_env_and_one_use_receipt(){
+        if std::env::var_os("RUNTIME_PROFILE_ENV_TEST_CHILD").is_none(){
+            let name=format!("{}::exact_tool_profile_argv_env_and_one_use_receipt",module_path!().split_once("::").unwrap().1);
+            let status=Command::new(std::env::current_exe().unwrap()).args(["--exact",&name])
+                .env("RUNTIME_PROFILE_ENV_TEST_CHILD","1").env("HOME","synthetic-home")
+                .env("GOOGLE_APPLICATION_CREDENTIALS","synthetic-secret-path").status().unwrap();
+            assert!(status.success());return
+        }
+        let tmp=Temp::new();let profile=tmp.profile();let mut runner=tmp.runner(profile);
+        let r=request(&runner,"runtime-request01","literal ; not shell");
+        runner.approve_local("grant-runtime01",&r,unix_now().unwrap()+120).unwrap();
+        let mut forged=r.clone();forged.args=vec!["different".into()];
+        assert_eq!(runner.execute(DOC,&forged).unwrap_err(),Error::GrantMismatch);
+        let result=runner.execute(DOC,&r).unwrap();
+        assert_eq!(result.stop,Stop::Completed);assert_eq!(result.exit_code,Some(0));
+        assert_eq!(result.stdout,"literal ; not shell|unset|unset");
+        assert_eq!(runner.execute(DOC,&r).unwrap_err(),Error::Consumed);
+        let digest=runner.profile_digest().to_owned();drop(runner);
+        let mut runner=ProfileRunner::open(&tmp.0.join("rust-runtime-stage"),DOC,&digest).unwrap();
+        assert_eq!(runner.receipt(&r.id).unwrap(),Some(result));
+        assert_eq!(runner.execute(DOC,&r).unwrap_err(),Error::Consumed);
+    }
+    #[test]
+    fn explicit_paths_symlink_targets_venv_and_env_keys(){
+        let tmp=Temp::new();let actual=tmp.mkdir("real-bin");let venv=tmp.mkdir("venv");
+        let bin=tmp.mkdir("venv/bin");let imports=tmp.mkdir("imports");
+        fs::write(venv.join("pyvenv.cfg"),"home = /synthetic\n").unwrap();
+        let tool=tmp.executable("real-bin/fake","#!/bin/sh\nprintf '%s|%s|%s' \"$VIRTUAL_ENV\" \"$PYTHONPATH\" \"$PATH\"\n");
+        symlink(&tool,bin.join("fake")).unwrap();
+        let profile=RuntimeProfile::review_local("profile-venv01",&[review(&bin),review(&actual)],&[review(&imports)],Some(&review(&venv)),
+            &[ReviewedTool{alias:"fake".into(),executable:review(&bin.join("fake"))}]).unwrap();
+        assert_eq!(profile.tools[0].file.canonical,tool);
+        let env=profile.clone();let mut runner=tmp.runner(profile);
+        let r=request(&runner,"runtime-venv01","unused");
+        runner.approve_local("grant-venv01",&r,unix_now().unwrap()+60).unwrap();
+        let receipt=runner.execute(DOC,&r).unwrap();
+        assert_eq!(receipt.stop,Stop::Completed);
+        assert_eq!(receipt.stdout,format!("{}|{}|{}:{}",venv.display(),imports.display(),bin.display(),actual.display()));
+        // No alias auto-discovery. Canonical target has to be approved exactly.
+        let wrong=ReviewedPath{path:bin.join("fake"),canonical:actual.join("wrong")};
+        assert!(RuntimeProfile::review_local("profile-invalid01",&[review(&bin)],&[],None,&[ReviewedTool{alias:"fake".into(),executable:wrong}]).is_err());
+        fs::write(venv.join("pyvenv.cfg"),"home = /changed\n").unwrap();
+        assert!(env.verify_identities().is_err());
+    }
+    #[test]
+    fn binary_or_symlink_change_after_approval_denied_no_replay(){
+        let tmp=Temp::new();let profile=tmp.profile();let mut runner=tmp.runner(profile);
+        let r=request(&runner,"runtime-change01","ok");runner.approve_local("grant-change01",&r,unix_now().unwrap()+60).unwrap();
+        fs::write(tmp.0.join("bin/fake-tool"),"#!/bin/sh\nprintf changed\n").unwrap();
+        assert!(matches!(runner.execute(DOC,&r),Err(Error::Changed|Error::UnsafePath)));
+        assert_eq!(runner.receipt(&r.id).unwrap(),None);
+    }
+    #[test]
+    fn profile_file_change_and_wrong_digest_or_doc_refused(){
+        let tmp=Temp::new();let profile=tmp.profile();let mut runner=tmp.runner(profile);
+        let r=request(&runner,"runtime-profile01","safe");runner.approve_local("grant-profile01",&r,unix_now().unwrap()+60).unwrap();
+        let mut changed=r.clone();changed.profile_digest="a".repeat(64);
+        assert_eq!(runner.execute(DOC,&changed).unwrap_err(),Error::GrantMismatch);
+        assert_eq!(runner.execute("wrong-test-doc-12345",&r).unwrap_err(),Error::WrongDocument);
+        let mut profile=runner.profile.clone();profile.id="another-profile".into();
+        fs::write(runner.root.join("profile.json"),serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert_eq!(runner.execute(DOC,&r).unwrap_err(),Error::Changed);
+        let digest=runner.digest.clone();drop(runner);
+        assert!(matches!(ProfileRunner::open(&tmp.0.join("rust-runtime-stage"),DOC,&digest),Err(Error::Changed)));
+    }
+    #[test]
+    fn expiry_and_uncertain_claim_never_replayed(){
+        let tmp=Temp::new();let profile=tmp.profile();let mut runner=tmp.runner(profile);
+        let r=request(&runner,"runtime-expire01","safe");runner.approve_local("grant-expire01",&r,unix_now().unwrap()+60).unwrap();
+        runner.conn.execute("UPDATE grants SET expires=1 WHERE id=?1",[&r.id]).unwrap();
+        assert_eq!(runner.execute(DOC,&r).unwrap_err(),Error::Expired);
+        let r=request(&runner,"runtime-interrupt01","safe");runner.approve_local("grant-interrupt01",&r,unix_now().unwrap()+60).unwrap();
+        runner.conn.execute("UPDATE grants SET state='RUNNING' WHERE id=?1",[&r.id]).unwrap();
+        let digest=runner.digest.clone();drop(runner);
+        let mut runner=ProfileRunner::open(&tmp.0.join("rust-runtime-stage"),DOC,&digest).unwrap();
+        assert_eq!(runner.execute(DOC,&r).unwrap_err(),Error::Uncertain);
+        assert_eq!(runner.receipt(&r.id).unwrap_err(),Error::Uncertain);
+        assert_eq!(runner.approve_local("grant-new-001",&r,unix_now().unwrap()+60).unwrap_err(),Error::Consumed);
+    }
+    #[test]
+    fn unsafe_paths_and_directory_tamper_fail_closed(){
+        let tmp=Temp::new();let profile=tmp.profile();
+        let other=tmp.mkdir("unreviewed");
+        let wrong=ReviewedPath{path:tmp.0.join("bin/fake-tool"),canonical:other};
+        assert!(RuntimeProfile::review_local("profile-wrong01",&[review(&tmp.0.join("bin"))],&[],None,&[ReviewedTool{alias:"fake".into(),executable:wrong}]).is_err());
+        fs::set_permissions(tmp.0.join("bin"),fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(profile.verify_identities().is_err());
+        let mut bad=ToolRequest{id:"runtime-invalid01".into(),profile_digest:"a".repeat(64),tool:"fake".into(),args:vec![],cwd:"../other".into(),timeout_seconds:5};
+        assert!(bad.fingerprint().is_err());bad.cwd=".".into();bad.args=vec!["bad\0arg".into()];
+        assert!(bad.fingerprint().is_err());
+    }
+    #[test]
+    fn timeout_and_sensitive_output_redacted(){
+        let tmp=Temp::new();let bin=tmp.mkdir("bin");
+        let tool=tmp.executable("bin/fake","#!/bin/sh\nif [ \"$1\" = timeout ]; then /bin/sleep 30 & wait; else printf 'access_token=synthetic-marker'; fi\n");
+        let profile=RuntimeProfile::review_local("profile-timeout01",&[review(&bin)],&[],None,
+            &[ReviewedTool{alias:"fake".into(),executable:review(&tool)}]).unwrap();
+        let mut runner=tmp.runner(profile);
+        let mut r=request(&runner,"runtime-timeout01","timeout");r.timeout_seconds=1;
+        runner.approve_local("grant-timeout01",&r,unix_now().unwrap()+60).unwrap();
+        let receipt=runner.execute(DOC,&r).unwrap();assert_eq!(receipt.stop,Stop::Timeout);assert_eq!(receipt.signal,Some(9));assert!(!receipt.cleanup_incomplete);
+        let r=request(&runner,"runtime-redacted01","redact");
+        runner.approve_local("grant-redacted01",&r,unix_now().unwrap()+60).unwrap();
+        let receipt=runner.execute(DOC,&r).unwrap();assert!(receipt.redacted);assert!(!receipt.stdout.contains("synthetic-marker"));
+    }
+}
