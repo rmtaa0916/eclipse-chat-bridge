@@ -403,6 +403,34 @@
       "type": "evidence",
       "description": "Stale time samples reordered due to concurrent fixture; transactional fixture ordering corrected; rollback guard unchanged",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51601543895"
+    },
+    {
+      "id": "evidence:android-proot-hidden-fixture",
+      "type": "evidence",
+      "description": "Actual Android retry: 13/19 to 15/19 passing after moving synthetic TMPDIR outside hidden component; two Root errors resolved; four Changed errors remained."
+    },
+    {
+      "id": "evidence:android-proot-metadata-probe",
+      "type": "evidence",
+      "description": "Actual tablet synthetic probe found path-stat versus pinned-FD mode discrepancy; pin-to-reopened and pin-to-direct metadata matched for synthetic ELF. Cause of large harness Changed errors not established."
+    },
+    {
+      "id": "evidence:readable-descriptor-stage",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51611495933",
+      "result": "All verification lanes succeeded for pinned readable descriptor hash/seal candidate; no Android confirmation yet."
+    },
+    {
+      "id": "evidence:readable-descriptor-arm64",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51611574693",
+      "result": "21 passed, zero failed, four child helper tests ignored on Linux ARM64. Android PRoot remains pending."
+    },
+    {
+      "id": "evidence:owner-configured-diagnostics",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51610219258",
+      "result": "Owner-configured physical root mapping and private diagnostic publisher passed native regression and all selected verification lanes; not installed on tablet."
     }
   ],
   "edges": [
@@ -750,6 +778,31 @@
       "source": "evidence:managed-fixture-clock-race",
       "target": "component:worker",
       "type": "refines"
+    },
+    {
+      "source": "evidence:android-proot-hidden-fixture",
+      "target": "component:authorization",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:android-proot-metadata-probe",
+      "target": "component:native-rust-docs-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:readable-descriptor-stage",
+      "target": "component:native-rust-docs-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:readable-descriptor-arm64",
+      "target": "component:native-rust-docs-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:owner-configured-diagnostics",
+      "target": "component:authorization",
+      "type": "supports"
     }
   ]
 }
