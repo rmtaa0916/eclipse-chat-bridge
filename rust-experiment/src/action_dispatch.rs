@@ -133,12 +133,12 @@ fn operation(action:&ExtendedAction)->&'static str{
     match action{ExtendedAction::Existing(a)=>match a{
         Action::ReadFile{..}=>"read_file",Action::ListFiles{..}=>"list_files",
         Action::ReadResult{..}=>"read_result",Action::FindResult{..}=>"find_result"},
-        ExtendedAction::Run{..}=>"run",ExtendedAction::ContextSnapshot{..}=>"context_snapshot",
+        ExtendedAction::Run{..}=>"run",ExtendedAction::RunRust{..}=>"run_rust",ExtendedAction::ContextSnapshot{..}=>"context_snapshot",
         ExtendedAction::ContextOverview{..}=>"context_overview",ExtendedAction::ContextSearch{..}=>"context_search"}
 }
 fn validate(req:&ExtendedRequest,scope:DispatchScope)->Result<()>{
     let parsed=extended::parse_extended_request(req.protocol,&req.payload.to_string()).map_err(|_|Error::InvalidRequest)?;
-    if &parsed!=req||!scope.valid_id(&req.id){return Err(Error::InvalidRequest)}
+    if &parsed!=req||!scope.valid_id(&req.id)||matches!(&req.action,ExtendedAction::RunRust{..}){return Err(Error::InvalidRequest)}
     if let DispatchScope::Legacy(p)=scope{
         if req.protocol!=p||!matches!(&req.action,ExtendedAction::Existing(_)|ExtendedAction::Run{..}){return Err(Error::InvalidRequest)}
     }

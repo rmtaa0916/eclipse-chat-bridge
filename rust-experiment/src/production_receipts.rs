@@ -282,7 +282,8 @@ impl ProductionReceiptJournal{
    let mut journal=ProductionReceiptJournal::memory(&routes).unwrap();
    let mut wire=Mock{doc:snapshot(&routes,p),writes:0,uncertain:true,conflict:false};
    let(a,v)=native_pair(p,&format!("{}-native-a",code(p)),&artifact_a);
-   let(b,w)=native_pair(p,&format!("{}-native-b",code(p)),&artifact_b);
+   let(b,mut w)=native_pair(p,&format!("{}-native-b",code(p)),&artifact_b);
+   w.status="failed".into();w.result["exit_code"]=serde_json::json!(7);
    assert!(wire.doc.runs[0].text.contains("Provider:"));
    journal.record_exact(&a,&v).unwrap();
    journal.record_exact(&a,&v).unwrap(); // exact local repeat is idempotent

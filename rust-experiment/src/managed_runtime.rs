@@ -122,7 +122,7 @@ impl ManagedScope{
    let expected_doc=if r.protocol==Protocol::Chatgpt{&self.scope.chatgpt_doc}else{&self.scope.gemini_doc};
    if !seen.insert(&r.id)||b.epoch!=self.scope.epoch||b.doc_id!=*expected_doc||b.request_id!=r.id||
       b.fingerprint!=r.fingerprint||r.device_requirement!=DeviceRequirement::Background||
-      matches!(r.action,ExtendedAction::Run{timeout_seconds,..} if timeout_seconds>60){
+      matches!(&r.action,ExtendedAction::RunRust{..})||matches!(r.action,ExtendedAction::Run{timeout_seconds,..} if timeout_seconds>60){
     return Err(Error::InvalidBatch)
    }
   }

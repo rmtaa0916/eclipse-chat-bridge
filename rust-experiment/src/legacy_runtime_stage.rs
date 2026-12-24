@@ -17,7 +17,7 @@ fn check_binding(b:&ApprovalBinding,r:&ExtendedRequest)->Result<String>{
     }
     // Keep enough lease headroom for the bounded fixture; longer requests
     // must wait for a managed heartbeat/worker implementation.
-    if matches!(r.action,ExtendedAction::Run{timeout_seconds,..} if timeout_seconds>60){return Err(Error::Scope)}
+    if matches!(&r.action,ExtendedAction::RunRust{..})||matches!(r.action,ExtendedAction::Run{timeout_seconds,..} if timeout_seconds>60){return Err(Error::Scope)}
     b.digest().map_err(|_|Error::Approval)
 }
 fn resource_gate(r:&ExtendedRequest)->Result<()> {

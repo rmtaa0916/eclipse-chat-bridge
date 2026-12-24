@@ -950,7 +950,11 @@ mod pending_review_tests{
  #[test]fn exact_selection_both_providers_no_implicit_or_historical_proposal(){for p in [Protocol::Chatgpt,Protocol::Gemini]{let a=json!({"id":"owner-review-read-01","action":"read_file","path":"demo.txt"});let b=json!({"id":"owner-review-list-02","action":"list_files","path":"demo"});let(r,d)=fixture(p,&[(p,a.clone()),(p,b)],None);let selected=select_pending_review(&r,&d,&["owner-review-read-01".into()]).unwrap();assert_eq!(selected.len(),1);assert_eq!(selected[0].payload,a);assert!(select_pending_review(&r,&d,&["not-present-01".into()]).is_err());assert!(select_pending_review(&r,&d,&["owner-review-read-01".into(),"owner-review-read-01".into()]).is_err());let(r,d)=fixture(p,&[(p,a)],Some(json!({"id":"owner-review-read-01","action":"read_file","status":"completed","result":{}})));assert!(select_pending_review(&r,&d,&["owner-review-read-01".into()]).is_err());}}
  #[test]fn native_selection_is_exact_and_never_reuses_shell_or_previous_receipt(){
   for p in [Protocol::Chatgpt,Protocol::Gemini]{
-   let payload=json!({"id":"native-review-01","action":"run_rust","artifact":"native-task","artifact_sha256":"a".repeat(64),"argv_json":"[\"hello\"]","cwd":"/root/projects/native-demo","timeout_seconds":5,"device_requirement":"background"});
+   let mut payload=json!({"id":"native-review-01","action":"run_rust","artifact":"native-task","artifact_sha256":"a".repeat(64),"argv_json":"[\"hello\"]","cwd":"/root/projects/native-demo","timeout_seconds":5,"device_requirement":"background"});
+   if p==Protocol::Gemini{
+       let id=payload.as_object_mut().unwrap().remove("id").unwrap();
+       payload["request_id"]=id;
+   }
    let(r,d)=fixture(p,&[(p,payload.clone())],None);
    let selected=select_pending_review(&r,&d,&["native-review-01".into()]).unwrap();
    assert!(matches!(selected[0].action,extended::ExtendedAction::RunRust{..}));
