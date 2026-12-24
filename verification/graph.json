@@ -431,6 +431,30 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51610219258",
       "result": "Owner-configured physical root mapping and private diagnostic publisher passed native regression and all selected verification lanes; not installed on tablet."
+    },
+    {
+      "id": "evidence:android-native-posix",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51615408254",
+      "result": "Actual Android ARM64 run: POSIX nofollow and complete descriptor identity passed. Raw openat2 signal 31; memfd executable chmod errno 13 (permission denied). Sealed dynamic execution not supported in current app environment."
+    },
+    {
+      "id": "component:owner-registered-recipes",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/installed_recipes.rs",
+        "rust-experiment/src/installed_tasks.rs",
+        "rust-experiment/src/protocol/registered.rs",
+        "rust-experiment/src/runtime_profile.rs",
+        "rust-experiment/src/production_review.rs"
+      ]
+    },
+    {
+      "id": "evidence:registered-recipe-stage-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51617030986",
+      "result": "377 library tests, 4 ignored child helpers, all six verification lanes and gate passed. Real local Git recipe and exact grant/root/profile/recipe receipt tests; no actual Docs dispatch or Android recipe execution tested."
     }
   ],
   "edges": [
@@ -802,6 +826,31 @@
     {
       "source": "evidence:owner-configured-diagnostics",
       "target": "component:authorization",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:android-native-posix",
+      "target": "component:native-rust-docs-transport",
+      "type": "refines"
+    },
+    {
+      "source": "component:owner-registered-recipes",
+      "target": "component:authorization",
+      "type": "affects"
+    },
+    {
+      "source": "component:owner-registered-recipes",
+      "target": "component:dispatch",
+      "type": "affects"
+    },
+    {
+      "source": "component:owner-registered-recipes",
+      "target": "component:docs",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:registered-recipe-stage-ci",
+      "target": "component:owner-registered-recipes",
       "type": "supports"
     }
   ]
