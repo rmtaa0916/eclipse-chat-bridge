@@ -1,0 +1,19 @@
+name: Registered fixture bootstrap check
+on:
+  push:
+    branches: [experiment/registered-fixture-bootstrap-20261225]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and validate exact bootstrap source
+        run: |
+          rustc --edition=2024 -D warnings -O rust-experiment/tools/registered_fixture_bootstrap.rs -o "$RUNNER_TEMP/registered-fixture-bootstrap"
+          printf 'a0733d0ca7e497d16b53f2ff917c0d4a3c408dabeade3a180e2e459324393c88  rust-experiment/tools/registered_fixture_bootstrap.rs\n' | sha256sum -c -
+          if "$RUNNER_TEMP/registered-fixture-bootstrap"; then exit 1; fi
