@@ -64,10 +64,12 @@ impl ProductionDispatcher{
   if recipe.selector(&r.id).map_err(|_|Error::Profile)?!=selector{return Err(Error::Conflict)}
   let profile=runner.reviewed_profile().map_err(|_|Error::Profile)?;
   let root=queue.pin_dispatch_root(proof).map_err(|_|Error::Approval)?;
-  let binding=recipe.approve_scoped_local(&mut runner,policy,proof.root_alias(),proof.grant_id(),&selector,proof.expires_at()).map_err(|_|Error::Approval)?;
+  let binding=recipe.prepare_scoped_fixture(&mut runner,policy,proof.root_alias(),proof.doc_id(),proof.grant_id(),&selector,proof.expires_at()).map_err(|_|Error::Approval)?;
   recipe.verify_scoped_ready(&runner,policy,proof.root_alias(),proof.doc_id(),&selector,&binding,proof.expires_at()).map_err(|_|Error::Approval)?;
   let b=self.prepare_local_inner(queue,proof,scope,Some(&profile))?;
-  self.conn.execute("INSERT INTO registered_bindings VALUES(?1,?2,?3,?4,?5)",params![r.id,binding.scope_digest(),recipe_digest,proof.grant_id(),runner.profile_digest()])?;
+  self.conn.execute("INSERT INTO registered_bindings VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",params![r.id,binding.scope_digest(),recipe_digest,proof.grant_id(),runner.profile_digest()])?;
+  let stored:(String,String,String,String)=self.conn.query_row("SELECT scope_digest,recipe_digest,grant_id,profile_digest FROM registered_bindings WHERE id=?1",[&r.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+  if stored!=(binding.scope_digest().into(),recipe_digest.clone(),proof.grant_id().into(),runner.profile_digest().into()){return Err(Error::Conflict)}
   Ok(PreparedAction{root,relative:proof.target_relative().ok_or(Error::Root)?.into(),proof_digest:proof.proof_digest().into(),global_digest:b.digest().map_err(|_|Error::Approval)?,dispatcher_root:self.dispatch_root_digest()?,prepared_at:Instant::now(),run:None,native:None,registered:Some(PreparedRegistered{recipe,runner,policy:policy.clone(),selector,binding})})
  }
  /// Hash profile and pin owner-approved working root before new observation.
@@ -157,7 +159,8 @@ impl ProductionDispatcher{
    let provider=code(p);let git=Path::new("/usr/bin/git");
    let review=|p:&Path|ReviewedPath{path:p.to_owned(),canonical:p.canonicalize().unwrap()};
    let profile=RuntimeProfile::review_local("registered-real-git",&[review(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:review(git)}]).unwrap();
-   let runner=ProfileRunner::create(&t.0.join(format!("rust-runtime-registered-{provider}")),routes.doc_for(p),profile).unwrap();
+   let runner_path=t.0.join(format!("rust-runtime-registered-{provider}"));
+   let runner=ProfileRunner::create(&runner_path,routes.doc_for(p),profile).unwrap();
    let digest=runner.profile_digest().to_owned();
    let root_file=t.0.join(format!("registered-roots-{provider}.json"));
    write(&root_file,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":runner.workspace(),"virtual_root":"/root/projects/fixture-root","profile_digests":[digest]}]}));
@@ -168,6 +171,10 @@ impl ProductionDispatcher{
    let recipe=OwnerRecipe::load_private(&recipe_file).unwrap();let recipe_digest=recipe.digest().to_owned();
    let proof=approve(&t.0,&mut q,p,&format!("registered-real-{provider}"),json!({"action":"run_registered","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"device_requirement":"background"}),Some(&digest));
    assert!(matches!(d.prepare_local(&mut q,&proof,&scope,None),Err(Error::Unsupported)));
+   let prep=d.prepare_registered_fixture(&mut q,&proof,&scope,&policy,recipe,runner).unwrap();
+   drop(prep); // local approval and preparation remain exactly reusable, not executable yet.
+   let runner=ProfileRunner::open(&runner_path,routes.doc_for(p),&digest).unwrap();
+   let recipe=OwnerRecipe::load_private(&recipe_file).unwrap();
    let prep=d.prepare_registered_fixture(&mut q,&proof,&scope,&policy,recipe,runner).unwrap();
    assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);
    assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
@@ -183,6 +190,12 @@ impl ProductionDispatcher{
    assert!(g.reconcile_production_receipt(&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
    let verified=d.verified_publication(&proof,&mut q,&g).unwrap();
    assert_eq!(verified.receipt(),&receipt);
+   let journal_root=t.0.join(format!("rust-prod-receipts-registered-{provider}"));
+   fs::DirBuilder::new().mode(0o700).create(&journal_root).unwrap();
+   let mut journal=crate::production_receipts::ProductionReceiptJournal::create(&journal_root,&routes).unwrap();
+   journal.record_verified(&verified).unwrap();journal.record_verified(&verified).unwrap();
+   assert_eq!(journal.pending_count(p).unwrap(),1);
+   assert!(!journal.is_confirmed(proof.doc_id(),&proof.request().id,&rd).unwrap());
    let route=Route::new(Some(CHAT),Some(GEM),proof.doc_id(),p).unwrap();
    let terminal=crate::legacy_docs_compat::bind_local_terminal(&route,proof.request(),verified.receipt()).unwrap();
    let displayed=crate::legacy_docs_compat::local_display(&route,&terminal).unwrap().to_string();

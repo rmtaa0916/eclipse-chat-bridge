@@ -152,6 +152,53 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  Ok(Cycle::Idle)
 }
 
+/// Actual isolated Docs transport for a specific owner-reviewed registered
+/// selector; no production dispatch or remote enrollment.
+pub fn cycle_registered_fixture<T:RefreshTransport>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ original:&LocalReviewRoutes,clean_release:&LocalReviewRoutes,auth:&mut AuthProvider<T>,provider:Protocol,request_id:&str,
+ profile_root:&Path,recipe_path:&Path)->Result<Cycle>{
+ if !crate::protocol::valid_id(request_id){return Err(Error::Scope)}
+ let mode=NativeMode::PrivateFixture{original,clean_release};
+ let mut session=Session::open(routes,provider,&mode,auth)?;
+ let Some(mut q)=open_cycle_queue(paths,routes,policy)? else{return Ok(Cycle::Deferred)};
+ let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let mut d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let mut j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ g.recover_expired(now()?).map_err(|_|Error::Lease)?;
+ for proof in q.list_reserved().map_err(|_|Error::Approval)?{
+  let r=proof.request();if r.protocol!=provider||r.id!=request_id{continue}
+  if !matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){return Err(Error::Scope)}
+  if g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?.is_none(){
+   if g.state(&r.id).map_err(|_|Error::History)?.as_deref()!=Some("UNCERTAIN_HOLD"){return Ok(Cycle::UncertainHold)}
+   let b=proof.global_binding(scope).map_err(|_|Error::Approval)?;
+   let rec=match d.verified_terminal_receipt(proof.doc_id(),r,proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|_|Error::Approval)?){Ok(v)=>v,Err(_)=>return Ok(Cycle::UncertainHold)};
+   if !g.reconcile_production_receipt(&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{return Ok(Cycle::UncertainHold)}
+  }
+  let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
+  if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{return Ok(Cycle::Idle)}
+  session.deliver(&mut j,&verified)?;return Ok(Cycle::Recovered)
+ }
+ for proof in q.list_approved().map_err(|_|Error::Approval)?{
+  let r=proof.request();if r.protocol!=provider||r.id!=request_id{continue}
+  if !matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){return Err(Error::Scope)}
+  if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){return Ok(Cycle::HistoricalHold)}
+  if g.state(&r.id).map_err(|_|Error::History)?.as_deref().is_some_and(|s|s!="APPROVED"&&s!="QUEUED"){return Ok(Cycle::UncertainHold)}
+  if j.pending_count(provider).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
+  let runner=crate::runtime_profile::ProfileRunner::open(profile_root,proof.doc_id(),proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)?;
+  let recipe=crate::installed_recipes::OwnerRecipe::load_private(recipe_path).map_err(|_|Error::Profile)?;
+  let prepared=d.prepare_registered_fixture(&mut q,&proof,scope,policy,recipe,runner).map_err(|e|{eprintln!("Registered fixture preparation: {e:?}");Error::Approval})?;
+  if !matches!(g.approve_background(&proof,&mut q,&d,now()?).map_err(|_|Error::Approval)?,Decision::Approved|Decision::Duplicate){return Ok(Cycle::UncertainHold)}
+  if !matches!(g.admit_background(&proof,now()?).map_err(|_|Error::Approval)?,Decision::Queued|Decision::Duplicate){return Ok(Cycle::UncertainHold)}
+  let observation=match session.observe(&proof){Ok(o)=>o,Err(Error::Remote)=>return Ok(Cycle::Deferred),Err(e)=>return Err(e)};
+  let Claim::Granted(lease)=g.claim_background(&proof,"registered-fixture-worker",now()?,120).map_err(|_|Error::Lease)? else{return Ok(Cycle::UncertainHold)};
+  let rec=match session.dispatch(&mut d,&mut q,&proof,&mut g,&lease,&observation,prepared){Ok(v)=>v,Err(_)=>{let _=g.finish_uncertain(&lease,now()?);return Ok(Cycle::UncertainHold)}};
+  if !g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{return Ok(Cycle::UncertainHold)}
+  let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
+  session.deliver(&mut j,&verified)?;return Ok(Cycle::Delivered)
+ }
+ Ok(Cycle::Idle)
+}
+
 /// Redacted dashboard snapshot from exact durable owner-review/gate/receipt data.
 pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy)->Result<crate::terminal_dashboard::Dashboard>{
  use crate::terminal_dashboard as ui;

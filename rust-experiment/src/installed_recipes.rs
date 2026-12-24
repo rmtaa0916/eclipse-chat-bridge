@@ -73,6 +73,16 @@ impl OwnerRecipe{
   if b.request_id!=s.id||b.recipe_digest!=self.digest||b.scope_digest!=scope||!valid_id(&b.grant_id){return Err(Error::GrantMismatch)}
   Ok((request,scope))
  }
+ pub(crate) fn prepare_scoped_fixture(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,grant:&str,s:&RecipeSelector,expires:u64)->Result<ScopedRecipeBinding>{
+  let request=self.bind(s)?;let scope=runner.scoped_recipe_binding(policy,alias)?;
+  match runner.verify_scoped_recipe_approved(doc,grant,&request,&self.digest,&scope,expires){
+   Ok(())=>{},
+   Err(Error::MissingApproval)=>runner.approve_scoped_recipe(grant,&request,expires,&self.digest,&scope)?,
+   Err(e)=>return Err(e),
+  }
+  let binding=ScopedRecipeBinding{request_id:s.id.clone(),recipe_digest:self.digest.clone(),scope_digest:scope,grant_id:grant.into()};
+  self.verify_scoped_ready(runner,policy,alias,doc,s,&binding,expires)?;Ok(binding)
+ }
  pub(crate) fn verify_scoped_ready(&self,runner:&ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding,expires:u64)->Result<()>{
   let(request,scope)=self.verify_scope(runner,policy,alias,s,b)?;
   runner.verify_scoped_recipe_approved(doc,&b.grant_id,&request,&self.digest,&scope,expires)

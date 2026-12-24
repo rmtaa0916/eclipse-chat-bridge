@@ -309,6 +309,25 @@ impl ProductionReceiptJournal{
    assert!(journal.is_confirmed(routes.doc_for(p),&b.id,&digest(&w).unwrap()).unwrap());
   }
  }
+ #[test]fn registered_receipt_exact_mock_delivery_both_providers(){
+  let routes=routes();for p in [Protocol::Chatgpt,Protocol::Gemini]{
+   let mut journal=ProductionReceiptJournal::memory(&routes).unwrap();
+   let mut wire=Mock{doc:snapshot(&routes,p),writes:0,uncertain:true,conflict:false};
+   for i in 0..2{
+    let recipe_digest=if i==0{"a".repeat(64)}else{"b".repeat(64)};
+    let id=format!("{}-registered-{i}",code(p));
+    let req=extended::parse_review_transport_request(p,&serde_json::json!({"id":id,"action":"run_registered","recipe_id":"git-version","recipe_digest":recipe_digest,"device_requirement":"background"}).to_string()).unwrap();
+    let receipt=DispatchReceipt{request_id:id.clone(),fingerprint:req.fingerprint.clone(),action:"run_registered".into(),status:"completed".into(),elapsed_ms:1,result:serde_json::json!({"id":id,"request_fingerprint":req.fingerprint,"recipe_digest":recipe_digest,"recipe_grant_id":"fixture-grant","recipe_scope_digest":"c".repeat(64),"profile_digest":"d".repeat(64),"display_schema":2,"exit_code":0,"stdout":"git version fixture","stderr":"","truncated":false})};
+    let mut wrong=receipt.clone();wrong.result["recipe_digest"]=serde_json::json!("0".repeat(64));assert_eq!(journal.record_exact(&req,&wrong),Err(Error::Proof));
+    journal.record_exact(&req,&receipt).unwrap();
+    if i==0{assert_eq!(journal.deliver_candidate(p,&mut wire),Err(Error::Uncertain));assert_eq!(journal.deliver_candidate(p,&mut wire),Ok(Outcome::Reconciled));}
+    else{assert_eq!(journal.deliver_candidate(p,&mut wire),Ok(Outcome::Applied));assert_eq!(journal.deliver_candidate(p,&mut wire),Ok(Outcome::Applied));}
+    assert!(journal.is_confirmed(routes.doc_for(p),&id,&digest(&receipt).unwrap()).unwrap());
+    assert!(wire.doc.runs[0].text.contains(&req.fingerprint)&&wire.doc.runs[0].text.contains(&recipe_digest));
+   }
+   assert_eq!(journal.deliver_candidate(p,&mut wire),Ok(Outcome::Idle));assert_eq!(wire.writes,3);
+  }
+ }
  #[test]fn both_providers_preserve_before_replacement(){
   let r=routes();let mut j=ProductionReceiptJournal::memory(&r).unwrap();
   for p in [Protocol::Chatgpt,Protocol::Gemini]{let mut w=Mock{doc:snapshot(&r,p),writes:0,uncertain:false,conflict:false};let(a,v)=pair(p,&format!("{}-alpha",code(p)));let(b,u)=pair(p,&format!("{}-beta",code(p)));
