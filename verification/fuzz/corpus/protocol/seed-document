@@ -1,0 +1,3 @@
+<<<ECLIPSE_BRIDGE_REQUEST_V1>>>
+{"id":"synthetic-fuzz-002","action":"read_file","path":"sample.txt","start_line":1,"line_count":2}
+<<<END_ECLIPSE_BRIDGE_REQUEST_V1>>>

@@ -1,0 +1,4 @@
+**/target/
+**/artifacts/
+fuzz/corpus/protocol/*
+!fuzz/corpus/protocol/seed-*
