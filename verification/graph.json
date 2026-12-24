@@ -349,7 +349,7 @@
       "id": "tool:rust-verification-runner",
       "type": "tool",
       "source": "verification/runner/src/bin/verify.rs",
-      "evidence": "isolated native Rust candidate; CI required"
+      "evidence": "Verified CI 51598927112, six lanes passed"
     },
     {
       "id": "tool:rust-fuzz-helper",
@@ -366,6 +366,12 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51597634373",
       "result": "6 lanes passed; 414 native tests, 2402003 fuzz inputs"
+    },
+    {
+      "id": "evidence:native-rust-trial",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51598927112",
+      "result": "6 lanes, 414 native tests, 14 runner tests, 2055101 fuzz executions; direct live Rust request transport separate"
     }
   ],
   "edges": [
@@ -678,6 +684,11 @@
       "source": "evidence:initial-controlled-trial",
       "target": "component:verification",
       "type": "supports"
+    },
+    {
+      "source": "evidence:native-rust-trial",
+      "target": "tool:rust-verification-runner",
+      "type": "verifies"
     }
   ]
 }
