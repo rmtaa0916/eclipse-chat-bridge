@@ -1,0 +1,12 @@
+[package]
+name = "eclipse-bridge-rust-experiment"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Offline Rust compatibility experiments for ECLIPSE Chat Bridge"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
