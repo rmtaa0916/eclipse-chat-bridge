@@ -22,3 +22,9 @@ jobs:
         run: /tmp/eclipse-native-rehearsal --self-test
       - name: Source digest
         run: sha256sum rust-experiment/tools/tablet_native_rehearsal_61a00b8.rs
+      - name: Compile cached retry runner
+        run: rustc --edition=2024 -O rust-experiment/tools/tablet_native_cached_retry_61a00b8.rs -o /tmp/eclipse-native-retry
+      - name: Verify cached retry parser and identity probe
+        run: /tmp/eclipse-native-retry --self-test
+      - name: Retry runner source digest
+        run: sha256sum rust-experiment/tools/tablet_native_cached_retry_61a00b8.rs
