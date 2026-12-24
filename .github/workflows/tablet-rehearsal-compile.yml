@@ -28,3 +28,9 @@ jobs:
         run: /tmp/eclipse-native-retry --self-test
       - name: Retry runner source digest
         run: sha256sum rust-experiment/tools/tablet_native_cached_retry_61a00b8.rs
+      - name: Compile pinned candidate upgrade runner
+        run: rustc --edition=2024 -O rust-experiment/tools/tablet_native_upgrade_19c381e.rs -o /tmp/eclipse-native-upgrade
+      - name: Verify upgrade runner self-tests
+        run: /tmp/eclipse-native-upgrade --self-test
+      - name: Upgrade runner source digest
+        run: sha256sum rust-experiment/tools/tablet_native_upgrade_19c381e.rs
