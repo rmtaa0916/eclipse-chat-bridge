@@ -1,0 +1,26 @@
+name: Native Rust transport ARM64 compatibility
+on:
+  push:
+    branches: [experiment/native-rust-arm64-check]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: native-rust-transport-arm64-${{ hashFiles('rust-experiment/Cargo.lock') }}
+      - name: Architecture and toolchain
+        run: rustc -vV
+      - name: Native artifact, authorization and Docs transport tests
+        run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib native_
