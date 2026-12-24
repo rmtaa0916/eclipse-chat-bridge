@@ -99,3 +99,11 @@ pub mod legacy_rolling;
 pub mod terminal_dashboard;
 #[cfg(target_os="linux")]
 pub mod android_notifications;
+
+#[cfg(target_os="linux")]
+pub mod rollback_guard;
+
+#[cfg(target_os="linux")]
+pub mod production_route;
+#[cfg(target_os="linux")]
+pub mod owner_review;
