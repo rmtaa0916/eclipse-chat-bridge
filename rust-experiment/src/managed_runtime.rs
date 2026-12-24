@@ -304,18 +304,37 @@ mod tests{
   assert_eq!(report.jobs[0].status,Status::CycleHeld(CycleError::ReceiptHold));
   assert_eq!(m.reopen_gate().unwrap().state(&r.id).unwrap().as_deref(),Some("UNCERTAIN_HOLD"));
  }
+ #[test]fn shared_gate_rejects_out_of_order_samples_without_consuming_job(){
+  let f=prepare(2);
+  let mut older=Gate::reopen(&f.root,f.scope.clone(),f.history.clone()).unwrap();
+  let mut newer=Gate::reopen(&f.root,f.scope.clone(),f.history.clone()).unwrap();
+  let e=&f.entries[0];let r=e.request();let b=e.binding();
+  // Deterministic adjacent-second inversion, without wall-clock sleeps.
+  let old=older.trusted_clock_floor().unwrap();let fresh=old+1;
+  newer.observe_trusted_clock(fresh).unwrap();
+  assert_eq!(older.admit(&b.doc_id,r,old),Err(crate::global_admission::Error::ClockRollback));
+  assert_eq!(older.state(&r.id).unwrap().as_deref(),Some("APPROVED"));
+  assert_eq!(older.trusted_clock_floor().unwrap(),fresh);
+  assert_eq!(older.admit(&b.doc_id,r,fresh).unwrap(),Decision::Queued);
+ }
  #[test]fn actual_two_provider_fixture_dispatch_and_verified_terminal(){
-  let f=prepare(2);let mut m=open(&f,Limits::default());let barrier=Barrier::new(2);
+  let f=prepare(2);let mut m=open(&f,Limits::default());let barrier=Barrier::new(2);let gate_order=Mutex::new(());
   let report=m.wave(&f.entries,ample(),|e,g,op|{
    assert_eq!(op,Operation::Execute);
    let r=e.request();let b=e.binding();let p=pidx(r.protocol);let route=if p==0{&f.chat}else{&f.gem};
    let mut d=Dispatcher::open_reviewed_test(&f.dispatch[p],route).unwrap();let snap=snapshot(route,r);
    let proof=route.observe_reviewed_snapshot(&snap,r).unwrap();barrier.wait();
+   // Both workers have independently reached the execution barrier. Order
+   // the fixture's shared gate mutations and their time sampling: sampling
+   // before a contended transaction can invert adjacent Unix seconds, which
+   // the genuine rollback guard must reject. Dispatch uses the gate too.
+   let gate_guard=gate_order.lock().unwrap();
    assert!(matches!(g.admit(&b.doc_id,r,now().unwrap()).unwrap(),Decision::Queued));
    let l=match g.claim(&b.doc_id,r,e.approval_digest(),"managed-fixture-worker",now().unwrap(),120).unwrap(){Claim::Granted(l)=>l,_=>panic!("claim")};
    let receipt=d.dispatch_legacy_fixture_snapshot(&proof,g,&l).unwrap();
    let rd=format!("{:x}",Sha256::digest(serde_json::to_vec(&receipt).unwrap()));
    assert!(g.finish_dispatch_receipt(&l,&b.doc_id,r,&d,&rd,now().unwrap()).unwrap());
+   drop(gate_guard);
    let prev=if p==0{None}else{Some(json!({"id":"ordinary-prior-gemini-01","status":"completed","action":"fixture","result":{}}))};
    let local=proof.bind_terminal(&receipt).unwrap();
    let plan=legacy::plan_latest(route.route(),&snap,&local,prev.as_ref()).unwrap().unwrap();
