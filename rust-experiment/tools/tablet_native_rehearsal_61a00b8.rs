@@ -140,13 +140,12 @@ fn git()->Command{
     c.args(["-c","core.hooksPath=/dev/null","-c","credential.helper=","-c","protocol.file.allow=always","-c","maintenance.auto=false","-c","gc.auto=0"]);
     c
 }
-fn rehearsal()->Result<()>{
-    if env::args_os().count()!=1{return Err(fail("this fixed trial accepts no arguments"))}
+fn rehearsal(created:&mut bool)->Result<()>{
     let source=Path::new(SOURCE);safe_dir(source)?;safe_dir(&source.join(".git"))?;
     safe_dir(Path::new(STATE))?;safe_dir(Path::new(TOOL))?;
     let chain=installed_toolchain()?;let bin=chain.join("bin");
     let caches=Path::new(TOOL).join("cargo");safe_dir(&caches)?;
-    let root=Path::new(TRIAL);make_dir(root)?;
+    let root=Path::new(TRIAL);make_dir(root)?;*created=true;
     for name in ["home","tmp","cargo-home","empty-git-template","target"]{make_dir(&root.join(name))?}
     for cache in ["registry","git"]{
         let p=caches.join(cache);
@@ -182,4 +181,170 @@ fn rehearsal()->Result<()>{
     println!("Native rehearsal finished. Production bridge unchanged. Private trial data retained at {TRIAL}.");
     Ok(())
 }
-fn main(){if let Err(e)=rehearsal(){eprintln!("Native rehearsal stopped: {e}. Existing production bridge was not changed.");std::process::exit(1)}}
+
+const DIAG_DEST:&str="/root/projects/fixture-root";
+const DIAG_NAME:&str="native-rehearsal-diagnostics-61a00b8.txt";
+const DIAG_LIMIT:usize=12_000;
+const STAGES:&[&str]=&["cargo-native-test","checkout","fetch","clone","commit"];
+unsafe extern "C" {
+ fn openat(dirfd:i32,path:*const std::ffi::c_char,flags:i32,...)->i32;
+ fn linkat(olddir:i32,old:*const std::ffi::c_char,newdir:i32,new:*const std::ffi::c_char,flags:i32)->i32;
+ fn unlinkat(dir:i32,path:*const std::ffi::c_char,flags:i32)->i32;
+}
+fn cstr(s:&str)->Result<std::ffi::CString>{std::ffi::CString::new(s).map_err(|_|fail("invalid diagnostic name"))}
+fn same_meta(a:&fs::Metadata,b:&fs::Metadata)->bool{
+ a.dev()==b.dev()&&a.ino()==b.ino()&&a.uid()==b.uid()&&a.mode()==b.mode()&&a.len()==b.len()&&a.mtime()==b.mtime()&&a.mtime_nsec()==b.mtime_nsec()&&a.ctime()==b.ctime()&&a.ctime_nsec()==b.ctime_nsec()
+}
+fn diag_dir(path:&Path,private:bool)->Result<File>{
+ safe_dir(path)?;
+ let f=OpenOptions::new().read(true).custom_flags(0x10000|0x20000|0x80000).open(path).map_err(|_|fail("approved diagnostic directory unavailable"))?;
+ let a=f.metadata().map_err(|_|fail("diagnostic directory identity unavailable"))?;
+ let b=fs::symlink_metadata(path).map_err(|_|fail("diagnostic directory identity unavailable"))?;
+ if !a.is_dir()||a.uid()!=unsafe{geteuid()}||a.mode()&0o022!=0||(private&&a.mode()&0o777!=0o700)||a.dev()!=b.dev()||a.ino()!=b.ino()||path.canonicalize().map_err(|_|fail("diagnostic directory identity unavailable"))?!=path {return Err(fail("diagnostic directory identity changed"))}
+ Ok(f)
+}
+fn read_diag_log(dir:&File,name:&str)->Result<Option<String>>{
+ use std::os::fd::FromRawFd;
+ let name=cstr(name)?;
+ // Linux O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC; no symlink or traversal.
+ let fd=unsafe{openat(dir.as_raw_fd(),name.as_ptr(),0x800|0x20000|0x80000)};
+ if fd<0{if io::Error::last_os_error().kind()==io::ErrorKind::NotFound{return Ok(None)}return Err(fail("diagnostic log refused"))}
+ let f=unsafe{File::from_raw_fd(fd)};
+ let a=f.metadata().map_err(|_|fail("diagnostic log stat failed"))?;
+ if !a.is_file()||a.uid()!=unsafe{geteuid()}||a.nlink()!=1||a.mode()&0o777!=0o600||a.len()>LOG_CAP as u64{return Err(fail("diagnostic log identity/size refused"))}
+ let mut b=Vec::new();
+ (&f).take((LOG_CAP+1) as u64).read_to_end(&mut b).map_err(|_|fail("diagnostic log read failed"))?;
+ if b.len()>LOG_CAP||b.len() as u64!=a.len()||!same_meta(&a,&f.metadata().map_err(|_|fail("diagnostic log stat failed"))?){return Err(fail("diagnostic log changed during read"))}
+ Ok(Some(String::from_utf8_lossy(&b).into_owned()))
+}
+fn safe_diag_line(line:&str,panic_context:bool)->Option<String>{
+ let line=line.trim();let low=line.to_ascii_lowercase();
+ let ordinary=["error:","error[","fatal:","warning:","caused by:","failed to ","no matching package","test result:","could not ","did not exit successfully","process didn't exit successfully"].iter().any(|p|low.starts_with(p));
+ let panic_header=low.starts_with("thread '")&&low.contains(" panicked at ");
+ let test_header=low.starts_with("---- ")&&low.ends_with(" stdout ----");
+ let test_failed=low.starts_with("test ")&&low.ends_with(" ... failed");
+ let panic_detail=panic_context&&(low.starts_with("assertion ")||low.starts_with("called ")&&low.contains("unwrap()")||
+     low.starts_with("left:")||low.starts_with("right:")||low.starts_with("assertion failed:")||low.starts_with("panic:"));
+ if !(ordinary||panic_header||test_header||test_failed||panic_detail){return None}
+ if ["authorization","bearer","token","password","credential","secret","api_key","private key","cookie","oauth","ghp_","github_pat","ya29.","session_id"].iter().any(|needle|low.contains(needle)){return Some("[sensitive diagnostic suppressed]".into())}
+ if line.chars().any(|c|c.is_control()||matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return Some("[unsafe diagnostic suppressed]".into())}
+ let mut out=String::new();
+ for word in line.split_whitespace(){
+  let w=word.trim_start_matches(|c:char|matches!(c,'"'|'\''|'('| '['| '=' )||c=='\u{60}');
+  let opaque=w.split(|c:char|!c.is_ascii_alphanumeric()&&c!='-'&&c!='_'&&c!='=').any(|p|p.len()>=32);
+  let safe=if w.starts_with('/')||w.starts_with("~/")||w.contains("://")||w.contains('@')||w.contains("/root/")||w.contains("/home/")||w.contains("/data/")||opaque {"[redacted]"}else{word};
+  if out.len()+safe.len()+1>280{out.push_str(" [clipped]");break}
+  if !out.is_empty(){out.push(' ')}out.push_str(safe);
+ }
+ Some(out)
+}
+fn report_text(dir:&File,result:&str)->String{
+ let mut report=format!("diagnostic_schema=1\ntrial_commit={COMMIT}\nresult={result}\nsource=enumerated rehearsal logs only\n");
+ let mut selections=0usize;
+ for stage in STAGES{
+  for suffix in ["out","err"]{
+   let name=format!("{stage}.{suffix}");
+   match read_diag_log(dir,&name){
+    Ok(None)=>report.push_str(&format!("{name}: not created\n")),
+    Err(_)=>report.push_str(&format!("{name}: unavailable or unsafe\n")),
+    Ok(Some(raw))=>{
+     report.push_str(&format!("{name}: {} bytes examined\n",raw.len()));
+     let mut priority=Vec::new();let mut ordinary=Vec::new();let mut panic_context=0usize;
+     for line in raw.lines(){
+      let trimmed=line.trim();let low=trimmed.to_ascii_lowercase();
+      let header=low.starts_with("thread '")&&low.contains(" panicked at ")||low.starts_with("---- ")&&low.ends_with(" stdout ----");
+      if header{panic_context=8}
+      let context=panic_context>0;
+      if let Some(s)=safe_diag_line(line,context){
+       let detail=context&&(header||low.starts_with("assertion ")||low.starts_with("called ")||low.starts_with("left:")||low.starts_with("right:")||low.starts_with("panic:"));
+       let list=if detail{&mut priority}else{&mut ordinary};
+       if list.len()<48&&(detail||!list.contains(&s)){list.push(s)}
+      }
+      panic_context=panic_context.saturating_sub(1);
+     }
+     // Preserve separate panic blocks, not only the file's last six messages.
+     // The cargo test stdout is enumerated first; continuations are bounded
+     // to eight source lines after a recognized libtest header.
+     for s in priority.into_iter().chain(ordinary.into_iter().take(10)){
+      if selections>=60||report.len()+s.len()+8>DIAG_LIMIT-1000{break}
+      report.push_str("  ");report.push_str(&s);report.push('\n');selections+=1;
+     }
+    }
+   }
+  }
+ }
+ report.push_str("Raw logs retained privately. A prior export does not verify completion or rerun commands.\n");
+ report
+}
+fn write_diag_report(dir:&File,report:&str)->Result<()>{
+ use std::os::fd::FromRawFd;
+ if report.len()>DIAG_LIMIT{return Err(fail("diagnostic report exceeded cap"))}
+ let final_name=cstr(DIAG_NAME)?;let temporary=cstr(&format!(".{DIAG_NAME}.tmp-{}",std::process::id()))?;
+ let fd=unsafe{openat(dir.as_raw_fd(),temporary.as_ptr(),1|0x40|0x80|0x20000|0x80000,0o600u32)};
+ if fd<0{return Err(fail("diagnostic temporary file unavailable"))}
+ let mut f=unsafe{File::from_raw_fd(fd)};
+ let result=(||->Result<()>{
+  f.write_all(report.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|fail("diagnostic report write failed"))?;
+  if unsafe{linkat(dir.as_raw_fd(),temporary.as_ptr(),dir.as_raw_fd(),final_name.as_ptr(),0)}!=0{return Err(fail("diagnostic report already exists or atomic publication refused"))}
+  Ok(())
+ })();
+ let removed=unsafe{unlinkat(dir.as_raw_fd(),temporary.as_ptr(),0)}==0;
+ if !removed{return Err(fail("diagnostic publication cleanup incomplete"))}
+ result?;dir.sync_all().map_err(|_|fail("diagnostic report directory sync failed"))?;Ok(())
+}
+fn export_diagnostics(source:&Path,dest:&Path,result:&str,print:bool)->Result<()>{
+ let dir=diag_dir(source,true)?;
+ let report=report_text(&dir,result);
+ if print{print!("{report}")}
+ let out=diag_dir(dest,false)?;
+ write_diag_report(&out,&report)
+}
+fn diagnostic_self_test()->Result<()>{
+ let t=std::env::temp_dir().canonicalize().map_err(|_|fail("test root unavailable"))?.join(format!("native-diagnostics-fixture-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|fail("test clock"))?.as_nanos()));
+ make_dir(&t)?;
+ let res=(||->Result<()>{
+  let src=t.join("logs");let dest=t.join("report");make_dir(&src)?;make_dir(&dest)?;
+  let mut f=new_log(&src.join("cargo-native-test.err"))?;
+  f.write_all(b"error[E0308]: mismatched types at src/lib.rs:42\nerror: failed path /root/private/project\nerror: password=synthetic-do-not-disclose\nwarning: hidden URL https://example.invalid/opaque\nignored raw line synthetic-do-not-disclose\n").map_err(|_|fail("fixture write"))?;drop(f);
+  let mut test_log=new_log(&src.join("cargo-native-test.out"))?;
+  for (idx,variant) in ["Busy","UnsupportedKernel","InvalidRequest","Conflict","UnsafePath","GrantMismatch"].iter().enumerate(){
+   writeln!(test_log,"---- production_dispatch::failure_{idx} stdout ----\nthread 'production_dispatch::failure_{idx}' panicked at src/production_dispatch.rs:{}:9:\ncalled `Result::unwrap()` on an `Err` value: {variant}\nassertion `left == right` failed\n  left: Err({variant})\n right: Ok(())\nraw unrelated diagnostic marker",100+idx).map_err(|_|fail("fixture write"))?;
+  }drop(test_log);
+  let mut f=new_log(&src.join("unrelated.txt"))?;f.write_all(b"error: unrelated private fixture").map_err(|_|fail("fixture write"))?;drop(f);
+  symlink(src.join("unrelated.txt"),src.join("fetch.err")).map_err(|_|fail("fixture symlink"))?;
+  export_diagnostics(&src,&dest,"synthetic prior failure",false)?;
+  let report=fs::read_to_string(dest.join(DIAG_NAME)).map_err(|_|fail("fixture read"))?;
+  for (idx,variant) in ["Busy","UnsupportedKernel","InvalidRequest","Conflict","UnsafePath","GrantMismatch"].iter().enumerate(){
+   if !report.contains(&format!("src/production_dispatch.rs:{}:9",100+idx))||!report.contains(&format!("value: {variant}"))||!report.contains(&format!("left: Err({variant})")){return Err(fail("libtest failure block lost"))}
+  }
+  if report.contains("raw unrelated diagnostic marker")||!report.contains("right: Ok(())")||!report.contains("mismatched types at src/lib.rs:42")||!report.contains("fetch.err: unavailable or unsafe")||report.contains("/root/private")||report.contains("synthetic-do-not-disclose")||report.contains("example.invalid")||report.contains("unrelated private fixture")||export_diagnostics(&src,&dest,"replacement refused",false).is_ok(){return Err(fail("diagnostic fixture failed"))}
+  if fs::read_to_string(dest.join(DIAG_NAME)).map_err(|_|fail("fixture read"))?!=report{return Err(fail("report overwritten"))}
+  Ok(())
+ })();
+ let _=fs::remove_dir_all(&t);res?;
+ println!("Diagnostic exporter self-test: PASS (error text, redaction, symlink/unrelated refusal, atomic no-overwrite)");Ok(())
+}
+
+fn main(){
+ let args:Vec<_>=env::args_os().skip(1).collect();
+ if args.as_slice()==["--self-test"]{
+  if let Err(e)=diagnostic_self_test(){eprintln!("{e}");std::process::exit(1)}return
+ }
+ if args.as_slice()==["--export-prior"]{
+  if let Err(e)=export_diagnostics(Path::new(TRIAL),Path::new(DIAG_DEST),"prior run: completion unverified",true){eprintln!("Diagnostic export stopped: {e}");std::process::exit(1)}return
+ }
+ if !args.is_empty(){eprintln!("Only fixed rehearsal, --export-prior or --self-test is supported.");std::process::exit(1)}
+ let mut created=false;let result=rehearsal(&mut created);
+ let summary=match &result{Ok(())=>"native rehearsal passed".to_owned(),Err(e)=>format!("native rehearsal stopped: {e}")};
+ if created{
+  if let Err(e)=export_diagnostics(Path::new(TRIAL),Path::new(DIAG_DEST),&summary,true){
+   eprintln!("Native rehearsal result: {summary}. Diagnostic publication failed: {e}");std::process::exit(2)
+  }
+ }else{
+  // No logs are claimed from another run. An existing trial may be exported
+  // explicitly using --export-prior, without rerunning any command.
+  println!("diagnostic_schema=1\ntrial_commit={COMMIT}\nresult={summary}\nsource=no new trial created");
+ }
+ if let Err(e)=result{eprintln!("Native rehearsal stopped: {e}. Existing production bridge was not changed.");std::process::exit(1)}
+}
+

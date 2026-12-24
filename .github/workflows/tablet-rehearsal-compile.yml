@@ -14,5 +14,7 @@ jobs:
           persist-credentials: false
       - name: Compile isolated rehearsal bootstrap
         run: rustc --edition=2024 -O rust-experiment/tools/tablet_native_rehearsal_61a00b8.rs -o /tmp/eclipse-native-rehearsal
+      - name: Verify diagnostic extraction and publication
+        run: /tmp/eclipse-native-rehearsal --self-test
       - name: Source digest
         run: sha256sum rust-experiment/tools/tablet_native_rehearsal_61a00b8.rs
