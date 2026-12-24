@@ -34,7 +34,7 @@ impl DocumentScope{
     pub fn id(&self)->&str{&self.doc}
     pub fn provider(&self)->Protocol{self.provider}
     fn request_ok(&self,r:&ExtendedRequest)->bool{
-        r.protocol==self.provider&&r.id.starts_with(PREFIX)&&protocol::valid_id(&r.id)&&r.device_requirement==DeviceRequirement::Background&&!matches!(&r.action,ExtendedAction::RunRust{..})
+        r.protocol==self.provider&&r.id.starts_with(PREFIX)&&protocol::valid_id(&r.id)&&r.device_requirement==DeviceRequirement::Background&&!matches!(&r.action,ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..})
     }
     fn validate(&self,doc:&Snapshot)->Result<Vec<ExtendedRequest>>{
         if doc.id!=self.doc||doc.revision.is_empty(){return Err(Error::Scope);}
@@ -79,6 +79,7 @@ pub struct Cycle{pub admitted:usize,pub waiting:usize,pub duplicates:usize,pub p
 fn action_name(r:&ExtendedRequest)->&'static str{match &r.action{
     ExtendedAction::Run{..}=>"run",
     ExtendedAction::RunRust{..}=>"run_rust",
+    ExtendedAction::RunRegistered{..}=>"run_registered",
     ExtendedAction::ContextSnapshot{..}=>"context_snapshot",
     ExtendedAction::ContextSearch{..}=>"context_search",
     ExtendedAction::ContextOverview{..}=>"context_overview",

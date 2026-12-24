@@ -7,6 +7,7 @@ use super::*;
 pub enum ExtendedAction {
     Existing(Action),
     Run { script: String, cwd: String, timeout_seconds: u64 },
+    RunRegistered { recipe_id: String, recipe_digest: String },
     RunRust { artifact: String, artifact_sha256: String, argv_json: String, cwd: String, timeout_seconds: u64 },
     ContextSnapshot { project: String, goal: String },
     ContextOverview { root: String, query: Option<String>, max_chars: Option<u64>, max_results: Option<u64> },
@@ -118,6 +119,10 @@ pub fn parse_extended_request(p: Protocol, raw: &str) -> Result<ExtendedRequest,
         format!("{:x}",digest.finalize())
     }else{python_fingerprint(&m)?};
     Ok(ExtendedRequest{protocol:p,device_requirement,id,action,fingerprint,payload:Value::Object(m)})
+}
+/// Explicit opt-in parser for owner-reviewed registered transport, not legacy runner.
+pub(crate) fn parse_review_transport_request(p:Protocol,raw:&str)->Result<ExtendedRequest,Error>{
+    match parse_extended_request(p,raw){Ok(r)=>Ok(r),Err(Error::UnsupportedAction)=>{let r=super::registered::parse_registered(p,raw)?;Ok(ExtendedRequest{protocol:r.protocol,device_requirement:DeviceRequirement::Background,id:r.id,action:ExtendedAction::RunRegistered{recipe_id:r.recipe_id,recipe_digest:r.recipe_digest},fingerprint:r.fingerprint,payload:r.payload})},Err(e)=>Err(e)}
 }
 pub fn parse_extended_document(text: &str)->Result<Vec<ExtendedRequest>,Error>{
     parse_frames(text,parse_extended_request,|r|(&r.id,r.protocol))

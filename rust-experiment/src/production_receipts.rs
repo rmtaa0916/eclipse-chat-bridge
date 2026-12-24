@@ -91,7 +91,7 @@ impl ProductionReceiptJournal{
   let mut s=self.conn.prepare("SELECT id,fingerprint,request,receipt,digest,state FROM receipts WHERE doc=?1 AND provider=?2 ORDER BY seq LIMIT 257").map_err(db)?;let mut out=vec![];
   for row in s.query_map(params![r.id(),code(p)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).map_err(db)?{
    let(id,fp,payload,receipt,sha,state)=row.map_err(db)?;if out.len()>=MAX_ROWS||payload.len()>32000||receipt.len()>1024*1024{return Err(Error::Capacity)}
-   let req=extended::parse_extended_request(p,&payload).map_err(|_|Error::Proof)?;let v:DispatchReceipt=serde_json::from_str(&receipt).map_err(|_|Error::Proof)?;
+   let req=extended::parse_review_transport_request(p,&payload).map_err(|_|Error::Proof)?;let v:DispatchReceipt=serde_json::from_str(&receipt).map_err(|_|Error::Proof)?;
    if req.id!=id||req.fingerprint!=fp||req.payload.to_string()!=payload||digest(&v)?!=sha{return Err(Error::Proof)}
    compat::bind_local_terminal(r,&req,&v).map_err(|_|Error::Proof)?;out.push(Row{request:req,receipt:v,state:State::parse(&state)?});
   }Ok(out)

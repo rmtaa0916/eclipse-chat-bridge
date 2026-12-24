@@ -524,6 +524,7 @@ impl ProfileRunner{
         private_dir(&root.join("workspace"))?;
         Ok(Self{root:root.to_owned(),doc:expected_doc.into(),digest:expected_digest.into(),profile,conn})
     }
+    pub(crate) fn document_id(&self)->&str{&self.doc}
     pub fn workspace(&self)->PathBuf{self.root.join("workspace")}
     pub fn profile_digest(&self)->&str{&self.digest}
     pub fn reviewed_profile(&self)->Result<RuntimeProfile>{self.checked_profile()?;Ok(self.profile.clone())}
@@ -627,6 +628,15 @@ impl ProfileRunner{
     }
     pub(crate) fn approve_scoped_recipe(&mut self,grant:&str,request:&ToolRequest,expires:u64,digest:&str,scope:&str)->Result<()>{
         self.approve_bound(grant,request,expires,None,Some(digest),Some(scope))
+    }
+    pub(crate) fn verify_scoped_recipe_approved(&self,doc:&str,grant:&str,request:&ToolRequest,digest:&str,scope:&str,expires:u64)->Result<()>{
+        if doc!=self.doc||request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
+        let fp=bound_fingerprint(request,None,Some(digest),Some(scope))?;
+        let row:Option<(String,String,String,u64,String)>=self.conn.query_row("SELECT grant_id,fingerprint,request,expires,state FROM grants WHERE id=?1",[&request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let(stored,actual,raw,expiry,state)=row.ok_or(Error::MissingApproval)?;
+        let local:ToolRequest=serde_json::from_str(&raw).map_err(|_|Error::Storage)?;
+        if state!="APPROVED"||stored!=grant||actual!=fp||local!=*request||expiry!=expires||unix_now()?>=expiry{return Err(Error::GrantMismatch)}
+        self.checked_profile()?;Ok(())
     }
     pub(crate) fn execute_scoped_recipe(&mut self,doc:&str,grant:&str,request:&ToolRequest,digest:&str,scope:&str)->Result<ToolReceipt>{
         let expected:String=self.conn.query_row("SELECT grant_id FROM grants WHERE id=?1",[&request.id],|r|r.get(0)).optional()?.ok_or(Error::MissingApproval)?;

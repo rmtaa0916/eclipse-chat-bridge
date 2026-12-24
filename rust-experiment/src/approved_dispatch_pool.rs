@@ -67,7 +67,7 @@ fn classification(request:&ExtendedRequest)->Result<(Lane,&'static str)>{
  if !id_ok(&request.id)||request.device_requirement!=DeviceRequirement::Background{return Err(Error::InvalidInput)}
  match &request.action{
   ExtendedAction::Run{..}=>Ok((Lane::Lightweight,"approved_dispatch_script")),
-  ExtendedAction::RunRust{..}=>Err(Error::InvalidInput),
+  ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..}=>Err(Error::InvalidInput),
   ExtendedAction::Existing(_)|ExtendedAction::ContextSnapshot{..}|ExtendedAction::ContextOverview{..}|ExtendedAction::ContextSearch{..}=>Ok((Lane::ReadOnly,"approved_dispatch_read"))
  }
 }
@@ -85,7 +85,7 @@ fn read_selector(path:&Path,id:&str,fingerprint:&str)->Result<ExtendedRequest>{
 }
 fn exact_receipt(request:&ExtendedRequest,receipt:&DispatchReceipt)->bool{
  let operation=match &request.action{
-  ExtendedAction::Run{..}=>"run",ExtendedAction::RunRust{..}=>return false,ExtendedAction::ContextSnapshot{..}=>"context_snapshot",
+  ExtendedAction::Run{..}=>"run",ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..}=>return false,ExtendedAction::ContextSnapshot{..}=>"context_snapshot",
   ExtendedAction::ContextOverview{..}=>"context_overview",ExtendedAction::ContextSearch{..}=>"context_search",
   ExtendedAction::Existing(a)=>match a{
    protocol::Action::ReadFile{..}=>"read_file",protocol::Action::ListFiles{..}=>"list_files",

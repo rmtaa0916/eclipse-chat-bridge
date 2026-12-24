@@ -73,6 +73,10 @@ impl OwnerRecipe{
   if b.request_id!=s.id||b.recipe_digest!=self.digest||b.scope_digest!=scope||!valid_id(&b.grant_id){return Err(Error::GrantMismatch)}
   Ok((request,scope))
  }
+ pub(crate) fn verify_scoped_ready(&self,runner:&ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding,expires:u64)->Result<()>{
+  let(request,scope)=self.verify_scope(runner,policy,alias,s,b)?;
+  runner.verify_scoped_recipe_approved(doc,&b.grant_id,&request,&self.digest,&scope,expires)
+ }
  pub fn execute_scoped_local(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding)->Result<ToolReceipt>{
   let(request,scope)=self.verify_scope(runner,policy,alias,s,b)?;
   runner.execute_scoped_recipe(doc,&b.grant_id,&request,&self.digest,&scope)

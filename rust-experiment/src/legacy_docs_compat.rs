@@ -158,10 +158,10 @@ fn request(route:&Route,k:Kind,raw:&str)->Result<RequestInventory>{
             // RunRust has an explicitly separate fingerprint namespace. This
             // independent inventory computation must mirror the strict parser;
             // legacy action fingerprints remain byte-compatible.
-            Some(if action=="run_rust"{sha(&format!("eclipse-run-rust-v1\0{legacy}"))}else{legacy})
+            Some(if action=="run_rust"{sha(&format!("eclipse-run-rust-v1\0{legacy}"))}else if action=="run_registered"{sha(&format!("eclipse-docs-registered-selector-v1\n{}\n{legacy}",if protocol==Protocol::Chatgpt{"chatgpt"}else{"gemini"}))}else{legacy})
         },
         Err(Error::UnsupportedNumeric)=>None,Err(e)=>return Err(e)};
-    let compatible=extended::parse_extended_request(protocol,&raw).ok().is_some_and(|r|Some(r.fingerprint)==fp);
+    let compatible=extended::parse_review_transport_request(protocol,&raw).ok().is_some_and(|r|Some(r.fingerprint)==fp);
     let support=if route.protocol!=protocol{Support::ForeignProvider}else if fp.is_none(){Support::UnverifiedFingerprint}else if compatible{Support::InertCompatible}else{Support::UnsupportedSchema};
     Ok(RequestInventory{protocol,id,action,python_fingerprint:fp,support})
 }
@@ -323,7 +323,7 @@ impl ReviewedObservation{
 fn exact_local(route:&Route,reviewed:&extended::ExtendedRequest)->std::result::Result<(),ObservationError>{
     if reviewed.protocol!=route.protocol{return Err(ObservationError::Foreign);}
     if reviewed.device_requirement!=extended::DeviceRequirement::Background||!protocol::valid_id(&reviewed.id)||!hex64(&reviewed.fingerprint){return Err(ObservationError::LocalSelector);}
-    let reparsed=extended::parse_extended_request(reviewed.protocol,&reviewed.payload.to_string()).map_err(|_|ObservationError::LocalSelector)?;
+    let reparsed=extended::parse_review_transport_request(reviewed.protocol,&reviewed.payload.to_string()).map_err(|_|ObservationError::LocalSelector)?;
     if reparsed!=*reviewed{return Err(ObservationError::LocalSelector);}
     Ok(())
 }
@@ -342,7 +342,7 @@ fn check_remote_request(route:&Route,l:&Layout,reviewed:&extended::ExtendedReque
         let p=if span.kind==Kind::ChatRequest{Protocol::Chatgpt}else{Protocol::Gemini};
         if p!=route.protocol{continue;}
         let raw=de_fence(interior(&l.body,span)).map_err(|_|ObservationError::InvalidLayout)?;
-        if let Ok(parsed)=extended::parse_extended_request(p,&raw){
+        if let Ok(parsed)=extended::parse_review_transport_request(p,&raw){
             if parsed.id==reviewed.id{
                 if matched||parsed!=*reviewed{return Err(ObservationError::Changed);}
                 matched=true;
@@ -386,10 +386,10 @@ pub(crate) fn select_pending_review(route:&Route,doc:&Snapshot,ids:&[String])->s
         for span in l.spans.iter().filter(|s|matches!(s.kind,Kind::ChatRequest|Kind::GemRequest)){
             let p=if span.kind==Kind::ChatRequest{Protocol::Chatgpt}else{Protocol::Gemini};if p!=route.protocol{continue}
             let raw=de_fence(interior(&l.body,span)).map_err(|_|ObservationError::InvalidLayout)?;
-            if let Ok(r)=extended::parse_extended_request(p,&raw){if &r.id==id{if exact.is_some(){return Err(ObservationError::Ambiguous)}exact=Some(r)}}
+            if let Ok(r)=extended::parse_review_transport_request(p,&raw){if &r.id==id{if exact.is_some(){return Err(ObservationError::Ambiguous)}exact=Some(r)}}
         }
         let r=exact.ok_or(ObservationError::Unsupported)?;exact_local(route,&r)?;check_remote_request(route,&l,&r,true)?;
-        if !matches!(&r.action,extended::ExtendedAction::Existing(protocol::Action::ReadFile{..}|protocol::Action::ListFiles{..})|extended::ExtendedAction::Run{timeout_seconds:1..=60,..}|extended::ExtendedAction::RunRust{timeout_seconds:1..=60,..}){return Err(ObservationError::Unsupported)}
+        if !matches!(&r.action,extended::ExtendedAction::Existing(protocol::Action::ReadFile{..}|protocol::Action::ListFiles{..})|extended::ExtendedAction::Run{timeout_seconds:1..=60,..}|extended::ExtendedAction::RunRust{timeout_seconds:1..=60,..}|extended::ExtendedAction::RunRegistered{..}){return Err(ObservationError::Unsupported)}
         selected.push(r);
     }
     Ok(selected)
@@ -424,6 +424,9 @@ pub(crate) fn bind_local_terminal(route:&Route,reviewed:&extended::ExtendedReque
            receipt.result.get("display_schema").and_then(Value::as_u64)!=Some(2){
             return Err(ObservationError::ReceiptConflict);
         }
+        true
+    }else if let extended::ExtendedAction::RunRegistered{recipe_digest,..}=&reviewed.action{
+        if receipt.result.get("recipe_digest").and_then(Value::as_str)!=Some(recipe_digest.as_str())||receipt.result.get("request_fingerprint").and_then(Value::as_str)!=Some(reviewed.fingerprint.as_str())||receipt.result.get("display_schema").and_then(Value::as_u64)!=Some(2){return Err(ObservationError::ReceiptConflict);}
         true
     }else{false};
     // Preserve the full exact native receipt as local evidence (including
@@ -528,6 +531,20 @@ fn truncate(s:&str,first:usize,last:usize)->String{
     format!("{}\n... [truncated] ...\n{}",chars[..first].iter().collect::<String>(),chars[chars.len()-last..].iter().collect::<String>())
 }
 fn chat_display(receipt:&LocalTerminal)->Result<Value>{
+    if receipt.result.get("action").and_then(Value::as_str)==Some("run_registered"){
+        let r=receipt.result.get("result").ok_or(Error::InvalidEvidence)?;
+        let digest=r.get("recipe_digest").and_then(Value::as_str).filter(|d|hex64(d)).ok_or(Error::InvalidEvidence)?;
+        let stdout=r.get("stdout").and_then(Value::as_str).unwrap_or("");
+        let stderr=r.get("stderr").and_then(Value::as_str).unwrap_or("");
+        for cap in [120usize,60,20,0]{
+            let clipped=stdout.chars().count()>cap||stderr.chars().count()>cap||r.get("truncated").and_then(Value::as_bool)==Some(true);
+            let compact=json!({"status":receipt.result["status"],"action":"run_registered","fingerprint":receipt.fingerprint,
+            "elapsed_ms":receipt.result["elapsed_ms"],"result":{"recipe_digest":digest,"exit_code":r["exit_code"],
+            "stdout":stdout.chars().take(cap).collect::<String>(),"stderr":stderr.chars().take(cap).collect::<String>(),"truncated":clipped}});
+            if char_len(&canonical(&compact,false,true)?)<=650{return Ok(json!({"id":receipt.id,"result":compact}))}
+        }
+        return Err(Error::Capacity)
+    }
     // Native receipts retain exact identity and artifact digest even when
     // output needs clipping; existing shell-run projections are untouched.
     if receipt.result.get("action").and_then(Value::as_str)==Some("run_rust"){
@@ -589,7 +606,7 @@ fn gem_display(receipt:&LocalTerminal)->Result<Value>{
     let status=res.get("status").and_then(Value::as_str).ok_or(Error::InvalidEvidence)?;
     let action=res.get("action").and_then(Value::as_str).ok_or(Error::InvalidEvidence)?;
     let mut display=json!({"id":receipt.id,"status":status,"action":action});
-    if action=="run_rust"{display["fingerprint"]=json!(receipt.fingerprint);}
+    if action=="run_rust"||action=="run_registered"{display["fingerprint"]=json!(receipt.fingerprint);}
     let raw=res.get("result").cloned().or_else(||if status!="error"{Some(res.clone())}else{None});
     if let Some(mut raw)=raw{
         if let Some(m)=raw.as_object_mut(){
