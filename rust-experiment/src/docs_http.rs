@@ -219,6 +219,34 @@ impl ReceiptTransport for GoogleDocsTransport{
     }
 }
 
+/// Intentionally private native wire for original-layout test documents.
+/// It exposes neither Transport nor raw/generic Patch submission to callers.
+#[cfg(target_os="linux")]
+pub(crate) struct LegacyNativeWire{inner:GoogleDocsTransport}
+#[cfg(target_os="linux")]
+impl LegacyNativeWire{
+    pub(crate) fn new(gate:&crate::legacy_docs_transport::LegacyTestGate,token:String)->Result<Self>{
+        Ok(Self{inner:GoogleDocsTransport::new(gate.id(),gate.id(),token)?})
+    }
+}
+#[cfg(target_os="linux")]
+impl crate::legacy_docs_transport::LegacyWire for LegacyNativeWire{
+    fn fetch(&mut self,gate:&crate::legacy_docs_transport::LegacyTestGate)->Result<Snapshot>{
+        let doc=self.inner.fetch(gate.id())?;
+        gate.validate(&doc).map_err(|_|Error::InvalidDocument)?;
+        Ok(doc)
+    }
+    fn post(&mut self,gate:&crate::legacy_docs_transport::LegacyTestGate,plan:&crate::legacy_docs_compat::Plan,snapshot:&Snapshot)->Result<()>{
+        self.inner.check(gate.id())?;
+        let cached=self.inner.snapshot.take().ok_or(Error::InvalidDocument)?;
+        if &cached!=snapshot{return Err(Error::Conflict);}
+        gate.validate(&cached).map_err(|_|Error::InvalidDocument)?;
+        let patch=plan.checked_patch(gate.route(),&cached).map_err(|e|if e==crate::legacy_docs_compat::Error::Conflict{Error::Conflict}else{Error::InvalidPayload})?;
+        self.inner.send_patch(gate.id(),patch,128*1024)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +279,36 @@ mod tests {
         (t,requests)
     }
     fn sample()->String{format!("{STAGING_MARKER}\nrequest 😀\n{CHAT_START}\nold\n{CHAT_END}\n")}
+    #[cfg(target_os="linux")]
+    #[test] fn legacy_original_layout_typed_native_http_payload_both_routes(){
+        use crate::legacy_docs_transport::{LegacyTestGate,LegacyWire,NATIVE_TEST_MARKER,fixture_receipt,fixture_previous};
+        use crate::legacy_docs_compat;
+        for provider in [Protocol::Chatgpt,Protocol::Gemini]{
+            let gate=LegacyTestGate::new(
+                (provider==Protocol::Chatgpt).then_some(ID),(provider==Protocol::Gemini).then_some(ID),
+                "synthetic-old-chat-denied-001","synthetic-old-gem-denied-002",ID,provider).unwrap();
+            let latest=if provider==Protocol::Chatgpt{
+                format!("{CHAT_START}\n{{}}\n{CHAT_END}\n")
+            }else{
+                format!("{}\nLATEST DIAGNOSTIC RESULT\n<<<ECLIPSE_GEMINI_RESPONSE_V1>>>\n{}\n<<<END_ECLIPSE_GEMINI_RESPONSE_V1>>>\n{}\n",
+                    crate::docs_sync::GEM_START,fixture_previous(provider).unwrap(),crate::docs_sync::GEM_END)
+            };
+            let body=format!("{}\nProvider: {}\nSynthetic instructions 😀\n{}\n{NATIVE_TEST_MARKER}\n{latest}",
+                crate::docs_sync::MANAGED_START,if provider==Protocol::Chatgpt{"chatgpt"}else{"gemini"},crate::docs_sync::MANAGED_END);
+            let mut payload=doc(&body,"legacy-r1");payload["title"]=json!(gate.route().expected_title());
+            let (inner,requests)=transport(vec![response(200,payload),response(200,json!({"documentId":ID}))]);
+            let mut wire=LegacyNativeWire{inner};
+            let snapshot=wire.fetch(&gate).unwrap();
+            let receipt=fixture_receipt(&gate).unwrap();let previous=fixture_previous(provider);
+            let plan=legacy_docs_compat::plan_latest(gate.route(),&snapshot,&receipt,previous.as_ref()).unwrap().unwrap();
+            wire.post(&gate,&plan,&snapshot).unwrap();
+            let r=requests.borrow();assert_eq!(r.len(),2);assert!(r[1].0.ends_with(":batchUpdate"));
+            let posted:Value=serde_json::from_str(r[1].1.as_ref().unwrap()).unwrap();
+            assert_eq!(posted["writeControl"]["requiredRevisionId"],"legacy-r1");
+            assert_eq!(posted["requests"][0]["deleteContentRange"]["range"]["startIndex"],plan.bounds().0);
+            assert_eq!(posted["requests"][0]["deleteContentRange"]["range"]["endIndex"],plan.bounds().1);
+        }
+    }
     #[test] fn target_mismatch_and_uri_injection() {
         assert!(matches!(GoogleDocsTransport::new(ID,"other","synthetic-token".into()),Err(Error::IdentityMismatch)));
         assert!(matches!(GoogleDocsTransport::new("foo/bar","foo/bar","synthetic-token".into()),Err(Error::IdentityMismatch)));

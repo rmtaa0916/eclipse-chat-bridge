@@ -6,6 +6,7 @@ use crate::{
     context_actions,policy::{Operation,Policy},
     protocol::{self,Action,Protocol,Request,extended::{self,DeviceRequirement,ExtendedAction,ExtendedRequest}},
     read_actions::ReadWorkspace,
+    runtime_profile::RuntimeProfile,
 };
 use rusqlite::{params,Connection,OptionalExtension,TransactionBehavior};
 use serde::{Deserialize,Serialize};
@@ -142,6 +143,23 @@ fn narrow_read(req:&ExtendedRequest)->Result<Request>{
     Ok(parsed)
 }
 
+fn valid_profile_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn optional_profile_binding(conn:&Connection,id:&str)->Result<Option<String>>{
+    let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_profile_bindings')",[],|r|r.get(0))?;
+    if !exists{return Ok(None)}
+    let digest:Option<String>=conn.query_row("SELECT digest FROM dispatch_profile_bindings WHERE id=?1",[id],|r|r.get(0)).optional()?;
+    if digest.as_ref().is_some_and(|d|!valid_profile_digest(d)){return Err(Error::GrantMismatch)}
+    Ok(digest)
+}
+fn profile_error(e:approved_runner::Error)->Error{
+    match e{
+        approved_runner::Error::Expired=>Error::Expired,
+        approved_runner::Error::Consumed=>Error::Consumed,
+        approved_runner::Error::Uncertain=>Error::Uncertain,
+        approved_runner::Error::WrongDocument=>Error::WrongDocument,
+        _=>Error::GrantMismatch,
+    }
+}
 pub struct Dispatcher{
     root:PathBuf,doc_id:String,conn:Connection,read:ReadWorkspace,policy:Policy,scripts:ApprovedRunner,_lock:File
 }
@@ -202,6 +220,41 @@ impl Dispatcher{
     /// call it automatically from Docs or remote intake. Store exact canonical
     /// fingerprint and no untrusted script bytes in the dispatcher database.
     pub fn approve_local(&mut self,grant_id:&str,reviewed:&ExtendedRequest,expires_at:u64)->Result<()>{
+        self.approve_with_profile(grant_id,reviewed,expires_at,None)
+    }
+    /// Trusted LOCAL provisioning only. Store immutable profile JSON keyed by
+    /// exact digest. Approval independently verifies all reviewed executable hashes.
+    pub fn install_local_profile(&mut self,profile:&RuntimeProfile)->Result<String>{
+        profile.verify_identities().map_err(|_|Error::InvalidGrant)?;
+        let digest=profile.digest().map_err(|_|Error::InvalidGrant)?;
+        let body=serde_json::to_string(profile).map_err(|_|Error::Storage)?;
+        let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS local_runtime_profiles(digest TEXT PRIMARY KEY,body TEXT NOT NULL);")?;
+        let old:Option<String>=tx.query_row("SELECT body FROM local_runtime_profiles WHERE digest=?1",[&digest],|r|r.get(0)).optional()?;
+        if let Some(old)=old{if old!=body{return Err(Error::GrantMismatch)}}
+        else{
+            let count:i64=tx.query_row("SELECT count(*) FROM local_runtime_profiles",[],|r|r.get(0))?;
+            if count>=MAX_GRANTS{return Err(Error::Capacity)}
+            tx.execute("INSERT INTO local_runtime_profiles VALUES (?1,?2)",params![digest,body])?;
+        }
+        tx.commit()?;Ok(digest)
+    }
+    fn load_local_profile(&self,digest:&str)->Result<RuntimeProfile>{
+        if !valid_profile_digest(digest){return Err(Error::InvalidGrant)}
+        let raw:Option<String>=self.conn.query_row("SELECT body FROM local_runtime_profiles WHERE digest=?1",[digest],|r|r.get(0)).optional()
+            .map_err(|_|Error::InvalidGrant)?;
+        let profile:RuntimeProfile=serde_json::from_str(&raw.ok_or(Error::InvalidGrant)?).map_err(|_|Error::InvalidGrant)?;
+        if profile.digest().map_err(|_|Error::InvalidGrant)?!=digest{return Err(Error::GrantMismatch)}
+        Ok(profile)
+    }
+    /// Separate locally approved profiled script. Digests never retrieved from
+    /// a remote request field and cannot authorize by themselves.
+    pub fn approve_local_profiled(&mut self,grant_id:&str,reviewed:&ExtendedRequest,expires_at:u64,digest:&str)->Result<()>{
+        if !matches!(&reviewed.action,ExtendedAction::Run{..}){return Err(Error::InvalidGrant)}
+        let profile=self.load_local_profile(digest)?;
+        self.approve_with_profile(grant_id,reviewed,expires_at,Some((digest,&profile)))
+    }
+    fn approve_with_profile(&mut self,grant_id:&str,reviewed:&ExtendedRequest,expires_at:u64,profile:Option<(&str,&RuntimeProfile)>)->Result<()>{
         validate(reviewed)?;
         let issued=now()?;
         if !protocol::valid_id(grant_id)||expires_at<=issued||expires_at-issued>MAX_TTL{return Err(Error::InvalidGrant)}
@@ -215,6 +268,10 @@ impl Dispatcher{
         if old{return Err(Error::Consumed)}
         tx.execute("INSERT INTO grants VALUES (?1,?2,?3,?4,?5,?6,?7,'PREPARING',NULL)",
             params![grant_id,reviewed.id,provider(reviewed.protocol),reviewed.fingerprint,op,issued,expires_at])?;
+        if let Some((digest,_))=profile{
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS dispatch_profile_bindings(id TEXT PRIMARY KEY,digest TEXT NOT NULL);")?;
+            tx.execute("INSERT INTO dispatch_profile_bindings VALUES (?1,?2)",params![reviewed.id,digest])?;
+        }
         tx.commit()?;
         match &reviewed.action{
             ExtendedAction::Existing(_)=>{
@@ -226,7 +283,11 @@ impl Dispatcher{
             },
             ExtendedAction::Run{..}=>{
                 let grant=LocalApproval::from_local_request(grant_id,reviewed,expires_at).map_err(|_|Error::InvalidGrant)?;
-                self.scripts.approve_local(grant).map_err(|_|Error::InvalidGrant)?;
+                if let Some((digest,profile))=profile{
+                    self.scripts.approve_local_profiled(grant,profile,digest).map_err(|_|Error::InvalidGrant)?;
+                }else{
+                    self.scripts.approve_local(grant).map_err(|_|Error::InvalidGrant)?;
+                }
             },
             _=>(), // Context is a separate native, read-only exact DB approval.
         }
@@ -277,12 +338,30 @@ impl Dispatcher{
         if now()?>=expires{return Err(Error::Expired)}
         Ok(())
     }
+    /// Read-only exact local binding for scheduler/global admission. No hash
+    /// preflight or grant consumption; dispatch independently checks again.
+    pub fn approved_profile_digest(&self,doc_id:&str,request:&ExtendedRequest)->Result<Option<String>>{
+        self.verify_approved(doc_id,request)?;
+        let digest=optional_profile_binding(&self.conn,&request.id)?;
+        if let Some(d)=digest.as_deref(){self.load_local_profile(d)?;}
+        Ok(digest)
+    }
     /// A remote request is a selector only. Grant ID is looked up locally; it
     /// never comes from document text. Every action is at most once, even reads.
     pub fn dispatch(&mut self,doc_id:&str,request:&ExtendedRequest)->Result<DispatchReceipt>{
         if doc_id!=self.doc_id{return Err(Error::WrongDocument)}
         validate(request)?;
         let op=operation(&request.action);
+        let local_profile=self.approved_profile_digest(doc_id,request)?;
+        // Full profile preflight can take time (e.g. 348MB executable). Do it
+        // BEFORE committing outer RUNNING, so an interrupted/failed preflight
+        // never burns an unused local script grant. Strict path no extra hash.
+        let prepared=if let Some(digest)=local_profile.as_deref(){
+            if !matches!(&request.action,ExtendedAction::Run{..}){return Err(Error::GrantMismatch)}
+            let grant:String=self.conn.query_row("SELECT grant_id FROM grants WHERE id=?1",[&request.id],|r|r.get(0))?;
+            let selector=ExecutionRequest::from_request(&grant,request).map_err(|_|Error::InvalidRequest)?;
+            Some(self.scripts.prepare_profiled(doc_id,&selector,digest).map_err(profile_error)?)
+        }else{None};
         let current=now()?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior:Option<(String,String,String,String,u64,String)>=tx.query_row(
@@ -290,6 +369,7 @@ impl Dispatcher{
             [&request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
         let (grant_id,p,fp,operation,expires,state)=prior.ok_or(Error::MissingApproval)?;
         if p!=provider(request.protocol)||fp!=request.fingerprint||operation!=op{return Err(Error::GrantMismatch)}
+        if optional_profile_binding(&tx,&request.id)?!=local_profile{return Err(Error::GrantMismatch)}
         if state=="RUNNING"||state=="PREPARING"{return Err(Error::Uncertain)}
         if state!="APPROVED"{return Err(Error::Consumed)}
         if current>=expires{return Err(Error::Expired)}
@@ -309,7 +389,10 @@ impl Dispatcher{
             },
             ExtendedAction::Run{..}=>{
                 let selector=ExecutionRequest::from_request(&grant_id,request).map_err(|_|Error::InvalidRequest)?;
-                match self.scripts.execute(doc_id,&selector){
+                let outcome=if let Some(prepared)=prepared{
+                    self.scripts.execute_prepared(doc_id,&selector,prepared)
+                }else{self.scripts.execute(doc_id,&selector)};
+                match outcome{
                     Ok(receipt)=>{
                         let status=if receipt.reason==Reason::Completed&&receipt.exit_code==Some(0)&&!receipt.pipe_cleanup_incomplete{"completed"}else{"failed"};
                         (status,serde_json::to_value(receipt).map_err(|_|Error::Storage)?)
@@ -400,6 +483,51 @@ mod tests{
         extended::parse_extended_request(Protocol::Chatgpt,&p.to_string()).unwrap()
     }
     fn grant(d:&mut Dispatcher,id:&str,request:&ExtendedRequest){d.approve_local(id,request,now().unwrap()+300).unwrap();}
+    fn profile_for_dispatch(root:&Path)->RuntimeProfile{
+        use crate::runtime_profile::{ReviewedPath,ReviewedTool};
+        let bin=root.join("reviewed-bin");let imports=root.join("reviewed-imports");
+        fs::DirBuilder::new().mode(0o700).create(&bin).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&imports).unwrap();
+        let tool=bin.join("fixture-tool");fs::write(&tool,b"#!/bin/sh\nprintf profile-fixture").unwrap();
+        fs::set_permissions(&tool,fs::Permissions::from_mode(0o700)).unwrap();
+        let review=|p:&Path|ReviewedPath{path:p.to_owned(),canonical:p.canonicalize().unwrap()};
+        RuntimeProfile::review_local("dispatch-profile-test01",&[review(&bin)],&[review(&imports)],None,
+            &[ReviewedTool{alias:"fixture-tool".into(),executable:review(&tool)}]).unwrap()
+    }
+    #[test]
+    fn dispatcher_profile_bound_before_claim_and_strict_old_route_unchanged(){
+        let tmp=Temp::new();let mut d=tmp.prepare();let profile=profile_for_dispatch(&tmp.0);
+        let digest=d.install_local_profile(&profile).unwrap();
+        assert_eq!(d.install_local_profile(&profile).unwrap(),digest);
+        let r=req("rustfixture-profile-run01",json!({"action":"run","script":"fixture-tool; printf '|%s|%s' \"$PYTHONPATH\" \"${HOME-unset}\"","cwd":"trial","timeout_seconds":5}));
+        d.approve_local_profiled("grant-profile-run01",&r,now().unwrap()+60,&digest).unwrap();
+        assert_eq!(d.approved_profile_digest(DOC,&r).unwrap().as_deref(),Some(digest.as_str()));
+        let forged=req(&r.id,json!({"action":"run","script":"printf forged","cwd":"trial","timeout_seconds":5}));
+        assert_eq!(d.dispatch(DOC,&forged).unwrap_err(),Error::GrantMismatch);
+        let result=d.dispatch(DOC,&r).unwrap();
+        assert_eq!(result.status,"completed");assert_eq!(result.result["profile_digest"],digest);
+        assert_eq!(result.result["stdout"],format!("profile-fixture|{}|unset",tmp.0.join("reviewed-imports").display()));
+        assert_eq!(d.dispatch(DOC,&r).unwrap_err(),Error::Consumed);
+        drop(d);let mut d=Dispatcher::open(&tmp.0,DOC).unwrap();
+        assert_eq!(d.receipt(&r.id).unwrap(),Some(result));
+        let plain=req("rustfixture-profile-strict01",json!({"action":"run","script":"printf '%s' \"$PATH\"","cwd":"trial","timeout_seconds":5}));
+        grant(&mut d,"grant-profile-strict01",&plain);
+        assert_eq!(d.approved_profile_digest(DOC,&plain).unwrap(),None);
+        let plain=d.dispatch(DOC,&plain).unwrap();
+        assert_eq!(plain.result["stdout"],"/usr/bin:/bin");assert!(plain.result.get("profile_digest").is_none());
+    }
+    #[test]
+    fn changed_profile_preflight_never_marks_outer_grant_running(){
+        let tmp=Temp::new();let mut d=tmp.prepare();let profile=profile_for_dispatch(&tmp.0);
+        let digest=d.install_local_profile(&profile).unwrap();
+        let r=req("rustfixture-profile-change01",json!({"action":"run","script":"fixture-tool","cwd":"trial","timeout_seconds":5}));
+        d.approve_local_profiled("grant-profile-change01",&r,now().unwrap()+60,&digest).unwrap();
+        fs::write(tmp.0.join("reviewed-bin/fixture-tool"),b"#!/bin/sh\nprintf changed").unwrap();
+        assert_eq!(d.dispatch(DOC,&r).unwrap_err(),Error::GrantMismatch);
+        assert_eq!(d.receipt(&r.id).unwrap(),None);
+        let state:String=d.conn.query_row("SELECT state FROM grants WHERE id=?1",[&r.id],|row|row.get(0)).unwrap();
+        assert_eq!(state,"APPROVED");
+    }
     #[test]
     fn exact_read_policy_and_durable_receipt_no_replay(){
         let tmp=Temp::new();let mut d=tmp.prepare();

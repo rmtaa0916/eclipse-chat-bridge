@@ -16,6 +16,7 @@ const VERSION:u32=1;
 const MAX_TOOLS:usize=64;
 const MAX_PATHS:usize=32;
 const MAX_BINARY:u64=512*1024*1024;
+const MAX_SCRIPT_PROFILE_BYTES:u64=4*1024*1024*1024;
 const MAX_PROFILE:usize=128*1024;
 const MAX_GRANTS:i64=128;
 const MAX_TTL:u64=900;
@@ -97,6 +98,10 @@ pub struct RuntimeProfile {
     #[serde(default,skip_serializing_if="Option::is_none")]
     isolated_home:Option<IsolatedHome>,
 }
+/// Bounded verification report safe to record with an approved script receipt.
+/// No local executable paths or environment values are exposed.
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+pub struct ProfileVerification {pub unique_executables:usize,pub bytes_hashed:u64,pub elapsed_ms:u64}
 #[repr(C)]struct OpenHow {flags:u64,mode:u64,resolve:u64}
 fn pin_absolute(path:&Path,directory:bool)->Result<File>{
     if !reviewed_path(path){return Err(Error::UnsafePath)}
@@ -132,7 +137,7 @@ fn hash_pinned(fd:&File,expected:&Identity,limit:u64)->Result<String>{
     if expected.len>limit{return Err(Error::Capacity)}
     let mut f=File::open(format!("/proc/self/fd/{}",fd.as_raw_fd())).map_err(|_|Error::UnsafePath)?;
     if Identity::from(&f.metadata().map_err(|_|Error::UnsafePath)?)!=*expected{return Err(Error::Changed)}
-    let mut hash=Sha256::new();let mut count=0u64;let mut buf=[0u8;65536];
+    let mut hash=Sha256::new();let mut count=0u64;let mut buf=vec![0u8;1024*1024];
     loop{let n=f.read(&mut buf).map_err(|_|Error::Storage)?;if n==0{break}
         count+=n as u64;if count>limit{return Err(Error::Capacity)}hash.update(&buf[..n]);}
     if count!=expected.len||Identity::from(&f.metadata().map_err(|_|Error::Storage)?)!=*expected{return Err(Error::Changed)}
@@ -158,11 +163,18 @@ impl RuntimeProfile{
             Some(BoundVenv{root,config,config_sha256})
         }else{None};
         let mut aliases=std::collections::BTreeSet::new();let mut reviewed=Vec::new();
+        let mut hashed=std::collections::BTreeMap::<(u64,u64),(Identity,String)>::new();
         for t in tools{
             if !alias_ok(&t.alias)||!aliases.insert(t.alias.clone()){return Err(Error::InvalidProfile)}
             let (file,fd)=bound_pin(&t.executable,false)?;
             if file.identity.mode&0o111==0||file.identity.mode&0o6000!=0{return Err(Error::UnsafePath)}
-            let sha256=hash_pinned(&fd,&file.identity,MAX_BINARY)?;
+            let key=(file.identity.dev,file.identity.ino);
+            let sha256=if let Some((identity,digest))=hashed.get(&key){
+                if identity!=&file.identity{return Err(Error::Changed)}digest.clone()
+            }else{
+                let digest=hash_pinned(&fd,&file.identity,MAX_BINARY)?;
+                hashed.insert(key,(file.identity.clone(),digest.clone()));digest
+            };
             reviewed.push(BoundTool{alias:t.alias.clone(),file,sha256});
         }
         let profile=Self{version:VERSION,id:id.into(),path,pythonpath,venv,tools:reviewed,isolated_home:None};
@@ -214,6 +226,35 @@ impl RuntimeProfile{
         }
         Ok(())
     }
+    /// A script may call any of the explicitly reviewed tools. Verify every
+    /// distinct executable identity/hash once per independent approval or
+    /// execution, not merely metadata or a previously cached digest. Duplicate
+    /// lexical aliases are independently resolved and checked, then hashed once
+    /// if they still refer to the exact same inode/identity. Serial streaming
+    /// is intentionally bounded to avoid CPU/memory spikes on a tablet.
+    pub fn verify_script_tools(&self)->Result<ProfileVerification>{
+        let start=Instant::now();
+        self.verify_identities()?;
+        let mut hashed=std::collections::BTreeMap::<(u64,u64),(Identity,String)>::new();
+        let mut bytes=0u64;
+        for tool in &self.tools{
+            let pin=reopen(&tool.file,false)?;
+            let key=(tool.file.identity.dev,tool.file.identity.ino);
+            if let Some((identity,digest))=hashed.get(&key){
+                if identity!=&tool.file.identity||digest!=&tool.sha256{return Err(Error::Changed)}
+                continue
+            }
+            bytes=bytes.checked_add(tool.file.identity.len).ok_or(Error::Capacity)?;
+            if bytes>MAX_SCRIPT_PROFILE_BYTES{return Err(Error::Capacity)}
+            let digest=hash_pinned(&pin,&tool.file.identity,MAX_BINARY)?;
+            if digest!=tool.sha256{return Err(Error::Changed)}
+            hashed.insert(key,(tool.file.identity.clone(),digest));
+        }
+        // Catch identity changes to an earlier entry during a long full-set scan.
+        self.verify_identities()?;
+        Ok(ProfileVerification{unique_executables:hashed.len(),bytes_hashed:bytes,
+            elapsed_ms:start.elapsed().as_millis().min(u64::MAX as u128) as u64})
+    }
     fn tool_pin(&self,alias:&str)->Result<(&BoundTool,File)>{
         self.verify_identities()?;
         let t=self.tools.iter().find(|t|t.alias==alias).ok_or(Error::InvalidRequest)?;
@@ -221,7 +262,7 @@ impl RuntimeProfile{
         if hash_pinned(&pin,&t.file.identity,MAX_BINARY)?!=t.sha256{return Err(Error::Changed)}
         Ok((t,pin))
     }
-    fn apply_env(&self,cmd:&mut Command)->Result<()>{
+    pub(crate) fn apply_env(&self,cmd:&mut Command)->Result<()>{
         let join=|items:&[BoundPath]|std::env::join_paths(items.iter().map(|p|&p.path)).map_err(|_|Error::InvalidProfile);
         cmd.env_clear().env("PATH",join(&self.path)?).env("LC_ALL","C");
         if !self.pythonpath.is_empty(){cmd.env("PYTHONPATH",join(&self.pythonpath)?);}
@@ -547,6 +588,29 @@ mod tests{
     fn request(r:&ProfileRunner,id:&str,arg:&str)->ToolRequest{
         ToolRequest{id:id.into(),profile_digest:r.profile_digest().into(),tool:"fake".into(),
             args:vec![arg.into()],cwd:".".into(),timeout_seconds:5}
+    }
+    #[test]
+    fn large_reviewed_aliases_rehashed_once_per_preflight_without_skipping_identity(){
+        let tmp=Temp::new();
+        let bin=tmp.mkdir("large-bin");
+        let executable=tmp.executable("large-bin/tool","#!/bin/sh\nexit 0\n");
+        // A sparse synthetic 32MiB executable fixture: never executed.
+        let bytes=32*1024*1024_u64;
+        OpenOptions::new().write(true).open(&executable).unwrap().set_len(bytes).unwrap();
+        let alias=bin.join("alias");
+        symlink(&executable,&alias).unwrap();
+        let profile=RuntimeProfile::review_local("profile-large-alias",&[review(&bin)],&[],None,&[
+            ReviewedTool{alias:"tool".into(),executable:review(&executable)},
+            ReviewedTool{alias:"alias".into(),executable:review(&alias)},
+        ]).unwrap();
+        for _ in 0..2{
+            let stats=profile.verify_script_tools().unwrap();
+            assert_eq!(stats.unique_executables,1);
+            assert_eq!(stats.bytes_hashed,bytes);
+        }
+        let mut changed=OpenOptions::new().write(true).open(&executable).unwrap();
+        changed.write_all(b"changed").unwrap();
+        assert!(profile.verify_script_tools().is_err());
     }
     #[test]
     fn isolated_home_is_digest_bound_private_empty_and_default_digest_unchanged(){

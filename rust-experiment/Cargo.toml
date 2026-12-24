@@ -18,3 +18,11 @@ log = { version = "0.4", features = ["max_level_info"] }
 base64 = "0.22"
 getrandom = "0.2"
 url = "2"
+
+
+# Whole-file SHA-256 is a mandatory local approval check. Optimize the existing
+# locked sha2 crate even in development profiles, without reducing verification.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.test.package.sha2]
+opt-level = 3

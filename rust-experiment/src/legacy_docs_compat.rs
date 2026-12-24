@@ -248,6 +248,24 @@ fn layout(route:&Route,doc:&Snapshot)->Result<Layout>{
     let latest=if route.protocol==Protocol::Chatgpt{chat_latest}else{gem_latest};
     Ok(Layout{body,spans,requests,history,recovery,latest,queries,prior_replies})
 }
+/// Additional marker required only by the independent native test adapter,
+/// not by the original layout inspector or offline compatibility planner.
+pub(crate) fn validate_native_test_marker(route:&Route,doc:&Snapshot,marker:&str)->Result<()>{
+    let l=layout(route,doc)?;
+    let mut pos=0usize;let mut found=vec![];
+    for line in l.body.split_inclusive('\n'){
+        if line.trim_end_matches(['\r','\n'])==marker{found.push((pos,pos+line.len()));}
+        pos+=line.len();
+    }
+    if found.len()!=1{return Err(Error::WrongRoute);}
+    let (a,b)=found[0];
+    let header=span_one(&l.spans,Kind::Managed)?.ok_or(Error::InvalidStructure)?;
+    if a<header.end||l.spans.iter().any(|s|a<s.end&&s.start<b){return Err(Error::WrongRoute);}
+    Ok(())
+}
+pub(crate) fn snapshot_sha(route:&Route,doc:&Snapshot)->Result<String>{
+    Ok(sha(&layout(route,doc)?.body))
+}
 pub fn inspect(route:&Route,doc:&Snapshot)->Result<Inspection>{
     let l=layout(route,doc)?;
     let kind=if route.protocol==Protocol::Chatgpt{Kind::ChatLatest}else{Kind::GemLatest};
@@ -338,6 +356,17 @@ impl fmt::Debug for Plan{
 impl Plan{
     pub fn bounds(&self)->(usize,usize){(self.patch.start,self.patch.end)}
     pub fn required_revision(&self)->&str{&self.patch.required_revision}
+    /// Crate-private typed test adapter handoff. Exact full snapshot and
+    /// revision must still agree; no caller-supplied generic Patch.
+    pub(crate) fn checked_patch(&self,route:&Route,doc:&Snapshot)->Result<&Patch>{
+        if route.doc!=self.doc||route.protocol!=self.protocol{return Err(Error::WrongRoute);}
+        if doc.revision!=self.patch.required_revision||layout(route,doc)?.body!=self.before{return Err(Error::Conflict);}
+        Ok(&self.patch)
+    }
+    pub(crate) fn after_sha(&self)->String{sha(&self.after)}
+    pub(crate) fn intent_sha(&self)->String{
+        sha(&format!("{}:{}:{}:{}",sha(&self.doc),sha(&self.patch.required_revision),sha(&self.before),self.after_sha()))
+    }
     /// Rehearse one revision-guarded edit against an independent mock snapshot.
     /// No network, no Transport implementation, no real write.
     pub fn mock_compare_apply(&self,route:&Route,doc:&Snapshot,next_rev:&str)->Result<Snapshot>{

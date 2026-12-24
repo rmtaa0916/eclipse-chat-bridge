@@ -76,3 +76,9 @@ pub mod tool_smoke;
 
 #[cfg(target_os="linux")]
 pub mod actual_history;
+
+#[cfg(target_os="linux")]
+pub mod global_admission;
+
+#[cfg(target_os="linux")]
+pub mod legacy_docs_transport;

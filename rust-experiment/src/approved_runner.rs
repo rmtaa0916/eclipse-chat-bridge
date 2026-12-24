@@ -6,6 +6,7 @@
 use crate::protocol::{
     self, extended::{parse_extended_request, ExtendedAction, ExtendedRequest, DeviceRequirement},
 };
+use crate::runtime_profile::{RuntimeProfile,ProfileVerification};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest,Sha256};
@@ -53,6 +54,10 @@ pub struct Receipt {
     pub reason:Reason,pub exit_code:Option<i32>,pub signal:Option<i32>,
     pub elapsed_ms:u64,pub stdout:String,pub stderr:String,pub output_truncated:bool,
     pub bytes_observed:usize,pub output_redacted:bool,pub pipe_cleanup_incomplete:bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub profile_digest:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub profile_verification:Option<ProfileVerification>,
 }
 
 pub fn unix_now()->Result<u64>{
@@ -158,6 +163,18 @@ fn prep_db(conn:&Connection)->Result<()>{
     conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;
     Ok(())
 }
+/// A short-lived one-use preflight token for the exact local selection. Only
+/// generated after full profile rehash; never serialized or supplied by Docs.
+pub(crate) struct PreparedProfile{
+    doc_id:String,selection:ExecutionRequest,digest:String,profile:RuntimeProfile,
+    verification:ProfileVerification,verified_at:Instant,
+}
+const PREPARED_MAX_AGE:Duration=Duration::from_secs(5);
+fn binding(conn:&Connection,grant_id:&str)->Result<Option<(String,String)>>{
+    let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='approval_profiles')",[],|r|r.get(0))?;
+    if !exists{return Ok(None)}
+    Ok(conn.query_row("SELECT digest,body FROM approval_profiles WHERE grant_id=?1",[grant_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+}
 pub struct ApprovedRunner {conn:Connection,root:File,workspace:File,doc_id:String}
 impl ApprovedRunner {
     pub fn create(path:&Path,expected_doc_id:&str)->Result<Self>{
@@ -210,6 +227,20 @@ impl ApprovedRunner {
     }
     /// Local provisioning only. Never automatically called based on a remote request.
     pub fn approve_local(&mut self,approval:LocalApproval)->Result<ExecutionRequest>{
+        self.approve_with_binding(approval,None)
+    }
+    /// Local operator explicitly chooses this immutable reviewed profile for
+    /// this exact script grant. Old strict grant APIs remain unchanged.
+    pub fn approve_local_profiled(&mut self,approval:LocalApproval,profile:&RuntimeProfile,expected_digest:&str)->Result<ExecutionRequest>{
+        if !valid_digest(expected_digest)||profile.digest().map_err(|_|Error::InvalidApproval)?!=expected_digest{
+            return Err(Error::InvalidApproval)
+        }
+        profile.verify_script_tools().map_err(|_|Error::InvalidApproval)?;
+        let body=serde_json::to_string(profile).map_err(|_|Error::Storage)?;
+        self.approve_with_binding(approval,Some((expected_digest.to_owned(),body)))
+    }
+    fn approve_with_binding(&mut self,approval:LocalApproval,profile:Option<(String,String)>)->Result<ExecutionRequest>{
+        // Clock check after potentially expensive local full-profile review.
         let now=unix_now()?;
         if !protocol::valid_id(&approval.grant_id)||!protocol::valid_id(&approval.request_id)
             ||!valid_digest(&approval.request_fingerprint)||!script_ok(&approval.script)
@@ -231,6 +262,11 @@ impl ApprovedRunner {
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'APPROVED')",
             params![approval.grant_id,approval.request_id,approval.request_fingerprint,digest,approval.cwd,
                 approval.script,approval.timeout_seconds,approval.expires_at])?;
+        if let Some((profile_digest,body))=profile{
+            // Lazy optional side table: strict-only existing DBs need no change.
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS approval_profiles(grant_id TEXT PRIMARY KEY,digest TEXT NOT NULL,body TEXT NOT NULL);")?;
+            tx.execute("INSERT INTO approval_profiles VALUES (?1,?2,?3)",params![approval.grant_id,profile_digest,body])?;
+        }
         tx.commit()?;
         Ok(selection)
     }
@@ -254,12 +290,58 @@ impl ApprovedRunner {
         }
     }
     pub fn execute(&mut self,doc_id:&str,selection:&ExecutionRequest)->Result<Receipt>{
+        self.execute_with_profile(doc_id,selection,None)
+    }
+    /// Local expected digest is provided by trusted provisioning/dispatch,
+    /// never from a document request. Full preflight before claiming.
+    pub fn execute_profiled(&mut self,doc_id:&str,selection:&ExecutionRequest,expected_digest:&str)->Result<Receipt>{
+        let prepared=self.prepare_profiled(doc_id,selection,expected_digest)?;
+        self.execute_prepared(doc_id,selection,prepared)
+    }
+    pub(crate) fn prepare_profiled(&self,doc_id:&str,selection:&ExecutionRequest,expected_digest:&str)->Result<PreparedProfile>{
+        if doc_id!=self.doc_id{return Err(Error::WrongDocument)}
+        if !valid_digest(expected_digest)||!protocol::valid_id(&selection.grant_id)||!protocol::valid_id(&selection.request_id)
+            ||!valid_digest(&selection.request_fingerprint)||!valid_digest(&selection.script_sha256)
+            ||!(1..=120).contains(&selection.timeout_seconds){return Err(Error::InvalidRequest)}
+        let row:Option<(String,String,String,String,String,u64,u64,String)>=self.conn.query_row(
+            "SELECT request_id,fingerprint,digest,cwd,script,timeout,expires,status FROM approvals WHERE grant_id=?1",
+            [&selection.grant_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;
+        let (id,fp,digest,cwd,script,timeout,expires,status)=row.ok_or(Error::MissingGrant)?;
+        if status=="RUNNING"{return Err(Error::Uncertain)}
+        if status!="APPROVED"{return Err(Error::Consumed)}
+        if expires<=unix_now()?{return Err(Error::Expired)}
+        if id!=selection.request_id||fp!=selection.request_fingerprint||digest!=selection.script_sha256
+            ||cwd!=selection.cwd||timeout!=selection.timeout_seconds||!script_ok(&script)||script_digest(&script)!=digest{
+            return Err(Error::GrantMismatch)
+        }
+        self.pinned_cwd(&safe_cwd(&selection.cwd)?)?;
+        let (bound,body)=binding(&self.conn,&selection.grant_id)?.ok_or(Error::GrantMismatch)?;
+        if bound!=expected_digest{return Err(Error::GrantMismatch)}
+        let profile:RuntimeProfile=serde_json::from_str(&body).map_err(|_|Error::GrantMismatch)?;
+        if profile.digest().map_err(|_|Error::GrantMismatch)?!=bound{return Err(Error::GrantMismatch)}
+        let verification=profile.verify_script_tools().map_err(|_|Error::GrantMismatch)?;
+        let verified_at=Instant::now();
+        if expires<=unix_now()?{return Err(Error::Expired)}
+        Ok(PreparedProfile{doc_id:doc_id.to_owned(),selection:selection.clone(),digest:bound,profile,verification,verified_at})
+    }
+    pub(crate) fn execute_prepared(&mut self,doc_id:&str,selection:&ExecutionRequest,prepared:PreparedProfile)->Result<Receipt>{
+        self.execute_with_profile(doc_id,selection,Some(prepared))
+    }
+    fn execute_with_profile(&mut self,doc_id:&str,selection:&ExecutionRequest,prepared:Option<PreparedProfile>)->Result<Receipt>{
         if doc_id!=self.doc_id{return Err(Error::WrongDocument)}
         if !protocol::valid_id(&selection.grant_id)||!protocol::valid_id(&selection.request_id)
             ||!valid_digest(&selection.request_fingerprint)||!valid_digest(&selection.script_sha256)
             ||!(1..=120).contains(&selection.timeout_seconds){return Err(Error::InvalidRequest)}
         let relative=safe_cwd(&selection.cwd)?;
         let cwd=self.pinned_cwd(&relative)?;
+        if let Some(p)=prepared.as_ref(){
+            if p.doc_id!=doc_id||p.selection!=*selection||p.verified_at.elapsed()>PREPARED_MAX_AGE{
+                return Err(Error::GrantMismatch)
+            }
+            // Recheck stat identities and venv config hash at claim; the full
+            // binary hashes were just checked once during this token preflight.
+            p.profile.verify_identities().map_err(|_|Error::GrantMismatch)?;
+        }
         let now=unix_now()?;
         // Exact immutable fields and the local stored script are checked before
         // a single-use grant claim is durably committed. No restart/retry path.
@@ -274,11 +356,20 @@ impl ApprovedRunner {
         if id!=selection.request_id||fp!=selection.request_fingerprint||digest!=selection.script_sha256
             ||approved_cwd!=selection.cwd||timeout!=selection.timeout_seconds||!script_ok(&script)
             ||script_digest(&script)!=digest {return Err(Error::GrantMismatch)}
+        match (binding(&tx,&selection.grant_id)?,prepared.as_ref()){
+            (None,None)=>(),
+            (Some((bound,body)),Some(p))=>{
+                let current:RuntimeProfile=serde_json::from_str(&body).map_err(|_|Error::GrantMismatch)?;
+                if bound!=p.digest||current!=p.profile||current.digest().map_err(|_|Error::GrantMismatch)?!=bound
+                    ||p.verified_at.elapsed()>PREPARED_MAX_AGE{return Err(Error::GrantMismatch)}
+            },
+            _=>return Err(Error::GrantMismatch), // strict grants never get profile, profiled grants never go strict
+        }
         let changed=tx.execute("UPDATE approvals SET status='RUNNING',claimed_at=?1 WHERE grant_id=?2 AND status='APPROVED'",
             params![now,selection.grant_id])?;
         if changed!=1{return Err(Error::Consumed)}
         tx.commit()?;
-        let receipt=supervise(selection,&script,&cwd);
+        let receipt=supervise(selection,&script,&cwd,prepared.as_ref());
         let raw=serde_json::to_string(&receipt).map_err(|_|Error::Storage)?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed=tx.execute("UPDATE approvals SET status='TERMINAL',receipt=?1 WHERE grant_id=?2 AND status='RUNNING'",
@@ -341,15 +432,17 @@ fn bounded_lossy(data:&[u8],limit:usize)->(String,bool){
     }
     (value,truncated)
 }
-fn supervise(selection:&ExecutionRequest,script:&str,cwd:&File)->Receipt{
+fn supervise(selection:&ExecutionRequest,script:&str,cwd:&File,prepared:Option<&PreparedProfile>)->Receipt{
     let started=Instant::now();
     let mut receipt=Receipt{grant_id:selection.grant_id.clone(),request_id:selection.request_id.clone(),
         request_fingerprint:selection.request_fingerprint.clone(),script_sha256:selection.script_sha256.clone(),
         reason:Reason::SpawnError,exit_code:None,signal:None,elapsed_ms:0,stdout:String::new(),stderr:String::new(),
-        output_truncated:false,bytes_observed:0,output_redacted:false,pipe_cleanup_incomplete:false};
+        output_truncated:false,bytes_observed:0,output_redacted:false,pipe_cleanup_incomplete:false,
+        profile_digest:prepared.map(|p|p.digest.clone()),profile_verification:prepared.map(|p|p.verification.clone())};
     let mut cmd=Command::new("/bin/bash");
     cmd.args(["--noprofile","--norc","-c",script]).env_clear().env("PATH","/usr/bin:/bin").env("LC_ALL","C")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    if let Some(p)=prepared{if p.profile.apply_env(&mut cmd).is_err(){return receipt}}
     let fd=cwd.as_raw_fd();
     // Async-signal-safe fchdir of the pre-opened descriptor. Initial cwd is
     // pinned, but the approved shell can still access other host files.
@@ -562,6 +655,67 @@ mod tests{
         drop(runner);
         fs::remove_file(stage.0.join("staging-identity")).unwrap();
         assert!(ApprovedRunner::open(&stage.0,DOC).is_err());
+    }
+    fn local_script_profile(stage:&Stage)->RuntimeProfile{
+        use crate::runtime_profile::{ReviewedPath,ReviewedTool};
+        use std::os::unix::fs::PermissionsExt;
+        let bin=stage.0.join("profile-bin");
+        let imports=stage.0.join("profile-imports");
+        fs::create_dir(&bin).unwrap();fs::create_dir(&imports).unwrap();
+        let tool=bin.join("profile-tool");
+        fs::write(&tool,b"#!/bin/sh\nprintf profile-tool").unwrap();
+        fs::set_permissions(&tool,fs::Permissions::from_mode(0o700)).unwrap();
+        let review=|path:&Path|ReviewedPath{path:path.to_owned(),canonical:path.canonicalize().unwrap()};
+        RuntimeProfile::review_local("profile-script-test01",&[review(&bin)],&[review(&imports)],None,
+            &[ReviewedTool{alias:"profile-tool".into(),executable:review(&tool)}]).unwrap()
+    }
+    #[test]
+    fn exact_profiled_script_grant_and_strict_route_never_mixed(){
+        let stage=Stage::new();let mut runner=stage.create();let profile=local_script_profile(&stage);
+        let digest=profile.digest().unwrap();
+        let script="profile-tool; printf '|%s|%s|%s' \"$PYTHONPATH\" \"${HOME-unset}\" \"${GOOGLE_APPLICATION_CREDENTIALS-unset}\"";
+        let req=parsed(script,"trial",5);
+        let approval=LocalApproval::from_local_request(GRANT,&req,unix_now().unwrap()+60).unwrap();
+        let select=runner.approve_local_profiled(approval,&profile,&digest).unwrap();
+        assert_eq!(runner.execute(DOC,&select).unwrap_err(),Error::GrantMismatch);
+        assert_eq!(runner.execute_profiled(DOC,&select,&"a".repeat(64)).unwrap_err(),Error::GrantMismatch);
+        let mut changed=select.clone();changed.script_sha256="a".repeat(64);
+        assert_eq!(runner.execute_profiled(DOC,&changed,&digest).unwrap_err(),Error::GrantMismatch);
+        let mut changed=select.clone();changed.cwd="other".into();
+        assert!(runner.execute_profiled(DOC,&changed,&digest).is_err());
+        assert_eq!(runner.receipt(GRANT).unwrap(),None);
+        let receipt=runner.execute_profiled(DOC,&select,&digest).unwrap();
+        assert_eq!(receipt.reason,Reason::Completed);assert_eq!(receipt.exit_code,Some(0));
+        assert_eq!(receipt.stdout,format!("profile-tool|{}|unset|unset",stage.0.join("profile-imports").display()));
+        assert_eq!(receipt.profile_digest.as_deref(),Some(digest.as_str()));
+        assert_eq!(receipt.profile_verification.as_ref().unwrap().unique_executables,1);
+        assert_eq!(runner.execute_profiled(DOC,&select,&digest).unwrap_err(),Error::Consumed);
+        drop(runner);
+        let mut reopened=ApprovedRunner::open(&stage.0,DOC).unwrap();
+        assert_eq!(reopened.receipt(GRANT).unwrap(),Some(receipt));
+        let strict=crate::protocol::extended::parse_extended_request(Protocol::Chatgpt,&json!({
+            "id":"rustfixture-profile-strict01","action":"run","script":"printf '%s' \"$PATH\"","cwd":"trial","timeout_seconds":5
+        }).to_string()).unwrap();
+        let strict_approval=LocalApproval::from_local_request("grant-strict-profile01",&strict,unix_now().unwrap()+60).unwrap();
+        let strict_select=reopened.approve_local(strict_approval).unwrap();
+        assert_eq!(reopened.execute_profiled(DOC,&strict_select,&digest).unwrap_err(),Error::GrantMismatch);
+        let strict_receipt=reopened.execute(DOC,&strict_select).unwrap();
+        assert_eq!(strict_receipt.stdout,"/usr/bin:/bin");assert!(strict_receipt.profile_digest.is_none());
+        assert!(!serde_json::to_string(&strict_receipt).unwrap().contains("profile_digest"));
+    }
+    #[test]
+    fn profiled_preflight_changed_or_expired_keeps_unclaimed_grant(){
+        let stage=Stage::new();let mut runner=stage.create();let profile=local_script_profile(&stage);
+        let digest=profile.digest().unwrap();
+        let req=parsed("profile-tool","trial",5);
+        let grant=LocalApproval::from_local_request(GRANT,&req,unix_now().unwrap()+60).unwrap();
+        let select=runner.approve_local_profiled(grant,&profile,&digest).unwrap();
+        runner.conn.execute("UPDATE approvals SET expires=1",[]).unwrap();
+        assert_eq!(runner.execute_profiled(DOC,&select,&digest).unwrap_err(),Error::Expired);
+        runner.conn.execute("UPDATE approvals SET expires=?1",[unix_now().unwrap()+60]).unwrap();
+        fs::write(stage.0.join("profile-bin/profile-tool"),b"#!/bin/sh\nprintf changed").unwrap();
+        assert_eq!(runner.execute_profiled(DOC,&select,&digest).unwrap_err(),Error::GrantMismatch);
+        assert_eq!(runner.receipt(GRANT).unwrap(),None);
     }
     #[test]
     fn concurrently_claimed_grant_only_executes_once(){
