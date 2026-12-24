@@ -1,0 +1,18 @@
+name: Tablet rehearsal bootstrap compilation
+on:
+  push:
+    branches: [experiment/native-rust-tablet-rehearsal]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile isolated rehearsal bootstrap
+        run: rustc --edition=2024 -O rust-experiment/tools/tablet_native_rehearsal_61a00b8.rs -o /tmp/eclipse-native-rehearsal
+      - name: Source digest
+        run: sha256sum rust-experiment/tools/tablet_native_rehearsal_61a00b8.rs
