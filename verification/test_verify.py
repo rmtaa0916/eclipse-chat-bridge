@@ -38,6 +38,21 @@ class SelectorTests(unittest.TestCase):
         q["high_risk_required"]["merge"].append("formal-proof")
         self.assertTrue(verify.select(q,["new.xyz"],"merge")["blockers"])
 
+    def test_full_suite_supersedes_redundant_native_checks(self):
+        p=verify.select(POLICY,["verification/policy.json"],"merge")
+        ids=[c["id"] for c in p["checks"]]
+        self.assertIn("rust-baseline",ids)
+        self.assertNotIn("rust-global-integration",ids)
+        self.assertIn("rust-global-integration",p["superseded"])
+        self.assertIn("verification-loom",ids)
+
+    def test_parser_change_selects_fuzz_without_heavy_admission_proof(self):
+        p=verify.select(POLICY,["rust-experiment/src/protocol.rs"],"merge")
+        ids=[c["id"] for c in p["checks"]]
+        self.assertIn("fuzz-protocol",ids)
+        self.assertNotIn("kani-model",ids)
+        self.assertFalse(p["blockers"])
+
     def test_deterministic(self):
         paths=["README.md","rust-experiment/src/production_review.rs","README.md"]
         self.assertEqual(verify.select(POLICY,paths,"merge"),verify.select(POLICY,paths[::-1],"merge"))
@@ -69,6 +84,15 @@ class RunnerTests(unittest.TestCase):
         self.assertLess(len(r["output"]),4200)
         self.assertIn("FIRST",r["output"])
         self.assertIn("LAST",r["output"])
+
+    def test_credentials_not_inherited(self):
+        import os
+        os.environ["ECLIPSE_TEST_SECRET"]="not-a-real-secret"
+        try:
+            r=self.run_code("import os; print(os.getenv('ECLIPSE_TEST_SECRET','absent'))")
+            self.assertEqual(r["output"].strip(),"absent")
+        finally:
+            os.environ.pop("ECLIPSE_TEST_SECRET",None)
 
     def test_missing_binary(self):
         r=verify.capture(["/definitely/nonexistent/verification/tool"],".",1)

@@ -1,0 +1,177 @@
+name: Selective Eclipse verification
+on:
+  push:
+    branches: [experiment/verification-first]
+  pull_request:
+    branches: [main, experiment/verification-first]
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: 'Verification scope (no deployment)'
+        type: choice
+        options: [merge, production]
+        default: production
+permissions:
+  contents: read
+concurrency:
+  group: eclipse-verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      lanes: ${{ steps.select.outputs.lanes }}
+      phase: ${{ steps.select.outputs.phase }}
+      base: ${{ steps.select.outputs.base }}
+      trial: ${{ steps.select.outputs.trial }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          PHASE: ${{ inputs.phase || 'merge' }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          opts=(--phase "$PHASE" --plan)
+          if [ "$EVENT" = workflow_dispatch ] || [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            opts+=(--all)
+            BASE=
+          else
+            opts+=(--base "$BASE")
+          fi
+          python3 -B verification/verify.py "${opts[@]}" > /tmp/verify-plan.json
+          cat /tmp/verify-plan.json
+          lanes=$(python3 -c 'import json; p=json.load(open("/tmp/verify-plan.json")); print(json.dumps(sorted({c["lane"] for c in p["checks"]})))')
+          echo "lanes=$lanes" >> "$GITHUB_OUTPUT"
+          echo "phase=$PHASE" >> "$GITHUB_OUTPUT"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = push ] && [ "$BASE" = d9f8861b3bb2c52ae4db4ed27a528cd2e880d0fa ]; then
+            echo 'trial=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'trial=false' >> "$GITHUB_OUTPUT"
+          fi
+  checks:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        lane: ${{ fromJSON(needs.plan.outputs.lanes) }}
+    env:
+      LANE: ${{ matrix.lane }}
+      PHASE: ${{ needs.plan.outputs.phase }}
+      BASE: ${{ needs.plan.outputs.base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set isolated cache and report paths
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/eclipse-target" >> "$GITHUB_ENV"
+          echo "REPORT_ROOT=$RUNNER_TEMP/verification-report" >> "$GITHUB_ENV"
+          echo "VERIFICATION_MEASURE_DIR=$RUNNER_TEMP/verification-report/trial-baseline" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: eclipse-verify-${{ runner.os }}-${{ matrix.lane }}-${{ hashFiles('rust-experiment/Cargo.lock','verification/checks/Cargo.lock','verification/fuzz/Cargo.lock') }}
+      - name: Prepare Kani (compatible free runner only)
+        if: matrix.lane == 'kani'
+        run: |
+          set -euo pipefail
+          if ! command -v kani >/dev/null || ! kani --version 2>/dev/null | grep -q '0.69.0'; then timeout 360 cargo install --locked kani-verifier --version 0.69.0; fi
+          timeout 300 cargo kani setup
+          kani --version
+      - name: Prepare pinned Verus release
+        if: matrix.lane == 'verus'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fL --retry 2 --max-time 120 -o verus.zip 'https://github.com/verus-lang/verus/releases/download/release/0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip'
+          echo 'eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365 verus.zip' | sha256sum -c
+          unzip -q verus.zip
+          timeout 240 rustup toolchain install 1.100.1 --profile minimal
+          VERUS=$(find "$RUNNER_TEMP" -maxdepth 3 -name verus -type f -executable | head -1)
+          test -x "$VERUS"
+          echo "$(dirname "$VERUS")" >> "$GITHUB_PATH"
+          "$VERUS" --version
+      - name: Prepare pinned Miri
+        if: matrix.lane == 'miri'
+        run: |
+          set -euo pipefail
+          timeout 240 rustup toolchain install nightly-2026-12-20 --profile minimal --component miri
+          timeout 180 cargo +nightly-2026-12-20 miri setup
+          cargo +nightly-2026-12-20 miri --version
+      - name: Prepare pinned cargo-fuzz
+        if: matrix.lane == 'fuzz'
+        run: |
+          set -euo pipefail
+          timeout 240 rustup toolchain install nightly-2026-12-20 --profile minimal
+          if ! command -v cargo-fuzz >/dev/null || ! cargo fuzz --version | grep -q '0.13.2'; then timeout 360 cargo install --locked cargo-fuzz --version 0.13.2; fi
+          cargo +nightly-2026-12-20 fuzz --version
+      - name: Measure one-off baseline and candidate build on same machine
+        if: matrix.lane == 'native' && needs.plan.outputs.trial == 'true'
+        run: python3 -B verification/measure_trial.py
+      - name: Run selected lane and report actual evidence
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$REPORT_ROOT"
+          opts=(--phase "$PHASE" --lane "$LANE" --jobs 2 --report-root "$REPORT_ROOT")
+          if [ -n "$BASE" ]; then opts+=(--base "$BASE"); else opts+=(--all); fi
+          python3 -B verification/verify.py "${opts[@]}" | tee "$REPORT_ROOT/lane-summary.json"
+          rc=${PIPESTATUS[0]}
+          python3 - "$REPORT_ROOT" <<'PY'
+          import json,pathlib,re,sys
+          root=pathlib.Path(sys.argv[1]); file=root/"lane-summary.json"
+          if not file.exists(): raise SystemExit(0)
+          try: summary=json.loads(file.read_text())
+          except Exception: raise SystemExit(0)
+          loc=pathlib.Path(summary.get("report_path","")).parent
+          for row in summary.get("results",[]):
+              print("CHECK_METRIC "+json.dumps({k:row.get(k) for k in ("id","status","duration_seconds","cpu_seconds","peak_child_rss_kib","version","retries","error","invariant")}))
+              log=loc/(row.get("log") or "missing")
+              if not log.is_file(): continue
+              raw=log.read_text(errors="replace").splitlines()
+              wanted=[x for x in raw if any(k.lower() in x.lower() for k in ("test result:","abstract states=","VERIFICATION:-","verification results::","verified,","DONE","stat::","counterexample","panicked at","error:"))]
+              for line in wanted[-65:]: print(line[:800])
+              if row.get("status")!="passed":
+                  print("FAILURE_TAIL", "\n".join(raw)[-6000:])
+          if root.joinpath("trial-baseline/comparison.json").is_file():
+              print("BASELINE_COMPARISON "+root.joinpath("trial-baseline/comparison.json").read_text())
+          PY
+          exit "$rc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verification-${{ matrix.lane }}
+          path: |
+            ${{ runner.temp }}/verification-report
+            verification/fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 5
+  gate:
+    if: always()
+    needs: [plan, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          PLAN: ${{ needs.plan.result }}
+          CHECKS: ${{ needs.checks.result }}
+        run: |
+          echo "Plan=$PLAN selected-checks=$CHECKS"
+          test "$PLAN" = success && test "$CHECKS" = success

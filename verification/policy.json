@@ -1,0 +1,762 @@
+{
+  "schema_version": 1,
+  "description": "Eclipse staging verification dependency map; unknown paths conservatively select all applicable checks. Commands are trusted repository policy, not request text.",
+  "mandatory": {
+    "dev": [
+      "selector-tests"
+    ],
+    "merge": [
+      "selector-tests"
+    ],
+    "production": [
+      "selector-tests",
+      "rust-baseline",
+      "verification-property",
+      "verification-loom",
+      "abstract-model",
+      "kani-model",
+      "verus-model",
+      "miri-model",
+      "fuzz-protocol"
+    ],
+    "post-deploy": [
+      "verification-postdeploy"
+    ]
+  },
+  "high_risk_required": {
+    "merge": [
+      "regression-tests",
+      "property-tests",
+      "concurrency-tests"
+    ],
+    "production": [
+      "regression-tests",
+      "property-tests",
+      "concurrency-tests"
+    ]
+  },
+  "components": {
+    "authorization": {
+      "paths": [
+        "rust-experiment/src/*auth*",
+        "rust-experiment/src/*review*",
+        "rust-experiment/src/*gate*",
+        "rust-experiment/src/*permit*",
+        "rust-experiment/src/*grant*",
+        "rust-experiment/src/bin/*review*",
+        "rust-experiment/src/bin/*gate*",
+        "rust-experiment/tests/global_admission.rs",
+        "rust-experiment/src/global_admission/*"
+      ],
+      "risk": "critical",
+      "dependents": [
+        "dispatch"
+      ],
+      "checks": [
+        "rust-review",
+        "rust-gate",
+        "verification-property",
+        "verification-loom",
+        "rust-global-integration",
+        "rust-concurrency-integration",
+        "abstract-model",
+        "kani-model",
+        "verus-model",
+        "miri-model"
+      ]
+    },
+    "dispatch": {
+      "paths": [
+        "rust-experiment/src/*dispatch*",
+        "rust-experiment/src/*receipt*",
+        "rust-experiment/src/*execution*",
+        "rust-experiment/src/*admission*",
+        "rust-experiment/src/*queue*",
+        "rust-experiment/src/*state*"
+      ],
+      "risk": "critical",
+      "dependents": [
+        "worker"
+      ],
+      "checks": [
+        "rust-dispatch",
+        "verification-property",
+        "verification-loom",
+        "rust-global-integration",
+        "rust-concurrency-integration",
+        "abstract-model",
+        "kani-model",
+        "verus-model",
+        "miri-model"
+      ]
+    },
+    "worker": {
+      "paths": [
+        "rust-experiment/src/*worker*",
+        "rust-experiment/src/*controller*",
+        "rust-experiment/src/*drain*",
+        "rust-experiment/src/*interlock*",
+        "rust-experiment/src/*retry*",
+        "rust-experiment/src/*recover*",
+        "rust-experiment/src/*process*",
+        "rust-experiment/src/bin/production*",
+        "rust-experiment/src/*runtime*",
+        "rust-experiment/src/*supervisor*",
+        "rust-experiment/src/*runner*",
+        "rust-experiment/src/*scheduler*"
+      ],
+      "risk": "critical",
+      "dependents": [
+        "docs"
+      ],
+      "checks": [
+        "rust-controller",
+        "rust-drain",
+        "rust-interlock",
+        "verification-property",
+        "verification-loom",
+        "rust-global-integration",
+        "rust-concurrency-integration",
+        "abstract-model",
+        "kani-model",
+        "verus-model",
+        "miri-model"
+      ]
+    },
+    "docs": {
+      "paths": [
+        "rust-experiment/src/*docs*",
+        "rust-experiment/src/*parser*",
+        "rust-experiment/src/*protocol*",
+        "rust-experiment/src/protocol/*"
+      ],
+      "risk": "high",
+      "dependents": [],
+      "checks": [
+        "rust-docs",
+        "verification-property",
+        "verification-loom",
+        "fuzz-protocol",
+        "rust-global-integration",
+        "rust-concurrency-integration"
+      ]
+    },
+    "dashboard": {
+      "paths": [
+        "rust-experiment/src/*dashboard*",
+        "rust-experiment/src/*notification*",
+        "rust-experiment/src/*visual*"
+      ],
+      "risk": "medium",
+      "dependents": [],
+      "checks": [
+        "rust-dashboard"
+      ]
+    },
+    "verification": {
+      "paths": [
+        "verification/*",
+        ".github/workflows/*",
+        "AGENTS.md",
+        "**/AGENTS.md",
+        "rust-experiment/verification/*",
+        "rust-experiment/tests/verification_concurrency.rs",
+        "GEMINI.md",
+        "ANTIGRAVITY.md",
+        ".github/copilot-instructions.md"
+      ],
+      "risk": "high",
+      "dependents": [
+        "authorization",
+        "dispatch",
+        "worker",
+        "docs",
+        "dashboard"
+      ],
+      "checks": [
+        "selector-tests",
+        "verification-property",
+        "verification-loom",
+        "rust-baseline",
+        "abstract-model",
+        "kani-model",
+        "verus-model",
+        "miri-model",
+        "fuzz-protocol",
+        "rust-concurrency-integration"
+      ]
+    },
+    "dependencies": {
+      "paths": [
+        "rust-experiment/Cargo*",
+        "rust-toolchain*",
+        "**/Cargo.toml",
+        "**/Cargo.lock",
+        "**/rust-toolchain*",
+        "rust-experiment/src/lib.rs"
+      ],
+      "risk": "critical",
+      "dependents": [
+        "verification"
+      ],
+      "checks": [
+        "rust-baseline"
+      ]
+    },
+    "documentation": {
+      "paths": [
+        "*.md",
+        "docs/*",
+        "rust-experiment/README.md"
+      ],
+      "risk": "low",
+      "dependents": [],
+      "checks": [
+        "selector-tests"
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "rust-baseline",
+      "phases": [
+        "merge",
+        "production"
+      ],
+      "kind": "regression-tests",
+      "component": "bridge",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml"
+      ],
+      "timeout_s": 1200,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "cargo",
+      "invariant": "All existing Rust tests pass",
+      "memory_mb": 4096,
+      "lane": "native",
+      "supersedes": [
+        "rust-review",
+        "rust-gate",
+        "rust-dispatch",
+        "rust-controller",
+        "rust-drain",
+        "rust-interlock",
+        "rust-docs",
+        "rust-dashboard",
+        "rust-global-integration",
+        "rust-concurrency-integration"
+      ]
+    },
+    {
+      "id": "rust-review",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "review",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "production_review"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "cargo",
+      "invariant": "Scope and review enforcement",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-gate",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "gate",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "production_gate"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "cargo",
+      "invariant": "Admission authorization",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-dispatch",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "dispatch",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "production_dispatch"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "cargo",
+      "invariant": "Duplicate external action prevention",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-controller",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "controller",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "production_controller"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "cargo",
+      "invariant": "Worker recovery and state transitions",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-drain",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "drain",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "production_drain"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "cargo",
+      "invariant": "Cleanup and legacy drain",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-interlock",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "interlock",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "production_interlock"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "cargo",
+      "invariant": "Legacy and Rust mutual exclusion",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-docs",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "docs",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "legacy_docs_compat"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "cargo",
+      "invariant": "Request parsing and compatibility",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-dashboard",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "dashboard",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "terminal_dashboard"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "cargo",
+      "invariant": "Status display",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "selector-tests",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "regression-tests",
+      "component": "verification",
+      "argv": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "verification",
+        "-p",
+        "test_verify.py"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "invariant": "Change selection and resource bounds",
+      "memory_mb": 512,
+      "lane": "native"
+    },
+    {
+      "id": "verification-property",
+      "phases": [
+        "merge",
+        "production"
+      ],
+      "kind": "property-tests",
+      "component": "bridge",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "verification/checks/Cargo.toml",
+        "--test",
+        "protocol_properties"
+      ],
+      "timeout_s": 600,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "verification-cargo",
+      "invariant": "Actual parser input boundaries and fingerprint stability",
+      "memory_mb": 4096,
+      "lane": "properties",
+      "env_by_phase": {
+        "dev": {
+          "PROPTEST_CASES": 64
+        },
+        "merge": {
+          "PROPTEST_CASES": 256
+        },
+        "production": {
+          "PROPTEST_CASES": 1024
+        }
+      }
+    },
+    {
+      "id": "verification-loom",
+      "phases": [
+        "merge",
+        "production"
+      ],
+      "kind": "concurrency-tests",
+      "component": "bridge",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "verification/checks/Cargo.toml",
+        "--test",
+        "gate_model"
+      ],
+      "timeout_s": 600,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "lock": "verification-cargo",
+      "invariant": "Abstract bounded ownership/permit schedule model; not SQLite or external action proof",
+      "memory_mb": 4096,
+      "lane": "properties",
+      "env_by_phase": {
+        "merge": {
+          "LOOM_MAX_PREEMPTIONS": 2
+        },
+        "production": {
+          "LOOM_MAX_PREEMPTIONS": 3
+        }
+      }
+    },
+    {
+      "id": "verification-postdeploy",
+      "phases": [
+        "post-deploy"
+      ],
+      "kind": "live-integration",
+      "component": "bridge",
+      "argv": [
+        "python3",
+        "-c",
+        "raise SystemExit('BLOCKED: no authorized and isolated post-deployment fixture configured; validate approved receipts separately')"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output, reproduce the failing check, correct the cause and rerun without weakening requirements.",
+      "invariant": "Live integration evidence",
+      "memory_mb": 512,
+      "lane": "native"
+    },
+    {
+      "required": true,
+      "recommendation": "Inspect failure evidence; repair root cause on isolated branch; rerun the same check without weakening the property.",
+      "id": "rust-global-integration",
+      "kind": "regression-tests",
+      "component": "authorization",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--test",
+        "global_admission"
+      ],
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "timeout_s": 300,
+      "memory_mb": 4096,
+      "lane": "native",
+      "invariant": "Real SQLite production gate: single claim, exact receipts, expiry and hold",
+      "lock": "cargo"
+    },
+    {
+      "required": true,
+      "recommendation": "Inspect failure evidence; repair root cause on isolated branch; rerun the same check without weakening the property.",
+      "id": "rust-concurrency-integration",
+      "kind": "concurrency-tests",
+      "component": "dispatch",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--test",
+        "verification_concurrency",
+        "--",
+        "--test-threads=1"
+      ],
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "timeout_s": 300,
+      "memory_mb": 4096,
+      "lane": "native",
+      "invariant": "Actual independent SQLite connections, lock races, claims, rollback and retry",
+      "lock": "cargo"
+    },
+    {
+      "required": true,
+      "recommendation": "Inspect failure evidence; repair root cause on isolated branch; rerun the same check without weakening the property.",
+      "id": "abstract-model",
+      "kind": "model-exhaustion",
+      "component": "authorization",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "verification/formal/Cargo.toml",
+        "--",
+        "--nocapture"
+      ],
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "timeout_s": 120,
+      "memory_mb": 2048,
+      "lane": "native",
+      "invariant": "Exhaustive reachable states of abstract gate, assumptions documented",
+      "lock": "formal-cargo"
+    },
+    {
+      "required": true,
+      "recommendation": "Inspect failure evidence; repair root cause on isolated branch; rerun the same check without weakening the property.",
+      "id": "kani-model",
+      "kind": "bounded-formal-proof",
+      "component": "authorization",
+      "argv": [
+        "kani",
+        "rust-experiment/verification/global_gate_model.rs",
+        "--harness",
+        "gate_safety"
+      ],
+      "phases": [
+        "merge",
+        "production"
+      ],
+      "timeout_s": 240,
+      "memory_mb": 4096,
+      "lane": "kani",
+      "invariant": "12-event symbolic abstract model: owner, permit, receipt and no replay"
+    },
+    {
+      "required": true,
+      "recommendation": "Inspect failure evidence; repair root cause on isolated branch; rerun the same check without weakening the property.",
+      "id": "verus-model",
+      "kind": "deductive-specification",
+      "component": "authorization",
+      "argv": [
+        "verus",
+        "rust-experiment/verification/lease_permit_verus.rs"
+      ],
+      "phases": [
+        "merge",
+        "production"
+      ],
+      "timeout_s": 120,
+      "memory_mb": 3072,
+      "lane": "verus",
+      "invariant": "Pure one-shot permit and recovery proof; no SQL/IO equivalence"
+    },
+    {
+      "required": true,
+      "recommendation": "Inspect failure evidence; repair root cause on isolated branch; rerun the same check without weakening the property.",
+      "id": "miri-model",
+      "kind": "interpreter-memory-check",
+      "component": "authorization",
+      "argv": [
+        "cargo",
+        "+nightly-2026-12-20",
+        "miri",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "verification/formal/Cargo.toml"
+      ],
+      "phases": [
+        "merge",
+        "production"
+      ],
+      "timeout_s": 240,
+      "memory_mb": 4096,
+      "lane": "miri",
+      "invariant": "Undefined behavior checks on executed pure-model tests",
+      "version_argv": [
+        "cargo",
+        "+nightly-2026-12-20",
+        "miri",
+        "--version"
+      ]
+    },
+    {
+      "required": true,
+      "recommendation": "Inspect failure evidence; repair root cause on isolated branch; rerun the same check without weakening the property.",
+      "id": "fuzz-protocol",
+      "kind": "fuzz-tests",
+      "component": "docs",
+      "argv": [
+        "bash",
+        "verification/fuzz_smoke.sh"
+      ],
+      "phases": [
+        "merge",
+        "production"
+      ],
+      "timeout_s": 540,
+      "memory_mb": 0,
+      "lane": "fuzz",
+      "invariant": "Actual parser fuzzing; ASan RSS cap 1024 MiB and bounded duration",
+      "version_argv": [
+        "cargo",
+        "+nightly-2026-12-20",
+        "fuzz",
+        "--version"
+      ],
+      "env_by_phase": {
+        "merge": {
+          "FUZZ_SECONDS": 60
+        },
+        "production": {
+          "FUZZ_SECONDS": 120
+        }
+      }
+    }
+  ]
+}

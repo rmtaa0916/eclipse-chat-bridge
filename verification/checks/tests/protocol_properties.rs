@@ -7,7 +7,7 @@ use serde_json::json;
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 64,
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|s|s.parse::<u32>().ok()).unwrap_or(64).clamp(1,1024),
         max_shrink_iters: 256,
         ..ProptestConfig::default()
     })]

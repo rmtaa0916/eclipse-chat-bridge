@@ -36,7 +36,7 @@ impl GateModel {
 #[test]
 fn modeled_competing_workers_and_recovery_never_issue_two_permits() {
     let mut builder = loom::model::Builder::new();
-    builder.preemption_bound = Some(2);
+    builder.preemption_bound = Some(std::env::var("LOOM_MAX_PREEMPTIONS").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(2).clamp(1,3));
     builder.max_branches = 1000;
     builder.check(|| {
         let gate = Arc::new(Mutex::new(GateModel { state: State::Queued, permit_consumed: false, starts: 0 }));

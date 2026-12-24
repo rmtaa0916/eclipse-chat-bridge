@@ -1,0 +1,641 @@
+{
+  "schema_version": 1,
+  "kind": "verification dependency and evidence map",
+  "provenance": {
+    "base_commit": "db74b26e92c8ab7692275b8309784e47e0e24aae",
+    "source": "Reviewed repository paths and production admission APIs; static Graphify-compatible input, not a generated Graphify scan."
+  },
+  "nodes": [
+    {
+      "id": "component:authorization",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/*auth*",
+        "rust-experiment/src/*review*",
+        "rust-experiment/src/*gate*",
+        "rust-experiment/src/*permit*",
+        "rust-experiment/src/*grant*",
+        "rust-experiment/src/bin/*review*",
+        "rust-experiment/src/bin/*gate*",
+        "rust-experiment/tests/global_admission.rs",
+        "rust-experiment/src/global_admission/*"
+      ]
+    },
+    {
+      "id": "component:dispatch",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/*dispatch*",
+        "rust-experiment/src/*receipt*",
+        "rust-experiment/src/*execution*",
+        "rust-experiment/src/*admission*",
+        "rust-experiment/src/*queue*",
+        "rust-experiment/src/*state*"
+      ]
+    },
+    {
+      "id": "component:worker",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/*worker*",
+        "rust-experiment/src/*controller*",
+        "rust-experiment/src/*drain*",
+        "rust-experiment/src/*interlock*",
+        "rust-experiment/src/*retry*",
+        "rust-experiment/src/*recover*",
+        "rust-experiment/src/*process*",
+        "rust-experiment/src/bin/production*",
+        "rust-experiment/src/*runtime*",
+        "rust-experiment/src/*supervisor*",
+        "rust-experiment/src/*runner*",
+        "rust-experiment/src/*scheduler*"
+      ]
+    },
+    {
+      "id": "component:docs",
+      "type": "component",
+      "risk": "high",
+      "paths": [
+        "rust-experiment/src/*docs*",
+        "rust-experiment/src/*parser*",
+        "rust-experiment/src/*protocol*",
+        "rust-experiment/src/protocol/*"
+      ]
+    },
+    {
+      "id": "component:dashboard",
+      "type": "component",
+      "risk": "medium",
+      "paths": [
+        "rust-experiment/src/*dashboard*",
+        "rust-experiment/src/*notification*",
+        "rust-experiment/src/*visual*"
+      ]
+    },
+    {
+      "id": "component:verification",
+      "type": "component",
+      "risk": "high",
+      "paths": [
+        "verification/*",
+        ".github/workflows/*",
+        "AGENTS.md",
+        "**/AGENTS.md",
+        "rust-experiment/verification/*",
+        "rust-experiment/tests/verification_concurrency.rs",
+        "GEMINI.md",
+        "ANTIGRAVITY.md",
+        ".github/copilot-instructions.md"
+      ]
+    },
+    {
+      "id": "component:dependencies",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/Cargo*",
+        "rust-toolchain*",
+        "**/Cargo.toml",
+        "**/Cargo.lock",
+        "**/rust-toolchain*",
+        "rust-experiment/src/lib.rs"
+      ]
+    },
+    {
+      "id": "component:documentation",
+      "type": "component",
+      "risk": "low",
+      "paths": [
+        "*.md",
+        "docs/*",
+        "rust-experiment/README.md"
+      ]
+    },
+    {
+      "id": "check:rust-baseline",
+      "type": "verification_check",
+      "invariant": "All existing Rust tests pass",
+      "kind": "regression-tests",
+      "lane": "native",
+      "phases": [
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-review",
+      "type": "verification_check",
+      "invariant": "Scope and review enforcement",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-gate",
+      "type": "verification_check",
+      "invariant": "Admission authorization",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-dispatch",
+      "type": "verification_check",
+      "invariant": "Duplicate external action prevention",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-controller",
+      "type": "verification_check",
+      "invariant": "Worker recovery and state transitions",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-drain",
+      "type": "verification_check",
+      "invariant": "Cleanup and legacy drain",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-interlock",
+      "type": "verification_check",
+      "invariant": "Legacy and Rust mutual exclusion",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-docs",
+      "type": "verification_check",
+      "invariant": "Request parsing and compatibility",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-dashboard",
+      "type": "verification_check",
+      "invariant": "Status display",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:selector-tests",
+      "type": "verification_check",
+      "invariant": "Change selection and resource bounds",
+      "kind": "regression-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:verification-property",
+      "type": "verification_check",
+      "invariant": "Actual parser input boundaries and fingerprint stability",
+      "kind": "property-tests",
+      "lane": "properties",
+      "phases": [
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:verification-loom",
+      "type": "verification_check",
+      "invariant": "Abstract bounded ownership/permit schedule model; not SQLite or external action proof",
+      "kind": "concurrency-tests",
+      "lane": "properties",
+      "phases": [
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:verification-postdeploy",
+      "type": "verification_check",
+      "invariant": "Live integration evidence",
+      "kind": "live-integration",
+      "lane": "native",
+      "phases": [
+        "post-deploy"
+      ]
+    },
+    {
+      "id": "check:rust-global-integration",
+      "type": "verification_check",
+      "invariant": "Real SQLite production gate: single claim, exact receipts, expiry and hold",
+      "kind": "regression-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-concurrency-integration",
+      "type": "verification_check",
+      "invariant": "Actual independent SQLite connections, lock races, claims, rollback and retry",
+      "kind": "concurrency-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:abstract-model",
+      "type": "verification_check",
+      "invariant": "Exhaustive reachable states of abstract gate, assumptions documented",
+      "kind": "model-exhaustion",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:kani-model",
+      "type": "verification_check",
+      "invariant": "12-event symbolic abstract model: owner, permit, receipt and no replay",
+      "kind": "bounded-formal-proof",
+      "lane": "kani",
+      "phases": [
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:verus-model",
+      "type": "verification_check",
+      "invariant": "Pure one-shot permit and recovery proof; no SQL/IO equivalence",
+      "kind": "deductive-specification",
+      "lane": "verus",
+      "phases": [
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:miri-model",
+      "type": "verification_check",
+      "invariant": "Undefined behavior checks on executed pure-model tests",
+      "kind": "interpreter-memory-check",
+      "lane": "miri",
+      "phases": [
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:fuzz-protocol",
+      "type": "verification_check",
+      "invariant": "Actual parser fuzzing; ASan RSS cap 1024 MiB and bounded duration",
+      "kind": "fuzz-tests",
+      "lane": "fuzz",
+      "phases": [
+        "merge",
+        "production"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "source": "component:authorization",
+      "target": "component:dispatch",
+      "type": "affects"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:rust-review",
+      "type": "requires"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:rust-gate",
+      "type": "requires"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:verification-property",
+      "type": "requires"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:verification-loom",
+      "type": "requires"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:rust-global-integration",
+      "type": "requires"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:rust-concurrency-integration",
+      "type": "requires"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:abstract-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:kani-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:verus-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:authorization",
+      "target": "check:miri-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "component:worker",
+      "type": "affects"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "check:rust-dispatch",
+      "type": "requires"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "check:verification-property",
+      "type": "requires"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "check:verification-loom",
+      "type": "requires"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "check:rust-global-integration",
+      "type": "requires"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "check:rust-concurrency-integration",
+      "type": "requires"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "check:abstract-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "check:kani-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "check:verus-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:dispatch",
+      "target": "check:miri-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "component:docs",
+      "type": "affects"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:rust-controller",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:rust-drain",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:rust-interlock",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:verification-property",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:verification-loom",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:rust-global-integration",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:rust-concurrency-integration",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:abstract-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:kani-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:verus-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:miri-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:docs",
+      "target": "check:rust-docs",
+      "type": "requires"
+    },
+    {
+      "source": "component:docs",
+      "target": "check:verification-property",
+      "type": "requires"
+    },
+    {
+      "source": "component:docs",
+      "target": "check:verification-loom",
+      "type": "requires"
+    },
+    {
+      "source": "component:docs",
+      "target": "check:fuzz-protocol",
+      "type": "requires"
+    },
+    {
+      "source": "component:docs",
+      "target": "check:rust-global-integration",
+      "type": "requires"
+    },
+    {
+      "source": "component:docs",
+      "target": "check:rust-concurrency-integration",
+      "type": "requires"
+    },
+    {
+      "source": "component:dashboard",
+      "target": "check:rust-dashboard",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "component:authorization",
+      "type": "affects"
+    },
+    {
+      "source": "component:verification",
+      "target": "component:dispatch",
+      "type": "affects"
+    },
+    {
+      "source": "component:verification",
+      "target": "component:worker",
+      "type": "affects"
+    },
+    {
+      "source": "component:verification",
+      "target": "component:docs",
+      "type": "affects"
+    },
+    {
+      "source": "component:verification",
+      "target": "component:dashboard",
+      "type": "affects"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:selector-tests",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:verification-property",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:verification-loom",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:rust-baseline",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:abstract-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:kani-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:verus-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:miri-model",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:fuzz-protocol",
+      "type": "requires"
+    },
+    {
+      "source": "component:verification",
+      "target": "check:rust-concurrency-integration",
+      "type": "requires"
+    },
+    {
+      "source": "component:dependencies",
+      "target": "component:verification",
+      "type": "affects"
+    },
+    {
+      "source": "component:dependencies",
+      "target": "check:rust-baseline",
+      "type": "requires"
+    },
+    {
+      "source": "component:documentation",
+      "target": "check:selector-tests",
+      "type": "requires"
+    }
+  ]
+}
