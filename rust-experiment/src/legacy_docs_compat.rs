@@ -361,6 +361,30 @@ fn receipt_occurrences(l:&Layout,id:&str)->std::result::Result<Vec<(Protocol,Rec
     if let Some(v)=l.recovery.get(id){found.push((Protocol::Chatgpt,ReceiptKind::Recovery,v.clone()));}
     Ok(found)
 }
+/// Read-only selector for manual owner review. Results are untrusted proposals,
+/// not approvals: exact user-selected IDs only, no terminal/history reuse.
+#[cfg(target_os="linux")]
+pub(crate) fn select_pending_review(route:&Route,doc:&Snapshot,ids:&[String])->std::result::Result<Vec<extended::ExtendedRequest>,ObservationError>{
+    if ids.is_empty()||ids.len()>8||ids.iter().any(|id|!protocol::valid_id(id)){return Err(ObservationError::LocalSelector)}
+    let unique:std::collections::BTreeSet<_>=ids.iter().collect();if unique.len()!=ids.len(){return Err(ObservationError::Ambiguous)}
+    let l=observation_layout(route,doc)?;
+    let mut selected=Vec::new();
+    for id in ids{
+        let item=l.requests.iter().find(|r|&r.id==id).ok_or(ObservationError::Missing)?;
+        if item.protocol!=route.protocol{return Err(ObservationError::Foreign)}
+        if item.support!=Support::InertCompatible||!receipt_occurrences(&l,id)?.is_empty(){return Err(ObservationError::Unsupported)}
+        let mut exact=None;
+        for span in l.spans.iter().filter(|s|matches!(s.kind,Kind::ChatRequest|Kind::GemRequest)){
+            let p=if span.kind==Kind::ChatRequest{Protocol::Chatgpt}else{Protocol::Gemini};if p!=route.protocol{continue}
+            let raw=de_fence(interior(&l.body,span)).map_err(|_|ObservationError::InvalidLayout)?;
+            if let Ok(r)=extended::parse_extended_request(p,&raw){if &r.id==id{if exact.is_some(){return Err(ObservationError::Ambiguous)}exact=Some(r)}}
+        }
+        let r=exact.ok_or(ObservationError::Unsupported)?;exact_local(route,&r)?;check_remote_request(route,&l,&r,true)?;
+        if !matches!(&r.action,extended::ExtendedAction::Existing(protocol::Action::ReadFile{..}|protocol::Action::ListFiles{..})|extended::ExtendedAction::Run{timeout_seconds:1..=60,..}){return Err(ObservationError::Unsupported)}
+        selected.push(r);
+    }
+    Ok(selected)
+}
 /// Called only by the independently marker-checked test gate / session.
 /// No action is run and no command is selected from arbitrary document text.
 pub(crate) fn observe_reviewed(route:&Route,doc:&Snapshot,reviewed:&extended::ExtendedRequest,origin:ObservationOrigin)->std::result::Result<ReviewedObservation,ObservationError>{
@@ -838,4 +862,19 @@ mod tests{
         let modified=fake(&r,changed.runs[0].text.replace("previous historical note","changed note"),"r3");
         assert_eq!(p.verify_readback(&r,&modified),Err(Error::Uncertain));
     }
+}
+
+#[cfg(all(test,target_os="linux"))]
+mod pending_review_tests{
+ use super::*;use crate::docs_sync::TextRun;use serde_json::json;
+ const CHAT:&str="synthetic-manual-review-chat-001";const GEM:&str="synthetic-manual-review-gem-002";
+ fn fixture(p:Protocol,frames:&[(Protocol,Value)],latest:Option<Value>)->(Route,Snapshot){
+  let id=if p==Protocol::Chatgpt{CHAT}else{GEM};let route=Route::new(Some(CHAT),Some(GEM),id,p).unwrap();
+  let label=if p==Protocol::Chatgpt{"chatgpt"}else{"gemini"};
+  let slot=if p==Protocol::Chatgpt{format!("{CHAT_START}\n{}\n{CHAT_END}\n",latest.unwrap_or_else(||json!({})))}else{format!("{GEM_START}\nLATEST DIAGNOSTIC RESULT\n{GEM_RESP_START}\n{}\n{GEM_RESP_END}\n{GEM_END}\n",latest.unwrap_or_else(||json!({"id":"synthetic-gem-prior-01","action":"read_file","status":"completed","result":{}})))};
+  let mut text=format!("{MANAGED_START}\nProvider: {label}\nSynthetic review only\n{MANAGED_END}\n{slot}");for (provider,v) in frames{let(a,b)=provider.markers();text.push_str(&format!("{a}\n{v}\n{b}\n"));}
+  let doc=Snapshot{id:id.into(),title:route.expected_title().into(),revision:"synthetic-review-revision".into(),runs:vec![TextRun{start:1,end:1+text.encode_utf16().count(),text}]};(route,doc)
+ }
+ #[test]fn exact_selection_both_providers_no_implicit_or_historical_proposal(){for p in [Protocol::Chatgpt,Protocol::Gemini]{let a=json!({"id":"owner-review-read-01","action":"read_file","path":"demo.txt"});let b=json!({"id":"owner-review-list-02","action":"list_files","path":"demo"});let(r,d)=fixture(p,&[(p,a.clone()),(p,b)],None);let selected=select_pending_review(&r,&d,&["owner-review-read-01".into()]).unwrap();assert_eq!(selected.len(),1);assert_eq!(selected[0].payload,a);assert!(select_pending_review(&r,&d,&["not-present-01".into()]).is_err());assert!(select_pending_review(&r,&d,&["owner-review-read-01".into(),"owner-review-read-01".into()]).is_err());let(r,d)=fixture(p,&[(p,a)],Some(json!({"id":"owner-review-read-01","action":"read_file","status":"completed","result":{}})));assert!(select_pending_review(&r,&d,&["owner-review-read-01".into()]).is_err());}}
+ #[test]fn foreground_foreign_unsupported_or_duplicate_frames_refused(){let p=Protocol::Chatgpt;for (provider,v) in [(p,json!({"id":"owner-review-bad-01","action":"run","script":"printf test","cwd":"trial","timeout_seconds":5,"device_requirement":"awake"})),(p,json!({"id":"owner-review-bad-01","action":"read_result","source_id":"prior-fixture-001"})),(Protocol::Gemini,json!({"id":"owner-review-bad-01","action":"read_file","path":"demo.txt"}))]{let(r,d)=fixture(p,&[(provider,v)],None);assert!(select_pending_review(&r,&d,&["owner-review-bad-01".into()]).is_err());}let a=json!({"id":"owner-review-bad-01","action":"read_file","path":"demo.txt"});let(r,d)=fixture(p,&[(p,a.clone()),(p,a)],None);assert!(select_pending_review(&r,&d,&["owner-review-bad-01".into()]).is_err());}
 }

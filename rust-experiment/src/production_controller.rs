@@ -25,6 +25,14 @@ impl WorkerPaths{
   if !root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("rust-background-worker-")){return Err(Error::Scope)}
   fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Scope)?;let p=Self::under(root)?;
   ApprovalQueue::create(&p.review,routes,policy).map_err(|_|Error::Storage)?;
+  Self::initialize_after_review(root,routes,scope,history,policy)
+ }
+ /// Owner review can occur before the old service is stopped. Gate and receipt
+ /// stores bind only the exact final post-drain history; no job is executed.
+ pub fn initialize_after_review(root:&Path,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy)->Result<Self>{
+  let p=Self::under(root)?;
+  if [&p.gate,&p.dispatcher,&p.receipts].iter().any(|v|std::fs::symlink_metadata(v).is_ok()){return Err(Error::Scope)}
+  let q=ApprovalQueue::open(&p.review,routes,policy).map_err(|_|Error::Approval)?;drop(q);
   ProductionGate::create(&p.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
   ProductionDispatcher::create(&p.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
   fs::DirBuilder::new().mode(0o700).create(&p.receipts).map_err(|_|Error::Storage)?;
@@ -117,4 +125,33 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   session.deliver(&mut j,&verified)?;return Ok(Cycle::Delivered)
  }
  Ok(Cycle::Idle)
+}
+
+/// Redacted dashboard snapshot from exact durable owner-review/gate/receipt data.
+pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy)->Result<crate::terminal_dashboard::Dashboard>{
+ use crate::terminal_dashboard as ui;
+ let mut q=ApprovalQueue::open(&paths.review,routes,policy).map_err(|_|Error::Approval)?;
+ let g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ let mut lanes=[ui::Lane::empty(),ui::Lane::empty()];
+ for proof in q.list_approved().map_err(|_|Error::Approval)? {
+  let lane=&mut lanes[usize::from(proof.request().protocol==Protocol::Gemini)];
+  match g.state(&proof.request().id).map_err(|_|Error::History)?.as_deref(){
+   None|Some("APPROVED"|"QUEUED")=>{lane.waiting+=1;lane.last_event=ui::LastEvent::WaitingForRequest},
+   Some("RUNNING")=>{lane.working+=1;lane.last_event=ui::LastEvent::Started},
+   _=>{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}
+  }
+ }
+ for proof in q.list_reserved().map_err(|_|Error::Approval)? {
+  let r=proof.request();let lane=&mut lanes[usize::from(r.protocol==Protocol::Gemini)];
+  if let Some(t)=g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?{
+   if j.is_confirmed(proof.doc_id(),&r.id,&t.receipt_digest).map_err(|_|Error::Receipt)?{
+     if t.state=="COMPLETED"{lane.completed+=1;lane.last_event=ui::LastEvent::ReceiptConfirmed}else{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}
+   }else{lane.waiting+=1;lane.last_event=ui::LastEvent::Completed}
+  }else if g.state(&r.id).map_err(|_|Error::History)?.as_deref()==Some("RUNNING"){
+   lane.working+=1;lane.last_event=ui::LastEvent::Started
+  }else{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}
+ }
+ let(s,n)=if lanes.iter().any(|x|x.needs_attention>0){(ui::Status::NeedsAttention,ui::NextAction::ReviewNeedsAttention)}else if lanes.iter().any(|x|x.working>0){(ui::Status::Working,ui::NextAction::None)}else if lanes.iter().any(|x|x.waiting>0){(ui::Status::Waiting,ui::NextAction::WaitForRequests)}else if lanes.iter().any(|x|x.completed>0){(ui::Status::Completed,ui::NextAction::CheckResults)}else{(ui::Status::Running,ui::NextAction::WaitForRequests)};
+ Ok(ui::Dashboard{status:s,chatgpt:lanes[0],gemini:lanes[1],next_action:n})
 }

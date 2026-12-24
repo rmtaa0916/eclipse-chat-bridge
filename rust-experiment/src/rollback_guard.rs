@@ -116,6 +116,12 @@ fn verify_evidence(e:&ReceiptEvidence<'_>,id:&str,provider:&str,doc:&str,fp:&str
 /// or mismatched evidence never becomes a verified terminal. No action is
 /// eligible to execute, even if originally approved/queued.
 pub fn merge(scope:&Scope,history:&HistoryBinding,native:&PinnedGlobal,destination:&Path,evidence:&[ReceiptEvidence<'_>])->Result<Summary>{
+ merge_with_production_evidence(scope,history,native,destination,evidence,&[])
+}
+/// Production receipt witnesses are opaque values certified independently by
+/// ProductionDispatcher against a reserved local grant and global terminal
+/// digest; corroborate them against the pinned snapshot and consumed permit.
+pub fn merge_with_production_evidence(scope:&Scope,history:&HistoryBinding,native:&PinnedGlobal,destination:&Path,evidence:&[ReceiptEvidence<'_>],production:&[crate::production_dispatch::VerifiedProductionReceipt])->Result<Summary>{
  let _=Scope::new(&scope.epoch,&scope.chatgpt_doc,&scope.gemini_doc).map_err(|_|Error::Scope)?;
  let _=HistoryBinding::new(&history.path,&history.sha256).map_err(|_|Error::Schema)?;
  trusted_destination(destination,&history.path,&native.path)?;
@@ -124,9 +130,16 @@ pub fn merge(scope:&Scope,history:&HistoryBinding,native:&PinnedGlobal,destinati
  check_global(&new,scope,history)?;
  let mut summary=Summary{old_rows:bounded_count(&old,"SELECT count(*) FROM history_identity")?,
    native_rows:bounded_count(&new,"SELECT count(*) FROM requests")?,native_permits:bounded_count(&new,"SELECT count(*) FROM dispatch_permits")?,..Default::default()};
- if evidence.len() as i64>MAX_ROWS{return Err(Error::Capacity)}
+ if evidence.len().saturating_add(production.len()) as i64>MAX_ROWS{return Err(Error::Capacity)}
  let mut proofs=BTreeMap::new();
  for e in evidence{if proofs.insert(e.entry.request().id.as_str(),e).is_some(){return Err(Error::Evidence)}}
+ let mut production_proofs=BTreeMap::new();
+ let production_route=if production.is_empty(){None}else{
+  if new.query_row("SELECT count(*) FROM production_gate",[],|r|r.get::<_,i64>(0))?!=1{return Err(Error::Evidence)}
+  let d:String=new.query_row("SELECT route_digest FROM production_gate",[],|r|r.get(0))?;
+  if !digest(&d){return Err(Error::Evidence)}Some(d)
+ };
+ for e in production{let id=e.request().id.as_str();if proofs.contains_key(id)||production_proofs.insert(id,e).is_some(){return Err(Error::Evidence)}}
  fs::DirBuilder::new().mode(0o700).create(destination).map_err(|_|Error::Storage)?;
  let tmp=destination.join(".rollback-tombstones.tmp");let out=destination.join(DEST);
  OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp).map_err(|_|Error::Storage)?;
@@ -164,11 +177,18 @@ pub fn merge(scope:&Scope,history:&HistoryBinding,native:&PinnedGlobal,destinati
     permits+=u64::from(root.is_some());
     let term=matches!(st.as_str(),"COMPLETED"|"FAILED");
     if term!=rd.is_some(){return Err(Error::Schema)}
-    let proof=match proofs.remove(id.as_str()){
-     Some(e) if term&&verify_evidence(e,&id,&p,&doc,&f,&a,&st,grant.as_deref(),approval.as_deref(),profile.as_deref(),root.as_deref(),rd.as_deref())=>{summary.verified_terminal+=1;"VERIFIED_LOCAL_TERMINAL"},
-     Some(_)=>{summary.evidence_mismatches+=1;if term{summary.unverified_terminal+=1};"MISMATCH_HOLD"},
-     None if term=>{summary.unverified_terminal+=1;"UNVERIFIED_TERMINAL_HOLD"},
-     None=>"NOT_TERMINAL_HOLD",
+    let proof=match (proofs.remove(id.as_str()),production_proofs.remove(id.as_str())){
+     (Some(e),None) if term&&verify_evidence(e,&id,&p,&doc,&f,&a,&st,grant.as_deref(),approval.as_deref(),profile.as_deref(),root.as_deref(),rd.as_deref())=>{summary.verified_terminal+=1;"VERIFIED_LOCAL_TERMINAL"},
+     (None,Some(e)) if term&&production_route.as_deref()==Some(e.route_digest())&&e.document_id()==doc&&
+      e.request().id==id&&e.request().fingerprint==f&&
+      (match e.request().protocol{protocol::Protocol::Chatgpt=>p=="chatgpt",protocol::Protocol::Gemini=>p=="gemini"})&&
+      e.receipt().request_id==id&&e.receipt().fingerprint==f&&e.receipt().action==a&&e.receipt().status.to_ascii_uppercase()==st&&
+      root.as_deref()==Some(e.dispatcher_root_digest())&&rd.as_deref()==Some(e.receipt_digest())&&
+      serde_json::to_vec(e.receipt()).ok().map(|v|format!("{:x}",Sha256::digest(v))).as_deref()==rd.as_deref()=>
+        {summary.verified_terminal+=1;"VERIFIED_PRODUCTION_TERMINAL"},
+     (Some(_),_)|(_,Some(_))=>{summary.evidence_mismatches+=1;if term{summary.unverified_terminal+=1};"MISMATCH_HOLD"},
+     (None,None) if term=>{summary.unverified_terminal+=1;"UNVERIFIED_TERMINAL_HOLD"},
+     (None,None)=>"NOT_TERMINAL_HOLD",
     };
     let existing:Option<(Option<String>,Option<String>,i64)>=tx.query_row("SELECT provider,fingerprint,ambiguous FROM identity WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let intrinsic=conflict_event||st=="CONFLICT_HOLD"||(st=="HISTORICAL_HOLD"&&existing.is_none());
@@ -179,11 +199,12 @@ pub fn merge(scope:&Scope,history:&HistoryBinding,native:&PinnedGlobal,destinati
     }else{tx.execute("INSERT INTO identity VALUES(?1,?2,?3,?4,'HOLD')",params![id,p,f,i64::from(intrinsic)])?;}
     tx.execute("INSERT INTO variants VALUES(?1,'NATIVE',?2,?3,?4,?5,?6,?7,?8,?9)",params![id,p,f,st,i64::from(intrinsic),root,started,rd,proof])?;
     *summary.native_states.entry(st).or_insert(0)+=1;n+=1;
-   }if n!=summary.native_rows||permits!=summary.native_permits||!proofs.is_empty(){return Err(Error::Evidence)}
+   }if n!=summary.native_rows||permits!=summary.native_permits||!proofs.is_empty()||!production_proofs.is_empty(){return Err(Error::Evidence)}
   }
   summary.union_rows=tx.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;
   summary.ambiguous_ids=tx.query_row("SELECT count(*) FROM identity WHERE ambiguous=1",[],|r|r.get(0))?;
   summary.all_hold=tx.query_row("SELECT count(*) FROM identity WHERE state='HOLD'",[],|r|r.get::<_,u64>(0))?==summary.union_rows;
+  if summary.union_rows>MAX_ROWS as u64{return Err(Error::Capacity)}
   if !summary.all_hold||summary.union_rows+summary.overlapping_ids!=summary.old_rows+summary.native_rows{return Err(Error::Schema)}
   if pin(&history.path,&history.sha256)?!=hs||pin(&native.path,&native.sha256)?!=ns{return Err(Error::Changed)}
   old.execute_batch("COMMIT")?;new.execute_batch("COMMIT")?;

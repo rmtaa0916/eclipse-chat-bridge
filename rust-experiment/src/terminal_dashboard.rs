@@ -84,19 +84,21 @@ impl Screen{
 }
 /// Deterministic snapshot only; does not write or update terminal state.
 /// ANSI styling supplements plain status words, never replaces them.
-pub fn render(dashboard:&Dashboard, options:RenderOptions)->String{
+fn render_mode(dashboard:&Dashboard, options:RenderOptions,mode:&str)->String{
     let width=options.width();let mut screen=Screen{width,color:options.color(),body:String::new()};
     screen.line("ECLIPSE BRIDGE",Some("1;36"));
     // A small static bridge silhouette nods to the Python presentation. It
     // is decorative and entirely omitted when screen width is too narrow.
     if width>=32{screen.emit("o---|============|---o",Some("1;36"));}
-    screen.line("Native Rust / Private test",Some("1"));
+    screen.line(mode,Some("1"));
     screen.line(&format!("Status: {}",dashboard.status.label()),Some(dashboard.status.color()));
     screen.rule();screen.lane("ChatGPT",dashboard.chatgpt);screen.rule();screen.lane("Gemini",dashboard.gemini);screen.rule();
     screen.line("Next",Some("1"));screen.line(dashboard.next_action.label(),None);
     screen.body
 }
+pub fn render(dashboard:&Dashboard,options:RenderOptions)->String{render_mode(dashboard,options,"Native Rust / Private test")}
 pub fn render_stdout(dashboard:&Dashboard)->String{render(dashboard,RenderOptions::detect_stdout())}
+pub fn render_production_stdout(dashboard:&Dashboard)->String{render_mode(dashboard,RenderOptions::detect_stdout(),"Native Rust / Background worker")}
 
 #[cfg(test)]mod tests{
     use super::*;

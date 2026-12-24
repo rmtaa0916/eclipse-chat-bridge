@@ -77,6 +77,13 @@ impl ProductionReadSession{
         let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
         inspect_snapshot(&self.route,&self.route_digest,self.provider,&doc)
     }
+    /// Exact owner-selected proposals for local manual review only. One bounded
+    /// GET; never creates approvals, writes Docs, or executes any request.
+    pub fn select_pending_review(&mut self,ids:&[String])->Result<Vec<crate::protocol::extended::ExtendedRequest>>{
+        if ids.is_empty()||ids.len()>8{return Err(ReadError::UnsafeLayout)}
+        let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
+        compat::select_pending_review(&self.route,&doc,ids).map_err(|_|ReadError::UnsafeLayout)
+    }
     pub fn last_diagnostic(&self)->Option<HttpDiagnostic>{self.wire.diagnostic()}
 }
 
