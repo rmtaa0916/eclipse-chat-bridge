@@ -7,7 +7,7 @@ use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::{
     ffi::CString,fs::{self,File,OpenOptions},io::{self,Read,Write},
-    os::unix::{ffi::OsStrExt,fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt},
+    os::unix::{ffi::OsStrExt,fs::{DirBuilderExt,FileExt,MetadataExt,OpenOptionsExt,PermissionsExt},
         io::{AsRawFd,FromRawFd},process::{CommandExt,ExitStatusExt}},
     path::{Path,PathBuf},process::{Command,Stdio,Child},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH},
 };
@@ -103,20 +103,59 @@ pub struct RuntimeProfile {
 #[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
 pub struct ProfileVerification {pub unique_executables:usize,pub bytes_hashed:u64,pub elapsed_ms:u64}
 #[repr(C)]struct OpenHow {flags:u64,mode:u64,resolve:u64}
-fn pin_absolute(path:&Path,directory:bool)->Result<File>{
+fn open_profile_absolute(path:&Path,flags:i32)->Result<File>{
     if !reviewed_path(path){return Err(Error::UnsafePath)}
     let root=File::open("/").map_err(|_|Error::UnsafePath)?;
     let rel=path.strip_prefix("/").map_err(|_|Error::UnsafePath)?;
     if rel.as_os_str().is_empty(){return Err(Error::UnsafePath)}
     let path=CString::new(rel.as_os_str().as_bytes()).map_err(|_|Error::UnsafePath)?;
-    // Allow installed runtime mount points; canonical path itself has no
-    // symlinks. Pin the full path atomically before inspecting or hashing.
-    let how=OpenHow{flags:(libc::O_PATH|libc::O_CLOEXEC|if directory{libc::O_DIRECTORY}else{0}) as u64,mode:0,resolve:0x02|0x04|0x08};
+    let how=OpenHow{flags:(flags|libc::O_CLOEXEC) as u64,mode:0,resolve:0x02|0x04|0x08};
     let raw=unsafe{libc::syscall(libc::SYS_openat2,root.as_raw_fd(),path.as_ptr(),&how,std::mem::size_of::<OpenHow>())};
     if raw<0{
         return Err(if matches!(io::Error::last_os_error().raw_os_error(),Some(libc::ENOSYS|libc::EINVAL)){Error::UnsupportedKernel}else{Error::UnsafePath})
     }
     Ok(unsafe{File::from_raw_fd(raw as i32)})
+}
+fn pin_absolute(path:&Path,directory:bool)->Result<File>{
+    if directory{return open_profile_absolute(path,libc::O_PATH|libc::O_DIRECTORY)}
+    // O_PATH preflight classifies the exact no-link candidate before opening
+    // a readable descriptor. Never read FIFO/device/socket/directory bytes.
+    let guard=open_profile_absolute(path,libc::O_PATH)?;
+    let before=guard.metadata().map_err(|_|Error::UnsafePath)?;
+    if !before.is_file()||!allowed_owner(&before)||before.mode()&0o6000!=0{return Err(Error::UnsafePath)}
+    // Use the same descriptor kind for the persisted identity, hashing,
+    // subsequent reopening and sealing. Avoid opening /proc/self/fd/N for
+    // bytes/metadata (a separate path translation under PRoot).
+    let fd=open_profile_absolute(path,libc::O_RDONLY|libc::O_NONBLOCK|libc::O_NOCTTY)?;
+    let after=fd.metadata().map_err(|_|Error::UnsafePath)?;
+    if !after.is_file()||!allowed_owner(&after)||after.mode()&0o6000!=0||
+        (after.mode()&0o111!=0&&before.mode()&0o111==0){return Err(Error::UnsafePath)}
+    // Compare the complete guard/readable identity. The durable identity
+    // is taken from the authoritative readable descriptor. Never normalize
+    // or ignore a changed mode (or other metadata). Existing local grants
+    // with a genuinely different descriptor identity must be re-reviewed.
+    check_identity("guard-readable",&Identity::from(&before),&Identity::from(&after))?;
+    Ok(fd)
+}
+/// Exact identity checks remain fail-closed. Test-only field names expose
+/// neither paths nor metadata values in the diagnostic exporter.
+fn check_identity(stage:&str,expected:&Identity,actual:&Identity)->Result<()>{
+    if expected==actual{return Ok(())}
+    #[cfg(test)]{
+        let mut fields=Vec::new();
+        macro_rules! field{($($f:ident),*)=>{$(if expected.$f!=actual.$f{fields.push(stringify!($f));})*}}
+        field!(dev,ino,len,mode,uid,nlink,mtime,mtime_ns,ctime,ctime_ns);
+        eprintln!("error: profile identity mismatch {stage} fields={}",fields.join(","));
+    }
+    #[cfg(not(test))]let _=stage;
+    Err(Error::Changed)
+}
+fn pinned_read(fd:&File,buffer:&mut[u8],offset:u64)->Result<usize>{
+    loop{match fd.read_at(buffer,offset){Ok(n)=>return Ok(n),Err(e)if e.kind()==io::ErrorKind::Interrupted=>continue,Err(e)=>{
+        #[cfg(test)]eprintln!("error: profile pinned read refusal errno={:?}",e.raw_os_error());
+        #[cfg(not(test))]let _=e;
+        return Err(Error::Storage)
+    }}}
 }
 fn allowed_owner(m:&fs::Metadata)->bool{(m.uid()==0||m.uid()==owner())&&m.mode()&0o022==0}
 fn bound_pin(candidate:&ReviewedPath,directory:bool)->Result<(BoundPath,File)>{
@@ -130,17 +169,25 @@ fn bound_pin(candidate:&ReviewedPath,directory:bool)->Result<(BoundPath,File)>{
 fn reopen(bound:&BoundPath,directory:bool)->Result<File>{
     let candidate=ReviewedPath{path:bound.path.clone(),canonical:bound.canonical.clone()};
     let (fresh,fd)=bound_pin(&candidate,directory)?;
-    if &fresh!=bound{return Err(Error::Changed)}
+    if fresh.path!=bound.path||fresh.canonical!=bound.canonical{return Err(Error::Changed)}
+    check_identity("reopen",&bound.identity,&fresh.identity)?;
     Ok(fd)
 }
 fn hash_pinned(fd:&File,expected:&Identity,limit:u64)->Result<String>{
     if expected.len>limit{return Err(Error::Capacity)}
-    let mut f=File::open(format!("/proc/self/fd/{}",fd.as_raw_fd())).map_err(|_|Error::UnsafePath)?;
-    if Identity::from(&f.metadata().map_err(|_|Error::UnsafePath)?)!=*expected{return Err(Error::Changed)}
+    check_identity("hash-before",expected,&Identity::from(&fd.metadata().map_err(|_|Error::UnsafePath)?))?;
     let mut hash=Sha256::new();let mut count=0u64;let mut buf=vec![0u8;1024*1024];
-    loop{let n=f.read(&mut buf).map_err(|_|Error::Storage)?;if n==0{break}
-        count+=n as u64;if count>limit{return Err(Error::Capacity)}hash.update(&buf[..n]);}
-    if count!=expected.len||Identity::from(&f.metadata().map_err(|_|Error::Storage)?)!=*expected{return Err(Error::Changed)}
+    loop{
+        let n=pinned_read(fd,&mut buf,count)?;if n==0{break}
+        count=count.checked_add(n as u64).ok_or(Error::Capacity)?;
+        if count>limit{return Err(Error::Capacity)}
+        hash.update(&buf[..n]);
+    }
+    if count!=expected.len{
+        #[cfg(test)]eprintln!("error: profile hash length mismatch");
+        return Err(Error::Changed)
+    }
+    check_identity("hash-after",expected,&Identity::from(&fd.metadata().map_err(|_|Error::Storage)?))?;
     Ok(format!("{:x}",hash.finalize()))
 }
 fn bind_dir(v:&ReviewedPath)->Result<BoundPath>{Ok(bound_pin(v,true)?.0)}
@@ -326,26 +373,28 @@ impl NativeRustTask {
 fn seal_native_image(tool:&BoundTool,pin:&File,expected:&str)->Result<File>{
     if tool.sha256!=expected||!valid_hash(expected){return Err(Error::GrantMismatch)}
     if tool.file.identity.len>MAX_BINARY{return Err(Error::Capacity)}
-    let mut input=File::open(format!("/proc/self/fd/{}",pin.as_raw_fd())).map_err(|_|Error::UnsafePath)?;
-    if Identity::from(&input.metadata().map_err(|_|Error::UnsafePath)?)!=tool.file.identity{return Err(Error::Changed)}
+    check_identity("seal-before",&tool.file.identity,&Identity::from(&pin.metadata().map_err(|_|Error::UnsafePath)?))?;
     let name=CString::new("reviewed-native-task").map_err(|_|Error::Storage)?;
     let raw=unsafe{libc::syscall(libc::SYS_memfd_create,name.as_ptr(),libc::MFD_CLOEXEC|libc::MFD_ALLOW_SEALING)};
     if raw<0{return Err(Error::UnsupportedKernel)}
     let mut image=unsafe{File::from_raw_fd(raw as i32)};
-    let mut header=[0u8;4];input.read_exact(&mut header).map_err(|_|Error::InvalidRequest)?;
+    let mut header=[0u8;4];let mut got=0;while got<header.len(){let n=pinned_read(pin,&mut header[got..],got as u64)?;if n==0{return Err(Error::InvalidRequest)}got+=n;}
     if &header!=b"\x7fELF"{return Err(Error::InvalidRequest)}
     let mut hash=Sha256::new();hash.update(header);
     image.write_all(&header).map_err(|_|Error::Storage)?;
     let mut total=4u64;let mut buf=vec![0u8;1024*1024];
     loop{
-        let n=input.read(&mut buf).map_err(|_|Error::Storage)?;
+        let n=pinned_read(pin,&mut buf,total)?;
         if n==0{break}
         total=total.checked_add(n as u64).ok_or(Error::Capacity)?;
         if total>MAX_BINARY||total>tool.file.identity.len{return Err(Error::Changed)}
         hash.update(&buf[..n]);image.write_all(&buf[..n]).map_err(|_|Error::Storage)?;
     }
-    if total!=tool.file.identity.len||format!("{:x}",hash.finalize())!=expected||
-        Identity::from(&input.metadata().map_err(|_|Error::Storage)?)!=tool.file.identity{return Err(Error::Changed)}
+    if total!=tool.file.identity.len||format!("{:x}",hash.finalize())!=expected{
+        #[cfg(test)]eprintln!("error: profile sealed image length or digest mismatch");
+        return Err(Error::Changed)
+    }
+    check_identity("seal-after",&tool.file.identity,&Identity::from(&pin.metadata().map_err(|_|Error::Storage)?))?;
     let fd=image.as_raw_fd();
     if unsafe{libc::fchmod(fd,0o500)}!=0{return Err(Error::UnsafePath)}
     let seals=libc::F_SEAL_SEAL|libc::F_SEAL_SHRINK|libc::F_SEAL_GROW|libc::F_SEAL_WRITE;
@@ -848,6 +897,43 @@ mod tests{
         let mut task=native_task(&r,"native-not-elf",&digest,"native_task_child_print",5);
         task.artifact="fake".into();
         assert_eq!(r.approve_native_local("native-not-elf-grant",&task,unix_now().unwrap()+60).unwrap_err(),Error::InvalidRequest);
+    }
+
+
+    #[test]
+    fn native_readable_descriptor_hash_repeated_large_and_mutation_refused(){
+        use std::io::{Seek,SeekFrom};
+        let tmp=Temp::new();let bin=tmp.mkdir("native-reader-bin");
+        let file=bin.join("reviewed-bytes");
+        let size=16*1024*1024_u64;
+        let mut writer=OpenOptions::new().create_new(true).write(true).mode(0o700).open(&file).unwrap();
+        writer.write_all(b"native-test").unwrap();writer.set_len(size).unwrap();drop(writer);
+        let (bound,fd)=bound_pin(&review(&file),false).unwrap();
+        let expected=sha(&fs::read(&file).unwrap());
+        // A duplicate file descriptor shares the cursor; read_at must ignore
+        // the shared cursor and hash the full approved bytes each time.
+        let mut cursor=fd.try_clone().unwrap();cursor.seek(SeekFrom::Start(4096)).unwrap();
+        assert_eq!(hash_pinned(&fd,&bound.identity,MAX_BINARY).unwrap(),expected);
+        assert_eq!(cursor.stream_position().unwrap(),4096);
+        assert_eq!(hash_pinned(&fd,&bound.identity,MAX_BINARY).unwrap(),expected);
+        let mut changed=OpenOptions::new().write(true).open(&file).unwrap();
+        changed.seek(SeekFrom::End(0)).unwrap();changed.write_all(b"x").unwrap();drop(changed);
+        assert_eq!(hash_pinned(&fd,&bound.identity,MAX_BINARY).unwrap_err(),Error::Changed);
+        assert!(matches!(reopen(&bound,false),Err(Error::Changed)));
+    }
+    #[test]
+    fn native_readable_descriptor_rejects_symlink_nonregular_and_unsafe_mode(){
+        let tmp=Temp::new();let dir=tmp.mkdir("native-reader-unsafe");
+        let file=tmp.executable("native-reader-unsafe/exe","synthetic");
+        let link=dir.join("link");symlink(&file,&link).unwrap();
+        // Absolute canonical object opener must not follow symbolic links.
+        assert!(pin_absolute(&link,false).is_err());
+        let fifo=dir.join("fifo");let name=CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe{libc::mkfifo(name.as_ptr(),0o600)},0);
+        assert!(pin_absolute(&fifo,false).is_err());
+        assert!(pin_absolute(&dir,false).is_err());
+        fs::set_permissions(&file,fs::Permissions::from_mode(0o722)).unwrap();
+        assert!(pin_absolute(&file,false).is_err());
     }
 
     #[test]
