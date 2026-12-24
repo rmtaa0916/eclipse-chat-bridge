@@ -6,12 +6,12 @@ fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{auth::{AuthProvider,GoogleRefresh},global_admission::{HistoryBinding,Scope},
  production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization,ApprovalQueue},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,
  production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,protocol::Protocol,
- android_notifications::{NativeConfig,Notifier,Event,TOAST_PATH,NOTIFICATION_PATH}};
+ android_notifications::{NativeConfig,Notifier,Event,TOAST_PATH,NOTIFICATION_PATH},visual_dashboard::{LiveView,ViewRole,Notice}};
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
  use sha2::{Digest,Sha256};
  let a:Vec<_>=env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.");return Ok(())}
- if !((matches!(a.first().map(String::as_str),Some("init"|"init-after-review"|"status-watch"))&&a.len()==7)||(matches!(a.first().map(String::as_str),Some("fixture"|"serve"))&&(a.len()==10||a.len()==11))||(a.first().map(String::as_str)==Some("resume")&&(a.len()==11||a.len()==12))){return Err("Use --help. Explicit private local paths are required.".into())}
+ if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH [STANDING_POLICY]\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.");return Ok(())}
+ if !((matches!(a.first().map(String::as_str),Some("init"|"init-after-review"))&&a.len()==7)||(a.first().map(String::as_str)==Some("status-watch")&&(a.len()==7||a.len()==8))||(matches!(a.first().map(String::as_str),Some("fixture"|"serve"))&&(a.len()==10||a.len()==11))||(a.first().map(String::as_str)==Some("resume")&&(a.len()==11||a.len()==12))){return Err("Use --help. Explicit private local paths are required.".into())}
  let root=Path::new(&a[1]);let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Private routes refused")?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Working root policy refused")?;
  let history=HistoryBinding::new(Path::new(&a[4]),&a[5]).map_err(|_|"Historical index unavailable")?;
@@ -21,19 +21,25 @@ fn run()->Result<(),String>{
  let paths=WorkerPaths::under(root).map_err(|_|"Worker state unavailable")?;
  if a[0]=="status-watch"{
   use std::{fs::OpenOptions,os::unix::{fs::OpenOptionsExt,io::AsRawFd}};
+  static VIEW_STOP:AtomicBool=AtomicBool::new(false);
+  extern "C" fn stop_view(_:libc::c_int){VIEW_STOP.store(true,Ordering::Release)}
+  unsafe{libc::signal(libc::SIGINT,stop_view as *const () as libc::sighandler_t);libc::signal(libc::SIGTERM,stop_view as *const () as libc::sighandler_t);}
+  let standing=a.get(7).map(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).is_ok());
+  let ui=LiveView::start(ViewRole::Viewer,standing);
   let mut last=None;
-  loop{
+  while !VIEW_STOP.load(Ordering::Acquire){
    let lock=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open("/root/.local/state/eclipse-chat-bridge/legacy-launch.lock").map_err(|_|"Legacy fence unavailable")?;
    let rc=unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)};
-   if rc==0{println!("Execution worker is stopped. Run BRIDGE to resume.");return Ok(())}
+   if rc==0{drop(ui);println!("Execution worker is stopped. Run BRIDGE to resume.");return Ok(())}
    if std::io::Error::last_os_error().kind()!=std::io::ErrorKind::WouldBlock{return Err("Cannot verify worker lock.".into())}
    drop(lock);
    match production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy){
-    Ok(current) if last.as_ref()!=Some(&current)=>{print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));io::stdout().flush().ok();last=Some(current);}
+    Ok(current) if last.as_ref()!=Some(&current)=>{if ui.active(){ui.snapshot(current)}else{print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));io::stdout().flush().ok();}last=Some(current);}
     _=>{}
    }
-   std::thread::sleep(Duration::from_secs(3));
+   for _ in 0..12{if VIEW_STOP.load(Ordering::Acquire){break}std::thread::sleep(Duration::from_millis(250));}
   }
+  return Ok(())
  }
  let mut auth=AuthProvider::open(Path::new(&a[7]),GoogleRefresh::default()).map_err(|_|"OAuth unavailable")?;
  if a[0]=="fixture"{
@@ -81,7 +87,8 @@ fn run()->Result<(),String>{
  let mut delivered=0u64;let mut prior=None;let mut dashboard=None;let mut failures=0u8;
  let mut standing=standing_config;
  let mut seen:[Option<String>;2]=[None,None];let mut next_provider=0usize;let mut last_intake=std::time::Instant::now()-Duration::from_secs(10);
- if standing.is_some(){println!("Standing authorization enabled in this worker. No second policy session needed.");}
+ let ui=LiveView::start(ViewRole::Worker,Some(standing.is_some()));
+ if standing.is_some()&&!ui.active(){println!("Standing authorization enabled in this worker. No second policy session needed.");}
 
  while !STOP.load(Ordering::Acquire){
   drain.assert_fence_intact().map_err(|e|e.code())?;
@@ -105,12 +112,12 @@ fn run()->Result<(),String>{
       let pending=reader.standing_candidates().map_err(|_|"Standing request read refused")?;
       let mut queue=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(q)=>q,Err(e)=>{eprintln!("Standing queue retry: {e:?}");continue}};
       let mut granted=false;for request in pending{if queue.approve_standing(authz,&request).map_err(|e|format!("Standing review refused: {e:?}"))?{granted=true;break}}
-      if granted{println!("Automatically authorized the next enrolled request.");next_provider=(i+1)%2;seen[i]=None;break}
+      if granted{if ui.active(){ui.notice(Notice::Authorized)}else{println!("Automatically authorized the next enrolled request.");}next_provider=(i+1)%2;seen[i]=None;break}
       seen[i]=Some(revision);
      }
      Ok(())
     })();
-    if let Err(e)=attempt {eprintln!("{e}"); if e=="Standing policy expired or revoked"{standing=None;println!("Standing authorization disabled. Manual review remains available.");}}
+    if let Err(e)=attempt {if ui.active(){ui.notice(Notice::Attention)}else{eprintln!("{e}");} if e=="Standing policy expired or revoked"{standing=None;ui.standing(Some(false));if !ui.active(){println!("Standing authorization disabled. Manual review remains available.");}}}
    }
   }
   match production_controller::cycle(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,|proof|{
@@ -120,25 +127,26 @@ fn run()->Result<(),String>{
   }){
    Ok(c)=>{
     failures=0;
-    match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;println!("Verified result delivered. Completed: {delivered}.");if let Some(n)=&notifier{let _=n.submit(Event::Completed);}},
+    match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified result delivered. Completed: {delivered}.");}if let Some(n)=&notifier{let _=n.submit(Event::Completed);}},
      Cycle::UncertainHold=>{if let Some(n)=&notifier{let _=n.submit(Event::Failed);}return Err("A job requires receipt recovery. No new work started; legacy hold retained.".into())},
-     _ if prior!=Some(c)=>println!("Waiting for approved requests."),_=>()}
+     _ if prior!=Some(c)=>{if ui.active(){ui.notice(Notice::Waiting)}else{println!("Waiting for approved requests.");}},_=>()}
     prior=Some(c);
    }
-   Err(Error::Remote)=>{failures=failures.saturating_add(1);if failures>=3{return Err("Bridge connection needs attention; legacy hold retained.".into())}},
+   Err(Error::Remote)=>{ui.notice(Notice::Attention);failures=failures.saturating_add(1);if failures>=3{return Err("Bridge connection needs attention; legacy hold retained.".into())}},
    Err(e)=>return Err(format!("Bridge stopped safely: {e:?}. Legacy hold retained.")),
   }
   if failures==0 {
     if let Ok(current)=production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy){
-      if dashboard.as_ref()!=Some(&current){print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));dashboard=Some(current);}
+      if dashboard.as_ref()!=Some(&current){if ui.active(){ui.snapshot(current)}else{print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));}dashboard=Some(current);}
     }
   }
   let wait=if failures==0{5}else{5u64<<failures};
   for _ in 0..wait*4{if STOP.load(Ordering::Acquire){break}std::thread::sleep(Duration::from_millis(250))}
  }
+ drop(ui);
  if let Some(n)=notifier{let _=n.shutdown();}
  println!("Rust worker stopped. Persistent legacy hold remains; use reviewed rollback preparation before starting Python again. Verified deliveries: {delivered}.");
  Ok(())
 }
 #[cfg(not(target_os="linux"))]fn run()->Result<(),String>{Err("Linux only.".into())}
-fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
+pub(crate) fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
