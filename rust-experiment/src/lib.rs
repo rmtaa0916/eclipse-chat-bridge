@@ -70,3 +70,9 @@ pub mod runtime_profile;
 pub mod legacy_docs_compat;
 #[cfg(target_os="linux")]
 pub mod legacy_history;
+
+#[cfg(target_os="linux")]
+pub mod tool_smoke;
+
+#[cfg(target_os="linux")]
+pub mod actual_history;

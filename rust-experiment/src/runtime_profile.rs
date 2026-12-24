@@ -65,6 +65,26 @@ struct BoundTool{alias:String,file:BoundPath,sha256:String}
 #[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
 #[serde(deny_unknown_fields)]
 struct BoundVenv {root:BoundPath,config:BoundPath,config_sha256:String}
+/// Explicit, freshly created private directory anchor. Only ownership, mode
+/// and inode are bound here; approved probes may create harmless cache files
+/// inside the initially empty directory. No real HOME is adopted.
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+struct IsolatedDir {path:PathBuf,dev:u64,ino:u64,uid:u32,mode:u32}
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+struct IsolatedHome {home:IsolatedDir,xdg:IsolatedDir}
+fn isolated_dir(path:&Path,require_empty:bool)->Result<IsolatedDir>{
+    if path.canonicalize().map_err(|_|Error::UnsafeState)?!=path{return Err(Error::UnsafeState)}
+    let fd=pin_absolute(path,true)?;
+    let md=fd.metadata().map_err(|_|Error::UnsafeState)?;
+    if !md.is_dir()||md.uid()!=owner()||md.mode()&0o777!=0o700{return Err(Error::UnsafeState)}
+    if require_empty&&fs::read_dir(format!("/proc/self/fd/{}",fd.as_raw_fd())).map_err(|_|Error::UnsafeState)?.next().is_some(){
+        return Err(Error::UnsafeState)
+    }
+    Ok(IsolatedDir{path:path.to_owned(),dev:md.dev(),ino:md.ino(),uid:md.uid(),mode:md.mode()})
+}
+
 
 /// No arbitrary environment map is accepted. PATH and optional PYTHONPATH are
 /// explicit locally reviewed directories; VIRTUAL_ENV is derived from an
@@ -73,6 +93,9 @@ struct BoundVenv {root:BoundPath,config:BoundPath,config_sha256:String}
 #[serde(deny_unknown_fields)]
 pub struct RuntimeProfile {
     version:u32,id:String,path:Vec<BoundPath>,pythonpath:Vec<BoundPath>,venv:Option<BoundVenv>,tools:Vec<BoundTool>,
+    // Omit None so previously digested strict/default profiles are byte-identical.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    isolated_home:Option<IsolatedHome>,
 }
 #[repr(C)]struct OpenHow {flags:u64,mode:u64,resolve:u64}
 fn pin_absolute(path:&Path,directory:bool)->Result<File>{
@@ -142,9 +165,20 @@ impl RuntimeProfile{
             let sha256=hash_pinned(&fd,&file.identity,MAX_BINARY)?;
             reviewed.push(BoundTool{alias:t.alias.clone(),file,sha256});
         }
-        let profile=Self{version:VERSION,id:id.into(),path,pythonpath,venv,tools:reviewed};
+        let profile=Self{version:VERSION,id:id.into(),path,pythonpath,venv,tools:reviewed,isolated_home:None};
         profile.verify_identities()?;
         Ok(profile)
+    }
+    /// Opt in to explicit freshly created empty private HOME and config
+    /// directories, for separately authorized version-only trial tools.
+    /// Default profiles retain env_clear without HOME/XDG inheritance.
+    pub fn with_isolated_home(mut self,home:&Path,xdg_config:&Path)->Result<Self>{
+        if self.isolated_home.is_some()||home==xdg_config||home.starts_with(xdg_config)||xdg_config.starts_with(home){
+            return Err(Error::UnsafeState)
+        }
+        self.isolated_home=Some(IsolatedHome{home:isolated_dir(home,true)?,xdg:isolated_dir(xdg_config,true)?});
+        self.verify_identities()?;
+        Ok(self)
     }
     pub fn digest(&self)->Result<String>{
         let serialized=serde_json::to_vec(self).map_err(|_|Error::Storage)?;
@@ -154,6 +188,12 @@ impl RuntimeProfile{
     pub fn verify_identities(&self)->Result<()>{
         if self.version!=VERSION||!valid_id(&self.id)||self.path.is_empty()||self.path.len()>MAX_PATHS
             ||self.pythonpath.len()>MAX_PATHS||self.tools.is_empty()||self.tools.len()>MAX_TOOLS{return Err(Error::InvalidProfile)}
+        if let Some(home)=&self.isolated_home{
+            if home.home.path==home.xdg.path||home.home.path.starts_with(&home.xdg.path)||home.xdg.path.starts_with(&home.home.path)
+                ||isolated_dir(&home.home.path,false)?!=home.home||isolated_dir(&home.xdg.path,false)?!=home.xdg {
+                return Err(Error::Changed)
+            }
+        }
         let mut aliases=std::collections::BTreeSet::new();
         for dirs in [&self.path,&self.pythonpath]{
             let mut seen=std::collections::BTreeSet::new();
@@ -186,7 +226,10 @@ impl RuntimeProfile{
         cmd.env_clear().env("PATH",join(&self.path)?).env("LC_ALL","C");
         if !self.pythonpath.is_empty(){cmd.env("PYTHONPATH",join(&self.pythonpath)?);}
         if let Some(v)=&self.venv{cmd.env("VIRTUAL_ENV",&v.root.path);}
-        // No HOME, CLASP credentials, tokens, arbitrary inherited environment,
+        if let Some(home)=&self.isolated_home{
+            cmd.env("HOME",&home.home.path).env("XDG_CONFIG_HOME",&home.xdg.path);
+        }
+        // No real HOME, CLASP credentials, tokens, arbitrary inherited environment,
         // shell rc, LD_LIBRARY_PATH or generic provider config.
         Ok(())
     }
@@ -299,6 +342,13 @@ impl ProfileRunner{
     }
     pub fn workspace(&self)->PathBuf{self.root.join("workspace")}
     pub fn profile_digest(&self)->&str{&self.digest}
+    /// Reverify a locally reviewed auxiliary executable (e.g. CLI JS wrapper)
+    /// before an exact interpreter grant. No bytes or path are exposed.
+    pub fn verify_reviewed_tool_hash(&self,alias:&str)->Result<()>{
+        self.checked_profile()?;
+        self.profile.tool_pin(alias)?;
+        Ok(())
+    }
     fn checked_profile(&self)->Result<()>{
         private_dir(&self.root)?;
         if read_private(&self.root.join("identity"),512)?!=format!("{MARKER}\n{}\n{}\n",self.doc,self.digest).as_bytes(){return Err(Error::Changed)}
@@ -497,6 +547,26 @@ mod tests{
     fn request(r:&ProfileRunner,id:&str,arg:&str)->ToolRequest{
         ToolRequest{id:id.into(),profile_digest:r.profile_digest().into(),tool:"fake".into(),
             args:vec![arg.into()],cwd:".".into(),timeout_seconds:5}
+    }
+    #[test]
+    fn isolated_home_is_digest_bound_private_empty_and_default_digest_unchanged(){
+        let tmp=Temp::new();let profile=tmp.profile();
+        let serialized=serde_json::to_vec(&profile).unwrap();
+        assert!(!String::from_utf8_lossy(&serialized).contains("isolated_home"));
+        let home=tmp.mkdir("isolated-home");let xdg=tmp.mkdir("isolated-config");
+        fs::write(xdg.join("preexisting"),b"synthetic").unwrap();
+        assert!(profile.clone().with_isolated_home(&home,&xdg).is_err());
+        fs::remove_file(xdg.join("preexisting")).unwrap();
+        let isolated=profile.clone().with_isolated_home(&home,&xdg).unwrap();
+        assert_ne!(profile.digest().unwrap(),isolated.digest().unwrap());
+        let mut runner=tmp.runner(isolated);
+        let request=request(&runner,"runtime-isolated01","safe");
+        runner.approve_local("grant-isolated01",&request,unix_now().unwrap()+60).unwrap();
+        let receipt=runner.execute(DOC,&request).unwrap();
+        assert_eq!(receipt.stop,Stop::Completed);
+        assert_eq!(receipt.stdout,format!("safe|{}|unset",home.display()));
+        fs::set_permissions(&xdg,fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(runner.profile.verify_identities().is_err());
     }
     #[test]
     fn exact_tool_profile_argv_env_and_one_use_receipt(){
