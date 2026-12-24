@@ -3,8 +3,8 @@
 use std::{env,ffi::CString,fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},
  os::unix::{fs::{DirBuilderExt,FileExt,MetadataExt,OpenOptionsExt,PermissionsExt,symlink},io::{AsRawFd,FromRawFd},process::{CommandExt,ExitStatusExt}},
  path::{Path,PathBuf},process::{Command,Stdio,Child},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
-#[cfg(not(all(target_os="linux",any(target_arch="aarch64",target_arch="x86_64"))))]
-compile_error!("Linux aarch64/x86_64 only");
+#[cfg(not(any(all(target_os="linux",any(target_arch="aarch64",target_arch="x86_64")),all(target_os="android",target_arch="aarch64"))))]
+compile_error!("Linux aarch64/x86_64 or Android aarch64 only");
 #[cfg(target_arch="aarch64")]const O_DIRECTORY:i32=1<<14;
 #[cfg(target_arch="aarch64")]const O_NOFOLLOW:i32=1<<15;
 #[cfg(target_arch="aarch64")]const SYS_MEMFD:isize=279;
