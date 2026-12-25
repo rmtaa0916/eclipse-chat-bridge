@@ -205,6 +205,10 @@ impl CapabilityPolicy{
   Ok(CapabilityAdmission{request:r.clone(),fingerprint:r.fingerprint()?,rule:rule.clone(),policy_expiry:self.policy.expires_at})
  }
 }
+#[cfg(test)]pub(crate) fn test_enroll(path:&Path,routes:&LocalReviewRoutes,roots:&RootPolicy,rules:Vec<CapabilityRule>)->CapabilityPolicy{
+ let n=now().unwrap();let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+600,rules};let raw=serde_json::to_vec(&p).unwrap();
+ OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap().write_all(&raw).unwrap();CapabilityPolicy::load(path,&sha(&raw),routes,roots).unwrap()
+}
 #[cfg(test)]mod tests{
  use super::*;
  #[test]fn bounded_class_reuses_actions_but_rejects_cross_class_or_escape(){
