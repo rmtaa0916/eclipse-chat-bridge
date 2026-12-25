@@ -1,0 +1,21 @@
+name: Modern PRoot owner-only helper layout checks
+on:
+  push:
+    branches: [experiment/modern-proot-owner-layout-20261225]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: |
+          cargo test --locked --bin owner_capabilities backing_tests
+          cargo check --locked --bin owner_capabilities

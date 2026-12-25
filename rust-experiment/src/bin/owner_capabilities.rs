@@ -70,8 +70,7 @@ fn scope_plans(a:&[String],with_capabilities:bool)->Result<(),String>{
  let roots=RootPolicy::load_private(Path::new(&a[2])).map_err(|_|"Candidate roots unavailable")?;
  let stage=Path::new(&a[3]);let sm=fs::symlink_metadata(stage).map_err(|_|"Private stage unavailable")?;
  if !stage.is_absolute()||stage.canonicalize().map_err(|_|"Private stage canonical path unavailable")?!=stage||!sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o777!=0o700{return Err("Owner-only candidate stage required".into())}
- let backing=Path::new(&a[4]);let expected=Path::new("/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian");
- if backing!=expected||backing.canonicalize().map_err(|_|"Existing Debian backing root unavailable")?!=backing{return Err("Exact existing Debian backing root refused".into())}
+ let backing=Path::new(&a[4]);verify_debian_backing_root(backing)?;
  let duration=a[5].parse::<u64>().ok().filter(|x|(1..=168).contains(x)).ok_or("Scope duration refused")?;
  let registry_path=Path::new(&a[6]);if registry_path!=stage.join("registered-recipes.unapproved-candidate.json"){return Err("Exact staged registry required".into())}
  let registry_raw=tunnel_discovery_state::read_private(registry_path,128*1024).map_err(|_|"Candidate registry unavailable")?;
@@ -164,6 +163,38 @@ fn scope_plans(a:&[String],with_capabilities:bool)->Result<(),String>{
  println!("OWNER_CAPABILITY_PLAN_STAGED; no grants or execution until owner review");Ok(())
 }
 #[cfg(target_os="linux")]
+fn verify_debian_backing_root(backing:&std::path::Path)->Result<(),String>{
+ use std::path::Path;
+ const LEGACY:&str="/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian";
+ const CURRENT:&str="/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs";
+ verify_backing_layout(backing,Path::new("/"),[Path::new(LEGACY),Path::new(CURRENT)])
+}
+#[cfg(target_os="linux")]
+fn verify_backing_layout(backing:&std::path::Path,logical_root:&std::path::Path,allowed:[&std::path::Path;2])->Result<(),String>{
+ use std::{fs,io::ErrorKind,os::unix::fs::MetadataExt};
+ if allowed[0]==allowed[1]||!allowed.contains(&backing){return Err("Exact known Debian backing layout required".into())}
+ let root=fs::symlink_metadata(logical_root).map_err(|_|"Debian logical root unavailable")?;
+ if !root.is_dir()||logical_root.canonicalize().ok().as_deref()!=Some(logical_root){return Err("Debian logical root identity refused".into())}
+ let mut found=None;
+ for p in allowed{
+  match fs::symlink_metadata(p){
+   Ok(m)=>{
+    if !m.is_dir()||p.canonicalize().ok().as_deref()!=Some(p){return Err("Debian backing layout is not a canonical directory".into())}
+    if found.is_some(){return Err("Ambiguous Debian backing layouts; refuse selection".into())}
+    found=Some((p,m.dev(),m.ino()));
+   },
+   Err(e) if e.kind()==ErrorKind::NotFound=>{},
+   Err(_)=>return Err("Debian backing layout cannot be independently checked".into())
+  }
+ }
+ let (p,dev,ino)=found.ok_or("Existing Debian backing layout unavailable")?;
+ if p!=backing||(dev,ino)!=(root.dev(),root.ino()){return Err("Backing root differs from exact Debian logical root identity".into())}
+ let again=fs::symlink_metadata(backing).map_err(|_|"Debian backing root changed")?;
+ let logical_again=fs::symlink_metadata(logical_root).map_err(|_|"Debian logical root changed")?;
+ if !again.is_dir()||!logical_again.is_dir()||backing.canonicalize().ok().as_deref()!=Some(backing)||(again.dev(),again.ino())!=(dev,ino)||(logical_again.dev(),logical_again.ino())!=(dev,ino){return Err("Debian backing root identity changed".into())}
+ Ok(())
+}
+#[cfg(target_os="linux")]
 fn exact_backing_path(logical:&std::path::Path,backing:&std::path::Path,dev:u64,ino:u64)->Result<std::path::PathBuf,String>{
  use std::{fs,path::PathBuf,os::unix::fs::MetadataExt};
  // Default PRoot rootfs plus its established Termux /tmp bind only. No
@@ -171,8 +202,9 @@ fn exact_backing_path(logical:&std::path::Path,backing:&std::path::Path,dev:u64,
  let mut candidates=vec![backing.join(logical.strip_prefix("/").map_err(|_|"Logical root refused")?)];
  if let Ok(suffix)=logical.strip_prefix("/tmp"){candidates.push(PathBuf::from("/data/data/com.termux/files/usr/tmp").join(suffix));}
  candidates.dedup();
- for p in candidates{if let Ok(m)=fs::symlink_metadata(&p){if m.is_dir()&&m.dev()==dev&&m.ino()==ino&&p.canonicalize().ok().as_deref()==Some(p.as_path()){return Ok(p)}}}
- Err("No exact native backing path matches enrolled root identity".into())
+ let mut found=None;
+ for p in candidates{if let Ok(m)=fs::symlink_metadata(&p){if m.is_dir()&&m.dev()==dev&&m.ino()==ino&&p.canonicalize().ok().as_deref()==Some(p.as_path()){if found.is_some(){return Err("Ambiguous native backing path for enrolled root".into())}found=Some(p)}}}
+ found.ok_or("No exact native backing path matches enrolled root identity".into())
 }
 #[cfg(target_os="linux")]
 fn fixture_location(a:&[String])->Result<(),String>{
@@ -181,7 +213,7 @@ fn fixture_location(a:&[String])->Result<(),String>{
  if a.len()!=4{return Err("fixture-location ROUTES CANDIDATE_ROOTS BACKING_ROOT".into())}
  let _routes=LocalReviewRoutes::load_private(Path::new(&a[1])).map_err(|_|"Routes unavailable")?;
  let roots=RootPolicy::load_private(Path::new(&a[2])).map_err(|_|"Candidate roots unavailable")?;
- let backing=Path::new(&a[3]);if backing!=Path::new("/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian")||backing.canonicalize().map_err(|_|"Backing root unavailable")?!=backing{return Err("Exact backing root refused".into())}
+ let backing=Path::new(&a[3]);verify_debian_backing_root(backing)?;
  let(path,dev,ino,_)=roots.owner_scope_root_metadata("fixture-root").map_err(|_|"Enrolled harmless fixture root unavailable")?;
  let physical=exact_backing_path(&path,backing,dev,ino).map_err(|_|"Native fixture identity differs")?;
  println!("{}",serde_json::json!({"alias":"fixture-root","physical":physical,"dev":dev,"ino":ino,"staging_dir":"eclipse-native-fixture"}));Ok(())
@@ -189,6 +221,18 @@ fn fixture_location(a:&[String])->Result<(),String>{
 #[cfg(all(target_os="linux",test))]
 mod backing_tests{
  use super::*;use std::{fs,os::unix::{fs::{DirBuilderExt,MetadataExt,symlink}},path::Path};
+ #[test]fn exact_dual_debian_layout_rejects_ambiguity_and_wrong_identity(){
+  let mut nonce=[0u8;12];getrandom::getrandom(&mut nonce).unwrap();let p=std::env::temp_dir().canonicalize().unwrap().join(format!("backing-layout-{}",nonce.iter().map(|b|format!("{b:02x}")).collect::<String>()));
+  fs::DirBuilder::new().mode(0o700).create(&p).unwrap();struct Clean(std::path::PathBuf);impl Drop for Clean{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _clean=Clean(p.clone());
+  let legacy=p.join("installed-rootfs/debian");let current=p.join("containers/debian/rootfs");fs::create_dir_all(&current).unwrap();fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+  assert!(verify_backing_layout(&current,&current,[&legacy,&current]).is_ok());
+  assert!(verify_backing_layout(&legacy,&current,[&legacy,&current]).is_err());
+  assert!(verify_backing_layout(&p,&current,[&legacy,&current]).is_err());
+  assert!(verify_backing_layout(&current,&p,[&legacy,&current]).is_err());
+  fs::create_dir(&legacy).unwrap();assert!(verify_backing_layout(&current,&current,[&legacy,&current]).is_err());
+  fs::remove_dir(&legacy).unwrap();symlink(&current,&legacy).unwrap();assert!(verify_backing_layout(&current,&current,[&legacy,&current]).is_err());
+  fs::remove_file(&legacy).unwrap();fs::remove_dir(&current).unwrap();fs::create_dir(&legacy).unwrap();assert!(verify_backing_layout(&legacy,&legacy,[&legacy,&current]).is_ok());
+ }
  #[test]fn exact_native_backing_requires_canonical_same_inode(){
   let mut nonce=[0u8;12];getrandom::getrandom(&mut nonce).unwrap();let p=std::env::temp_dir().canonicalize().unwrap().join(format!("backing-plan-{}",nonce.iter().map(|b|format!("{b:02x}")).collect::<String>()));
   fs::DirBuilder::new().mode(0o700).create(&p).unwrap();struct Clean(std::path::PathBuf);impl Drop for Clean{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _clean=Clean(p.clone());
