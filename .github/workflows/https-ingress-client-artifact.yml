@@ -1,0 +1,45 @@
+name: Offline Rust HTTPS client artifact
+on:
+  push:
+    branches: [experiment/https-adapter-client-artifact]
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build exact client and verify private signing
+        run: |
+          cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib https_ingress::client_tests
+          cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin https_ingress_client
+          mkdir -m 700 "$RUNNER_TEMP/client-test" "$RUNNER_TEMP/client-artifact"
+          cd "$RUNNER_TEMP/client-test"
+          umask 077
+          openssl genpkey -algorithm ED25519 -outform DER -out key.der
+          K=$(openssl pkey -inform DER -in key.der -pubout -outform DER | tail -c 32 | xxd -p -c 256)
+          NOW=$(date +%s)
+          D=$(printf 'a%.0s' {1..64})
+          jq -cn --arg k "$K" --arg d "$D" --argjson e "$((NOW+900))" '{server_public_key:$d,discovery_owner_public_key:$d,scope:{schema_version:1,route_digest:$d,root_policy_digest:$d,registry_digest:$d,expires_at:$e,rules:[{provider:"chatgpt",client_public_key:$k,recipe_digest:$d,root_alias:"fixture-root",profile_digest:$d}]}}' > setup.json
+          "$GITHUB_WORKSPACE/rust-experiment/target/debug/https_ingress_client" sign setup.json key.der chatgpt auto-https-artifact-test submit request.json
+          payload=$(jq -r '.payload_json' request.json)
+          printf 'ECLIPSE_HTTPS_INGRESS_V1\nsubmit\n%s\n' "$payload" > message
+          jq -r '.signature' request.json | xxd -r -p > signature
+          openssl pkey -inform DER -in key.der -pubout -outform DER -out public.der
+          openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey public.der -in message -sigfile signature
+          cp "$GITHUB_WORKSPACE/rust-experiment/target/debug/https_ingress_client" "$RUNNER_TEMP/client-artifact/"
+          cd "$RUNNER_TEMP/client-artifact"
+          sha256sum https_ingress_client > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eclipse-https-client-linux-x86_64
+          path: ${{ runner.temp }}/client-artifact
+          retention-days: 7
