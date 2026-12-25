@@ -155,7 +155,7 @@ fn install(ingress:&Ingress,anchor:&ParityPolicy,digest:&str,g:&Grant,n:u64)->R<
   ingress.transport_renewal_status()
  }
 fn status_value(g:&Grant,r:&LeaseRow,n:u64)->serde_json::Value{
- serde_json::json!({"enabled":!r.revoked&&n<r.expires&&n<g.authority.standing_expires_at,"revoked":r.revoked,"lease_expires_at":r.expires,"lease_generation":r.generation,"standing_expires_at":g.authority.standing_expires_at,"standing_issued_at":g.authority.authorized_at,"transport_scope_digest":g.authority.anchor_digest,"server_public_key":g.authority.server_public_key,"transport_renewal":g.certificate})
+ serde_json::json!({"opt_in":true,"enabled":!r.revoked&&n<r.expires&&n<g.authority.standing_expires_at,"revoked":r.revoked,"lease_expires_at":r.expires,"lease_generation":r.generation,"standing_expires_at":g.authority.standing_expires_at,"standing_issued_at":g.authority.authorized_at,"transport_scope_digest":g.authority.anchor_digest,"server_public_key":g.authority.server_public_key,"transport_renewal":g.certificate})
 }
 impl Ingress{
  pub fn enable_transport_renewal(&self,routes:&Path,roots:&Path,hours:u64)->R<serde_json::Value>{
@@ -249,6 +249,14 @@ pub(super) fn bind_client(setup:&serde_json::Value,certificate:&serde_json::Valu
  }
  fn grant(f:&Fixture,hours:u64)->Grant{create_grant(&f.ingress,&f.anchor,&f.digest,&f.routes,&f.roots,hours,f.n).unwrap()}
  fn installed(f:&Fixture)->Grant{let g=grant(f,2160);install(&f.ingress,&f.anchor,&f.digest,&g,f.n).unwrap();g}
+ #[test]fn authenticated_renewal_status_reports_explicit_opt_in(){
+  let f=fixture();
+  let before=f.ingress.transport_renewal_status().unwrap();assert_eq!(before["opt_in"],false);assert_eq!(before["enabled"],false);
+  let g=installed(&f);effective(&f.ingress,&f.anchor,&f.digest,f.n).unwrap();
+  let active=f.ingress.transport_renewal_status().unwrap();assert_eq!(active["opt_in"],true);assert_eq!(active["enabled"],true);assert_eq!(active["revoked"],false);assert_eq!(active["transport_scope_digest"],f.digest);
+  let h=authority_digest(&g.authority).unwrap();revoke(&f.ingress,&g,&h,now().unwrap()).unwrap();
+  let revoked=f.ingress.transport_renewal_status().unwrap();assert_eq!(revoked["opt_in"],true);assert_eq!(revoked["enabled"],false);assert_eq!(revoked["revoked"],true);
+ }
  #[test]fn no_opt_in_preserves_original_expiry_and_same_scope(){
   let f=fixture();assert_eq!(effective(&f.ingress,&f.anchor,&f.digest,f.n).unwrap(),f.anchor.expires_at);assert_eq!(effective(&f.ingress,&f.anchor,&f.digest,f.anchor.expires_at),Err(Error::Expired));
   assert_eq!(client_expiry(&f.setup,&f.anchor,&f.digest,f.anchor.expires_at),Err(Error::Expired));
