@@ -122,7 +122,9 @@ fn private_read(dir:&Path, name:&str)->Result<Vec<u8>> {
     Ok(data)
 }
 const REFRESH_LOCK_WAIT:Duration=Duration::from_secs(30);
-fn refresh_lock(dir:&Path,wait:Duration)->Result<File>{
+struct RefreshLock(File);
+impl Drop for RefreshLock{fn drop(&mut self){unsafe{libc::flock(self.0.as_raw_fd(),libc::LOCK_UN);}}}
+fn refresh_lock(dir:&Path,wait:Duration)->Result<RefreshLock>{
     private_dir(dir)?;
     let path=dir.join(".oauth-refresh.lock");
     let f=OpenOptions::new().read(true).write(true).create(true).mode(0o600)
@@ -135,7 +137,7 @@ fn refresh_lock(dir:&Path,wait:Duration)->Result<File>{
     };
     validate()?;let until=Instant::now()+wait;
     loop{
-        if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0{validate()?;return Ok(f)}
+        if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0{let guard=RefreshLock(f);validate()?;return Ok(guard)}
         let err=std::io::Error::last_os_error();
         if err.kind()!=std::io::ErrorKind::WouldBlock&&err.kind()!=std::io::ErrorKind::Interrupted{return Err(AuthError::Storage)}
         if Instant::now()>=until{return Err(AuthError::Unavailable)}

@@ -24,11 +24,22 @@ fn new_private(path:&Path,data:&[u8])->Result<()>{
 }
 fn sync_dir(path:&Path)->Result<()>{File::open(path).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)}
 pub fn create_state_dir(path:&Path)->Result<()>{if !path.is_absolute(){return Err(Error::Storage)}private_dir(path.parent().ok_or(Error::Storage)?)?;DirBuilder::new().mode(0o700).create(path).map_err(|_|Error::Storage)?;private_dir(path)}
-fn state_lock(dir:&Path)->Result<File>{
+struct StateLock(File);
+impl Drop for StateLock{fn drop(&mut self){unsafe{libc::flock(self.0.as_raw_fd(),libc::LOCK_UN);}}}
+fn state_lock(dir:&Path)->Result<StateLock>{
  private_dir(dir)?;let path=dir.join("lock");let m=fs::symlink_metadata(&path).map_err(|_|Error::Storage)?;
  if !m.is_file()||m.uid()!=uid()||m.nlink()!=1||m.mode()&0o7777!=0o600{return Err(Error::Storage)}
  let f=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&path).map_err(|_|Error::Storage)?;
- let a=f.metadata().map_err(|_|Error::Storage)?;if (m.dev(),m.ino())!=(a.dev(),a.ino())||unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(Error::Storage)}Ok(f)
+ let a=f.metadata().map_err(|_|Error::Storage)?;if (m.dev(),m.ino())!=(a.dev(),a.ino()){return Err(Error::Storage)}
+ let until=std::time::Instant::now()+std::time::Duration::from_secs(2);
+ loop{
+  if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0{
+   let guard=StateLock(f);let live=fs::symlink_metadata(&path).map_err(|_|Error::Storage)?;
+   if !live.is_file()||live.uid()!=uid()||live.nlink()!=1||live.mode()&0o7777!=0o600||(live.dev(),live.ino())!=(a.dev(),a.ino()){return Err(Error::Storage)}return Ok(guard)
+  }
+  let e=std::io::Error::last_os_error();if !matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::Interrupted)||std::time::Instant::now()>=until{return Err(Error::Storage)}
+  std::thread::sleep(std::time::Duration::from_millis(20));
+ }
 }
 fn open_db(path:&Path)->Result<Connection>{
  let m=fs::symlink_metadata(path).map_err(|_|Error::Storage)?;
@@ -36,7 +47,7 @@ fn open_db(path:&Path)->Result<Connection>{
  let conn=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_|Error::Storage)?;
  conn.busy_timeout(std::time::Duration::from_secs(2)).map_err(|_|Error::Storage)?;Ok(conn)
 }
-pub struct PublisherState{pub key:Ed25519KeyPair,conn:Connection,_lock:File}
+pub struct PublisherState{pub key:Ed25519KeyPair,conn:Connection,_lock:StateLock}
 impl PublisherState{
  pub fn initialize(dir:&Path,doc:&str,server:&str)->Result<String>{
   crate::tunnel_discovery::bytes::<32>(server)?;create_state_dir(dir)?;
@@ -95,7 +106,7 @@ impl PublisherState{
   t.execute("UPDATE state SET generation=?1,clock=?2,revoked=?3 WHERE singleton=1",params![n,now,revoke]).map_err(|_|Error::Storage)?;t.commit().map_err(|_|Error::Storage)?;Ok(n)
  }
 }
-pub struct VerifierState{conn:Connection,_lock:File,owner:String,server:String}
+pub struct VerifierState{conn:Connection,_lock:StateLock,owner:String,server:String}
 impl VerifierState{
  pub fn initialize(dir:&Path,owner:&str,server:&str)->Result<()>{
   crate::tunnel_discovery::bytes::<32>(owner)?;crate::tunnel_discovery::bytes::<32>(server)?;create_state_dir(dir)?;
@@ -118,6 +129,12 @@ impl VerifierState{
 }
 #[cfg(test)]mod tests{
  use super::*;use crate::tunnel_discovery::{Record,SignedRecord,public_key};
+ #[test]fn state_lock_waits_for_owner_release_without_duplicate_owner(){
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("eclipse-tunnel-lock-{}",std::process::id()));DirBuilder::new().mode(0o700).create(&root).unwrap();new_private(&root.join("lock"),b"").unwrap();
+  let a=state_lock(&root).unwrap();let path=root.clone();let entered=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let b=entered.clone();
+  let child=std::thread::spawn(move||{let _g=state_lock(&path).unwrap();b.store(true,std::sync::atomic::Ordering::SeqCst);});
+  std::thread::sleep(std::time::Duration::from_millis(50));assert!(!entered.load(std::sync::atomic::Ordering::SeqCst));drop(a);child.join().unwrap();assert!(entered.load(std::sync::atomic::Ordering::SeqCst));fs::remove_dir_all(root).unwrap();
+ }
  #[test]fn sticky_revocation_and_pending_intent_survive_restart(){
   let root=std::env::temp_dir().canonicalize().unwrap().join(format!("eclipse-tunnel-pending-{}",std::process::id()));DirBuilder::new().mode(0o700).create(&root).unwrap();
   let server=public_key(&Ed25519KeyPair::from_seed_unchecked(&[7;32]).unwrap());let dir=root.join("publish");
