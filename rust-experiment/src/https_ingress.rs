@@ -1167,14 +1167,22 @@ impl Ingress{
  /// Receipt-only readback. Expired original request remains expired; a
  /// recorded ACK is historical evidence, not fresh authorization.
  pub(crate) fn verified_direct_delivery(&self,verified:&crate::production_dispatch::VerifiedProductionReceipt)->R<Option<VerifiedDirectDelivery>>{
+  self.verified_direct_delivery_exact(verified.request(),verified.receipt_digest(),verified.document_id(),verified.route_digest())
+ }
+ /// Dashboard only: exact signed ACK for a durable terminal digest already
+ /// retrieved from the gate. Does not confer execution or delivery authority.
+ pub(crate) fn dashboard_delivery_ack(&self,r:&ExtendedRequest,digest:&str,doc:&str,route:&str)->bool{
+  matches!(self.verified_direct_delivery_exact(r,digest,doc,route),Ok(Some(_)))
+ }
+ fn verified_direct_delivery_exact(&self,request:&ExtendedRequest,receipt_digest:&str,document_id:&str,route_digest:&str)->R<Option<VerifiedDirectDelivery>>{
   let c=self.db_mode(true)?;let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='direct_delivery_ack')",[],|row|row.get(0)).map_err(db)?;
   if !exists{return Ok(None)}
-  let prior:Option<(String,String,u64)>=c.query_row("SELECT receipt_digest,wrapper,received_at FROM direct_delivery_ack WHERE id=?1",[&verified.request().id],|w|Ok((w.get(0)?,w.get(1)?,w.get(2)?))).optional().map_err(db)?;
+  let prior:Option<(String,String,u64)>=c.query_row("SELECT receipt_digest,wrapper,received_at FROM direct_delivery_ack WHERE id=?1",[&request.id],|w|Ok((w.get(0)?,w.get(1)?,w.get(2)?))).optional().map_err(db)?;
   let Some((d,raw,received))=prior else{return Ok(None)};
-  if received>now()?||d!=verified.receipt_digest(){return Err(Error::Scope)}
+  if received>now()?||d!=receipt_digest{return Err(Error::Scope)}
   let wrapper:DeliveryAckEnvelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
   let (r,digest)=self.validate_delivery_ack(&wrapper,received)?;
-  if &r!=verified.request()||digest!=d||verified.document_id()!=self.routes.doc_for(r.protocol)||verified.route_digest()!=self.routes.route_digest(){return Err(Error::Scope)}
+  if &r!=request||digest!=d||document_id!=self.routes.doc_for(r.protocol)||route_digest!=self.routes.route_digest(){return Err(Error::Scope)}
   Ok(Some(VerifiedDirectDelivery{request_id:r.id,receipt_digest:digest,proof_fingerprint:r.fingerprint}))
  }
 }
