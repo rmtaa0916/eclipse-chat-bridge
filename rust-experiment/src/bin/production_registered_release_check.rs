@@ -477,7 +477,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  if binary_hash(Path::new(field("candidate_binary_path")?))?!=field("candidate_binary_sha256")?{return Err("Native candidate artifact differs".into())}
  let prior_native_helper_sha=if renewal_mode{
   let old_stage=Path::new(&native_input.as_ref().ok_or("Renewal predecessor unavailable")?.current_args[13]).parent().ok_or("Prior helper stage unavailable")?;
-  let read_exact=|path:&Path,cap:usize|->Result<Value,String>{let raw=tunnel_discovery_state::read_private(path,cap).map_err(|_|"Prior signed helper evidence unavailable")?;let value:Value=serde_json::from_slice(&raw).map_err(|_|"Prior signed helper evidence malformed")?;if serde_json::to_vec(&value).map_err(|_|"Prior helper evidence encode refused")?!=raw{return Err("Prior helper evidence not canonical".into())}Ok(value)};
+  let read_exact=|path:&Path,cap:u64|->Result<Value,String>{let raw=tunnel_discovery_state::read_private(path,cap).map_err(|_|"Prior signed helper evidence unavailable")?;let value:Value=serde_json::from_slice(&raw).map_err(|_|"Prior signed helper evidence malformed")?;if serde_json::to_vec(&value).map_err(|_|"Prior helper evidence encode refused")?!=raw{return Err("Prior helper evidence not canonical".into())}Ok(value)};
   let prior_commit=read_exact(&old_stage.join("activation-commit.json"),32*1024)?;let prior_approval=read_exact(&old_stage.join("activation-review.approved.json"),32*1024)?;
   let prior_review=read_exact(&old_stage.join("activation-review.unapproved.json"),64*1024)?;
   let prior_v3=&prior_review["v3_plan"];let prior_helper=prior_v3["native_helper_sha256"].as_str().filter(|s|hex(s,64)).ok_or("Prior signed native helper digest unavailable")?;
