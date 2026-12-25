@@ -290,6 +290,57 @@ impl NativeRoot {
             Error::PublishedUncertain
         })
     }
+    /// INTERNAL receipt housekeeping only. No remote filesystem delete
+    /// operation. Caller must first persist the authenticated exact ACK from
+    /// the shared publication gate. No arbitrary path, traversal, wildcard,
+    /// symlink, hardlink or mismatch accepted; absence is idempotent. Keep the
+    /// adapter's owner-private journal/IPC topology trusted.
+    pub fn internal_record_absent(&self,relative:&str)->Result<bool>{
+        if !internal_record_name(relative){return Err(Error::UnsafePath)}
+        let parent=self.dir(&[])?;
+        let name=cstr(relative.as_bytes())?;
+        let raw=unsafe{libc::openat(parent.as_raw_fd(),name.as_ptr(),libc::O_PATH|libc::O_NOFOLLOW|libc::O_CLOEXEC,0)};
+        if raw<0{
+            if std::io::Error::last_os_error().raw_os_error()==Some(libc::ENOENT){
+                self.parent_current(&[],&parent)?;return Ok(true)
+            }
+            return Err(call_error())
+        }
+        let _file=unsafe{File::from_raw_fd(raw)};
+        self.parent_current(&[],&parent)?;Ok(false)
+    }
+    pub fn retire_internal_exact(&self,relative:&str,expected:&[u8])->Result<bool>{
+        if !internal_record_name(relative)||expected.len()>MAX_BYTES{return Err(Error::UnsafePath)}
+        let parent=self.dir(&[])?;
+        let name=cstr(relative.as_bytes())?;
+        let raw=unsafe{libc::openat(parent.as_raw_fd(),name.as_ptr(),libc::O_PATH|libc::O_NOFOLLOW|libc::O_CLOEXEC,0)};
+        if raw<0{
+            if std::io::Error::last_os_error().raw_os_error()==Some(libc::ENOENT){
+                self.parent_current(&[],&parent)?;return Ok(false)
+            }
+            return Err(call_error())
+        }
+        let file=unsafe{File::from_raw_fd(raw)};
+        let before=met(&file)?;
+        if !safe_regular(&before,self.identity.device){return Err(Error::UnsafePath)}
+        let current=self.read_text(relative,MAX_BYTES)?;
+        let fresh=open_at(&parent,relative.as_bytes(),libc::O_PATH,0)?;
+        if current!=expected||!same(&before,&met(&fresh)?){return Err(Error::Changed)}
+        self.parent_current(&[],&parent)?;
+        if unsafe{libc::unlinkat(parent.as_raw_fd(),name.as_ptr(),0)}!=0{return Err(call_error())}
+        // A crash or error after unlink is uncertain. Reconciliation may only
+        // repeat this same exact retirement; it can never recreate a grant.
+        parent.sync_all().map_err(|_|Error::PublishedUncertain)?;
+        self.parent_current(&[],&parent).map_err(|_|Error::PublishedUncertain)?;
+        Ok(true)
+    }
+}
+fn internal_record_name(relative:&str)->bool{
+    ["request-","response-","grant-","receipt-","ack-"].iter().any(|p|{
+        relative.strip_prefix(p).and_then(|s|s.strip_suffix(".json")).is_some_and(|s|{
+            s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+        })
+    })
 }
 struct DirStream(*mut libc::DIR);
 impl Drop for DirStream {fn drop(&mut self){unsafe{libc::closedir(self.0);}} }
@@ -406,6 +457,16 @@ mod tests {
         assert!(NativeRoot::open(&link,identity).is_err());
         let mut wrong=identity;wrong.inode=wrong.inode.wrapping_add(1);
         assert!(NativeRoot::open(&f.0,wrong).is_err());
+    }
+    #[test] fn internal_retirement_requires_exact_record_bytes(){
+        let f=Fixture::new();let r=f.root();
+        let name=format!("receipt-{}.json","a".repeat(64));
+        r.create_text(&name,b"receipt fixture").unwrap();
+        assert_eq!(r.retire_internal_exact(&name,b"wrong"),Err(Error::Changed));
+        assert_eq!(r.retire_internal_exact("data.txt",b"anything"),Err(Error::UnsafePath));
+        assert_eq!(r.read_text(&name,100).unwrap(),b"receipt fixture");
+        assert_eq!(r.retire_internal_exact(&name,b"receipt fixture"),Ok(true));
+        assert_eq!(r.retire_internal_exact(&name,b"receipt fixture"),Ok(false));
     }
     #[test] fn rejects_fifo_without_blocking(){
         let f=Fixture::new();let r=f.root();
