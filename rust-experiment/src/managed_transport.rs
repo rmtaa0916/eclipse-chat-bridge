@@ -1,0 +1,194 @@
+//! Owner-reviewed automatic start of the existing encrypted registered-only transport.
+//! No new capability, recipe, identity, document, or authorization is created.
+use crate::{https_ingress::{self,Ingress},production_review::{LocalReviewRoutes,RootPolicy},global_admission::{HistoryBinding,Scope},production_controller::WorkerPaths,protocol::Protocol,tunnel_discovery::{self},tunnel_discovery_state::{self,PublisherState},tunnel_discovery_docs::DocsPublisher,https_ingress_wire as wire,https_ingress_service::IngressService,tunnel_supervisor};
+use ring::signature::{Ed25519KeyPair,UnparsedPublicKey,ED25519};
+use serde::{Serialize,Deserialize};
+use sha2::{Digest,Sha256};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal,BufRead},os::unix::{fs::{OpenOptionsExt,MetadataExt},process::CommandExt},path::{Path,PathBuf},process::{Child,Command,Stdio},sync::{Arc,atomic::{AtomicBool,AtomicU8,Ordering}},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+const MARKER:&str="bridge-transport-autostart.json";
+const REVOKED:&str="bridge-transport-autostart-revoked";
+const DOMAIN:&str="ECLIPSE_REGISTERED_TRANSPORT_AUTOSTART_V1";
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config{schema:u8,state_dir:PathBuf,discovery_doc:String,denied_production_docs:Vec<String>,auth_dir:PathBuf,server_public_key:String,cloudflared:PathBuf,cloudflared_sha256:String}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Binding{schema:u8,transport_scope_digest:String,config_sha256:String,server_public_key:String,standing_expires_at:u64}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedBinding{body:Binding,signature:String}
+fn now()->Result<u64,String>{SystemTime::now().duration_since(UNIX_EPOCH).map(|n|n.as_secs()).map_err(|_|"Clock unavailable".into())}
+fn sha(data:&[u8])->String{format!("{:x}",Sha256::digest(data))}
+fn encode(b:&Binding)->Result<Vec<u8>,String>{let mut raw=format!("{DOMAIN}\n").into_bytes();raw.extend(serde_json::to_vec(b).map_err(|_|"Autostart binding refused")?);Ok(raw)}
+fn sign(b:Binding,k:&Ed25519KeyPair)->Result<SignedBinding,String>{let sig=k.sign(&encode(&b)?);Ok(SignedBinding{body:b,signature:sig.as_ref().iter().map(|v|format!("{v:02x}")).collect()})}
+fn verify(s:&SignedBinding,b:&Binding)->Result<(),String>{
+ if &s.body!=b||b.schema!=1||b.standing_expires_at<=now()?{return Err("Exact transport autostart scope or horizon differs".into())}
+ let pin=tunnel_discovery::bytes::<32>(&b.server_public_key).map_err(|_|"Server pin invalid")?;
+ let sig=tunnel_discovery::bytes::<64>(&s.signature).map_err(|_|"Autostart signature invalid")?;
+ UnparsedPublicKey::new(&ED25519,pin).verify(&encode(b)?,&sig).map_err(|_|"Autostart signature refused".into())
+}
+fn private_new(path:&Path,bytes:&[u8])->Result<(),String>{
+ let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|_|"Autostart marker already exists or storage refused")?;
+ f.write_all(bytes).and_then(|_|f.sync_all()).map_err(|_|"Autostart marker write refused")?;
+ File::open(path.parent().ok_or("Autostart parent refused")?).and_then(|v|v.sync_all()).map_err(|_|"Autostart parent sync refused".into())
+}
+fn exists(path:&Path)->Result<bool,String>{match fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(_)=>Err("Autostart marker state unavailable".into())}}
+fn context(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<(Ingress,Config,Binding,PathBuf),String>{
+ let owner=root.parent().ok_or("Registered owner root refused")?;
+ tunnel_discovery_state::private_dir(owner).map_err(|_|"Owner root refused")?;
+ if root!=owner.join("rust-https-ingress-owner"){return Err("Only existing exact registered ingress root allowed".into())}
+ let ingress=Ingress::open(root,routes,policy).map_err(|_|"Ingress root refused")?;
+ let setup=ingress.registered_only_public_setup().map_err(|_|"Registered-only encrypted anchor refused")?;
+ let renewal=ingress.transport_renewal_status().map_err(|_|"Transport renewal scope refused")?;
+ if renewal["enabled"]!=true||renewal["transport_mode"]!="registered-only"||setup["transport_scope_digest"]!=renewal["transport_scope_digest"]||setup["server_public_key"]!=renewal["server_public_key"]{return Err("Existing exact registered-only transport renewal unavailable".into())}
+ let raw=tunnel_discovery_state::read_private(&owner.join("discovery.json"),8192).map_err(|_|"Existing exact discovery config refused")?;
+ let cfg:Config=serde_json::from_slice(&raw).map_err(|_|"Discovery config invalid")?;
+ let valid=|v:&str|!v.is_empty()&&v.len()<=128&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_');
+ let denied=[routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)];
+ if cfg.schema!=1||cfg.state_dir!=owner.join("discovery-state")||!valid(&cfg.discovery_doc)||cfg.denied_production_docs.iter().map(String::as_str).collect::<Vec<_>>()!=denied||denied.contains(&cfg.discovery_doc.as_str())||cfg.server_public_key!=setup["server_public_key"].as_str().ok_or("Server pin missing")?||!cfg.auth_dir.is_absolute()||!cfg.cloudflared.is_absolute(){return Err("Discovery config no longer matches exact existing route and server".into())}
+ tunnel_discovery::bytes::<32>(&cfg.cloudflared_sha256).map_err(|_|"Cloudflared pin invalid")?;
+ let binding=Binding{schema:1,transport_scope_digest:setup["transport_scope_digest"].as_str().ok_or("Scope missing")?.into(),config_sha256:sha(&raw),server_public_key:cfg.server_public_key.clone(),standing_expires_at:renewal["standing_expires_at"].as_u64().ok_or("Renewal expiry missing")?};
+ Ok((ingress,cfg,binding,owner.to_path_buf()))
+}
+fn enabled(owner:&Path,b:&Binding)->Result<bool,String>{
+ if exists(&owner.join(REVOKED))?{return Ok(false)}
+ let path=owner.join(MARKER);if !exists(&path)?{return Ok(false)}
+ let raw=tunnel_discovery_state::read_private(&path,4096).map_err(|_|"Autostart marker refused")?;
+ let signed:SignedBinding=serde_json::from_slice(&raw).map_err(|_|"Autostart marker invalid")?;
+ verify(&signed,b)?;Ok(true)
+}
+fn consent(expect:&str)->Result<(),String>{
+ if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner local terminal required".into())}
+ println!("Type {expect} to confirm, or Enter to cancel.");print!("> ");io::stdout().flush().map_err(|_|"Terminal unavailable")?;
+ let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|"Terminal unavailable")?;
+ if line.trim_end_matches(['\r','\n'])!=expect{return Err("Cancelled; no setting changed".into())}Ok(())
+}
+pub fn owner_command(mode:&str,root:&Path,routes_path:&Path,policy_path:&Path)->Result<(),String>{
+ let routes=LocalReviewRoutes::load_private(routes_path).map_err(|_|"Existing routes refused")?;
+ let policy=RootPolicy::load_private(policy_path).map_err(|_|"Existing roots refused")?;
+ let owner=root.parent().ok_or("Owner root missing")?;
+ tunnel_discovery_state::private_dir(owner).map_err(|_|"Owner root refused")?;
+ if root!=owner.join("rust-https-ingress-owner"){return Err("Exact owner ingress root refused".into())}
+ if mode=="transport-autostart-disable"{
+  if !exists(&owner.join(MARKER))?{println!("Automatic HTTPS startup is already inactive.");return Ok(())}
+  if exists(&owner.join(REVOKED))?{println!("Automatic HTTPS startup revoked; manual transport remains separately reviewed.");return Ok(())}
+  consent("DISABLE AUTOSTART")?;
+  private_new(&owner.join(REVOKED),b"revoked\n")?;
+  println!("Automatic registered HTTPS startup revoked. Running managed transport stops; ordinary Docs worker unchanged. This does not renew or revoke command permissions.");return Ok(())
+ }
+ let(ingress,_cfg,b,owner)=context(root,&routes,&policy)?;
+ if mode=="transport-autostart-status"{println!("Registered HTTPS autostart: {} | existing transport horizon Unix {}",if enabled(&owner,&b)?{"enabled"}else{"disabled"},b.standing_expires_at);return Ok(())}
+ if mode!="transport-autostart-enable"{return Err("Unknown owner setting".into())}
+ if exists(&owner.join(REVOKED))?{return Err("Autostart was revoked. No implicit re-enrollment; manual reviewed transport remains available".into())}
+ if enabled(&owner,&b)?{println!("Exact registered HTTPS automatic startup already authorized; no change.");return Ok(())}
+ let digest=sha(&encode(&b)?);
+ println!("Automatic BRIDGE startup: only existing registered HTTPS transport, current signed server and discovery configuration, standing expiration Unix {}. No action authority, new recipe, client, endpoint, or lease extension. Ctrl+C stops both; local revoke disables future auto starts.",b.standing_expires_at);
+ consent(&format!("ENABLE AUTOSTART {digest}"))?;
+ let(ingress2,_cfg,current,owner2)=context(root,&routes,&policy)?;
+ if current!=b||owner2!=owner||exists(&owner.join(REVOKED))?{return Err("Exact transport binding changed during owner review".into())}
+ let key=ingress2.server_key().map_err(|_|"Existing server key refused")?;
+ let signed=sign(b.clone(),&key)?;verify(&signed,&b)?;
+ if ingress.registered_only_public_setup().is_err(){return Err("Original scope no longer available".into())}
+ private_new(&owner.join(MARKER),&serde_json::to_vec(&signed).map_err(|_|"Autostart encoding refused")?)?;
+ println!("Registered-only HTTPS autostart enabled for normal BRIDGE. No services started by this command.");Ok(())
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum TransportState{Off,Starting,Online,Reconnecting,Unavailable}
+impl TransportState{
+ pub fn label(self)->&'static str{match self{Self::Off=>"HTTPS off | Docs ready",Self::Starting=>"HTTPS starting | Docs ready",Self::Online=>"HTTPS online | Docs ready",Self::Reconnecting=>"HTTPS reconnecting | Docs ready",Self::Unavailable=>"HTTPS unavailable | Docs ready"}}
+ fn from(v:u8)->Self{match v{1=>Self::Starting,2=>Self::Online,3=>Self::Reconnecting,4=>Self::Unavailable,_=>Self::Off}}
+}
+fn classify(line:&[u8])->Option<TransportState>{
+ if line==b"MANAGED_TRANSPORT=STARTING"{Some(TransportState::Starting)}
+ else if line.strip_prefix(b"signed_tunnel_available; generation=").is_some_and(|v|!v.is_empty()&&v.iter().all(u8::is_ascii_digit)){Some(TransportState::Online)}
+ else if line==b"owned_tunnel_closed; bounded reconnect"||line.starts_with(b"staging_tunnel_cooldown=")||line.starts_with(b"discovery_offline")||line==b"discovery_network_unavailable"||line.starts_with(b"local_ingress_unavailable"){Some(TransportState::Reconnecting)}
+ else if line==b"MANAGED_TRANSPORT=STOPPED"{Some(TransportState::Off)}
+ else{None}
+}
+fn set_parent_death(cmd:&mut Command){
+ let parent=unsafe{libc::getpid()};
+ unsafe{cmd.pre_exec(move||{if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM,0,0,0)!=0{return Err(io::Error::last_os_error())}if libc::getppid()!=parent{return Err(io::Error::from_raw_os_error(libc::ECHILD))}Ok(())});}
+}
+pub struct ManagedChild{child:Child,state:Arc<AtomicU8>,reader:Option<thread::JoinHandle<()>>}
+impl ManagedChild{
+ fn start(cmd:&mut Command)->Result<Self,String>{
+  cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());set_parent_death(cmd);
+  let mut child=cmd.spawn().map_err(|_|"Managed HTTPS child launch refused")?;
+  let state=Arc::new(AtomicU8::new(TransportState::Starting as u8));let shared=state.clone();
+  let mut stdout=match child.stdout.take(){Some(v)=>v,None=>{let _=child.kill();let _=child.wait();return Err("Managed status pipe refused".into())}};
+  let reader=match thread::Builder::new().name("managed-https-status".into()).spawn(move||{
+   let mut line=Vec::with_capacity(256);let mut overflow=false;let mut buf=[0u8;256];
+   while let Ok(n)=stdout.read(&mut buf){if n==0{break}for &v in &buf[..n]{if v==b'\n'{if !overflow{if let Some(s)=classify(&line){shared.store(s as u8,Ordering::Release)}}line.clear();overflow=false;}else if line.len()<256{line.push(v)}else{overflow=true}}}
+  }){Ok(v)=>v,Err(_)=>{let _=child.kill();let _=child.wait();return Err("Managed status reader refused".into())}};
+  Ok(Self{child,state,reader:Some(reader)})
+ }
+ pub fn launch(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,args:&[String])->Result<Option<Self>,String>{
+  let owner=root.parent().ok_or("Owner root missing")?;
+  // Docs-only default, no automatic application of previously granted tunnel start.
+  if !exists(&owner.join(MARKER))?||exists(&owner.join(REVOKED))?{return Ok(None)}
+  let(_i,cfg,b,owner)=context(root,routes,policy)?;if !enabled(&owner,&b)?{return Ok(None)}
+  if args.len()!=13||args[0]!="resume"||Path::new(&args[7])!=cfg.auth_dir{return Err("Exact production resume binding refused".into())}
+  let executable=std::env::args_os().next().ok_or("Current launcher unavailable")?;let path=Path::new(&executable);
+  let m=fs::symlink_metadata(path).map_err(|_|"Current launcher unavailable")?;
+  if !path.is_absolute()||path.canonicalize().map_err(|_|"Current launcher refused")?!=path||!m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.nlink()!=1||m.mode()&0o7777!=0o700{return Err("Exact private current launcher refused".into())}
+  let mut cmd=Command::new(path);cmd.arg("managed-transport").arg(std::process::id().to_string()).args(&args[1..]);
+  Self::start(&mut cmd).map(Some)
+ }
+ pub fn state(&mut self)->TransportState{
+  match self.child.try_wait(){Ok(None)=>TransportState::from(self.state.load(Ordering::Acquire)),Ok(Some(_))=>{let s=TransportState::from(self.state.load(Ordering::Acquire));if s==TransportState::Off{TransportState::Off}else{TransportState::Unavailable}},Err(_)=>TransportState::Unavailable}
+ }
+ fn stop(&mut self,grace:Duration){
+  if matches!(self.child.try_wait(),Ok(None)){unsafe{libc::kill(self.child.id() as i32,libc::SIGTERM)};let until=Instant::now()+grace;
+   while Instant::now()<until&&matches!(self.child.try_wait(),Ok(None)){thread::sleep(Duration::from_millis(50))}
+   if matches!(self.child.try_wait(),Ok(None)){let _=self.child.kill();}
+  }
+  let _=self.child.wait();if let Some(r)=self.reader.take(){let _=r.join();}
+ }
+}
+impl Drop for ManagedChild{fn drop(&mut self){self.stop(Duration::from_secs(25));}}
+pub fn child(args:&[String])->Result<(),String>{
+ if args.len()!=14||args[0]!="managed-transport"{return Err("Exact managed worker invocation required".into())}
+ let parent=args[1].parse::<i32>().map_err(|_|"Parent refused")?;
+ if parent<=1||unsafe{libc::getppid()}!=parent{return Err("Managed worker parent missing".into())}
+ // Validate the same already-held production launch lock, never acquire it.
+ use std::os::fd::AsRawFd;
+ let lock=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open("/root/.local/state/eclipse-chat-bridge/legacy-launch.lock").map_err(|_|"Legacy lock unavailable")?;
+ if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0||io::Error::last_os_error().kind()!=io::ErrorKind::WouldBlock{return Err("Production worker lock unavailable".into())}drop(lock);
+ let routes=LocalReviewRoutes::load_private(Path::new(&args[3])).map_err(|_|"Routes refused")?;
+ let policy=RootPolicy::load_private(Path::new(&args[4])).map_err(|_|"Roots refused")?;
+ let root=Path::new(&args[13]);let(ingress,cfg,b,owner)=context(root,&routes,&policy)?;
+ if !enabled(&owner,&b)?||cfg.auth_dir!=Path::new(&args[8]){return Err("Existing reviewed autostart no longer active".into())}
+ let paths=WorkerPaths::under(Path::new(&args[2])).map_err(|_|"Worker state refused")?;
+ let history=HistoryBinding::new(Path::new(&args[5]),&args[6]).map_err(|_|"History refused")?;
+ let scope=Scope::new(&args[7],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|_|"Scope refused")?;
+ let registry=Path::new(&args[11]).join("registered-recipes.json");
+ let mut state=PublisherState::open(&cfg.state_dir,&cfg.discovery_doc,&cfg.server_public_key).map_err(|_|"Existing discovery lock/state refused")?;
+ let pin=tunnel_discovery::public_key(&state.key);
+ let mut publisher=DocsPublisher::open(&cfg.discovery_doc,&cfg.denied_production_docs,&cfg.auth_dir,&pin,&cfg.server_public_key).map_err(|_|"Discovery publisher refused")?;
+ let maintenance=ingress.clone();let mut service=IngressService::new(ingress,routes.clone(),policy.clone(),paths,scope,history,registry)?;
+ let listener=wire::bind().map_err(|_|"Existing ingress port busy or unavailable")?;
+ static SIGNAL:AtomicBool=AtomicBool::new(false);
+ extern "C" fn stop_signal(_:libc::c_int){SIGNAL.store(true,Ordering::Release)}
+ unsafe{libc::signal(libc::SIGTERM,stop_signal as *const () as libc::sighandler_t);libc::signal(libc::SIGINT,stop_signal as *const () as libc::sighandler_t);}
+ let stop=Arc::new(AtomicBool::new(false));let wire_stop=stop.clone();let monitor_stop=stop.clone();
+ let route=routes;let roots=policy;let root=root.to_path_buf();
+ let monitor=thread::spawn(move||{let mut last=Instant::now();let mut marker_check=Instant::now();while !monitor_stop.load(Ordering::Acquire){
+  if SIGNAL.load(Ordering::Acquire)||unsafe{libc::getppid()}!=parent||exists(&owner.join(REVOKED)).unwrap_or(true)||!exists(&owner.join(MARKER)).unwrap_or(false){monitor_stop.store(true,Ordering::Release);break}
+  if marker_check.elapsed()>=Duration::from_secs(1){if !enabled(&owner,&b).unwrap_or(false){monitor_stop.store(true,Ordering::Release);break}marker_check=Instant::now();}
+  if last.elapsed()>=Duration::from_secs(30){if maintenance.maintain_transport_renewal().is_err()||context(&root,&route,&roots).map_or(true,|(_,_,current,_)|current!=b){monitor_stop.store(true,Ordering::Release);break}last=Instant::now();}
+  thread::sleep(Duration::from_millis(250));}});
+ let wire=thread::spawn(move||{let result=wire::serve(listener,&wire_stop,|method,path,body|service.handle(method,path,body));wire_stop.store(true,Ordering::Release);result});
+ println!("MANAGED_TRANSPORT=STARTING");
+ let result=tunnel_supervisor::serve(&mut state,&mut publisher,&cfg.cloudflared,&cfg.cloudflared_sha256,&cfg.state_dir,&cfg.server_public_key,&stop);
+ stop.store(true,Ordering::Release);let _=monitor.join();let wire_result=wire.join().map_err(|_|"Managed ingress thread stopped unexpectedly")?;
+ if result.is_ok()&&wire_result.is_ok(){println!("MANAGED_TRANSPORT=STOPPED");Ok(())}else{Err("Managed HTTPS stopped safely; Docs worker unchanged".into())}
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ fn key()->Ed25519KeyPair{let p=Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();Ed25519KeyPair::from_pkcs8(p.as_ref()).unwrap()}
+ fn binding(k:&Ed25519KeyPair)->Binding{Binding{schema:1,transport_scope_digest:"ab".repeat(32),config_sha256:"cd".repeat(32),server_public_key:https_ingress::public_key(k),standing_expires_at:now().unwrap()+100}}
+ #[test]fn signed_binding_scope_and_expiry(){let k=key();let b=binding(&k);let s=sign(b.clone(),&k).unwrap();verify(&s,&b).unwrap();let mut c=b.clone();c.config_sha256="ef".repeat(32);assert!(verify(&s,&c).is_err());let mut c=b.clone();c.standing_expires_at=1;assert!(verify(&sign(c.clone(),&k).unwrap(),&c).is_err());let mut t=s;t.signature="00".repeat(64);assert!(verify(&t,&b).is_err());}
+ #[test]fn disabled_by_missing_marker_and_revocation(){let p=std::env::temp_dir().canonicalize().unwrap().join(format!("eclipse-managed-marker-{}",std::process::id()));{use std::os::unix::fs::DirBuilderExt;std::fs::DirBuilder::new().mode(0o700).create(&p).unwrap();}let k=key();let b=binding(&k);assert!(!enabled(&p,&b).unwrap());let s=sign(b.clone(),&k).unwrap();private_new(&p.join(MARKER),&serde_json::to_vec(&s).unwrap()).unwrap();assert!(enabled(&p,&b).unwrap());assert!(private_new(&p.join(MARKER),b"new").is_err());private_new(&p.join(REVOKED),b"revoked\n").unwrap();assert!(!enabled(&p,&b).unwrap());std::fs::remove_dir_all(p).unwrap();}
+ #[test]fn own_child_stop_and_no_unrelated_process(){let mut a=Command::new("/bin/sleep");a.arg("60");let mut child=ManagedChild::start(&mut a).unwrap();let mut other=Command::new("/bin/sleep").arg("60").spawn().unwrap();child.stop(Duration::from_millis(150));assert!(child.child.try_wait().unwrap().is_some());assert!(other.try_wait().unwrap().is_none());other.kill().unwrap();other.wait().unwrap();}
+ #[test]fn bounded_status_labels(){assert!(classify(b"signed_tunnel_available; generation=4")==Some(TransportState::Online));assert!(classify(b"owned_tunnel_closed; bounded reconnect")==Some(TransportState::Reconnecting));assert!(classify(b"https://other.invalid")==None);assert!(classify(b"MANAGED_TRANSPORT=STOPPED")==Some(TransportState::Off));}
+}

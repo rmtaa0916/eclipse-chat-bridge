@@ -10,7 +10,10 @@ fn run()->Result<(),String>{
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
  use sha2::{Digest,Sha256};
  let a:Vec<_>=env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY [HTTPS_INGRESS_ROOT]]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH [STANDING_POLICY]\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.");return Ok(())}
+ use eclipse_bridge_rust_experiment::managed_transport::{self,ManagedChild,TransportState};
+ if a.first().is_some_and(|v|v=="managed-transport"){return managed_transport::child(&a)}
+ if a.first().is_some_and(|v|matches!(v.as_str(),"transport-autostart-enable"|"transport-autostart-disable"|"transport-autostart-status")){if a.len()!=4{return Err("transport-autostart-enable|disable|status INGRESS_ROOT ROUTES ROOT_POLICY".into())}return managed_transport::owner_command(&a[0],Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]))}
+ if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY [HTTPS_INGRESS_ROOT]]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH [STANDING_POLICY]\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.\ntransport-autostart-enable|transport-autostart-disable|transport-autostart-status INGRESS_ROOT ROUTES ROOT_POLICY");return Ok(())}
  if !((matches!(a.first().map(String::as_str),Some("init"|"init-after-review"))&&a.len()==7)||(a.first().map(String::as_str)==Some("status-watch")&&(a.len()==7||a.len()==8))||(matches!(a.first().map(String::as_str),Some("fixture"|"serve"))&&(a.len()==10||a.len()==11))||(a.first().map(String::as_str)==Some("resume")&&(a.len()==11||a.len()==12||a.len()==13))){return Err("Use --help. Explicit private local paths are required.".into())}
  let root=Path::new(&a[1]);let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Private routes refused")?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Working root policy refused")?;
@@ -101,8 +104,12 @@ fn run()->Result<(),String>{
  // Existing launcher arguments and Docs-only behavior remain unchanged.
  let ingress=match a.get(12){Some(root)=>Some(eclipse_bridge_rust_experiment::https_ingress::Ingress::open(Path::new(root),&routes,&policy).map_err(|_|"Direct ingress root refused")?),None=>None};
  if ingress.is_some(){println!("Owner-enrolled HTTPS ingress enabled; same registered worker and queue.");}
+ // The exact production interlock is already acquired. A second BRIDGE status view returns above and cannot launch a transport.
+ let(mut transport,mut transport_state)=match a.get(12){Some(root)if a[0]=="resume"=>match ManagedChild::launch(Path::new(root),&routes,&policy,&a){Ok(Some(v))=>(Some(v),TransportState::Starting),Ok(None)=>(None,TransportState::Off),Err(_)=>(None,TransportState::Unavailable)},_=>(None,TransportState::Off)};
+ ui.transport(Some(transport_state));if !ui.active(){println!("{}",transport_state.label());}
  let registry_path=profile_parent.map(|p|p.join("registered-recipes.json"));
  while !STOP.load(Ordering::Acquire){
+  if let Some(v)=transport.as_mut(){let state=v.state();if state!=transport_state{transport_state=state;ui.transport(Some(state));if !ui.active(){println!("{}",state.label());}}}
   let ingress_stamp=ingress.as_ref().and_then(|v|v.wake_stamp().ok());
   drain.assert_fence_intact().map_err(|e|e.code())?;
   interlock.assert_production_intact().map_err(|_|"Production interlock lost")?;
@@ -191,6 +198,7 @@ fn run()->Result<(),String>{
   while !STOP.load(Ordering::Acquire){if ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
  }
+ drop(transport);
  drop(ui);
  if let Some(n)=notifier{let _=n.shutdown();}
  println!("Rust worker stopped. Persistent legacy hold remains; use reviewed rollback preparation before starting Python again. Verified deliveries: {delivered}.");

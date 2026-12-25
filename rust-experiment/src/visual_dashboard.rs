@@ -2,6 +2,7 @@
 //! Animation is decorative; all job numbers come from typed durable snapshots.
 #![cfg(target_os="linux")]
 use crate::terminal_dashboard::{Dashboard,Lane,Status};
+use crate::managed_transport::TransportState;
 use std::{io::{self,Write,IsTerminal},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::Duration};
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum ViewRole{Worker,Viewer}
@@ -76,11 +77,12 @@ fn lane_lines(name:&str,l:Lane,w:usize)->Vec<String>{
   out.push(paint(&fit(&format!("Active {} | Review {}",l.working,l.needs_attention),w),"38;5;252"));
  }out
 }
-pub fn frame_lines(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,standing:Option<bool>,role:ViewRole,notice:Notice)->Vec<String>{
+pub fn frame_lines(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,standing:Option<bool>,role:ViewRole,notice:Notice)->Vec<String>{frame_lines_transport(d,cols,rows,frame,standing,role,notice,None)}
+fn frame_lines_transport(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,standing:Option<bool>,role:ViewRole,notice:Notice,transport:Option<TransportState>)->Vec<String>{
  let w=cols.clamp(1,100); if w<24||rows<14{return vec![paint(&fit("ECLIPSE BRIDGE",w),"1;36"),fit("Expand terminal for live view",w)]}
  let mut out=vec![paint(&center("E C L I P S E",w),"1;38;5;51"),paint(&center("RUST  |  LIVE BRIDGE",w),"1;38;5;255")];
  let work=d.is_some_and(|x|x.status==Status::Working)||notice==Notice::Authorized;
- let h=rows.saturating_sub(if w<40{13}else{11}).clamp(2,10);
+ let h=rows.saturating_sub((if w<40{13}else{11})+usize::from(transport.is_some())).clamp(2,10);
  let aw=w.min(86);let mut scene=Scene::new(aw,h,frame);scene.build(frame,work);
  for line in scene.lines(){out.push(format!("{}{}"," ".repeat((w-aw)/2),line))}
  out.push(paint(&center("GOOGLE DOCS  <->  TERMUX",w),"38;5;117"));
@@ -90,16 +92,17 @@ pub fn frame_lines(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,standing:
  let policy=match standing{Some(true)=>"Saved command scope active",Some(false)=>"Local review mode",None=>"Live status view"};
  let event=match notice{Notice::Ready=>"Ready for work",Notice::Authorized=>"Next request authorized",Notice::Confirmed=>"Result confirmed",Notice::Waiting=>"Waiting for requests",Notice::Attention=>"Check connection or review"};
  out.push(paint(&fit(&format!("{policy} | {event}"),w),"38;5;120"));
- out.push(paint(&fit(match role{ViewRole::Worker=>"Ctrl+C: stop worker safely",ViewRole::Viewer=>"Ctrl+C: close view only"},w),"38;5;250"));
+ if let Some(t)=transport{out.push(paint(&fit(t.label(),w),if t==TransportState::Online{"38;5;120"}else{"38;5;220"}));}
+ out.push(paint(&fit(match role{ViewRole::Worker if transport.is_some()=>"Ctrl+C: stop Bridge safely",ViewRole::Worker=>"Ctrl+C: stop worker safely",ViewRole::Viewer=>"Ctrl+C: close view only"},w),"38;5;250"));
  out.truncate(rows.saturating_sub(1));out
 }
 fn dimensions()->(usize,usize){let mut ws:libc::winsize=unsafe{std::mem::zeroed()};if unsafe{libc::ioctl(libc::STDOUT_FILENO,libc::TIOCGWINSZ,&mut ws)}==0&&ws.ws_col>0&&ws.ws_row>0{(ws.ws_col as usize,ws.ws_row as usize)}else{(80,24)}}
 #[derive(Clone,Copy)]
-struct State{dashboard:Option<Dashboard>,standing:Option<bool>,notice:Notice}
+struct State{dashboard:Option<Dashboard>,standing:Option<bool>,notice:Notice,transport:Option<TransportState>}
 pub struct LiveView{shared:Arc<Mutex<State>>,stop:Arc<AtomicBool>,thread:Option<JoinHandle<()>>}
 impl LiveView{
  pub fn start(role:ViewRole,standing:Option<bool>)->Self{
-  let shared=Arc::new(Mutex::new(State{dashboard:None,standing,notice:Notice::Ready}));let stop=Arc::new(AtomicBool::new(false));
+  let shared=Arc::new(Mutex::new(State{dashboard:None,standing,notice:Notice::Ready,transport:None}));let stop=Arc::new(AtomicBool::new(false));
   let enabled=io::stdout().is_terminal()&&std::env::var_os("NO_COLOR").is_none()&&std::env::var("TERM").map_or(true,|v|v!="dumb");
   let join=if enabled{let(s,halt)=(shared.clone(),stop.clone());thread::Builder::new().name("bridge-visual-ui".into()).spawn(move||{
    // Alternate screen and cursor restoration are owned by this one thread.
@@ -108,7 +111,7 @@ impl LiveView{
    let mut frame=0u64;let mut prior:Vec<String>=Vec::new();let mut last_size=(0usize,0usize);
    while !halt.load(Ordering::Acquire){
     let (w,h)=dimensions();let state=match s.lock(){Ok(v)=>*v,Err(_)=>break};
-    let lines=frame_lines(state.dashboard,w,h,frame,state.standing,role,state.notice);
+    let lines=frame_lines_transport(state.dashboard,w,h,frame,state.standing,role,state.notice,state.transport);
     let mut delta=String::new();if last_size!=(w,h){delta.push_str("\x1b[2J");prior.clear();last_size=(w,h)}
     for (i,line) in lines.iter().enumerate(){if prior.get(i)!=Some(line){delta.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K",i+1,line));}}
     for i in lines.len()..prior.len(){delta.push_str(&format!("\x1b[{};1H\x1b[K",i+1));}
@@ -124,6 +127,7 @@ impl LiveView{
  pub fn snapshot(&self,d:Dashboard){if let Ok(mut s)=self.shared.lock(){s.dashboard=Some(d)}}
  pub fn notice(&self,n:Notice){if let Ok(mut s)=self.shared.lock(){s.notice=n}}
  pub fn standing(&self,v:Option<bool>){if let Ok(mut s)=self.shared.lock(){s.standing=v}}
+ pub fn transport(&self,v:Option<TransportState>){if let Ok(mut s)=self.shared.lock(){s.transport=v}}
 }
 impl Drop for LiveView{fn drop(&mut self){self.stop.store(true,Ordering::Release);if let Some(j)=self.thread.take(){let _=j.join();}}}
 #[cfg(test)]
@@ -132,5 +136,6 @@ mod tests{
  fn shape()->Dashboard{Dashboard{status:Status::Working,chatgpt:Lane::new(1,1,3,0,LastEvent::Started),gemini:Lane::new(0,0,2,0,LastEvent::ReceiptConfirmed),next_action:NextAction::WaitForRequests}}
  fn strip(s:&str)->String{let mut out=String::new();let mut c=s.chars();while let Some(x)=c.next(){if x=='\x1b'{assert_eq!(c.next(),Some('['));for y in c.by_ref(){if y=='m'{break}}}else{out.push(x)}}out}
  #[test]fn projected_bridge_animated_and_visible(){let a=frame_lines(Some(shape()),60,24,0,Some(true),ViewRole::Worker,Notice::Ready);let b=frame_lines(Some(shape()),60,24,17,Some(true),ViewRole::Worker,Notice::Ready);assert_ne!(a,b);assert!(a.join("").chars().any(|c|('⠀'..='⣿').contains(&c)));assert!(a.join("").contains("ChatGPT"));assert!(a.join("").contains("Gemini"));}
+ #[test]fn managed_transport_status_visible_compact(){for w in [24,30,36,60,80]{let lines=frame_lines_transport(Some(shape()),w,24,7,Some(true),ViewRole::Worker,Notice::Waiting,Some(TransportState::Online));assert!(lines.join("").contains("HTTPS online"));assert!(lines.iter().all(|v|strip(v).chars().count()<=w));}}
  #[test]fn mobile_and_wide_frames_fit_without_secrets(){for w in [24,30,36,40,60,80,120]{for h in [14,16,20,24,40]{let lines=frame_lines(Some(shape()),w,h,7,Some(true),ViewRole::Viewer,Notice::Confirmed);assert!(lines.len()<h);for line in &lines{assert!(strip(line).chars().count()<=w);}let s=lines.join("\n");assert!(!s.contains("/root/")&&!s.contains("token")&&!s.contains("fingerprint"));}}}
 }

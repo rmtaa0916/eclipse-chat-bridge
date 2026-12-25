@@ -166,3 +166,6 @@ pub mod https_ingress_crypto;
 
 #[cfg(target_os="linux")]
 pub mod https_encrypted_client;
+
+#[cfg(target_os="linux")]
+pub mod managed_transport;
