@@ -30,3 +30,10 @@ jobs:
       - name: Compile fixed owner-local maintenance tool
         working-directory: rust-experiment
         run: cargo check --locked --bin coldwatch_fixed_maintenance
+      - name: Native owner bootstrap standalone checks
+        working-directory: rust-experiment
+        run: |
+          rustc --edition=2024 -D warnings --test tools/coldwatch_native_bootstrap.rs -o /tmp/coldwatch-native-bootstrap-test
+          /tmp/coldwatch-native-bootstrap-test
+          rustc --edition=2024 -D warnings -O tools/coldwatch_native_bootstrap.rs -o /tmp/coldwatch-native-bootstrap
+          sha256sum tools/coldwatch_native_bootstrap.rs

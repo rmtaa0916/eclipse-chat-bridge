@@ -2,7 +2,7 @@
 //! Runs no arbitrary remote command. Persistent watch is a separate reviewed
 //! runit service, never a detached child of a bounded Bridge ToolRequest.
 #![cfg(target_os="linux")]
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use ring::digest::{Context,SHA1_FOR_LEGACY_USE_ONLY};
 use std::{fs::{self,File,OpenOptions,Metadata},io::{self,Read,Seek,SeekFrom},os::unix::{fs::{DirBuilderExt,MetadataExt,OpenOptionsExt},io::AsRawFd,process::CommandExt},path::{Path,PathBuf},process::{Command,Stdio,Child},sync::atomic::{AtomicBool,Ordering},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
@@ -24,10 +24,10 @@ const RELEASE_CAP:u64=128*1024*1024;
 const SRC_CAP:u64=512*1024;
 const LOG_TAIL:u64=4*1024*1024;
 type R<T>=Result<T,&'static str>;
-#[derive(Deserialize,Debug,Clone,PartialEq,Eq)]
+#[derive(Deserialize,Serialize,Debug,Clone,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Pin{path:PathBuf,sha256:String}
-#[derive(Deserialize)]
+#[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest{
  schema_version:u32,checkpoint:String,home:PathBuf,project:PathBuf,
@@ -97,7 +97,7 @@ fn last_banner(raw:&[u8])->R<(String,String)>{
  let c=cold.ok_or("prior_policy_banner_unavailable")?;
  if !policies(c,warm){return Err("policy_banner_invalid")}Ok((c.to_owned(),warm.to_owned()))
 }
-fn prior_settings(m:&Manifest)->R<()>{
+fn read_prior_settings(m:&Manifest)->R<(String,String)>{
  let dir=config_dir(m);let paths=[dir.join("ha-shadow-worker.out"),dir.join("ha-shadow-worker.log")];
  let mut newest:Option<(i64,i64,(String,String))>=None;
  for p in &paths{
@@ -108,9 +108,10 @@ fn prior_settings(m:&Manifest)->R<()>{
   if newest.as_ref().is_some_and(|old|(old.0,old.1)==at&&old.2!=policy){return Err("prior_policy_conflict")}
   if newest.as_ref().is_none_or(|old|at>(old.0,old.1)){newest=Some((at.0,at.1,policy))}
  }
- let policy=newest.ok_or("prior_policy_banner_unavailable")?.2;
- if policy.0!=m.cold_policy||policy.1!=m.warm_policy{return Err("prior_policy_mismatch")}Ok(())
+ Ok(newest.ok_or("prior_policy_banner_unavailable")?.2)
 }
+
+fn prior_settings(m:&Manifest)->R<()>{if read_prior_settings(m)?!=(m.cold_policy.clone(),m.warm_policy.clone()){return Err("prior_policy_mismatch")}Ok(())}
 fn fixed_env(command:&mut Command,m:&Manifest){command.env_clear().env("HOME",&m.home).env("PATH","/usr/bin:/bin").env("LC_ALL","C");}
 fn wait_bounded(child:&mut Child,seconds:u64)->R<std::process::ExitStatus>{
  let until=Instant::now()+Duration::from_secs(seconds);
@@ -203,8 +204,8 @@ fn start_service(m:&Manifest)->R<()>{
 }
 static STOP:AtomicBool=AtomicBool::new(false);
 extern "C" fn stop(_:libc::c_int){STOP.store(true,Ordering::Release)}
-fn serve(m:&Manifest)->R<()>{
- verify_source(m)?;verify_service(m)?;let _held=locks(&config_dir(m))?;if processes(m)?!=(0,0){return Err("other_capture_process")}
+fn serve(m:&Manifest,bootstrap:bool)->R<()>{
+ verify_source(m)?;if !bootstrap{verify_service(m)?;}let _held=locks(&config_dir(m))?;if processes(m)?!=(0,0){return Err("other_capture_process")}
  unsafe{libc::signal(libc::SIGINT,stop as *const () as libc::sighandler_t);libc::signal(libc::SIGTERM,stop as *const () as libc::sighandler_t);}
  let mut command=Command::new(&m.python.path);fixed_env(&mut command,m);command.current_dir(&m.project).args(["-B","cloud/ha_shadow_worker.py","watch"])
   .env("FREEZER_HLS_REUSE","1").env("FREEZER_HLS_COLD_POLICY",&m.cold_policy).env("FREEZER_HLS_WARM_POLICY",&m.warm_policy)
@@ -223,9 +224,42 @@ fn serve(m:&Manifest)->R<()>{
   std::thread::sleep(Duration::from_millis(200));
  }
 }
-fn run()->R<()>{let a=std::env::args().skip(1).collect::<Vec<_>>();if a.len()!=3{return Err("usage_health_start_service_serve_manifest_sha")}
+
+fn bootstrap_pin(path:&Path,exe:bool)->R<Pin>{
+ let p=path.canonicalize().map_err(|_|"bootstrap_dependency_unavailable")?;
+ let(mut f,b)=owner_file(&p,false,if exe{RELEASE_CAP}else{SRC_CAP})?;
+ if exe&&b.mode()&0o100==0{return Err("executable_mode")}
+ let mut h=Sha256::new();let mut buf=[0u8;32768];let mut count=0u64;
+ loop{let n=f.read(&mut buf).map_err(|_|"file_read")?;if n==0{break}count+=n as u64;if count>b.len(){return Err("file_changed")}h.update(&buf[..n]);}
+ if count!=b.len(){return Err("file_changed")}stable(&p,&f,&b)?;
+ Ok(Pin{path:p,sha256:format!("{:x}",h.finalize())})
+}
+fn bootstrap_stage(path:&Path)->R<()>{
+ private_dir(path.parent().ok_or("manifest_path")?)?;
+ let home=PathBuf::from("/root");let ha=home.join("projects/mi360-homeassistant");
+ let mut m=Manifest{schema_version:1,checkpoint:CHECKPOINT.into(),home:home.clone(),project:home.join("projects/cw-vendor-action-diagnostics-20261223"),
+ python:bootstrap_pin(Path::new("/usr/bin/python3"),true)?,git:bootstrap_pin(Path::new("/usr/bin/git"),true)?,ffmpeg:bootstrap_pin(Path::new("/usr/bin/ffmpeg"),true)?,
+ ha_python:bootstrap_pin(&ha.join("venv/bin/python"),true)?,ha_helper:bootstrap_pin(&ha.join("tools/refresh_mi360_stream.py"),false)?,
+ // Native service ownership/entry is validated independently in Termux.
+ sv:Pin{path:"/data/data/com.termux/files/usr/bin/sv".into(),sha256:"0".repeat(64)},
+ service_dir:"/data/data/com.termux/files/usr/var/service/coldwatch-capture".into(),service_run_sha256:"0".repeat(64),cold_policy:"baseline".into(),warm_policy:"baseline".into()};
+ let (c,w)=read_prior_settings(&m)?;m.cold_policy=c;m.warm_policy=w;verify_source(&m)?;
+ let(exact,unknown)=health(&m)?;if exact!=0||unknown!=0{return Err("capture_already_present_or_unknown")}
+ {let _locks=locks(&config_dir(&m))?;if processes(&m)?!=(0,0){return Err("capture_already_present_or_unknown")}}
+ let bytes=serde_json::to_vec(&m).map_err(|_|"manifest_encode")?;
+ let sha=format!("{:x}",Sha256::digest(&bytes));
+ // The private manifest is preparation only. The native owner-review step
+ // binds exact digest before publishing the service run entry.
+ match fs::symlink_metadata(path){Ok(_)=>{if read_exact(path,true,32*1024)?!=bytes{return Err("existing_manifest_conflict")}},Err(e)if e.kind()==io::ErrorKind::NotFound=>{
+ let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path).map_err(|_|"manifest_create")?;
+ use std::io::Write;f.write_all(&bytes).and_then(|_|f.sync_all()).map_err(|_|"manifest_write")?;File::open(path.parent().ok_or("manifest_path")?).and_then(|f|f.sync_all()).map_err(|_|"manifest_sync")?;
+ },Err(_)=>return Err("manifest_path")}
+ println!("Prepared exact source {}; settings cold={} warm={}",CHECKPOINT,m.cold_policy,m.warm_policy);
+ println!("MANIFEST_SHA={sha}");Ok(())
+}
+fn run()->R<()>{let a=std::env::args().skip(1).collect::<Vec<_>>();if a.len()==2&&a[0]=="prepare-bootstrap"{return bootstrap_stage(Path::new(&a[1]))}if a.len()!=3{return Err("usage_health_start_service_serve_manifest_sha")}
  let m=load_manifest(Path::new(&a[1]),&a[2])?;
- match a[0].as_str(){"health"=>{verify_source(&m)?;health(&m)?;Ok(())},"start-service"=>start_service(&m),"serve"=>serve(&m),_=>Err("unsupported_operation")}
+ match a[0].as_str(){"health"=>{verify_source(&m)?;health(&m)?;Ok(())},"start-service"=>start_service(&m),"serve"=>serve(&m,false),"serve-bootstrap"=>{if m.service_run_sha256!="0".repeat(64){return Err("bootstrap_manifest_scope")}serve(&m,true)},_=>Err("unsupported_operation")}
 }
 fn main(){if let Err(e)=run(){eprintln!("Coldwatch maintenance refused: {e}");std::process::exit(2)}}
 #[cfg(test)]
