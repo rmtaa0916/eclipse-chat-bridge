@@ -33,10 +33,12 @@ fn private_new(path:&Path,bytes:&[u8])->Result<(),String>{
  File::open(path.parent().ok_or("Autostart parent refused")?).and_then(|v|v.sync_all()).map_err(|_|"Autostart parent sync refused".into())
 }
 fn exists(path:&Path)->Result<bool,String>{match fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(_)=>Err("Autostart marker state unavailable".into())}}
+fn generation_root(root:&Path)->bool{root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("rust-https-ingress-generation-"))}
+fn revoked(owner:&Path)->Result<bool,String>{Ok(exists(&owner.join(REVOKED))?||(generation_root(owner)&&exists(&owner.parent().ok_or("Owner root missing")?.join(REVOKED))?))}
 fn context(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<(Ingress,Config,Binding,PathBuf),String>{
  let owner=root.parent().ok_or("Registered owner root refused")?;
  tunnel_discovery_state::private_dir(owner).map_err(|_|"Owner root refused")?;
- if root!=owner.join("rust-https-ingress-owner"){return Err("Only existing exact registered ingress root allowed".into())}
+ if root!=owner.join("rust-https-ingress-owner")&&!generation_root(root){return Err("Only existing exact registered ingress root allowed".into())}
  let ingress=Ingress::open(root,routes,policy).map_err(|_|"Ingress root refused")?;
  let setup=ingress.registered_only_public_setup().map_err(|_|"Registered-only encrypted anchor refused")?;
  let renewal=ingress.transport_renewal_status().map_err(|_|"Transport renewal scope refused")?;
@@ -48,10 +50,10 @@ fn context(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<(Ing
  if cfg.schema!=1||cfg.state_dir!=owner.join("discovery-state")||!valid(&cfg.discovery_doc)||cfg.denied_production_docs.iter().map(String::as_str).collect::<Vec<_>>()!=denied||denied.contains(&cfg.discovery_doc.as_str())||cfg.server_public_key!=setup["server_public_key"].as_str().ok_or("Server pin missing")?||!cfg.auth_dir.is_absolute()||!cfg.cloudflared.is_absolute(){return Err("Discovery config no longer matches exact existing route and server".into())}
  tunnel_discovery::bytes::<32>(&cfg.cloudflared_sha256).map_err(|_|"Cloudflared pin invalid")?;
  let binding=Binding{schema:1,transport_scope_digest:setup["transport_scope_digest"].as_str().ok_or("Scope missing")?.into(),config_sha256:sha(&raw),server_public_key:cfg.server_public_key.clone(),standing_expires_at:renewal["standing_expires_at"].as_u64().ok_or("Renewal expiry missing")?};
- Ok((ingress,cfg,binding,owner.to_path_buf()))
+ Ok((ingress,cfg,binding,if generation_root(root){root.to_path_buf()}else{owner.to_path_buf()}))
 }
 fn enabled(owner:&Path,b:&Binding)->Result<bool,String>{
- if exists(&owner.join(REVOKED))?{return Ok(false)}
+ if revoked(owner)?{return Ok(false)}
  let path=owner.join(MARKER);if !exists(&path)?{return Ok(false)}
  let raw=tunnel_discovery_state::read_private(&path,4096).map_err(|_|"Autostart marker refused")?;
  let signed:SignedBinding=serde_json::from_slice(&raw).map_err(|_|"Autostart marker invalid")?;
@@ -94,6 +96,24 @@ pub fn owner_command(mode:&str,root:&Path,routes_path:&Path,policy_path:&Path)->
  private_new(&owner.join(MARKER),&serde_json::to_vec(&signed).map_err(|_|"Autostart encoding refused")?)?;
  println!("Registered-only HTTPS autostart enabled for normal BRIDGE. No services started by this command.");Ok(())
 }
+
+ /// Rebind existing automatic transport only after the combined exact
+ /// owner-local generation approval. Preserve old config, keys and marker,
+ /// use a fresh signed generation-specific marker, no service start.
+ pub fn materialize_generation_autostart(prior_root:&Path,active_root:&Path,routes:&LocalReviewRoutes,prior_policy:&RootPolicy,candidate_policy:&RootPolicy,manifest_sha:&str,candidate_registry:&crate::installed_recipes::RegisteredRegistry)->Result<(),String>{
+  let parent=prior_root.parent().ok_or("Prior transport parent missing")?;
+  if prior_root!=parent.join("rust-https-ingress-owner")||active_root.parent()!=Some(parent)||!generation_root(active_root){return Err("Distinct exact sibling generation required".into())}
+  if revoked(parent)?||!exists(&parent.join(MARKER))?{return Ok(())}
+  let(prior,_,old,old_marker)=context(prior_root,routes,prior_policy)?;
+  if !enabled(&old_marker,&old)?{return Ok(())}
+  let(active,_,new,new_marker)=context(active_root,routes,candidate_policy)?;
+  active.verify_active_generation(&prior,manifest_sha,candidate_registry).map_err(|_|"Generation signature or lease refused")?;
+  if old.config_sha256!=new.config_sha256||old.server_public_key!=new.server_public_key||old.transport_scope_digest==new.transport_scope_digest||new.standing_expires_at>old.standing_expires_at||revoked(&new_marker)?{return Err("Generation autostart binding differs".into())}
+  let signed=sign(new.clone(),&active.server_key().map_err(|_|"Server key refused")?)?;
+  verify(&signed,&new)?;
+  private_new(&new_marker.join(MARKER),&serde_json::to_vec(&signed).map_err(|_|"Generation marker encoding refused")?)?;
+  Ok(())
+ }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum TransportState{Off,Starting,Online,Reconnecting,Unavailable}
 impl TransportState{
@@ -125,15 +145,16 @@ impl ManagedChild{
   Ok(Self{child,state,reader:Some(reader)})
  }
  pub fn launch(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,args:&[String])->Result<Option<Self>,String>{
-  let owner=root.parent().ok_or("Owner root missing")?;
+  let owner=if generation_root(root){root}else{root.parent().ok_or("Owner root missing")?};
   // Docs-only default, no automatic application of previously granted tunnel start.
-  if !exists(&owner.join(MARKER))?||exists(&owner.join(REVOKED))?{return Ok(None)}
+  if !exists(&owner.join(MARKER))?||revoked(owner)?{return Ok(None)}
   let(_i,cfg,b,owner)=context(root,routes,policy)?;if !enabled(&owner,&b)?{return Ok(None)}
-  if args.len()!=13||args[0]!="resume"||Path::new(&args[7])!=cfg.auth_dir{return Err("Exact production resume binding refused".into())}
+  let generation=generation_root(root);
+  if (!(args.len()==13&&args[0]=="resume"&&!generation)&&!(args.len()==19&&args[0]=="resume-generation"&&generation))||Path::new(&args[7])!=cfg.auth_dir{return Err("Exact production resume binding refused".into())}
   let executable=std::env::args_os().next().ok_or("Current launcher unavailable")?;let path=Path::new(&executable);
   let m=fs::symlink_metadata(path).map_err(|_|"Current launcher unavailable")?;
   if !path.is_absolute()||path.canonicalize().map_err(|_|"Current launcher refused")?!=path||!m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.nlink()!=1||m.mode()&0o7777!=0o700{return Err("Exact private current launcher refused".into())}
-  let mut cmd=Command::new(path);cmd.arg("managed-transport").arg(std::process::id().to_string()).args(&args[1..]);
+  let mut cmd=Command::new(path);cmd.arg(if generation{"managed-transport-generation"}else{"managed-transport"}).arg(std::process::id().to_string()).args(&args[1..]);
   Self::start(&mut cmd).map(Some)
  }
  pub fn state(&mut self)->TransportState{
@@ -149,7 +170,8 @@ impl ManagedChild{
 }
 impl Drop for ManagedChild{fn drop(&mut self){self.stop(Duration::from_secs(25));}}
 pub fn child(args:&[String])->Result<(),String>{
- if args.len()!=14||args[0]!="managed-transport"{return Err("Exact managed worker invocation required".into())}
+ let generation=args.len()==20&&args[0]=="managed-transport-generation";
+ if !generation&&(args.len()!=14||args[0]!="managed-transport"){return Err("Exact managed worker invocation required".into())}
  let parent=args[1].parse::<i32>().map_err(|_|"Parent refused")?;
  if parent<=1||unsafe{libc::getppid()}!=parent{return Err("Managed worker parent missing".into())}
  // Validate the same already-held production launch lock, never acquire it.
@@ -158,16 +180,18 @@ pub fn child(args:&[String])->Result<(),String>{
  if unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}==0||io::Error::last_os_error().kind()!=io::ErrorKind::WouldBlock{return Err("Production worker lock unavailable".into())}drop(lock);
  let routes=LocalReviewRoutes::load_private(Path::new(&args[3])).map_err(|_|"Routes refused")?;
  let policy=RootPolicy::load_private(Path::new(&args[4])).map_err(|_|"Roots refused")?;
- let root=Path::new(&args[13]);let(ingress,cfg,b,owner)=context(root,&routes,&policy)?;
+ let root=Path::new(&args[13]);if generation_root(root)!=generation{return Err("Managed generation root differs".into())}let(ingress,cfg,b,owner)=context(root,&routes,&policy)?;
  if !enabled(&owner,&b)?||cfg.auth_dir!=Path::new(&args[8]){return Err("Existing reviewed autostart no longer active".into())}
  let paths=WorkerPaths::under(Path::new(&args[2])).map_err(|_|"Worker state refused")?;
  let history=HistoryBinding::new(Path::new(&args[5]),&args[6]).map_err(|_|"History refused")?;
  let scope=Scope::new(&args[7],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|_|"Scope refused")?;
- let registry=Path::new(&args[11]).join("registered-recipes.json");
+ let registry=if generation{PathBuf::from(&args[18])}else{Path::new(&args[11]).join("registered-recipes.json")};
+ let selection=if generation{let mut a=vec!["resume-generation".into()];a.extend_from_slice(&args[2..]);Some(crate::production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&policy,&a).map_err(|_|"Managed generation manifest refused")?)}else{None};
  let mut state=PublisherState::open(&cfg.state_dir,&cfg.discovery_doc,&cfg.server_public_key).map_err(|_|"Existing discovery lock/state refused")?;
  let pin=tunnel_discovery::public_key(&state.key);
  let mut publisher=DocsPublisher::open(&cfg.discovery_doc,&cfg.denied_production_docs,&cfg.auth_dir,&pin,&cfg.server_public_key).map_err(|_|"Discovery publisher refused")?;
  let maintenance=ingress.clone();let mut service=IngressService::new(ingress,routes.clone(),policy.clone(),paths,scope,history,registry)?;
+ if let Some(s)=selection{service=service.with_generation(s)?;}
  let listener=wire::bind().map_err(|_|"Existing ingress port busy or unavailable")?;
  static SIGNAL:AtomicBool=AtomicBool::new(false);
  extern "C" fn stop_signal(_:libc::c_int){SIGNAL.store(true,Ordering::Release)}
@@ -175,7 +199,7 @@ pub fn child(args:&[String])->Result<(),String>{
  let stop=Arc::new(AtomicBool::new(false));let wire_stop=stop.clone();let monitor_stop=stop.clone();
  let route=routes;let roots=policy;let root=root.to_path_buf();
  let monitor=thread::spawn(move||{let mut last=Instant::now();let mut marker_check=Instant::now();while !monitor_stop.load(Ordering::Acquire){
-  if SIGNAL.load(Ordering::Acquire)||unsafe{libc::getppid()}!=parent||exists(&owner.join(REVOKED)).unwrap_or(true)||!exists(&owner.join(MARKER)).unwrap_or(false){monitor_stop.store(true,Ordering::Release);break}
+  if SIGNAL.load(Ordering::Acquire)||unsafe{libc::getppid()}!=parent||revoked(&owner).unwrap_or(true)||!exists(&owner.join(MARKER)).unwrap_or(false){monitor_stop.store(true,Ordering::Release);break}
   if marker_check.elapsed()>=Duration::from_secs(1){if !enabled(&owner,&b).unwrap_or(false){monitor_stop.store(true,Ordering::Release);break}marker_check=Instant::now();}
   if last.elapsed()>=Duration::from_secs(30){if maintenance.maintain_transport_renewal().is_err()||context(&root,&route,&roots).map_or(true,|(_,_,current,_)|current!=b){monitor_stop.store(true,Ordering::Release);break}last=Instant::now();}
   thread::sleep(Duration::from_millis(250));}});
