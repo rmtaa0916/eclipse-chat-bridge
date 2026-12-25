@@ -6,7 +6,7 @@ fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{auth::{AuthProvider,GoogleRefresh},global_admission::{HistoryBinding,Scope},
  production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,timing_log::TimingLog},
  production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,protocol::Protocol,
- android_notifications::{NativeConfig,Notifier,Event,TOAST_PATH,NOTIFICATION_PATH}};
+ android_notifications::{NativeConfig,activate_execution_notifications,TOAST_PATH,NOTIFICATION_PATH}};
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
  use sha2::{Digest,Sha256};
  let a:Vec<_>=env::args().skip(1).collect();
@@ -102,7 +102,7 @@ fn run()->Result<(),String>{
  static STOP:AtomicBool=AtomicBool::new(false);
  extern "C" fn stop(_:libc::c_int){STOP.store(true,Ordering::Release)}
  unsafe{libc::signal(libc::SIGINT,stop as *const () as libc::sighandler_t);libc::signal(libc::SIGTERM,stop as *const () as libc::sighandler_t);}
- let notifier=NativeConfig::reviewed(Some(Path::new(TOAST_PATH)),Some(Path::new(NOTIFICATION_PATH))).and_then(Notifier::native).ok();
+ let notifier=NativeConfig::reviewed(Some(Path::new(TOAST_PATH)),Some(Path::new(NOTIFICATION_PATH))).and_then(activate_execution_notifications).ok();
  println!("Eclipse Bridge • Rust\nRunning • background jobs only\nWaiting for locally approved requests.");
  let mut delivered=0u64;let mut prior=None;let mut dashboard=None;let mut failures=0u8;
  let mut standing=standing_config;
@@ -122,6 +122,7 @@ fn run()->Result<(),String>{
  if ingress.is_some(){println!("Owner-enrolled HTTPS ingress enabled; same registered worker and queue.");}
  let registry_path=if generation_mode{Some(Path::new(&a[17]).to_path_buf())}else{profile_parent.map(|p|p.join("registered-recipes.json"))};
  while !STOP.load(Ordering::Acquire){
+  if let Some(n)=&notifier{let missed=n.take_missed();if missed>0{log::warn!("Bridge notifications unavailable for {missed} execution events");}}
   let ingress_stamp=ingress.as_ref().and_then(|v|v.wake_stamp().ok());
   drain.assert_fence_intact().map_err(|e|e.code())?;
   interlock.assert_production_intact().map_err(|_|"Production interlock lost")?;
@@ -195,9 +196,9 @@ fn run()->Result<(),String>{
   match cycle_result{
    Ok(c)=>{
     failures=0;
-    match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;println!("Verified result delivered. Completed: {delivered}.");if let Some(n)=&notifier{let _=n.submit(Event::Completed);}},
-     Cycle::DirectReady=>{println!("Verified direct result ready.");if let Some(n)=&notifier{let _=n.submit(Event::Completed);}},
-     Cycle::UncertainHold=>{if let Some(n)=&notifier{let _=n.submit(Event::Failed);}return Err("A job requires receipt recovery. No new work started; legacy hold retained.".into())},
+    match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;println!("Verified result delivered. Completed: {delivered}.");},
+     Cycle::DirectReady=>{println!("Verified direct result ready.");},
+     Cycle::UncertainHold=>{return Err("A job requires receipt recovery. No new work started; legacy hold retained.".into())},
      _ if prior!=Some(c)=>println!("Waiting for approved requests."),_=>()}
     prior=Some(c);
    }
@@ -214,7 +215,7 @@ fn run()->Result<(),String>{
   while !STOP.load(Ordering::Acquire){if ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
  }
- if let Some(n)=notifier{let _=n.shutdown();}
+ if let Some(n)=notifier{let missed=n.take_missed();if missed>0{eprintln!("Bridge notifications unavailable for {missed} execution events.");}if let Ok(n)=std::sync::Arc::try_unwrap(n){let _=n.shutdown();}}
  println!("Rust worker stopped. Persistent legacy hold remains; use reviewed rollback preparation before starting Python again. Verified deliveries: {delivered}.");
  Ok(())
 }
