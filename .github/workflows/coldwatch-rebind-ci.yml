@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f60d3246553cbe5804d9cc82a732d697fa503034
+          ref: 956d0a53ab91e3eb5681538883dba0715e8f5bc8
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
         with:
