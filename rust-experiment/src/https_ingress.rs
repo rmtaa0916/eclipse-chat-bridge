@@ -297,7 +297,7 @@ impl Ingress{
  }
  fn generation_preview_at(&self,candidate_policy:&RootPolicy,prior_registry:&RegisteredRegistry,candidate_registry:&RegisteredRegistry,profile_parent:&Path,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,duration_hours:u64,n:u64)->R<serde_json::Value>{
   decode::<32>(manifest_sha)?;if !(1..=168).contains(&duration_hours)||n>now()?||now()?.saturating_sub(n)>600{return Err(Error::Expired)}
-  prior_registry.verify_additive_coldwatch(candidate_registry,&self.routes,&self.policy,candidate_policy).map_err(|_|Error::Scope)?;
+  let(_,added_ids)=prior_registry.generation_delta(candidate_registry,&self.routes,&self.policy,candidate_policy).map_err(|_|Error::Scope)?;
   let(old,old_digest)=self.parity_anchor()?;let scope=old.registered_only.as_ref().ok_or(Error::Scope)?;
   if scope.registry_digest!=prior_registry.digest()||old.rules.iter().any(|r|r.actions!=["run_registered"]){return Err(Error::Scope)}
   let renewal=self.transport_renewal_status()?;
@@ -308,7 +308,7 @@ impl Ingress{
    let exact=candidate_registry.https_generation_enrollment(protocol(&b.provider)?,b.selector(),&self.routes,candidate_policy,profile_parent).map_err(|_|Error::Scope)?;
    if exact.recipe_digest!=b.recipe_digest||exact.root_alias!=b.root_alias||exact.profile_digest!=b.profile_digest{return Err(Error::Scope)}
   }
-  for id in ["coldwatch-git-head","coldwatch-git-status","coldwatch-spatial-tracked-files"]{
+  for id in added_ids{
    let exact=candidate_registry.https_generation_enrollment(Protocol::Chatgpt,id,&self.routes,candidate_policy,profile_parent).map_err(|_|Error::Scope)?;
    let rule=ParityRule{provider:"chatgpt".into(),client_public_key:chat.clone(),root_alias:exact.root_alias.clone(),profile_digest:Some(exact.profile_digest.clone()),actions:vec!["run_registered".into()]};
    if !rules.contains(&rule){rules.push(rule)}
