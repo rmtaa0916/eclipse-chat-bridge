@@ -83,7 +83,7 @@ impl RootPolicy{
      extended::parse_review_transport_request(r.protocol,&r.payload.to_string()).map_err(|_|Error::InvalidRequest)?!=*r{return Err(Error::InvalidRequest)}
   let root=self.root(alias)?;
   match &r.action{
-   ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..}) if profile.is_none()=>{},
+   ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..})|ExtendedAction::RunCapability{..} if profile.is_none()=>{},
    ExtendedAction::Run{timeout_seconds:1..=60,..}|ExtendedAction::RunRust{timeout_seconds:1..=60,..}|ExtendedAction::RunRegistered{..}
     if profile.is_some_and(|d|digest_ok(d)&&root.profile_digests.iter().any(|x|x==d))=>{},
    _=>return Err(Error::Unsupported)
@@ -146,6 +146,14 @@ fn inspect_request_mode(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&st
  if r.device_requirement!=DeviceRequirement::Background||deceptive_text(&r.payload.to_string()){return Err(Error::Unsupported)}
  if let Some(p)=profile{if !digest_ok(p)||!root.profile_digests.iter().any(|d|d==p)||!matches!(r.action,ExtendedAction::Run{..}|ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..}){return Err(Error::Unsupported)}}
  let target=match &r.action{
+  ExtendedAction::RunCapability{capability_json}=>{
+   let c=crate::owner_capabilities::CapabilityRequest::parse(capability_json.as_bytes()).map_err(|_|Error::InvalidRequest)?;
+   if c.root_alias!=root.alias||profile.is_some()||c.id!=r.id||c.fingerprint().map_err(|_|Error::InvalidRequest)?!=r.fingerprint{return Err(Error::Unsupported)}
+   use crate::owner_capabilities::CapabilityAction;
+   let relative=match &c.action{CapabilityAction::NativeRead{relative,..}|CapabilityAction::NativeList{relative}|CapabilityAction::NativeCreateNew{relative,..}=>relative,_=>return Err(Error::Unsupported)};
+   if relative.is_empty(){if !matches!(c.action,CapabilityAction::NativeList{..}){return Err(Error::Root)}Some(String::new())}
+   else if relative.starts_with('/'){return Err(Error::Root)}else{Some(root.relative_target(relative)?.to_str().ok_or(Error::Root)?.into())}
+  },
   ExtendedAction::Existing(Action::ReadFile{path,..})=>Some(target(path,false)?),
   ExtendedAction::Existing(Action::ListFiles{path})=>Some(target(path,true)?),
   ExtendedAction::Existing(Action::ReadResult{..})=>None,
@@ -282,7 +290,7 @@ pub(crate) struct RetiredIdentities{pub(crate) request_ids:std::collections::BTr
 impl RetiredIdentities{
  pub(crate) fn contains(&self,id:&str,grant:&str)->bool{self.request_ids.contains(id)||self.grant_ids.contains(grant)}
 }
-pub struct ApprovalQueue{root:PathBuf,conn:Connection,routes:LocalReviewRoutes,policy:RootPolicy,identity_digest:String,retired:Option<RetiredIdentities>,generation_registry:Option<crate::installed_recipes::RegisteredRegistry>,_lock:File}
+pub struct ApprovalQueue{root:PathBuf,conn:Connection,routes:LocalReviewRoutes,policy:RootPolicy,identity_digest:String,retired:Option<RetiredIdentities>,generation_registry:Option<crate::installed_recipes::RegisteredRegistry>,generation_capabilities:Option<crate::owner_capabilities::CapabilityPolicy>,_lock:File}
 impl ApprovalQueue{
  fn root_identity(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<String>{private_dir(root)?;if !root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(PREFIX)){return Err(Error::Root)}let m=fs::symlink_metadata(root).map_err(|_|Error::Root)?;Ok(format!("rust-production-background-review-v1\n{}\n{}\n{}\n{}\n{}\n",routes.route_digest(),policy.digest(),m.dev(),m.ino(),sha(root.as_os_str().as_encoded_bytes())))}
  fn lock(root:&Path,create:bool)->Result<File>{let p=root.join("review.lock");let f=if create{new_file(&p)?}else{let m=private_file(&p)?;let f=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(p).map_err(|_|Error::LocalFile)?;if stamp(&m)!=stamp(&f.metadata().map_err(|_|Error::LocalFile)?){return Err(Error::LocalFile)}f};if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(if io::Error::last_os_error().kind()==io::ErrorKind::WouldBlock{Error::Busy}else{Error::LocalFile})}Ok(f)}
@@ -296,7 +304,7 @@ impl ApprovalQueue{
   if !Self::generation_path(root){return Err(Error::Root)}
   drop(Self::create_inner(root,routes,policy)?);Ok(())
  }
- fn create_inner(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{private_dir(root.parent().ok_or(Error::Root)?)?;if !root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(PREFIX)){return Err(Error::Root)}fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Root)?;let lock=Self::lock(root,true)?;let id=Self::root_identity(root,routes,policy)?;let mut f=new_file(&root.join("identity"))?;f.write_all(id.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;new_file(&root.join(DB))?;let conn=Self::open_db(root)?;conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE identity(marker TEXT NOT NULL,clock_floor INTEGER NOT NULL); CREATE TABLE approvals(id TEXT PRIMARY KEY, grant_id TEXT UNIQUE NOT NULL, provider TEXT NOT NULL,doc TEXT NOT NULL, nonce TEXT UNIQUE NOT NULL,body TEXT NOT NULL,proof_digest TEXT NOT NULL,confirmed INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('APPROVED','RESERVED')));")?;conn.execute("INSERT INTO identity VALUES(?1,?2)",params![id,now()?])?;File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(Self{root:root.into(),conn,routes:routes.clone(),policy:policy.clone(),identity_digest:sha(id.as_bytes()),retired:None,generation_registry:None,_lock:lock})}
+ fn create_inner(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{private_dir(root.parent().ok_or(Error::Root)?)?;if !root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(PREFIX)){return Err(Error::Root)}fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Root)?;let lock=Self::lock(root,true)?;let id=Self::root_identity(root,routes,policy)?;let mut f=new_file(&root.join("identity"))?;f.write_all(id.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;new_file(&root.join(DB))?;let conn=Self::open_db(root)?;conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE identity(marker TEXT NOT NULL,clock_floor INTEGER NOT NULL); CREATE TABLE approvals(id TEXT PRIMARY KEY, grant_id TEXT UNIQUE NOT NULL, provider TEXT NOT NULL,doc TEXT NOT NULL, nonce TEXT UNIQUE NOT NULL,body TEXT NOT NULL,proof_digest TEXT NOT NULL,confirmed INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('APPROVED','RESERVED')));")?;conn.execute("INSERT INTO identity VALUES(?1,?2)",params![id,now()?])?;File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(Self{root:root.into(),conn,routes:routes.clone(),policy:policy.clone(),identity_digest:sha(id.as_bytes()),retired:None,generation_registry:None,generation_capabilities:None,_lock:lock})}
  pub fn open(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{
   if Self::generation_path(root){return Err(Error::Root)}Self::open_inner(root,routes,policy)
  }
@@ -304,10 +312,10 @@ impl ApprovalQueue{
   if !Self::generation_path(root){return Err(Error::Root)}
   let mut q=Self::open_inner(root,routes,policy)?;q.install_retired_identity_guard(retired)?;q.generation_registry=Some(registry.clone());Ok(q)
  }
- fn open_inner(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{let id=Self::root_identity(root,routes,policy)?;let lock=Self::lock(root,false)?;if read_local(&root.join("identity"))?!=id.as_bytes(){return Err(Error::Root)}let conn=Self::open_db(root)?;let n:i64=conn.query_row("SELECT count(*) FROM identity WHERE marker=?1",[&id],|r|r.get(0))?;let all:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;if n!=1||all!=1{return Err(Error::Root)}Ok(Self{root:root.into(),conn,routes:routes.clone(),policy:policy.clone(),identity_digest:sha(id.as_bytes()),retired:None,generation_registry:None,_lock:lock})}
+ fn open_inner(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{let id=Self::root_identity(root,routes,policy)?;let lock=Self::lock(root,false)?;if read_local(&root.join("identity"))?!=id.as_bytes(){return Err(Error::Root)}let conn=Self::open_db(root)?;let n:i64=conn.query_row("SELECT count(*) FROM identity WHERE marker=?1",[&id],|r|r.get(0))?;let all:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;if n!=1||all!=1{return Err(Error::Root)}Ok(Self{root:root.into(),conn,routes:routes.clone(),policy:policy.clone(),identity_digest:sha(id.as_bytes()),retired:None,generation_registry:None,generation_capabilities:None,_lock:lock})}
  fn check_identity(&self)->Result<()> {let id=Self::root_identity(&self.root,&self.routes,&self.policy)?;if sha(id.as_bytes())!=self.identity_digest||read_local(&self.root.join("identity"))?!=id.as_bytes(){return Err(Error::Root)}Ok(())}
  fn clock(&mut self)->Result<u64>{self.check_identity()?;let t=now()?;let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;let floor:u64=tx.query_row("SELECT clock_floor FROM identity",[],|r|r.get(0))?;if t<floor{return Err(Error::ClockRollback)}tx.execute("UPDATE identity SET clock_floor=?1",[t])?;tx.commit()?;Ok(t)}
- pub fn review_file(&self,path:&Path)->Result<ReviewCandidate>{self.check_identity()?;let raw=read_local(path)?;let f:RequestFile=serde_json::from_slice(&raw).map_err(|_|Error::InvalidRequest)?;let t=now()?;if f.schema_version!=1||!protocol::valid_id(&f.grant_id)||f.issued_at>t||f.expires_at<=f.issued_at||f.expires_at-f.issued_at>MAX_TTL{return Err(Error::InvalidRequest)}if t>=f.expires_at{return Err(Error::Expired)}let p=provider(&f.provider)?;if self.routes.doc_for(p)!=f.doc_id{return Err(Error::Route)}let r=extended::parse_review_transport_request(p,&f.request_json).map_err(|_|Error::InvalidRequest)?;if matches!(r.action,ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..})&&f.grant_id.starts_with("policy-"){return Err(Error::Unsupported)}if f.registered_registry_digest.as_deref().is_some_and(|d|!digest_ok(d)||!f.grant_id.starts_with("registered-")||!matches!(&r.action,ExtendedAction::RunRegistered{..}))||f.grant_id.starts_with("registered-")!=f.registered_registry_digest.is_some(){return Err(Error::Unsupported)}let root=self.policy.root(&f.root_alias)?;let target=inspect_request(&r,root,f.profile_digest.as_deref())?;let binding=Binding{schema_version:1,route_digest:self.routes.route_digest().into(),root_policy_digest:self.policy.digest().into(),root_alias:f.root_alias,root_digest:root.digest()?,target_relative:target,provider:f.provider,doc_id:f.doc_id,request_id:r.id.clone(),fingerprint:r.fingerprint.clone(),grant_id:f.grant_id,profile_digest:f.profile_digest,issued_at:f.issued_at,expires_at:f.expires_at,request_json:r.payload.to_string(),file_digest:sha(&raw),registered_registry_digest:f.registered_registry_digest};Ok(ReviewCandidate{binding,request:r,request_file:path.into(),physical_root:root.path.clone()})}
+ pub fn review_file(&self,path:&Path)->Result<ReviewCandidate>{self.check_identity()?;let raw=read_local(path)?;let f:RequestFile=serde_json::from_slice(&raw).map_err(|_|Error::InvalidRequest)?;let t=now()?;if f.schema_version!=1||!protocol::valid_id(&f.grant_id)||f.issued_at>t||f.expires_at<=f.issued_at||f.expires_at-f.issued_at>MAX_TTL{return Err(Error::InvalidRequest)}if t>=f.expires_at{return Err(Error::Expired)}let p=provider(&f.provider)?;if self.routes.doc_for(p)!=f.doc_id{return Err(Error::Route)}let r=extended::parse_review_transport_request(p,&f.request_json).map_err(|_|Error::InvalidRequest)?;if matches!(r.action,ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..})&&f.grant_id.starts_with("policy-"){return Err(Error::Unsupported)}if f.registered_registry_digest.as_deref().is_some_and(|d|!digest_ok(d)||!f.grant_id.starts_with("registered-")||!matches!(&r.action,ExtendedAction::RunRegistered{..}))||f.grant_id.starts_with("registered-")!=f.registered_registry_digest.is_some(){return Err(Error::Unsupported)}if matches!(r.action,ExtendedAction::RunCapability{..})!=f.grant_id.starts_with("capability-"){return Err(Error::Unsupported)}let root=self.policy.root(&f.root_alias)?;let target=inspect_request(&r,root,f.profile_digest.as_deref())?;let binding=Binding{schema_version:1,route_digest:self.routes.route_digest().into(),root_policy_digest:self.policy.digest().into(),root_alias:f.root_alias,root_digest:root.digest()?,target_relative:target,provider:f.provider,doc_id:f.doc_id,request_id:r.id.clone(),fingerprint:r.fingerprint.clone(),grant_id:f.grant_id,profile_digest:f.profile_digest,issued_at:f.issued_at,expires_at:f.expires_at,request_json:r.payload.to_string(),file_digest:sha(&raw),registered_registry_digest:f.registered_registry_digest};Ok(ReviewCandidate{binding,request:r,request_file:path.into(),physical_root:root.path.clone()})}
  /// Prepare exact selected remote PROPOSALS as private temporary local files.
  /// Explicit operator root/profile selection, no approval until TTY confirms.
  /// This method accepts neither arbitrary file paths nor a remote root policy.
@@ -348,7 +356,7 @@ impl ApprovalQueue{
  }
  /// Manual TTY confirmation is the only non-test constructor for the proof.
  /// Re-read exact local file and root after confirmation. No remote input.
- pub fn approve_local(&mut self,candidate:&ReviewCandidate,confirmation:OperatorConfirmation)->Result<BackgroundProof>{let t=self.clock()?;let fresh=self.review_file(&candidate.request_file)?;if fresh.binding!=candidate.binding||fresh.request!=candidate.request||confirmation.digest!=candidate.digest()?||confirmation.confirmed_at>t||t-confirmation.confirmed_at>60{return Err(Error::Confirmation)}self.persist_authorized(fresh,confirmation.confirmed_at)}
+ pub fn approve_local(&mut self,candidate:&ReviewCandidate,confirmation:OperatorConfirmation)->Result<BackgroundProof>{if matches!(candidate.request.action,ExtendedAction::RunCapability{..}){return Err(Error::Unsupported)}let t=self.clock()?;let fresh=self.review_file(&candidate.request_file)?;if fresh.binding!=candidate.binding||fresh.request!=candidate.request||confirmation.digest!=candidate.digest()?||confirmation.confirmed_at>t||t-confirmation.confirmed_at>60{return Err(Error::Confirmation)}self.persist_authorized(fresh,confirmation.confirmed_at)}
  /// The generation loader supplies the retained IDs only after verifying
  /// its owner-pinned manifest. Existing queue contents also must be disjoint.
  pub(crate) fn install_retired_identity_guard(&mut self,retired:RetiredIdentities)->Result<()>{
@@ -361,11 +369,38 @@ impl ApprovalQueue{
   }
   self.retired=Some(retired);Ok(())
  }
+ /// Generation loader may install only the explicitly owner-pinned reusable
+ /// capability policy. Ordinary registered-only generation remains unchanged.
+ pub(crate) fn install_generation_capabilities(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy){self.generation_capabilities=Some(policy.clone());}
+ /// Exact authenticated capability proposal. One owner class review permits
+ /// repeated bounded requests; every request still gets a distinct durable
+ /// local proof before admission/claim. No manual arbitrary file can grant it.
+ pub(crate) fn approve_native_capability(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest)->Result<bool>{
+  self.check_identity()?;
+  if self.retired.as_ref().is_some_and(|v|v.request_ids.contains(&request.id)){return Ok(false)}
+  if self.generation_registry.is_some()&&self.generation_capabilities.as_ref().is_none_or(|p|p.digest()!=policy.digest()){return Err(Error::Confirmation)}
+  let approved=policy.authorize_native_extended(request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;
+  if approved.fingerprint()!=request.fingerprint{return Err(Error::Confirmation)}
+  let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&request.id],|row|row.get(0))?;if exists{return Ok(false)}
+  let n=self.clock()?;let expiry=approved.request().expires_at;
+  if expiry<=n{return Err(Error::Expired)}
+  let mut rng=[0u8;16];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let nonce=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();
+  let file=self.root.join(format!("capability-draft-{nonce}.json"));let value=serde_json::json!({"schema_version":1,"provider":code(request.protocol),"doc_id":self.routes.doc_for(request.protocol),"grant_id":format!("capability-{}-{nonce}",&policy.digest()[..12]),"root_alias":approved.request().root_alias,"profile_digest":null,"issued_at":n,"expires_at":expiry,"request_json":request.payload.to_string(),"registered_registry_digest":null});
+  let mut f=new_file(&file)?;f.write_all(&serde_json::to_vec(&value).map_err(|_|Error::InvalidRequest)?).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;drop(f);
+  let result=(||{let fresh=self.review_file(&file)?;
+   let rechecked=policy.authorize_native_extended(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;
+   if fresh.request!=*request||rechecked.fingerprint()!=approved.fingerprint()||rechecked.rule()!=approved.rule(){return Err(Error::Confirmation)}
+   let confirmed=self.clock()?;self.persist_authorized(fresh,confirmed)?;Ok(true)})();
+  let cleanup=fs::remove_file(&file).map_err(|_|Error::Storage);match result{Err(e)=>Err(e),Ok(v)=>{cleanup?;Ok(v)}}
+ }
  fn persist_authorized(&mut self,fresh:ReviewCandidate,confirmed_at:u64)->Result<BackgroundProof>{
   if self.retired.as_ref().is_some_and(|r|r.contains(&fresh.binding.request_id,&fresh.binding.grant_id)){return Err(Error::Conflict)}
   if let Some(registry)=&self.generation_registry{
+   if matches!(fresh.request.action,ExtendedAction::RunCapability{..}){let p=self.generation_capabilities.as_ref().ok_or(Error::Unsupported)?;p.authorize_native_extended(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;}
+   else{
    let rule=registry.standing_scope(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?.ok_or(Error::Unsupported)?;
    if rule.root_alias!=fresh.binding.root_alias||Some(rule.profile_digest.as_str())!=fresh.binding.profile_digest.as_deref()||fresh.binding.registered_registry_digest.as_deref()!=Some(registry.digest()){return Err(Error::Confirmation)}
+   }
   }
 if matches!(fresh.request.action,ExtendedAction::RunRust{..})&&fresh.binding.grant_id.starts_with("policy-"){return Err(Error::Unsupported)}if self.clock()?>=fresh.binding.expires_at{return Err(Error::Expired)}let mut rng=[0u8;32];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let nonce=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();let body=serde_json::to_string(&fresh.binding).map_err(|_|Error::Storage)?;let proof=proof_hash(&self.identity_digest,&nonce,&body,confirmed_at);let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;let count:i64=tx.query_row("SELECT count(*) FROM approvals",[],|r|r.get(0))?;if count>=MAX_GRANTS{return Err(Error::Capacity)}let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1 OR grant_id=?2)",params![fresh.binding.request_id,fresh.binding.grant_id],|r|r.get(0))?;if exists{return Err(Error::Conflict)}tx.execute("INSERT INTO approvals VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'APPROVED')",params![fresh.binding.request_id,fresh.binding.grant_id,fresh.binding.provider,fresh.binding.doc_id,nonce,body,proof,confirmed_at])?;tx.commit()?;Ok(BackgroundProof{binding:fresh.binding,request:fresh.request,proof_digest:proof,queue_root_digest:self.identity_digest.clone(),nonce})}
 
