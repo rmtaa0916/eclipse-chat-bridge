@@ -107,3 +107,44 @@ fn create(name:&str,text:&str)->Action{Action::NativeCreateNew{relative:name.int
     let x=f.adapter().drain_once().unwrap();assert_eq!(x.refused,1);
     assert!(!f.target.join("forbidden.txt").exists());
 }
+
+#[test] fn authenticated_ack_compacts_only_exact_records_and_retains_unexpired_claims(){
+    let f=Fixture::new();let a=f.adapter();
+    let g=f.grant("ack-create","ack-grant",create("ack.txt","approved"));
+    let raw=f.signed(g.clone());let digest=wire::hash(&raw);
+    let request=f.ipc.join(format!("request-{digest}.json"));let response=f.ipc.join(format!("response-{digest}.json"));let ack_path=f.ipc.join(format!("ack-{digest}.json"));
+    fs::write(&request,&raw).unwrap();
+    assert_eq!(a.drain_once().unwrap().published,1);
+    let receipt=fs::read(&response).unwrap();
+    let valid=wire::Ack::for_verified_publication(&g,&raw,&receipt,&f.receipt_pub,&"1".repeat(64),now()).unwrap();
+    let mut wrong=valid.clone();wrong.signed_receipt_sha256="2".repeat(64);
+    fs::write(&ack_path,serde_json::to_vec(&wire::SignedAck::sign_after_publication(wrong,&f.issuer).unwrap()).unwrap()).unwrap();
+    assert!(a.drain_once().unwrap().ack_held>0);
+    assert!(request.exists()&&response.exists());
+    assert_eq!(fs::read_dir(&f.journal).unwrap().count(),3);
+    fs::write(&ack_path,serde_json::to_vec(&wire::SignedAck::sign_after_publication(valid,&f.issuer).unwrap()).unwrap()).unwrap();
+    let report=a.drain_once().unwrap();
+    assert_eq!(report.acknowledged,1);assert_eq!(report.ack_held,0);assert_eq!(report.retired_records,4);
+    assert!(!request.exists()&&!response.exists()&&!ack_path.exists());
+    assert_eq!(fs::read_dir(&f.journal).unwrap().count(),3); // two claims + durable ACK
+    assert_eq!(f.adapter().dispatch(&raw),Err(Error::Held)); // unexpired, never execute
+    assert_eq!(fs::read(f.target.join("ack.txt")).unwrap(),b"approved");
+}
+#[test] fn expired_ack_claims_retire_and_original_grant_cannot_execute(){
+    let f=Fixture::new();let a=f.adapter();
+    let mut g=f.grant("expiring","expiring-grant",create("expires.txt","fixture"));
+    g.expires_at=now()+2;
+    let raw=f.signed(g.clone());let digest=wire::hash(&raw);
+    fs::write(f.ipc.join(format!("request-{digest}.json")),&raw).unwrap();
+    assert_eq!(a.drain_once().unwrap().published,1);
+    let receipt=fs::read(f.ipc.join(format!("response-{digest}.json"))).unwrap();
+    let ack=wire::Ack::for_verified_publication(&g,&raw,&receipt,&f.receipt_pub,&"3".repeat(64),now()).unwrap();
+    fs::write(f.ipc.join(format!("ack-{digest}.json")),serde_json::to_vec(&wire::SignedAck::sign_after_publication(ack,&f.issuer).unwrap()).unwrap()).unwrap();
+    assert_eq!(a.drain_once().unwrap().acknowledged,1);
+    while now()<g.expires_at{std::thread::sleep(std::time::Duration::from_millis(50))}
+    let report=f.adapter().drain_once().unwrap();
+    assert_eq!(report.ack_held,0);
+    assert_eq!(fs::read_dir(&f.journal).unwrap().count(),0);
+    assert_eq!(f.adapter().dispatch(&raw),Err(Error::Expired));
+    assert_eq!(fs::read(f.target.join("expires.txt")).unwrap(),b"fixture");
+}
