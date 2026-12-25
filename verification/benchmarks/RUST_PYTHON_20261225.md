@@ -1,0 +1,43 @@
+# Rust versus legacy Python: matched isolated performance trial
+
+25 December 2026. Source [`9dee113da339fdc3c97811690203e6e4a3cd1fd1`](https://github.com/rmtaa0916/eclipse-chat-bridge/commit/9dee113da339fdc3c97811690203e6e4a3cd1fd1); actual [successful ARM64 CI run 51698054992](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51698054992). Production source from main 89f881c; no production changes, credentials, Google Docs calls, legacy worker restart, or live queue access. ARM64 Ubuntu 24.04, Rust 1.100.1 (dev profile matching deployed build configuration, SHA-256 optimized by existing profile), CPython 3.12.3, Git 2.56.1. CI is not the Android tablet.
+
+## Results
+
+Each language completed 276 measured operations (552 total), five warm-up calls per warm lane, 12 alternating cold process launches per language. Each sample verifies the result, all passed. Each warm lane uses a single process and a fresh isolated database or file fixture. Equivalent workload data, same host, alternating language order per lane. Timings below are milliseconds, median (p50) and nearest-rank p95.
+
+| Operation | n/language | Python p50 / p95 | Rust p50 / p95 | Median conclusion |
+|---|---:|---:|---:|---|
+| Git --version, actual watcher subprocess vs owner-reviewed Rust recipe | 24 | 250.980 / 251.082 | 30.670 / 31.643 | Rust 8.18× faster |
+| SQLite FIFO admission, duplicate, changed-fingerprint conflict, claim, completed receipt/status | 80 | 5.304 / 5.903 | 1.695 / 2.076 | Rust 3.13× faster |
+| Cold process launch + first 128-frame parse | 12 | 55.576 / 56.938 | 4.304 / 4.412 | Rust 12.91× faster |
+| Warm 128-frame ChatGPT parse and SHA-256 fingerprints | 60 | 0.965 / 0.976 | 2.887 / 2.921 | Python 2.99× faster |
+| Read 120 lines of 150-line file + list 65 entries | 100 | 0.410 / 0.431 | 0.922 / 0.949 | Python 2.25× faster |
+
+### CPU and resident memory
+
+Mean self + child CPU ms per measured warm sample (from process getrusage, excludes warm-up). Peak self RSS includes lane startup; child peak is separately recorded, not summed with parent or an aggregate process-tree measurement.
+
+| Warm operation | Python CPU ms | Rust CPU ms | Python peak self RSS MiB | Rust peak self RSS MiB |
+|---|---:|---:|---:|---:|
+| Git | 2.891 | 26.845 | 20.49 | 5.74 |
+| Queue | 3.104 | 0.859 | 20.48 | 4.66 |
+| Parse | 0.982 | 2.888 | 20.43 | 3.29 |
+| Read + list | 0.414 | 0.926 | 20.48 | 3.29 |
+
+The Rust Git route returns earlier but spends more CPU: the prior watcher explicitly sleeps 250 ms between child polls even for very short commands. The Rust local recipe includes one-use exact approval and complete executable verification. This is not an intrinsic 8× language-speed claim. The Rust queue uses WAL/FULL and persistent connection; Python BridgeQueue WAL/NORMAL and opens a connection each operation. The Rust queue measured here is the actual compatibility FIFO component, not complete live production global admission/interlock. Rust parse has stronger schema/duplicate/path checks than the legacy Python parser, and descriptor-safe file operations have additional identity/sensitivity checks. Python import/AST adapter overhead contributes to cold launch; this is not a cold production-daemon comparison. Strict Rust checks remain mandatory and should not be weakened to match Python speed.
+
+## Reproduce
+
+Run the exact checked-in Rust harness on isolated Linux ARM64:
+
+```text
+cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin compare_python
+rust-experiment/target/debug/compare_python
+```
+
+The new harness is Rust; Python's standard timeit adapter only invokes unchanged legacy `watch.py` function definitions selected by AST and the actual `bridge_queue.BridgeQueue`, without importing live Google Docs dependencies. The Git workload uses the original legacy `run_script` and Rust `installed_recipes::OwnerRecipe` and `runtime_profile::ProfileRunner`. No arbitrary remote code, device access, network, tenant data or new authorization. The harness uses actual `protocol::parse_document`, `queue::Queue`, `read_actions::ReadWorkspace`, and the installed Git recipe. No mock timings. Raw per-sample nanoseconds and CPU/RSS in [JSON](rust-python-20261225.json).
+
+### Interpretation and next refinement
+
+Tested local execution, FIFO queue mechanics and startup advantage is material; Python still wins these narrow warm parser/file tasks. Overall end-to-end live provider performance cannot be attributed to language alone; polling cadence, OAuth and network dominate and are excluded. CI hardware and Android differ. Compare repeated same-operation network-inclusive live receipts independently. Next optimize the strict Rust parsing and file-read measurement while retaining security checks, and separately measure production global gate and verification CPU on the actual tablet only under owner-enrolled read-only scope. Do not claim exactly-once external execution from this benchmark.
