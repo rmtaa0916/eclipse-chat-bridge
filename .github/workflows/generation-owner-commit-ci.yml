@@ -1,0 +1,20 @@
+name: Generation owner transaction
+on:
+  push:
+    branches: ["experiment/generation-owner-commit-20261225"]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 112d7a1fbe0051dbd0d7ea297260558b15567a35
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib generation_activation_certificate_tests
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib managed_transport::tests
