@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "b16e1c86f2f7a93917a75e80357741c8f09bbc07",
-    "incremental_method": "Append public source-focused combined, profile-rotation, MCP and immutable-version gate evidence; separate workflow failure and live verification pending. No private operational details."
+    "incremental_from": "1a29213e5cd5d56cf83ec604fa22a4c1a3dda2b9",
+    "incremental_method": "Append public source-only PRoot layout and exact TTY prompt focused verification plus bounded review reader inconsistency. Production repair pending; no private operational details."
   },
   "nodes": [
     {
@@ -1598,6 +1598,26 @@
       "result": "Focused canonical content/version/CLI checks and shared signed regression gate passed. Existing account, exact installed compatibility, authenticated provider version creation/readback and production deployment remain unverified; no implicit force or authority.",
       "source_commit": "b8d56619b1d02028310db438e3639abfa875cd76",
       "workflow_run": 51781733117
+    },
+    {
+      "id": "evidence:modern-proot-owner-layout-focused",
+      "type": "evidence",
+      "result": "Both owner setup planning and fixture-location now accept only the two canonical known PRoot layouts, require an unambiguous actual root device/inode match, and preserve every per-root and prefix check. Focused ARM64 tests and binary cargo check passed; separate continuity workflow failed.",
+      "source_commit": "430b4acacabe4ea9194e9434855a960744fc9280",
+      "workflow_run": 51798913832
+    },
+    {
+      "id": "evidence:exact-owner-phrase-visible-focused",
+      "type": "evidence",
+      "result": "Release check displays exact required phrase on verified local TTY, preserving cancellation, 120-second timeout, stale input flush, exact digest and signature protections. Focused ARM64 gate passed; separate continuity workflow failed.",
+      "source_commit": "031a7ae27171c6c23abe4214e85be8a02e94dd4a",
+      "workflow_run": 51800446029
+    },
+    {
+      "id": "blocker:combined-review-startup-reader-bound",
+      "type": "blocker",
+      "result": "Static source inspection identifies an inconsistent bounded reader: combined activation review construction permits 64 KiB, but startup exact_private_json uses read_owner_recipe with 24,000-byte cap. A valid larger signed review can fail closed. Repair must use a narrowly bounded canonical reader and retain exact signature/hash and artifact bindings; no truncation, bypass or unsafely replacing signed artifacts.",
+      "source_commit": "1e426543d1f33e0d24f9c628e1546bcab04461a3"
     }
   ],
   "edges": [
@@ -3330,6 +3350,31 @@
       "source": "evidence:reviewed-clasp-immutable-version-focused",
       "target": "proposal:typed-reusable-git-clasp-planner",
       "type": "extends"
+    },
+    {
+      "source": "evidence:modern-proot-owner-layout-focused",
+      "target": "component:android-native-signed-spool-enrollment",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:modern-proot-owner-layout-focused",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:exact-owner-phrase-visible-focused",
+      "target": "component:registered-generation-signed-activation-commit",
+      "type": "supports"
+    },
+    {
+      "source": "blocker:combined-review-startup-reader-bound",
+      "target": "component:registered-generation-signed-activation-commit",
+      "type": "blocks"
+    },
+    {
+      "source": "blocker:combined-review-startup-reader-bound",
+      "target": "evidence:owner-profile-rotation-signed-activation-arm64",
+      "type": "qualifies"
     }
   ]
 }
