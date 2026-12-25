@@ -580,6 +580,24 @@
       "type": "evidence",
       "url": "https://developers.google.com/workspace/docs/api/limits",
       "result": "Staged design, not yet measured live. REST quota 300 reads and 60 writes per minute per user/project; 4s ordinary idle, 3s active minimum, 10s after 10min inactivity; capped intake backoff. Preserve one grant and exact independent observation/readback. Per-provider connection pool reuse and private bounded stage timing."
+    },
+    {
+      "id": "evidence:bridge-adaptive-poll-release-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51704260634",
+      "result": "Exact 951a1a48cedbec8c7b6c20eb939bf59c493aeaa3 candidate: six production lanes and gate successful. 387 library tests passed, 4 ignored; all integration binaries passed. Proptest 4 tests, bounded Loom 1; Kani abstract model verified; Verus 3 verified; Miri 1 pure-model test. Sanitizer fuzz 4,742,703 inputs, 120s actual bounded fuzz, no failure (297.121s including build). Not a proof of end-to-end external execution or actual live latency."
+    },
+    {
+      "id": "evidence:bridge-adaptive-poll-arm64",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51704506928",
+      "result": "Exact worker source on Ubuntu ARM64: cadence/private journal 5/5, controller 1/1, receipt 6/6; both production worker entry points compiled. Linux ARM64 CI, not Android PRoot live proof."
+    },
+    {
+      "id": "evidence:bridge-adaptive-poll-installer",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51704384368",
+      "result": "Installer b831e5a0d2c65a271e4c8e19103f008f7978c6d5, source SHA-256 ab7ebcde4b2dbe2d62bbdc8be6fce4945bc068c65740c7b436f4d5132201011a. 5/5 owner700 identity, symlink, mutation, exact launcher and mode tests each on x86-64 and ARM64. No activation or migration performed in CI."
     }
   ],
   "edges": [
@@ -1112,6 +1130,26 @@
       "source": "evidence:bridge-adaptive-poll-design",
       "target": "component:registered-production-worker",
       "type": "refines"
+    },
+    {
+      "source": "evidence:bridge-adaptive-poll-release-ci",
+      "target": "check:rust-worker-poll",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:bridge-adaptive-poll-arm64",
+      "target": "component:worker",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:bridge-adaptive-poll-installer",
+      "target": "component:registered-production-worker",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:bridge-adaptive-poll-release-ci",
+      "target": "evidence:bridge-adaptive-poll-design",
+      "type": "supports"
     }
   ]
 }
