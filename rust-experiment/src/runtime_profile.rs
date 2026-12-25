@@ -773,13 +773,24 @@ impl ProfileRunner{
     pub(crate) fn reviewed_tool_preflight(&self,cwd:&File,kind:crate::reviewed_tool_execution::PreflightKind,env:&std::collections::BTreeMap<String,String>)->Result<String>{
       self.checked_profile()?;let (alias,args)=kind.command();let (tool,pin)=self.profile.tool_pin(alias)?;
       let request=ToolRequest{id:"local-reviewed-preflight".into(),profile_digest:self.digest.clone(),tool:alias.into(),args,cwd:".".into(),timeout_seconds:15};
-      let fp=request.fingerprint()?;let receipt=supervise_env(&self.profile,tool,&pin,cwd,&request,&fp,None,false,Some(env));
+      let fp=request.fingerprint()?;let receipt=supervise_env(&self.profile,tool,&pin,cwd,&request,&fp,None,false,Some(env),None);
       if receipt.stop!=Stop::Completed||receipt.exit_code!=Some(0)||receipt.truncated||receipt.redacted||receipt.cleanup_incomplete{return Err(Error::Changed)}Ok(receipt.stdout.trim().to_owned())
     }
     pub(crate) fn execute_production_reviewed_tool(&mut self,permit:crate::production_dispatch::ReviewedToolRunPermit,doc:&str,grant:&str,request:&ToolRequest,binding:&str,scope:&str,cwd:File,env:&std::collections::BTreeMap<String,String>)->Result<ToolReceipt>{
       if !permit.matches(grant,binding,scope){return Err(Error::GrantMismatch)}
       self.verify_scoped_recipe_approved(doc,grant,request,binding,scope,permit.expires())?;
-      self.execute_bound_cwd_env(doc,request,None,Some(binding),Some(scope),Some(cwd),None,Some(env))
+      self.execute_bound_cwd_env(doc,request,None,Some(binding),Some(scope),Some(cwd),None,Some(env),None)
+    }
+    /// Exact owner-reviewed or explicitly trusted signed inline source is
+    /// consumed only after the same production one-use permit. The sealed
+    /// data fd is interpreter stdin, never an executable memfd.
+    pub(crate) fn execute_production_workspace_script(&mut self,permit:crate::production_dispatch::ReviewedToolRunPermit,doc:&str,grant:&str,request:&ToolRequest,binding:&str,scope:&str,cwd:File,snapshot:crate::trusted_workspace_script::Snapshot,script_sha:&str,limits:crate::trusted_workspace_script::Limits)->Result<ToolReceipt>{
+      if !permit.matches(grant,binding,scope)||!limits.valid(){return Err(Error::GrantMismatch)}
+      self.verify_scoped_recipe_approved(doc,grant,request,binding,scope,permit.expires())?;
+      let input=snapshot.into_stdin(script_sha).map_err(|_|Error::Changed)?;
+      // No provider credential environment may be selected for scripts.
+      let env=std::collections::BTreeMap::new();
+      self.execute_bound_cwd_env(doc,request,None,Some(binding),Some(scope),Some(cwd),None,Some(&env),Some((input,limits)))
     }
     pub fn execute(&mut self,doc:&str,request:&ToolRequest)->Result<ToolReceipt>{
         self.execute_bound(doc,request,None,None,None)
@@ -788,9 +799,9 @@ impl ProfileRunner{
         self.execute_bound_cwd(doc,request,native_hash,recipe_digest,scope,None,None)
     }
     fn execute_bound_cwd(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>,checkpoint:Option<&crate::checkpoint_guard::CheckedCheckpoint>)->Result<ToolReceipt>{
-        self.execute_bound_cwd_env(doc,request,native_hash,recipe_digest,scope,external,checkpoint,None)
+        self.execute_bound_cwd_env(doc,request,native_hash,recipe_digest,scope,external,checkpoint,None,None)
     }
-    fn execute_bound_cwd_env(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>,checkpoint:Option<&crate::checkpoint_guard::CheckedCheckpoint>,env:Option<&std::collections::BTreeMap<String,String>>)->Result<ToolReceipt>{
+    fn execute_bound_cwd_env(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>,checkpoint:Option<&crate::checkpoint_guard::CheckedCheckpoint>,env:Option<&std::collections::BTreeMap<String,String>>,script:Option<(File,crate::trusted_workspace_script::Limits)>)->Result<ToolReceipt>{
         if doc!=self.doc{return Err(Error::WrongDocument)}
         let fp=bound_fingerprint(request,native_hash,recipe_digest,scope)?;
         if request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
@@ -813,7 +824,7 @@ impl ProfileRunner{
         if tx.execute("UPDATE grants SET state='RUNNING' WHERE id=?1 AND state='APPROVED'",[&request.id])?!=1{return Err(Error::Consumed)}
         tx.commit()?;
         // Actual command arguments are loaded from the local stored approval.
-        let mut receipt=supervise_env(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None},checkpoint.is_some_and(|c|c.is_git()),env);
+        let mut receipt=supervise_env(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None},checkpoint.is_some_and(|c|c.is_git()),env,script);
         // A changed checkpoint after launch is uncertain, never a successful terminal receipt or replay.
         if let Some(c)=checkpoint{c.verify_after().map_err(|_|Error::Uncertain)?;c.verify_pinned_cwd(&cwd).map_err(|_|Error::Uncertain)?;}
         receipt.native_artifact_sha256=native_hash.map(str::to_owned);
@@ -939,8 +950,8 @@ fn bounded_lossy(data:&[u8],max:usize)->(String,bool){
     if truncated{let mut n=max;while !s.is_char_boundary(n){n-=1}s.truncate(n)}
     (s,truncated)
 }
-fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>,fixed_linked_git:bool)->ToolReceipt{supervise_env(profile,tool,pin,cwd,local,fp,production_grant,fixed_linked_git,None)}
-fn supervise_env(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>,fixed_linked_git:bool,env:Option<&std::collections::BTreeMap<String,String>>)->ToolReceipt{
+fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>,fixed_linked_git:bool)->ToolReceipt{supervise_env(profile,tool,pin,cwd,local,fp,production_grant,fixed_linked_git,None,None)}
+fn supervise_env(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>,fixed_linked_git:bool,env:Option<&std::collections::BTreeMap<String,String>>,script:Option<(File,crate::trusted_workspace_script::Limits)>)->ToolReceipt{
     let start=Instant::now();
     let mut receipt=ToolReceipt{id:local.id.clone(),fingerprint:fp.into(),profile_digest:local.profile_digest.clone(),
         tool:local.tool.clone(),stop:Stop::SpawnError,exit_code:None,signal:None,elapsed_ms:0,stdout:String::new(),stderr:String::new(),
@@ -951,11 +962,15 @@ fn supervise_env(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,loc
     // intentionally leaks ONLY the approved executable descriptor to the child.
     let execfd=pin.as_raw_fd();let cwd_fd=cwd.as_raw_fd();
     let mut cmd=Command::new(format!("/proc/self/fd/{execfd}"));
-    cmd.arg0(&tool.file.path).args(&local.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    let (input,script_limits)=match script{Some((input,limits))=>(Stdio::from(input),Some(limits)),None=>(Stdio::null(),None)};
+    let script_timeout=local.timeout_seconds;let is_script=script_limits.is_some();
+    cmd.arg0(&tool.file.path).args(&local.args).stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     if profile.apply_env(&mut cmd).is_err(){return receipt}
     if let Some(env)=env{cmd.env_remove("HOME").env_remove("XDG_CONFIG_HOME");for(k,v)in env{if !matches!(k.as_str(),"GH_CONFIG_DIR"|"GH_HOST"|"GH_PROMPT_DISABLED"|"GIT_TERMINAL_PROMPT"|"GIT_CONFIG_NOSYSTEM"|"GIT_CONFIG_GLOBAL"|"GIT_CONFIG_SYSTEM"){return receipt}cmd.env(k,v);}}
     if fixed_linked_git{cmd.env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_ATTR_NOSYSTEM","1").env("GIT_OPTIONAL_LOCKS","0").env("GIT_NO_LAZY_FETCH","1").env("GIT_ALLOW_PROTOCOL","").env("GIT_TERMINAL_PROMPT","0").env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS").env("GIT_NO_REPLACE_OBJECTS","1").env_remove("GIT_DIR").env_remove("GIT_COMMON_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE").env_remove("GIT_OBJECT_DIRECTORY").env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");}
+    if is_script{for name in ["HOME","XDG_CONFIG_HOME","GH_TOKEN","GITHUB_TOKEN","GOOGLE_APPLICATION_CREDENTIALS","BASH_ENV","ENV","PYTHONSTARTUP","NODE_OPTIONS","LD_PRELOAD"]{cmd.env_remove(name);}}
     unsafe{cmd.pre_exec(move||{
+        if let Some(limits)=&script_limits{limits.apply(script_timeout)?;}
         if libc::fchdir(cwd_fd)!=0{return Err(io::Error::last_os_error())}
         let flags=libc::fcntl(execfd,libc::F_GETFD);
         if flags<0||libc::fcntl(execfd,libc::F_SETFD,flags&!libc::FD_CLOEXEC)<0{return Err(io::Error::last_os_error())}
