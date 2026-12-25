@@ -1645,6 +1645,54 @@
       "type": "blocker",
       "result": "Static source: the native signed grant is durably bound before publication; missing authenticated response leads to uncertain hold. Worker exits on generic unresolved hold after exact receipt recovery, taking managed transport down. Future status-only recovery must not admit or dispatch new work while holding uncertain effects.",
       "source_commit": "e22bf12d497d5bfd85b2e52299a663f5fc296b72"
+    },
+    {
+      "id": "evidence:native-ipc-no-replace-cross-runtime-source",
+      "type": "evidence",
+      "result": "Native IPC grant and ACK publisher uses pinned-dir no-replace atomic rename; focused exact collision/ACK test and combined worker compile passed. No clobbering fallback. Cross-runtime verification must independently lstat native files; PRoot metadata alone is insufficient.",
+      "source_commit": "e95a83f90b89371b2f04a3ddb9e7f2cffc571340",
+      "workflow_run": 51813603956
+    },
+    {
+      "id": "evidence:second-signed-artifact-repair-continuity",
+      "type": "evidence",
+      "result": "Second artifact proof chains original scope+commit and exact first repair, correction limited to visual artifact/launcher. Scope and held records unchanged; worker keeps managed status/recovery alive on Hold while refusing new execution. Focused chain/hold/worker checks passed.",
+      "source_commit": "e95a83f90b89371b2f04a3ddb9e7f2cffc571340",
+      "workflow_run": 51813603956
+    },
+    {
+      "id": "evidence:second-repair-original-discovery-lock",
+      "type": "evidence",
+      "result": "Helper-only correction selects original shared discovery owner lock rather than generation sibling; focused ARM64 helper test passed; production visual source remains unchanged.",
+      "source_commit": "dc7f3588db4f72f34154d4e2bc326e7240a1e3eb",
+      "workflow_run": 51815056443
+    },
+    {
+      "id": "evidence:linked-expired-native-read-retirement-source",
+      "type": "evidence",
+      "result": "Separate owner-local exact expired-read retirement verifies signed grant, physical link identity without following, absence of native claims/receipt, exact approval, and durable signed failed receipt without target execution. Historical symlink and signed evidence retained. Not a blanket replay or grant expansion.",
+      "source_commit": "0b0a2d868473e9db513847c370389c7b60a8f782"
+    },
+    {
+      "id": "evidence:native-same-rights-renewal-focused",
+      "type": "evidence",
+      "result": "Focused ARM64 native same-rights policy successor validation, authenticated old digest ACK retention and enroll/dispatch compilation passed. Stages fresh private IPC with unchanged keys/roots/journal and retains historical records; actual owner activation pending.",
+      "source_commit": "423434d52361f4b44ee0f7baaf0ca8556841b04d",
+      "workflow_run": 51817989381
+    },
+    {
+      "id": "evidence:typed-capability-admission-race-focused",
+      "type": "evidence",
+      "result": "Focused ARM64 typed busy/expiry vs integrity tests, existing actual reusable capability shared gate and worker compile passed. Ordinary contention/expiry deferral preserves no new permit; actual specific transient shutdown cause not established. Source staged, not deployed.",
+      "source_commit": "e4aec4e6f36281cb493778d23aecd0ce085cad14",
+      "workflow_run": 51818061300
+    },
+    {
+      "id": "evidence:trusted-owner-workspace-scripts-partial-ci",
+      "type": "evidence",
+      "result": "Separately owner-enrolled named reviewed scripts and explicit trusted-user-level inline scripts with bounded interpreter and sealed data stdin; no PRoot filesystem/network sandbox claim. ARM64 cargo check and script unit tests passed; real shared-gate test failed. Not ready for activation or scope expansion.",
+      "source_commit": "3ceb55a5c815099b850cc34594c9ee4985667534",
+      "workflow_run": 51818084053
     }
   ],
   "edges": [
@@ -3437,6 +3485,66 @@
       "source": "blocker:native-spool-hold-worker-exit",
       "target": "component:android-native-signed-spool-enrollment",
       "type": "blocks"
+    },
+    {
+      "source": "evidence:native-ipc-no-replace-cross-runtime-source",
+      "target": "component:android-native-shared-issuer",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:native-ipc-no-replace-cross-runtime-source",
+      "target": "blocker:native-spool-hold-worker-exit",
+      "type": "addresses"
+    },
+    {
+      "source": "evidence:second-signed-artifact-repair-continuity",
+      "target": "component:registered-generation-signed-activation-commit",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:second-signed-artifact-repair-continuity",
+      "target": "blocker:native-spool-hold-worker-exit",
+      "type": "addresses"
+    },
+    {
+      "source": "evidence:second-repair-original-discovery-lock",
+      "target": "evidence:second-signed-artifact-repair-continuity",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:linked-expired-native-read-retirement-source",
+      "target": "component:android-native-shared-issuer",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:linked-expired-native-read-retirement-source",
+      "target": "blocker:native-spool-hold-worker-exit",
+      "type": "addresses"
+    },
+    {
+      "source": "evidence:native-same-rights-renewal-focused",
+      "target": "component:android-native-signed-spool-enrollment",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:native-same-rights-renewal-focused",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:typed-capability-admission-race-focused",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:typed-capability-admission-race-focused",
+      "target": "blocker:native-spool-hold-worker-exit",
+      "type": "qualifies"
+    },
+    {
+      "source": "evidence:trusted-owner-workspace-scripts-partial-ci",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "qualifies"
     }
   ]
 }
