@@ -1,0 +1,31 @@
+name: Native POSIX filesystem fixture only (not production authorization)
+on:
+  push:
+    branches: [experiment/native-termux-fs-20261225]
+    paths:
+      - rust-experiment/tests/native_termux_fs.rs
+      - .github/workflows/native-termux-fs-ci.yml
+permissions:
+  contents: read
+concurrency:
+  group: native-termux-fs-ci
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Test native POSIX filesystem primitives in temporary non-secret fixture
+        working-directory: rust-experiment
+        run: cargo test --locked --test native_termux_fs -- --nocapture
