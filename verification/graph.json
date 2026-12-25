@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "548580efb1711c71f3ee8f7109c11ded2e2109bf",
-    "incremental_method": "Stable-ID append verified native reusable capability, owner capability, signed typed transport, exact direct receipt ACK, two-generation retained history and linked-worktree preflight evidence. Update prior blocker evidence only with newer observed state; separate staging, actual dependency preparation, remote status-only abandonment and pending live activation. No private request, endpoint, pin, path or carrier records."
+    "incremental_from": "cf67653fa599054fee0fc7a8f0ccb1e1a4cd50b3",
+    "incremental_method": "Append verified focused gate evidence and independent client bootstrap; preserve broad regression and tablet activation blockers; no private operational identifiers or data."
   },
   "nodes": [
     {
@@ -1541,6 +1541,32 @@
       "id": "decision:matched-live-transport-comparison-pending",
       "type": "decision",
       "result": "No additional paid service or API cost. Equivalent production path latency/throughput/CPU/memory comparison remains pending actual activated and verified command/receipt paths; isolated or non-equivalent workloads cannot establish a matched production benchmark."
+    },
+    {
+      "id": "evidence:combined-capability-first-generation-focused-arm64",
+      "type": "evidence",
+      "result": "Focused ARM64 combined first-generation gate passed (23 focused tests plus six production binary builds; one checkpoint ignored). Native reusable signed classes, trusted Git/Rust artifacts, two-generation history, linked checkpoint, exact six-binding release checker and native adapter tested. Direct ACK filter matched zero in this run; previous separate ACK evidence retained. Separate continuity workflow failed; no full-suite or tablet activation claim.",
+      "source_commit": "a1a8fb57dc42fbaafe0cf50a5d4e4ce08bd0008d",
+      "workflow_run": 51780446760
+    },
+    {
+      "id": "evidence:reusable-checkpoint-build-focused-arm64",
+      "type": "evidence",
+      "result": "Focused shared HTTPS gate passed: four Git, two Rust artifact, two Node checkpoint tasks in synthetic signed fixtures; source/dependency drift and unapproved Vite refused. No actual tablet activation or authenticated deployment. Separate continuity workflow failed; not a comprehensive green release.",
+      "source_commit": "2391b05fd11d452ff1c09f7f1e8a24b7edca594d",
+      "workflow_run": 51780693265
+    },
+    {
+      "id": "evidence:gemini-independent-client-bootstrap-focused",
+      "type": "evidence",
+      "result": "Isolated Gemini-only client bootstrap passed two focused ARM64 key separation/idempotence/provider refusal tests; separate continuity workflow failed. No public HTTPS provider enrollment, MCP integration or live execution proven. Gemini key and owner-reviewed transport scope must remain distinct.",
+      "source_commit": "86f9c56be6d98e32774c9c1609dd27b16aaf99a6",
+      "workflow_run": 51780739405
+    },
+    {
+      "id": "decision:transport-renewal-distinct-from-action-scope",
+      "type": "decision",
+      "result": "Transport renewal does not extend action authorization. First combined generation scope cannot exceed inherited owner-reviewed registry expiry; renewed scope requires explicit owner review. No implicit permission expansion."
     }
   ],
   "edges": [
@@ -3202,6 +3228,41 @@
     {
       "source": "decision:matched-live-transport-comparison-pending",
       "target": "evidence:registered-live-paired-benchmark",
+      "type": "constrains"
+    },
+    {
+      "source": "evidence:combined-capability-first-generation-focused-arm64",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "verifies"
+    },
+    {
+      "source": "evidence:combined-capability-first-generation-focused-arm64",
+      "target": "component:retained-two-generation-receipt-chain",
+      "type": "verifies"
+    },
+    {
+      "source": "evidence:reusable-checkpoint-build-focused-arm64",
+      "target": "evidence:successor-linked-worktree-preflight-ci",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:reusable-checkpoint-build-focused-arm64",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "verifies"
+    },
+    {
+      "source": "evidence:gemini-independent-client-bootstrap-focused",
+      "target": "component:typed-native-https-selector",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:gemini-independent-client-bootstrap-focused",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "requires"
+    },
+    {
+      "source": "decision:transport-renewal-distinct-from-action-scope",
+      "target": "component:owner-reusable-capability-classes",
       "type": "constrains"
     }
   ]
