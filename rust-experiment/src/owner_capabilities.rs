@@ -468,6 +468,36 @@ impl CapabilityPolicy{
   let mut bad=additions.clone();if let CapabilityClass::TrustedInlineWorkspaceScript{interpreters,..}=&mut bad[0].class{interpreters.insert(Interpreter::Node);}assert!(old.script_expansion_policy(&bad,&routes,&roots,&profiles,n).is_err());
   let mut altered=new.policy.clone();altered.rules[0].capability_id="changed-old-rule".into();let bad_path=base.join("altered.json");let raw=serde_json::to_vec(&altered).unwrap();write(&bad_path,&raw);let other=CapabilityPolicy::load(&bad_path,&sha(&raw),&routes,&roots).unwrap();assert!(old.verify_script_scope_expansion(&other,&routes,&roots,&profiles).is_err());
  }
+ #[test]fn explicit_fixed_artifact_supplement_preserves_profile_rules_expiry_and_requires_exact_pin(){
+  use std::os::unix::fs::{DirBuilderExt,PermissionsExt};use crate::{runtime_profile::{RuntimeProfile,ReviewedPath,ReviewedTool,ProfileRunner,FIXED_GITHUB_ARTIFACT_ALIAS},capability_tool_adapters::{ExecutionBoundary,ToolCategory,ToolScope},protocol::Protocol};
+  let mut nonce=[0;8];getrandom::getrandom(&mut nonce).unwrap();let base=std::env::temp_dir().canonicalize().unwrap().join(format!("artifact-supplement-{}",sha(&nonce)));
+  let mkdir=|p:&Path|fs::DirBuilder::new().mode(0o700).create(p).unwrap();mkdir(&base);struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(base.clone());
+  let root=base.join("project");mkdir(&root);let profiles=base.join("profiles");mkdir(&profiles);let gh=base.join("gh");mkdir(&gh);
+  let write=|p:&Path,b:&[u8]|OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).unwrap().write_all(b).unwrap();
+  write(&gh.join("hosts.yml"),b"synthetic account metadata; not a token");
+  let path=|p:&str|ReviewedPath{path:PathBuf::from(p),canonical:PathBuf::from(p).canonicalize().unwrap()};
+  let tool=path("/usr/bin/git");let profile=RuntimeProfile::review_local("artifact-profile",&[path("/usr/bin")],&[],None,&[ReviewedTool{alias:"git".into(),executable:tool.clone()},ReviewedTool{alias:"gh".into(),executable:tool.clone()}]).unwrap();
+  let routes=LocalReviewRoutes::new("artifact-profile-chat-doc","artifact-profile-gemini-doc").unwrap();let runner_root=profiles.join("rust-runtime-chatgpt");
+  let mut runner=ProfileRunner::create(&runner_root,routes.doc_for(Protocol::Chatgpt),profile).unwrap();let pd=runner.profile_digest().to_owned();
+  let config=base.join("owner-config.json");let value=serde_json::json!({"schema_version":1,"gh_executable":tool.canonical,"gh_executable_sha256":runner.verified_tool_sha256("gh").unwrap(),"gh_config_dir":gh,"expected_login":"fixture-user"});
+  let bytes=serde_json::to_vec(&value).unwrap();write(&config,&bytes);let cfg_sha=sha(&bytes);
+  let artifact=base.join("trusted_rust_github_artifact_fetch");fs::copy("/usr/bin/true",&artifact).unwrap();fs::set_permissions(&artifact,fs::Permissions::from_mode(0o700)).unwrap();let artifact_sha=sha(&fs::read(&artifact).unwrap());
+  let source=base.join("trusted_rust_github_artifact_fetch.rs");let source_raw=b"// synthetic pin evidence only";write(&source,source_raw);
+  let rp=base.join("roots.json");write(&rp,&serde_json::to_vec(&serde_json::json!({"schema_version":1,"roots":[{"alias":"project-fixture","path":root,"virtual_root":"/root/projects/project","profile_digests":[pd.clone()]}]})).unwrap());
+  let roots=RootPolicy::load_private(&rp).unwrap();let n=now().unwrap();
+  let old_rule=CapabilityRule{capability_id:"reviewed-tool".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),class:CapabilityClass::ReviewedTool{scope:ToolScope{execution_boundary:ExecutionBoundary::TrustedUserLevel,build_checkpoints:BTreeSet::new(),root_alias:"project-fixture".into(),profile_digest:pd.clone(),categories:[ToolCategory::GitHistory].into_iter().collect(),git_destination:None,clasp_destination:None,build_tasks:BTreeSet::new()},credentials:Default::default()}};
+  let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+300,rules:vec![old_rule.clone()]};
+  let oldp=base.join("old.json");let raw=serde_json::to_vec(&p).unwrap();write(&oldp,&raw);let old=CapabilityPolicy::load(&oldp,&sha(&raw),&routes,&roots).unwrap();
+  let additions=vec![CapabilityRule{capability_id:"github-artifact-fetch".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),class:CapabilityClass::TrustedRustArtifact{execution_boundary:ExecutionBoundary::TrustedUserLevel,profile_digest:pd.clone(),artifact:FIXED_GITHUB_ARTIFACT_ALIAS.into(),artifact_path:artifact.clone(),artifact_sha256:artifact_sha,source_file:source,source_sha256:sha(source_raw),cwd_prefixes:vec![String::new()],arguments:vec![ArgumentBound::Literal{choices:vec![config.to_str().unwrap().into()]},ArgumentBound::Literal{choices:vec![cfg_sha.clone()]},ArgumentBound::GitHubRepository,ArgumentBound::Integer{min:1,max:i64::MAX},ArgumentBound::Sha256,ArgumentBound::Integer{min:1,max:64*1024*1024}],timeout_seconds:60}}];
+  let candidate_path=base.join("new.json");let digest=old.stage_script_scope_expansion(&candidate_path,&additions,&routes,&roots,&profiles).unwrap();let new=CapabilityPolicy::load(&candidate_path,&digest,&routes,&roots).unwrap();
+  assert!(old.verify_script_scope_expansion(&new,&routes,&roots,&profiles).is_ok());assert_eq!(new.policy.rules[0],old_rule);assert_eq!(new.policy.expires_at,p.expires_at);assert_eq!(runner.profile_digest(),pd);
+  let mut bad=additions.clone();if let CapabilityClass::TrustedRustArtifact{arguments,..}=&mut bad[0].class{arguments[2]=ArgumentBound::Literal{choices:vec!["one/repo".into()]}}assert!(old.script_expansion_policy(&bad,&routes,&roots,&profiles,n).is_err());
+  let request=CapabilityRequest{schema_version:1,id:"artifact-fixture-request".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),policy_sha256:digest,capability_id:"github-artifact-fetch".into(),issued_at:n,expires_at:n+60,action:CapabilityAction::TrustedRustArtifact{relative_cwd:String::new(),argv:vec![config.to_str().unwrap().into(),cfg_sha,"independent/repo".into(),"42".into(),"a".repeat(64),"1024".into()],timeout_seconds:60}};
+  let admission=new.authorize(Protocol::Chatgpt,&request,&routes,&roots).unwrap();assert!(admission.verify_fixed_github_artifact(&runner).is_ok());
+  assert!(runner.verify_reviewed_tool_hash(FIXED_GITHUB_ARTIFACT_ALIAS).is_err());runner.bind_fixed_github_artifact(&admission).unwrap();
+  assert!(runner.verify_reviewed_tool_hash(FIXED_GITHUB_ARTIFACT_ALIAS).is_err());assert_eq!(runner.profile_digest(),pd);assert!(runner.bind_fixed_github_artifact(&admission).is_err());
+  fs::write(&config,b"changed").unwrap();assert!(admission.verify_fixed_github_artifact(&runner).is_err());
+ }
  #[test]fn same_rights_renewal_changes_only_native_policy_reference_and_expiry(){
   use std::os::unix::fs::DirBuilderExt;
   let mut nonce=[0;8];getrandom::getrandom(&mut nonce).unwrap();let base=std::env::temp_dir().canonicalize().unwrap().join(format!("renew-capability-{}",sha(&nonce)));fs::DirBuilder::new().mode(0o700).create(&base).unwrap();struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(base.clone());
