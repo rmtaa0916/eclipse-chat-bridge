@@ -722,6 +722,7 @@ impl ProfileRunner{
         let (tool,pin)=self.profile.tool_pin(&request.tool)?;
         let sealed=native_hash.map(|expected|seal_native_image(tool,&pin,expected)).transpose()?;
         let exec=sealed.as_ref().unwrap_or(&pin);
+        let production=external.is_some()&&scope.is_some()&&recipe_digest.is_some();
         let cwd=match external{Some(c)=>{exact_cwd(&c,&c)?;c},None=>self.cwd_pin(&request.cwd)?};
         if let Some(c)=checkpoint{c.verify_pinned_cwd(&cwd).map_err(|_|Error::Changed)?;c.verify_after().map_err(|_|Error::Changed)?;}
         let now=unix_now()?;
@@ -736,7 +737,7 @@ impl ProfileRunner{
         if tx.execute("UPDATE grants SET state='RUNNING' WHERE id=?1 AND state='APPROVED'",[&request.id])?!=1{return Err(Error::Consumed)}
         tx.commit()?;
         // Actual command arguments are loaded from the local stored approval.
-        let mut receipt=supervise(&self.profile,tool,exec,&cwd,&local,&fp);
+        let mut receipt=supervise(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None});
         // A changed checkpoint after launch is uncertain, never a successful terminal receipt or replay.
         if let Some(c)=checkpoint{c.verify_after().map_err(|_|Error::Uncertain)?;c.verify_pinned_cwd(&cwd).map_err(|_|Error::Uncertain)?;}
         receipt.native_artifact_sha256=native_hash.map(str::to_owned);
@@ -821,7 +822,7 @@ pub(crate) fn execute_production_native(permit:crate::production_dispatch::Nativ
     let local=prepared.selection.task.tool_request()?;
     let tool=prepared.profile.tools.iter().find(|t|t.alias==local.tool).ok_or(Error::GrantMismatch)?;
     if tool.sha256!=prepared.selection.task.artifact_sha256{return Err(Error::GrantMismatch)}
-    let mut receipt=supervise(&prepared.profile,tool,&prepared.image,&prepared.cwd,&local,&prepared.selection.request_fingerprint);
+    let mut receipt=supervise(&prepared.profile,tool,&prepared.image,&prepared.cwd,&local,&prepared.selection.request_fingerprint,Some(prepared.selection.grant_id()));
     receipt.native_artifact_sha256=Some(prepared.selection.task.artifact_sha256.clone());
     Ok(receipt)
 }
@@ -862,7 +863,7 @@ fn bounded_lossy(data:&[u8],max:usize)->(String,bool){
     if truncated{let mut n=max;while !s.is_char_boundary(n){n-=1}s.truncate(n)}
     (s,truncated)
 }
-fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str)->ToolReceipt{
+fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>)->ToolReceipt{
     let start=Instant::now();
     let mut receipt=ToolReceipt{id:local.id.clone(),fingerprint:fp.into(),profile_digest:local.profile_digest.clone(),
         tool:local.tool.clone(),stop:Stop::SpawnError,exit_code:None,signal:None,elapsed_ms:0,stdout:String::new(),stderr:String::new(),
@@ -882,9 +883,10 @@ fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&
         Ok(())
     });}
     let mut child=match cmd.spawn(){Ok(c)=>c,Err(_)=>return receipt};
+    let notice=production_grant.and_then(|grant|crate::android_notifications::ExecutionLifecycle::started(grant,fp));
     let mut stdout=child.stdout.take().expect("stdout configured");let mut stderr=child.stderr.take().expect("stderr configured");
     if nonblocking(&stdout).is_err()||nonblocking(&stderr).is_err(){
-        let (code,signal,_)=terminate(&mut child);receipt.exit_code=code;receipt.signal=signal;receipt.stop=Stop::SupervisionError;return receipt
+        let (code,signal,_)=terminate(&mut child);receipt.exit_code=code;receipt.signal=signal;receipt.stop=Stop::SupervisionError;if let Some(n)=notice{n.finished(false);}return receipt
     }
     let mut out=Vec::new();let mut err=Vec::new();let mut count=0;let mut oe=false;let mut ee=false;
     let stop=loop{
@@ -915,6 +917,7 @@ fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&
         let (a,ta)=bounded_lossy(&out,MAX_OUTPUT);let (b,tb)=bounded_lossy(&err,MAX_OUTPUT-a.len());
         receipt.stdout=a;receipt.stderr=b;receipt.truncated|=ta||tb;
     }
+    if let Some(n)=notice{n.finished(receipt.stop==Stop::Completed&&receipt.exit_code==Some(0)&&!receipt.cleanup_incomplete);}
     receipt
 }
 
