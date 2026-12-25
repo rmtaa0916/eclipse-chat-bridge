@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "49c28028f1d80dbbe8c5e80704ccd463ec9a4286",
-    "incremental_method": "Update existing stable evidence node with completed exact combined focused gate (overlapping filters not summed); no device activation claim."
+    "incremental_from": "ee4561ea20b929785aff03b278dc8c7bab836f89",
+    "incremental_method": "Add verified focused generation startup gate, scoped owner-local supervisor and fresh monitoring recovery evidence. Distinguish active end-to-end capture from unverified exact owner lineage and no boot auto-start."
   },
   "nodes": [
     {
@@ -1359,6 +1359,57 @@
       "type": "evidence",
       "result": "Combined managed generation service candidate 8e5c23a349b137fc755054c76a5597974336a210 staged over verified 910001b, with historical auth/status-only routing, managed child and active status path integration. Focused CI passed: 3 selector/rebind, 8 renewal and 8 overlapping generation-filter executions (not disjoint or summed); four production binaries cargo check passed. Separate existing carrier rebind, actual tablet test and final owner activation remain outstanding. No production deployment.",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51757245653"
+    },
+    {
+      "id": "component:registered-generation-signed-activation-commit",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/production_controller.rs"
+      ],
+      "result": "Candidate startup gate requires prior pinned-server signed owner review and final activation commit before opening new generation queue/ingress. Exact manifest, scopes, ingress descriptor, candidate executable and activated launcher are bound; approval/commit historical order enforced. Absent, stale-at-commit or altered marker refuses. No proof of kernel executing image on PRoot. Candidate not activated."
+    },
+    {
+      "id": "evidence:registered-generation-signed-activation-commit-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51760119847",
+      "result": "Exact candidate cf39f96fc1ea1ce488c152c5ae7f4f966a431e91: three focused tests and worker, transport and release binaries compiled on native ARM64 and x86. No owner activation, no device evidence."
+    },
+    {
+      "id": "component:coldwatch-fixed-owner-supervised-maintenance",
+      "type": "component",
+      "risk": "high",
+      "paths": [
+        "rust-experiment/src/bin/coldwatch_fixed_maintenance.rs",
+        "rust-experiment/tools/coldwatch_native_bootstrap.rs"
+      ],
+      "result": "Dedicated native runit service owns existing approved application capture separately from bounded Bridge child groups. Exact application checkpoint, dependency digests, prior policy settings, private config metadata, zero competing capture and both locks precede owner-local exact service creation. Bounded private rotating logs. The service does not expand existing remote Bridge authority."
+    },
+    {
+      "id": "evidence:coldwatch-fixed-owner-supervised-maintenance-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51762596959",
+      "result": "Exact bootstrap stage e4b322b168ddbef4b592be2652a39678f7863a4e: three maintenance tests and one native bootstrap parser test on each architecture; standalone optimized compile and maintenance compile. Actual native setup initially refused existing log permissions, ownership/link/canonical checks otherwise passed; only two owner-owned legacy logs made private via descriptor-verified mode correction."
+    },
+    {
+      "id": "evidence:coldwatch-actual-supervised-capture-restored",
+      "type": "evidence",
+      "result": "Actual owner-reviewed dedicated service created and running, capture and logging services running; worker/application startup and upload markers verified. Fresh monitoring record independently confirmed end-to-end in authoritative destination. Existing PRoot classifier reported zero exact and one other-watch candidate, so exact process ownership is not verified; no duplicate or restart attempted. Current service left running. Boot auto-start intentionally disabled and unexpected exit requests stop rather than uncontrolled restart."
+    },
+    {
+      "id": "component:coldwatch-native-readonly-lineage",
+      "type": "component",
+      "risk": "medium",
+      "paths": [
+        "rust-experiment/tools/coldwatch_native_lineage.rs"
+      ],
+      "result": "Read-only candidate verifies exact existing runit entry, stable service PID/start and parent chain, exact Python argv and virtual or backing-root cwd/argv path. Separately reports kernel image identity. Ambiguous loader representation or another watch candidate remains unverified; no mutation, no authority expansion or relaxation of duplicate checks."
+    },
+    {
+      "id": "evidence:coldwatch-native-readonly-lineage-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51763800307",
+      "result": "Exact staged fb6b43ea02c15cf6e1ed5dd60a945cf04fb65398: two tests per ARM64/x86 and optimized warnings-denied compile. Not run on active tablet; exact owner lineage remains unverified."
     }
   ],
   "edges": [
@@ -2820,6 +2871,56 @@
     {
       "source": "evidence:registered-generation-managed-service-candidate",
       "target": "evidence:registered-generation-worker-routing-ci",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-generation-signed-activation-commit",
+      "target": "component:registered-generation-worker-routing",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-generation-signed-activation-commit",
+      "target": "component:registered-generation-signed-historical-status-rebind",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:registered-generation-signed-activation-commit-ci",
+      "target": "component:registered-generation-signed-activation-commit",
+      "type": "supports"
+    },
+    {
+      "source": "component:coldwatch-fixed-owner-supervised-maintenance",
+      "target": "component:worker",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:coldwatch-fixed-owner-supervised-maintenance-ci",
+      "target": "component:coldwatch-fixed-owner-supervised-maintenance",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:coldwatch-actual-supervised-capture-restored",
+      "target": "component:coldwatch-fixed-owner-supervised-maintenance",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:coldwatch-actual-supervised-capture-restored",
+      "target": "evidence:coldwatch-fixed-owner-supervised-maintenance-ci",
+      "type": "requires"
+    },
+    {
+      "source": "component:coldwatch-native-readonly-lineage",
+      "target": "component:coldwatch-fixed-owner-supervised-maintenance",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:coldwatch-native-readonly-lineage-ci",
+      "target": "component:coldwatch-native-readonly-lineage",
+      "type": "supports"
+    },
+    {
+      "source": "component:coldwatch-native-readonly-lineage",
+      "target": "evidence:coldwatch-actual-supervised-capture-restored",
       "type": "requires"
     }
   ]
