@@ -111,14 +111,9 @@ fn read_scope_probe(root:&Path)->io::Result<bool>{
     symlink("nested",workspace.join("intermediate-link"))?;
     symlink("../outside-synthetic.txt",workspace.join("escape-link"))?;
     let bound=openat2(&workspace,O_DIRECTORY)?;
-    let dir=open_relative(&bound,b"nested",O_DIRECTORY,true)?;
-    if !dir.metadata()?.is_dir(){return Err(io::Error::other("unexpected synthetic directory type"));}
-    let pin=open_relative(&bound,b"nested/synthetic.txt",O_PATH,true)?;
-    let before=md(&pin)?;
-    let readable=File::open(format!("/proc/self/fd/{}",pin.as_raw_fd()))?;
-    let mut ok=comparison("read-scope","pinned-procfd",&before,&md(&readable)?);
-    ok&=read_all(&readable,before.len,MAX)?==b"ordinary synthetic data";
-    ok&=comparison("read-scope","procfd-after-read",&before,&md(&readable)?);
+    let mut ok=true;
+    // Report the confinement negatives before trying procfd reopen; even a
+    // separate procfs failure must not prevent detecting ignored resolve flags.
     for(role,rel,flags)in [
         ("final-link",b"final-link".as_slice(),O_PATH),
         ("intermediate-link",b"intermediate-link/synthetic.txt".as_slice(),O_PATH),
@@ -130,6 +125,14 @@ fn read_scope_probe(root:&Path)->io::Result<bool>{
         println!("check=read-scope role={role} refused={refused}");
         ok&=refused;
     }
+    let dir=open_relative(&bound,b"nested",O_DIRECTORY,true)?;
+    if !dir.metadata()?.is_dir(){return Err(io::Error::other("unexpected synthetic directory type"));}
+    let pin=open_relative(&bound,b"nested/synthetic.txt",O_PATH,true)?;
+    let before=md(&pin)?;
+    let readable=File::open(format!("/proc/self/fd/{}",pin.as_raw_fd()))?;
+    ok&=comparison("read-scope","pinned-procfd",&before,&md(&readable)?);
+    ok&=read_all(&readable,before.len,MAX)?==b"ordinary synthetic data";
+    ok&=comparison("read-scope","procfd-after-read",&before,&md(&readable)?);
     Ok(ok)
 }
 fn metadata_probe()->io::Result<bool>{
