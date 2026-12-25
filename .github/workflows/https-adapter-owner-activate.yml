@@ -1,0 +1,24 @@
+name: Guarded HTTPS adapter activation helper
+on:
+  push:
+    branches: [experiment/https-adapter-owner-activate]
+permissions:
+  contents: read
+jobs:
+  helper:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact launcher transition and helper
+        run: |
+          rustc --edition=2024 --test rust-experiment/tools/https_adapter_activate.rs -o "$RUNNER_TEMP/https-adapter-activate-tests"
+          "$RUNNER_TEMP/https-adapter-activate-tests"
+          rustc --edition=2024 -O rust-experiment/tools/https_adapter_activate.rs -o "$RUNNER_TEMP/https-adapter-activate"
+          sha256sum rust-experiment/tools/https_adapter_activate.rs
