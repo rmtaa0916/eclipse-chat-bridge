@@ -1,0 +1,36 @@
+name: V3 script scope carrier client x86
+on:
+  push:
+    branches: [experiment/v3-script-scope-carrier-client-20261226]
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+          key: current-core-https-x86-release
+      - name: Build matching encrypted carrier
+        run: cargo build --release --locked --manifest-path rust-experiment/Cargo.toml --bin encrypted_carrier_client
+      - name: Package exact carrier
+        run: |
+          mkdir carrier-artifact
+          install -m755 rust-experiment/target/release/encrypted_carrier_client carrier-artifact/encrypted_carrier_client
+          printf '%s\n' "$GITHUB_SHA" > carrier-artifact/SOURCE_COMMIT
+          printf '%s\n' f9f057e303b6575c3cf5ce965d9fd6c5f5b7a8b7 > carrier-artifact/CORE_BASE
+          (cd carrier-artifact && sha256sum encrypted_carrier_client > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v3-script-scope-carrier-client-x86
+          path: carrier-artifact
+          retention-days: 2
