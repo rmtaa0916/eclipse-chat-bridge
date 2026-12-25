@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      CORE_SHA: '8fe1658c9ed968371e03881f3013be2a72a3d25a'
+      CORE_SHA: 'e18a13ad705c450436da087d50cdda6d1111e67b'
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
     steps:

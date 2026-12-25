@@ -348,10 +348,15 @@ mod proxy_tests{
    let mut tls=rustls::StreamOwned::new(conn,stream);
    let mut header=Vec::new();let mut byte=[0u8;1];
    while !header.ends_with(b"\r\n\r\n")&&header.len()<8192{tls.read_exact(&mut byte).unwrap();header.push(byte[0]);}
-   assert!(std::str::from_utf8(&header).unwrap().starts_with("POST /v2/hello HTTP/1.1\r\n"));
+   // Pinned ureq 2.12.1 uses absolute-form when configured with an
+   // HTTP proxy, including a CONNECT tunnel. Require the exact synthetic
+   // authority/path (not an arbitrary target) and matching Host.
+   let text=std::str::from_utf8(&header).unwrap();
+   assert!(text.starts_with(&format!("POST https://{host}:{dest}/v2/hello HTTP/1.1\r\n")));
+   assert!(text.lines().any(|line|line.eq_ignore_ascii_case(&format!("Host: {host}:{dest}"))));
    let mut payload=[0u8;4];tls.read_exact(&mut payload).unwrap();assert_eq!(&payload,b"test");
    tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
-   tls.flush().unwrap();
+   tls.flush().unwrap();tls.conn.send_close_notify();let _=tls.flush();
   });
   let agent=network_agent(config(Some(&format!("http://127.0.0.1:{port}")),None,false).unwrap(),Some(client));
   let result=agent.post(&format!("https://{host}:{dest}/v2/hello")).send_bytes(b"test");
