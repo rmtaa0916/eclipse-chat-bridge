@@ -8,8 +8,8 @@ unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;fn poll(
 #[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
 const O_CLOEXEC:i32=1<<19;
 const SAFE_OPEN:i32=O_NOFOLLOW|O_CLOEXEC;
-const EXACT:&str="c1c236d982a8e699f5d1ac595e7908dcacfd63f2";
-const VERIFIED_PREDECESSOR:&str="714f47bea6fc602dea856df8a23124d2ac2b4f21";
+const EXACT:&str="1e426543d1f33e0d24f9c628e1546bcab04461a3";
+const VERIFIED_PREDECESSOR:&str="c1c236d982a8e699f5d1ac595e7908dcacfd63f2";
 const PRIOR_A:&str="ebb88c0f927d2b6d195eb16362fc5eec6c8d6a0d";
 const PRIOR_B:&str="de47bf529ec2b418d053546c40f63d37fc2eb3ed";
 static LIVE_PRIOR:std::sync::OnceLock<&'static str>=std::sync::OnceLock::new();
@@ -28,7 +28,7 @@ const HIST:&str="/root/.local/state/rust-stage-history-rehearsal-production-fina
 const EPOCH:&str="rust-background-production-62aad0f";
 const OLD_BIN:&str="/root/projects/eclipse-rust-background-read-d96eb67/rust-experiment/target/debug/production_bridge_visual";
 const PRIOR_STAGED:[&str;10]=["production_bridge_visual","production_background_worker","production_registered_release_check","production_registered_enroll","https_ingress_server","tunnel_discovery_stage","https_owner_setup","https_parity_owner","https_ingress_client","production_bridge"];
-const PREDECESSOR_STAGED:[&str;11]=["coldwatch_checkpoint_guard","production_bridge_visual","production_background_worker","production_registered_release_check","production_registered_enroll","https_ingress_server","tunnel_discovery_stage","https_owner_setup","https_parity_owner","https_ingress_client","production_bridge"];
+const PREDECESSOR_STAGED:[&str;12]=["owner_capabilities","coldwatch_checkpoint_guard","production_bridge_visual","production_background_worker","production_registered_release_check","production_registered_enroll","https_ingress_server","tunnel_discovery_stage","https_owner_setup","https_parity_owner","https_ingress_client","production_bridge"];
 const STAGED:[&str;12]=["owner_capabilities","coldwatch_checkpoint_guard","production_bridge_visual","production_background_worker","production_registered_release_check","production_registered_enroll","https_ingress_server","tunnel_discovery_stage","https_owner_setup","https_parity_owner","https_ingress_client","production_bridge"];
 const OLD_LAUNCH:&str=r#"#!/bin/bash
 set -euo pipefail
@@ -254,7 +254,7 @@ fn build(state:&Path)->Result<PathBuf,String>{
  // staged and cached source artifacts, exact clean tracked source and lock,
  // then rerun the cheap actual lifecycle capability probe for this session.
  let prepared=state.join(format!("release-{}-owner700",&EXACT[..12]));
- match fs::symlink_metadata(prepared.join("manifest.txt")){
+ match fs::symlink_metadata(prepared.join("manifest.sha256")){
   Ok(_)=>{
    verify_staged(&prepared)?;
    for name in STAGED{stage_binary(&target.join("debug").join(name),&prepared.join(name))?;}
@@ -280,22 +280,21 @@ fn build(state:&Path)->Result<PathBuf,String>{
  // This kernel capability gate and the complete actual registered-only parity
  // fixture must both pass on the owner's real PRoot host before any stop.
  lifecycle_probe(&repo,state,&bin.join("rustc"))?;
- println!("Running affected actual owner capability, native admission and first-generation release gates; prior linked checkpoint and notifications retained.");
+ println!("Running only changed owner profile refresh and signed profile-generation gates; prior verified native fixture and unchanged capability gates retained.");
  for(filter,min,label) in [
-  ("owner_capabilities::tests",1,"Reusable owner capability grants and negative scope"),
-  ("native_reusable_capability_classes_authenticated_admission_and_gate",1,"Native reusable authorization and exact gate"),
-  ("capability_tool_adapters::tests",1,"Reviewed tool class planning boundaries"),
-  ("native_registered_selectors_signed_transport_and_gate",1,"Exact signed native receipt and ACK gate"),
-  ("generation_activation_startup_pinned_artifacts_and_body_fields",1,"Exact signed generation startup gate"),
+  ("exact_gemini_refresh_preserves_prior_profile_and_refuses_other_tool_drift",1,"Owner-reviewed same-tool profile refresh"),
+  ("profile_refresh_historical_signing_is_status_only",1,"Retained old profile selectors are status-only"),
+  ("registered_selectors",1,"Exact registered selector and receipt gates"),
+  ("generation_activation_startup_pinned_artifacts_and_body_fields",1,"Exact signed profile generation startup gate"),
  ]{run_gate(cargo().args(["test","--locked","--offline","--lib",filter]).args(["--","--test-threads=1"]),label,min)?;}
- run_gate(cargo().args(["test","--locked","--offline","--bin","production_registered_release_check","generation_preview_tests"]).args(["--","--test-threads=1"]),"First-generation exact review, binding and commit-last fixtures",1)?;
+ run_gate(cargo().args(["test","--locked","--offline","--bin","production_registered_release_check","generation_preview_tests"]).args(["--","--test-threads=1"]),"First-generation signed review, profile rotation and commit-last fixtures",1)?;
  let mut build=cargo();build.args(["build","--locked","--offline"]);for name in STAGED{build.arg("--bin").arg(name);}
  run(&mut build,"Exact staged binary build")?;
  if digest(&lock)?!=lock_hash{return Err("Cargo.lock changed; no setup".into())}clean()?;
  let release=state.join(format!("release-{}-owner700",&EXACT[..12]));if !release.exists(){fs::DirBuilder::new().mode(0o700).create(&release).map_err(|_|"Private release refused")?;}private_dir(&release)?;
  let mut manifest=format!("source={EXACT}\n");
  for name in STAGED{let dest=release.join(name);stage_binary(&target.join("debug").join(name),&dest)?;manifest.push_str(&format!("{name}={}\n",verified_exec_digest(&dest)?))}
- let p=release.join("manifest.txt");if p.exists(){if read_private(&p,8192)?!=manifest.as_bytes(){return Err("Staged release manifest differs".into())}}else{write_new(&p,manifest.as_bytes(),0o600)?;}
+ let p=release.join("manifest.sha256");if p.exists(){if read_private(&p,8192)?!=manifest.as_bytes(){return Err("Staged release manifest differs".into())}}else{write_new(&p,manifest.as_bytes(),0o600)?;}
  sync_dir(&release)?;Ok(release)
 }
 
@@ -338,7 +337,7 @@ fn prior()->PathBuf{prior_for(prior_sha())}
 fn verify_staged(release:&Path)->Result<(),String>{
  private_dir(release)?;let mut expected=format!("source={EXACT}\n");
  for n in STAGED{expected.push_str(&format!("{n}={}\n",verified_exec_digest(&release.join(n))?));}
- if read_private(&release.join("manifest.txt"),8192)?!=expected.as_bytes(){return Err("Prepared release manifest changed".into())}Ok(())
+ if read_private(&release.join("manifest.sha256"),8192)?!=expected.as_bytes(){return Err("Prepared release manifest changed".into())}Ok(())
 }
 fn verify_tested_predecessor()->Result<(),String>{
  let prior=Path::new(STATE).join(format!("release-{}-owner700",&VERIFIED_PREDECESSOR[..12]));
@@ -520,7 +519,7 @@ fn prepare()->Result<(),String>{
  let current=classify_prior(&existing)?;LIVE_PRIOR.set(current).map_err(|_|"Prior selection already initialized")?;
  if existing!=old_launcher()?.as_bytes(){return Err("Existing launcher changed; no preparation".into())}
  verify_prior(&prior())?;verify_tested_predecessor()?;let witness=registered_anchor_witness()?;
- let candidate=release();if candidate.join("manifest.txt").exists(){verify_staged(&candidate)?;println!("Reusing exact previously verified tablet candidate; no repeat build.");}else{let built=build(state)?;verify_staged(&built)?;}
+ let candidate=release();if candidate.join("manifest.sha256").exists(){verify_staged(&candidate)?;println!("Reusing exact previously verified tablet candidate; no repeat build.");}else{let built=build(state)?;verify_staged(&built)?;}
  verify_prior(&prior())?;
  if registered_anchor_witness()?!=witness||read_private(&launcher,16384)?!=existing{return Err("Existing prior scope or launcher changed during candidate preparation; no action".into())}
  restricted_transport_status(&prior(),cut)?;if !autostart_status(&prior(),cut)?{return Err("Existing owner autostart opt-in inactive; no automatic enable".into())}
