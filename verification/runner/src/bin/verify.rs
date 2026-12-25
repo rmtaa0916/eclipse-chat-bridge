@@ -240,6 +240,20 @@ fn main(){std::process::exit(match main_inner(){Ok(code)=>code,Err(e)=>{eprintln
 mod tests{
     use super::*;
     fn policy()->Value{serde_json::from_str(include_str!("../../../policy.json")).unwrap()}
+    #[test]fn encrypted_parity_changes_select_exact_relevant_checks(){
+        for(path,check)in [
+          ("rust-experiment/src/https_encrypted_client.rs","rust-https-parity-e2e"),
+          ("rust-experiment/src/bin/https_ingress_client.rs","rust-https-parity-e2e"),
+          ("rust-experiment/src/bin/https_parity_owner.rs","rust-https-parity-e2e"),
+          ("rust-experiment/tools/continuous_lifecycle_preflight.rs","rust-https-parity-e2e"),
+          ("rust-experiment/src/installed_recipes.rs","rust-https-parity-e2e"),
+          ("rust-experiment/src/production_docs_read.rs","rust-direct-receipt-inventory"),
+          ("rust-experiment/src/auth.rs","rust-shared-oauth-refresh")
+        ]{
+            let plan=select(&policy(),vec![path.into()],"dev",false).unwrap();
+            assert!(plan["checks"].as_array().unwrap().iter().any(|c|c["id"]==check),"missing selected check {check} for {path}");
+        }
+    }
     #[test]fn docs_low(){let p=select(&policy(),vec!["README.md".into()],"dev",false).unwrap();assert_eq!(p["risk"],"low");assert_eq!(p["checks"][0]["id"],"selector-tests");}
     #[test]fn unknown_high(){let p=select(&policy(),vec!["unknown.xyz".into()],"merge",false).unwrap();assert_eq!(p["risk"],"critical");assert!(p["checks"].as_array().unwrap().iter().any(|c|c["id"]=="verification-loom"));}
     #[test]fn transitive(){let p=select(&policy(),vec!["rust-experiment/src/production_review.rs".into()],"merge",false).unwrap();let cs=strings(&p["components"]).unwrap();for x in ["authorization","dispatch","worker","docs"]{assert!(cs.contains(&x.into()));}}

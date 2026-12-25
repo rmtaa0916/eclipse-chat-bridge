@@ -37,3 +37,16 @@ This staging branch combines the independently verified continuous lifecycle/OAu
 The current inherited **128 retained-proposal inbox limit** is intentionally unchanged. It bounds private storage and refuses excess rather than erasing durable identities. High-volume long-term use will require a separately verified compact immutable identity/tombstone retention policy, with no replay or permission expansion. Maximum authenticated session lifetime is 30 s, capacity 64 sessions; request and response wire sizes are bounded. Existing owner transport and execution-grant expiry are not silently extended; renewed tunnel discovery is not authorization. Quick Tunnel availability remains best-effort and has no guaranteed SLA.
 
 This is not an arbitrary remote shell and no new paid API/service is required. User and platform approval for an external action or network access remain independent of the bridge transport.
+
+## Combined native evidence
+
+Exact staged core `f963f3c5950b487620091a8d82bfd397af4555ea` is a descendant of the separately tested continuous lifecycle candidate `3a1eafe9d608d0d6db279e3b53c5fbd4a3672cfc`. [Combined native CI](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51719528813) passed on Linux x86-64 and native ARM64: 426 library tests, four ignored, plus all integration tests and binary builds. The actual five-action encrypted loopback TCP fixture passed on both architectures. The deliberately paced full library suite was 28.46 s on x86 and 27.71 s on ARM64. Initial combined rehearsal exposed an omitted animated-launcher call site and an oversized test request burst; both were fixed, with no weaker production authorization or traffic cap. The existing real TCP rate-limit test remains in the suite.
+
+Independent stages:
+- [Exact owner authorization adapter](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51718353883): current manual/standing/registry scope and lexical-only pre-approval validation.
+- [Receipt-only Docs inventory](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51718318559): two targeted tests and worker compile on both architectures.
+- [Encrypted wire and crypto](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51718347444): five crypto tests, seven TCP framing tests on each architecture.
+- [Continuous lifecycle and shared OAuth](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51718742006): 415 library tests, four ignored, on both architectures.
+- [Synthetic standalone capability probe](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51719292820): reviewed source is included verbatim. Actual owner PRoot probe remains a separate required activation gate.
+
+No real encrypted public-network trial or tablet-native capability result has occurred at this checkpoint.

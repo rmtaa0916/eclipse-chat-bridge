@@ -46,7 +46,8 @@
         "rust-experiment/src/bin/*review*",
         "rust-experiment/src/bin/*gate*",
         "rust-experiment/tests/global_admission.rs",
-        "rust-experiment/src/global_admission/*"
+        "rust-experiment/src/global_admission/*",
+        "rust-experiment/src/installed_recipes.rs"
       ],
       "risk": "critical",
       "dependents": [
@@ -62,7 +63,8 @@
         "abstract-model",
         "kani-model",
         "verus-model",
-        "miri-model"
+        "miri-model",
+        "rust-shared-oauth-refresh"
       ]
     },
     "dispatch": {
@@ -109,7 +111,11 @@
         "rust-experiment/src/https_ingress*.rs",
         "rust-experiment/src/bin/https_ingress_server.rs",
         "rust-experiment/src/tunnel_*.rs",
-        "rust-experiment/src/bin/tunnel_discovery_stage.rs"
+        "rust-experiment/src/bin/tunnel_discovery_stage.rs",
+        "rust-experiment/src/https_encrypted_client.rs",
+        "rust-experiment/src/bin/https_ingress_client.rs",
+        "rust-experiment/src/bin/https_parity_owner.rs",
+        "rust-experiment/tools/continuous_lifecycle_preflight.rs"
       ],
       "risk": "critical",
       "dependents": [
@@ -130,7 +136,8 @@
         "rust-worker-poll",
         "rust-https-fixture",
         "rust-shared-https",
-        "rust-tunnel-discovery"
+        "rust-tunnel-discovery",
+        "rust-https-parity-e2e"
       ]
     },
     "docs": {
@@ -148,7 +155,8 @@
         "verification-loom",
         "fuzz-protocol",
         "rust-global-integration",
-        "rust-concurrency-integration"
+        "rust-concurrency-integration",
+        "rust-direct-receipt-inventory"
       ]
     },
     "dashboard": {
@@ -872,6 +880,84 @@
       "recommendation": "Preserve one shared owner-review and execution permit, exact signed scope, non-replay, verified receipt and fallback; no weaker route or separate executor.",
       "lock": "cargo",
       "invariant": "Signed renewal, discovery high-water and exact challenge binding",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-https-parity-e2e",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "worker",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "encrypted_parity_all_five_same_gate_and_exact_receipts"
+      ],
+      "timeout_s": 240,
+      "required": true,
+      "recommendation": "Inspect exact bounded evidence, fix isolated cause, rerun unchanged verification; never loosen authorization or recovery requirements.",
+      "lock": "cargo",
+      "invariant": "Actual encrypted TCP parity of all five existing actions; exact owner/manual and standing scope, one-use permit, receipt digest, replay/conflict, fallback and expiry",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-direct-receipt-inventory",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "docs",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "direct_receipt_inventory"
+      ],
+      "timeout_s": 240,
+      "required": true,
+      "recommendation": "Inspect exact bounded evidence, fix isolated cause, rerun unchanged verification; never loosen authorization or recovery requirements.",
+      "lock": "cargo",
+      "invariant": "One authenticated Docs snapshot, separate receipt-only all-five inventory and original standing filter; no manual/native automatic grant",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-shared-oauth-refresh",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "authorization",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "auth::tests"
+      ],
+      "timeout_s": 240,
+      "required": true,
+      "recommendation": "Inspect exact bounded evidence, fix isolated cause, rerun unchanged verification; never loosen authorization or recovery requirements.",
+      "lock": "cargo",
+      "invariant": "Cross-process shared refresh lock, latest credential re-read, bounded retry, private rotation recovery and refusal of conflict",
       "memory_mb": 4096,
       "lane": "native"
     }

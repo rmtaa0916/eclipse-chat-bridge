@@ -787,6 +787,148 @@
       "id": "evidence:https-status-repair-live",
       "type": "evidence",
       "result": "2026-12-25 approximately 11:28 PHT: owner activated repaired release, independent signed discovery advanced from prior generation 3 to fresh generation 30 and changed origin (expired generation 29 observed and not used). Status-only recovered original exact signed terminal receipt over renewed origin: HTTP200 5.297008s TLS4.245253s, Git 2.47.3 exit0 tool160ms, exact request/fingerprint/binding and 64-hex receipt digest independently verified, no replay. A fresh authorized Git fixture returned signed accepted HTTP200 8.257827s TLS7.771752s; same-connection status HTTP200 0.433537s TLS0 accepted; subsequent signed terminal HTTP200 2.472505s TLS1.911208s, Git exit0 tool169ms, exact new binding and receipt digest verified. Individual network measurements, not a total end-to-end benchmark. Existing Docs fallback and limited standing scope unchanged; no broader permission or indefinite tunnel availability proven."
+    },
+    {
+      "id": "component:https-encrypted-v2",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/https_ingress_crypto.rs",
+        "rust-experiment/src/https_ingress_wire.rs",
+        "rust-experiment/src/https_ingress_service.rs"
+      ],
+      "result": "One-shot authenticated ephemeral X25519, direction-specific HKDF/ChaCha20-Poly1305, same provider/current pin, exact inner Ed25519 request and receipt, existing v1 remains Git-only; no PSK/private key transfer."
+    },
+    {
+      "id": "component:https-direct-authorization",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/https_ingress.rs",
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/installed_recipes.rs",
+        "rust-experiment/src/bin/https_parity_owner.rs",
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/production_dispatch.rs"
+      ],
+      "result": "Five existing background actions only; separate owner-local transport enrollment, lexical root/profile/action scope; exact standing or local TTY manual approval; native always manual; shared gate and durable proof, no new authority."
+    },
+    {
+      "id": "component:docs-receipt-inventory",
+      "type": "component",
+      "risk": "high",
+      "paths": [
+        "rust-experiment/src/legacy_docs_compat.rs",
+        "rust-experiment/src/production_docs_read.rs",
+        "rust-experiment/src/bin/production_background_worker.rs",
+        "rust-experiment/src/bin/production_bridge.rs"
+      ],
+      "result": "Single authenticated snapshot, bounded all-five receipt-only candidate inventory distinct from original standing-only authorization, late exact same-ID Docs receipt publication."
+    },
+    {
+      "id": "component:https-parity-client",
+      "type": "component",
+      "risk": "high",
+      "paths": [
+        "rust-experiment/src/https_encrypted_client.rs",
+        "rust-experiment/src/bin/https_ingress_client.rs"
+      ],
+      "result": "Explicit encrypted network exchange only under independently approved egress; pinned discovery, exact signed scope and full receipt digest check, private output preflight, no automatic retry/redirect or replacement ID."
+    },
+    {
+      "id": "component:continuous-discovery-lifecycle",
+      "type": "component",
+      "risk": "high",
+      "paths": [
+        "rust-experiment/src/tunnel_supervisor.rs",
+        "rust-experiment/src/tunnel_discovery.rs",
+        "rust-experiment/src/tunnel_discovery_docs.rs",
+        "rust-experiment/src/tunnel_discovery_state.rs",
+        "rust-experiment/src/bin/tunnel_discovery_stage.rs",
+        "rust-experiment/tools/continuous_lifecycle_preflight.rs"
+      ],
+      "result": "Separate owner-controlled continuous discovery lifecycle, verified signed challenge, bounded backoff and resource cleanup; actual Android/PRoot capability must be checked locally before activation."
+    },
+    {
+      "id": "component:shared-oauth-refresh",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/auth.rs"
+      ],
+      "result": "Shared owner-private interprocess refresh lock, reload latest rotation, bounded lock/retry and atomic private credential recovery; no new sign-in or credential scope."
+    },
+    {
+      "id": "evidence:https-parity-auth",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51718353883",
+      "result": "Exact authorization adapter 25710f99: existing manual/standing rules, lexical scope without target probes and native manual-only; targeted Rust tests passed."
+    },
+    {
+      "id": "evidence:https-parity-receipt-inventory",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51718318559",
+      "result": "Exact receipt inventory 0effd970: 2/2 tests and worker compile both architectures; all five receipt candidates, standing distribution unchanged, negative/cap checks."
+    },
+    {
+      "id": "evidence:https-parity-crypto",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51718347444",
+      "result": "Exact encryption/wire 118efe5c: 5 crypto and 7 real TCP wire tests per architecture; wrong pins/scope/operation, tamper, replay/restart, direction separation and expiry/cap. No production network invocation."
+    },
+    {
+      "id": "evidence:https-continuous-native",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51718742006",
+      "result": "Exact lifecycle + shared refresh 3a1eafe9: native x86 and ARM64 415 pass/4 ignored each; actual tablet capability not inferred."
+    },
+    {
+      "id": "evidence:https-continuous-probe",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51719292820",
+      "result": "Exact standalone synthetic capability probe source 785691f8 SHA256 0a6342f78541276df32be51333934839e63db9c379169467057cc41e22fec1c3 CI pass; must execute on actual owner PRoot before activation. No real credential inspection or worker launch."
+    },
+    {
+      "id": "check:rust-https-parity-e2e",
+      "type": "verification_check",
+      "invariant": "Actual encrypted TCP parity of all five existing actions; exact owner/manual and standing scope, one-use permit, receipt digest, replay/conflict, fallback and expiry",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-direct-receipt-inventory",
+      "type": "verification_check",
+      "invariant": "One authenticated Docs snapshot, separate receipt-only all-five inventory and original standing filter; no manual/native automatic grant",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-shared-oauth-refresh",
+      "type": "verification_check",
+      "invariant": "Cross-process shared refresh lock, latest credential re-read, bounded retry, private rotation recovery and refusal of conflict",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "evidence:https-full-parity-native",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51719528813",
+      "result": "Exact combined core f963f3c5950b487620091a8d82bfd397af4555ea descendant of verified lifecycle 3a1eafe9. Native Linux x86/ARM64 full 426 pass/4 ignored each; actual loopback encrypted TCP all-five action fixture with one shared gate, exact manual native approval, duplicate/changed scope/replay, matching receipt digest, deleted target status, same-ID Docs provenance. Full library durations 28.46s x86 and 27.71s ARM64 include deliberate pacing at the unchanged production token bucket. All integration/binary builds passed. Actual Termux/PRoot native artifact and lifecycle capability not inferred."
     }
   ],
   "edges": [
@@ -1503,6 +1645,111 @@
     {
       "source": "evidence:https-status-repair-live",
       "target": "component:shared-https-adapter",
+      "type": "supports"
+    },
+    {
+      "source": "component:https-encrypted-v2",
+      "target": "component:shared-https-adapter",
+      "type": "affects"
+    },
+    {
+      "source": "component:https-encrypted-v2",
+      "target": "check:rust-shared-https",
+      "type": "requires"
+    },
+    {
+      "source": "component:https-direct-authorization",
+      "target": "component:dispatch",
+      "type": "affects"
+    },
+    {
+      "source": "component:https-direct-authorization",
+      "target": "check:rust-https-parity-e2e",
+      "type": "requires"
+    },
+    {
+      "source": "component:docs-receipt-inventory",
+      "target": "component:https-read-only-status",
+      "type": "affects"
+    },
+    {
+      "source": "component:docs-receipt-inventory",
+      "target": "check:rust-direct-receipt-inventory",
+      "type": "requires"
+    },
+    {
+      "source": "component:https-parity-client",
+      "target": "component:https-encrypted-v2",
+      "type": "depends_on"
+    },
+    {
+      "source": "component:https-parity-client",
+      "target": "check:rust-https-parity-e2e",
+      "type": "requires"
+    },
+    {
+      "source": "component:continuous-discovery-lifecycle",
+      "target": "check:rust-tunnel-discovery",
+      "type": "requires"
+    },
+    {
+      "source": "component:continuous-discovery-lifecycle",
+      "target": "component:shared-oauth-refresh",
+      "type": "depends_on"
+    },
+    {
+      "source": "component:shared-oauth-refresh",
+      "target": "check:rust-shared-oauth-refresh",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:https-parity-auth",
+      "target": "component:https-direct-authorization",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-parity-receipt-inventory",
+      "target": "component:docs-receipt-inventory",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-parity-crypto",
+      "target": "component:https-encrypted-v2",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-continuous-native",
+      "target": "component:continuous-discovery-lifecycle",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-continuous-native",
+      "target": "component:shared-oauth-refresh",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-continuous-probe",
+      "target": "component:continuous-discovery-lifecycle",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-native",
+      "target": "component:https-encrypted-v2",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-native",
+      "target": "component:https-direct-authorization",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-native",
+      "target": "component:docs-receipt-inventory",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-native",
+      "target": "component:continuous-discovery-lifecycle",
       "type": "supports"
     }
   ]

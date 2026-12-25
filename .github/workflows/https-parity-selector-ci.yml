@@ -1,0 +1,25 @@
+name: HTTPS parity change-aware policy staging
+on:
+  push:
+    branches: [experiment/https-full-parity-evidence-20261225]
+permissions:
+  contents: read
+jobs:
+  selector:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: eclipse-verification-selector-${{ runner.os }}-${{ hashFiles('verification/runner/Cargo.lock') }}
+      - name: Verify actual change-aware Rust selector
+        run: cargo test --locked --manifest-path verification/runner/Cargo.toml
