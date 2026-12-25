@@ -813,6 +813,65 @@ fn pinned_release_file(path:&Path,cap:u64,keep:bool)->Result<(String,Vec<u8>)>{
  if total!=pinned.len()||stamp(&after_fd)!=stamp(&pinned)||stamp(&after_path)!=stamp(&pinned)||path.canonicalize().map_err(|_|Error::Scope)?!=path{return Err(Error::Scope)}
  Ok((format!("{:x}",hash.finalize()),bytes))
 }
+/// Only the exact locally reviewed V3 retirement broker can be invoked.
+pub fn v3_retirement_callback_sha(path:&Path)->Result<String>{
+ if path.file_name().and_then(|n|n.to_str())!=Some("github_production_v3"){return Err(Error::Scope)}
+ let (digest,_)=pinned_release_file(path,128*1024*1024,false)?;Ok(digest)
+}
+
+ /// Spawn only the pinned V3 quarantine-retirement entry point, retaining
+ /// the three already-held authoritative flock descriptions across exec.
+ /// The exact V3 child must set CLOEXEC and hold these descriptions until
+ /// exit. Even parent death cannot release the core execution fence early.
+ pub fn spawn_v3_retirement_callback(drain:&crate::production_drain::DrainGuard,interlock:&crate::production_interlock::Interlock,
+  binary:&Path,binary_sha:&str,config:&Path,outer:&str,comment:&str,witness:&Path,evidence_sha:&str)->Result<std::process::Child>{
+  use std::{os::unix::io::AsRawFd,process::{Command,Stdio}};
+  drain.assert_fence_intact().map_err(|_|Error::Scope)?;interlock.assert_production_intact().map_err(|_|Error::Scope)?;
+  if v3_retirement_callback_sha(binary)?!=binary_sha||!crate::protocol::valid_id(outer)||comment.is_empty()||comment.len()>20||!comment.bytes().all(|b|b.is_ascii_digit())||
+     !config.is_absolute()||!witness.is_absolute()||evidence_sha.len()!=64||!evidence_sha.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Scope)}
+  let legacy=drain.clone_v3_retirement_lock().map_err(|_|Error::Scope)?;
+  let(supervisor,watcher)=interlock.clone_v3_retirement_locks().map_err(|_|Error::Scope)?;
+  let fds=[legacy.as_raw_fd(),supervisor.as_raw_fd(),watcher.as_raw_fd()];
+  if fds.iter().any(|fd|*fd<3)||fds[0]==fds[1]||fds[0]==fds[2]||fds[1]==fds[2]{return Err(Error::Scope)}
+  let mut command=Command::new(binary);
+  command.arg("retire-outer-under-core-guard").arg(config).arg(outer).arg(comment).arg(witness).arg(evidence_sha)
+   .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+  configure_v3_retirement_inheritance(&mut command,fds)?;
+  command.spawn().map_err(|_|Error::Storage)
+ }
+ /// Private to the exact fixed callback; not a generic execution API.
+ fn configure_v3_retirement_inheritance(command:&mut std::process::Command,fds:[i32;3])->Result<()>{
+  use std::os::unix::process::CommandExt;
+  for fd in fds{if unsafe{libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}!=0{return Err(Error::Scope)}}
+  let parent=unsafe{libc::getpid()};
+  command.env("ECLIPSE_V3_CORE_GUARD_FDS",format!("{},{},{}",fds[0],fds[1],fds[2]));
+  unsafe{command.pre_exec(move||{
+   if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL,0,0,0)!=0{return Err(std::io::Error::last_os_error())}
+   if libc::getppid()!=parent{return Err(std::io::Error::from_raw_os_error(libc::ECHILD))}
+   for fd in fds{if libc::fcntl(fd,libc::F_SETFD,0)!=0{return Err(std::io::Error::last_os_error())}}
+   Ok(())
+  });}
+  Ok(())
+ }
+ #[cfg(test)]
+ #[test] fn v3_retirement_lock_inheritance_survives_parent_descriptor_drop(){
+  use std::os::unix::{fs::{DirBuilderExt,OpenOptionsExt},io::AsRawFd};
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("v3-retirement-fd-test-{}",std::process::id()));
+  fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(root.clone());
+  let paths=[root.join("legacy"),root.join("supervisor"),root.join("watcher")];
+  let files=paths.iter().map(|p|fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(p).unwrap()).collect::<Vec<_>>();
+  for f in &files{assert_eq!(unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)},0)}
+  let fds=[files[0].as_raw_fd(),files[1].as_raw_fd(),files[2].as_raw_fd()];
+  let mut cmd=std::process::Command::new("/bin/sleep");cmd.arg("30");
+  configure_v3_retirement_inheritance(&mut cmd,fds).unwrap();
+  let mut child=cmd.spawn().unwrap();drop(files);
+  let probes=paths.iter().map(|p|fs::OpenOptions::new().read(true).write(true).open(p).unwrap()).collect::<Vec<_>>();
+  let locked=probes.iter().all(|f|unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0);
+  child.kill().unwrap();child.wait().unwrap();
+  assert!(locked,"child did not retain the three exact lock descriptions");
+  for f in &probes{assert_eq!(unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)},0)}
+ }
 fn launcher_binary(launcher:&[u8])->Result<PathBuf>{
  let script=std::str::from_utf8(launcher).map_err(|_|Error::Scope)?;
  let mut names=script.lines().filter_map(|line|line.strip_prefix("B="));
@@ -995,6 +1054,40 @@ pub fn verify_generation_artifact_repair_v2_preflight(paths:&WorkerPaths,routes:
 impl GenerationReviewSelection{
  fn base_review_root(&self)->&Path{self.chain.as_ref().map(|c|c.base_queue()).unwrap_or(&self.manifest.prior_review_root)}
  pub fn is_chained(&self)->bool{self.chain.is_some()}
+
+ /// Exact read-only generation inventory after a successful global drain.
+ /// A digest of this snapshot is a drain witness, not proof of the opaque
+ /// carrier request's plaintext, nonexecution, or external outcome.
+ pub fn v3_outer_retirement_inventory(&self,paths:&WorkerPaths,scope:&Scope,history:&HistoryBinding,active:&crate::https_ingress::Ingress)->Result<String>{
+  verify_generation_drained_release(paths,&self.routes,scope,history,self)?;
+  if active.pending_hint().map_err(|_|Error::Receipt)?.is_some(){return Err(Error::Hold)}
+  let retired=self.retired_identities()?;
+  let q=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.active_review_root,&self.routes,&self.new_policy).map_err(|_|Error::Approval)?;
+  let(retention,ids)=q.retained_identity_set().map_err(|_|Error::Hold)?;
+  let(inbox_digest,inbox_ids)=active.retained_generation_inventory().map_err(|_|Error::Receipt)?;
+  let gate=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),&self.routes).map_err(|_|Error::History)?;
+  let mut archive=std::collections::BTreeMap::new();
+  let archived=if let Some(chain)=&self.chain{chain.retained_proofs(&self.routes)?}else{
+   crate::production_review::ApprovalReadSnapshot::open(&self.manifest.prior_review_root,&self.routes,&self.old_policy).map_err(|_|Error::Approval)?.retained_generation().map_err(|_|Error::Hold)?.1
+  };
+  for p in archived.into_iter().chain(q.retained_generation().map_err(|_|Error::Hold)?.1){if archive.insert(p.request().id.clone(),p).is_some(){return Err(Error::Hold)}}
+  let mut states=std::collections::BTreeMap::new();
+  for id in gate.generation_receipt_ids().map_err(|_|Error::History)?{
+   let state=gate.state(&id).map_err(|_|Error::History)?.ok_or(Error::History)?;
+   if !matches!(state.as_str(),"COMPLETED"|"FAILED"|"ABANDONED_HOLD"){return Err(Error::Hold)}
+   let proof=archive.remove(&id).ok_or(Error::Hold)?;
+   let terminal=gate.terminal_digest(proof.doc_id(),proof.request()).map_err(|_|Error::Receipt)?;
+   let receipt=if state=="ABANDONED_HOLD"{if terminal.is_some(){return Err(Error::Hold)}None}else{Some(terminal.ok_or(Error::Receipt)?.receipt_digest)};
+   states.insert(id,serde_json::json!({"state":state,"proof_digest":proof.proof_digest(),"receipt_digest":receipt}));
+  }
+  if !archive.is_empty(){return Err(Error::Hold)}
+  let snapshot=serde_json::json!({"schema_version":1,"manifest_sha256":generation_manifest_digest(&self.manifest)?,
+   "history_sha256":history.sha256,"route_digest":self.routes.route_digest(),"root_policy_digest":self.new_policy.digest(),
+   "active_review":retention,"active_requests":ids.request_ids,"active_grants":ids.grant_ids,
+   "retired_requests":retired.request_ids,"retired_grants":retired.grant_ids,"active_inbox_sha256":inbox_digest,
+   "active_inbox_ids":inbox_ids,"terminal_or_abandoned_states":states});
+  Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(&snapshot).map_err(|_|Error::Receipt)?)))
+ }
  pub fn capability_generation_authorized(&self,digest:&str)->bool{self.activated_capability_digest.as_deref()==Some(digest)}
  /// The caller supplies the exact trusted local manifest byte SHA-256;
  /// a remote manifest string or unauthenticated scope cannot select a queue.
