@@ -19,6 +19,11 @@ fn run()->Result<(),String>{
  }
  let a:Vec<String>=std::env::args().skip(1).collect();let args=a.iter().map(String::as_str).collect::<Vec<_>>();
  match args.as_slice(){
+  ["verify-generation-rebind",old_setup,new_setup,manifest_sha]=>{
+   let prior=json(old_setup,64*1024)?;let next=json(new_setup,64*1024)?;
+   https_ingress::verify_generation_rebind(&prior,&next,manifest_sha).map_err(|e|format!("Owner-signed generation binding refused: {e:?}"))?;
+   println!("Exact owner-signed generation binding verified. No action or network access.");Ok(())
+  },
   ["bind-renewal",setup,certificate,output]=>{
    let setup=json(setup,64*1024)?;let certificate=json(certificate,8192)?;
    let cert=certificate.get("transport_renewal").unwrap_or(&certificate);
