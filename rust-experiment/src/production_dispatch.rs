@@ -375,7 +375,15 @@ impl ProductionDispatcherStatusReader{
   if terminal.receipt_digest!=digest||terminal.state!=receipt.status.to_ascii_uppercase(){return Err(Error::Receipt)}
   if self.check_root()?!=root{return Err(Error::Scope)}
   Ok(VerifiedStatusReceipt{receipt,receipt_digest:digest})
+ } 
+ /// Receipt publication only, derived from an independently verified
+ /// historical read-only queue proof and exact global terminal digest.
+ /// No mutable retired approval queue can be reopened for execution.
+ pub(crate) fn historical_delivery_proof(&self,proof:&BackgroundProof,queue:&ApprovalReadSnapshot,gate:&ProductionGateStatusReader)->Result<VerifiedProductionReceipt>{
+  let v=self.verified_publication(proof,queue,gate)?;let root=self.check_root()?;
+  Ok(VerifiedProductionReceipt{doc:proof.doc_id().into(),route:proof.route_digest().into(),request:proof.request().clone(),receipt:v.receipt,receipt_digest:v.receipt_digest,root})
  }
+
 }
 
 #[cfg(test)]mod tests{
@@ -435,11 +443,13 @@ impl ProductionDispatcherStatusReader{
   let raw=serde_json::to_vec(&manifest).unwrap();create_file(&chain_path).unwrap().write_all(&raw).unwrap();
   let chain=RetainedGenerationChain::load(&chain_path,&sha(&raw),&paths,&routes,&scope,&history,&policy,&ingresses[2],&queues[2]).unwrap();
   assert_eq!(chain.retired_request_count(),2);let mut active=ApprovalQueue::open_generation(&queues[2],&routes,&policy,chain.retired_identities(),&regs[2]).unwrap();
-  for(req,rd) in archived{
+  for(req,rd) in &archived{
    let status=https_ingress::sign_parity(&setup,&client,"chatgpt","fixture-root",Some(&pd),Some(regs[2].digest()),&req,Operation::Status).unwrap();
    let v=ingress.authenticate_parity(Some(&regs[2]),Operation::Status,&status).unwrap();let result=chain.retained_status(&paths,&routes,&scope,&history,&ingress,&v).unwrap().unwrap();
-   assert_eq!(result["status"],"completed");assert_eq!(result["receipt_digest"],rd);assert!(!active.approve_registered_standing(&regs[2],v.request()).unwrap());
+   assert_eq!(result["status"],"completed");assert_eq!(result["receipt_digest"],*rd);assert!(!active.approve_registered_standing(&regs[2],v.request()).unwrap());
   }
+  let mut journal=ProductionReceiptJournal::reopen(&paths.receipts,&routes).unwrap();
+  let r=crate::protocol::extended::parse_review_transport_request(Protocol::Chatgpt,&archived[0].0.to_string()).unwrap();journal.mark_docs_candidate(&r).unwrap();let pending=chain.historical_delivery(&paths,&routes,&scope,&history,&journal).unwrap();assert_eq!(pending.len(),1);assert_eq!(pending[0].receipt_digest(),archived[0].1);journal.record_verified(&pending[0]).unwrap();assert_eq!(journal.pending_count(Protocol::Chatgpt).unwrap(),1);drop(journal);
   assert!(RetainedGenerationChain::load(&chain_path,&"0".repeat(64),&paths,&routes,&scope,&history,&policy,&ingresses[2],&queues[2]).is_err());
  }
  #[test]fn native_registered_selectors_signed_transport_and_gate(){
