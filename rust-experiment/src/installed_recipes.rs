@@ -377,6 +377,16 @@ mod tests{
  struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
  fn review(p:&Path)->ReviewedPath{ReviewedPath{path:p.into(),canonical:p.canonicalize().unwrap()}}
  fn write(path:&Path,v:&Recipe){let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).open(path).unwrap();f.write_all(&serde_json::to_vec(v).unwrap()).unwrap();}
+ #[test]fn checkpoint_recipe_v1_bytes_unchanged_and_v2_exact_selector(){
+  let raw=format!(r#"{{"schema_version":1,"recipe_id":"registered-git-version","profile_digest":"{}","tool":"git","argv":["--version"],"cwd":".","timeout_seconds":5}}"#,"a".repeat(64));
+  let r:Recipe=serde_json::from_str(&raw).unwrap();assert_eq!(serde_json::to_string(&r).unwrap(),raw);
+  let mut h=Sha256::new();h.update(b"owner-installed-recipe-v1\n");h.update(raw.as_bytes());assert_eq!(r.digest().unwrap(),format!("{:x}",h.finalize()));
+  let task=crate::checkpoint_guard::FixedTask::UnitTests;
+  let recipe=Recipe{schema_version:2,recipe_id:"coldwatch-unit-test".into(),profile_digest:"a".repeat(64),tool:"node".into(),argv:task.literal_argv(),cwd:"webapp/coldwatch/spatial".into(),timeout_seconds:task.timeout_secs(),checkpoint:Some(CheckpointBinding{manifest_file:"/synthetic/manifest.json".into(),manifest_sha256:"b".repeat(64),lock_file:"/synthetic/checkpoint.lock".into(),task})};
+  assert!(recipe.digest().is_ok());let mut wrong=recipe.clone();wrong.argv.push("--watch".into());assert!(wrong.digest().is_err());
+  let mut wrong=recipe.clone();wrong.schema_version=1;assert!(wrong.digest().is_err());
+  let r=OwnerRecipe{path:"/synthetic/recipe.json".into(),digest:recipe.digest().unwrap(),initial:recipe};assert!(r.require_unbound_v1().is_err());
+ }
  #[test]fn additive_coldwatch_registry_preserves_scope_exact_readonly_rules_and_expiry(){
   use crate::production_review::{LocalReviewRoutes,RootPolicy};use serde_json::json;
   let root=std::env::temp_dir().canonicalize().unwrap().join(format!("additive-registry-fixture-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
