@@ -8,7 +8,8 @@ use std::{ffi::CString,fs::{self,File},io::{self,Write},os::fd::{AsRawFd,FromRaw
 #[cfg(target_arch="aarch64")]const SYS_MEMFD:i64=279;
 #[cfg(not(any(target_arch="x86_64",target_arch="aarch64")))]compile_error!("probe constants verified only on x86_64/aarch64 Linux");
 const O_PATH:i32=0x200000;
-const O_DIRECTORY:i32=0x10000;
+#[cfg(target_arch="x86_64")]const O_DIRECTORY:i32=1<<16;
+#[cfg(target_arch="aarch64")]const O_DIRECTORY:i32=1<<14;
 const O_NONBLOCK:i32=0x800;
 const O_NOCTTY:i32=0x100;
 const O_CLOEXEC:i32=0x80000;
@@ -43,12 +44,15 @@ fn comparison(role:&str,stage:&str,a:&Id,b:&Id)->bool{
 }
 fn md(fd:&File)->io::Result<Id>{Ok(Id::from(&fd.metadata()?))}
 fn path_md(path:&Path)->io::Result<Id>{Ok(Id::from(&fs::metadata(path)?))}
-fn openat2(path:&Path,flags:i32)->io::Result<File>{
-    let root=File::open("/")?;
-    let path=CString::new(path.strip_prefix("/").map_err(io::Error::other)?.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let how=OpenHow{flags:(flags|O_CLOEXEC)as u64,mode:0,resolve:0x02|0x04|0x08};
+fn open_relative(root:&File,path:&[u8],flags:i32,no_xdev:bool)->io::Result<File>{
+    let path=CString::new(path).map_err(io::Error::other)?;
+    let how=OpenHow{flags:(flags|O_CLOEXEC)as u64,mode:0,resolve:0x02|0x04|0x08|if no_xdev{1}else{0}};
     let raw=unsafe{syscall(SYS_OPENAT2 as _,root.as_raw_fd(),path.as_ptr(),&how as *const OpenHow,std::mem::size_of::<OpenHow>())};
     if raw<0{Err(io::Error::last_os_error())}else{Ok(unsafe{File::from_raw_fd(raw as i32)})}
+}
+fn openat2(path:&Path,flags:i32)->io::Result<File>{
+    let root=File::open("/")?;
+    open_relative(&root,path.strip_prefix("/").map_err(io::Error::other)?.as_os_str().as_bytes(),flags,false)
 }
 fn pin(role:&str,path:&Path,directory:bool)->io::Result<(File,bool)>{
     if directory{return Ok((openat2(path,O_PATH|O_DIRECTORY)?,true));}
@@ -94,6 +98,39 @@ fn fixture(root:&Path)->io::Result<Vec<(&'static str,PathBuf,bool)>>{
         fs::set_permissions(path,fs::Permissions::from_mode(mode))?;
     }
     Ok(vec![("directory",bin,true),("script-0700",tool,false),("native-0500",a,false),("native-0700",b,false)])
+}
+fn read_scope_probe(root:&Path)->io::Result<bool>{
+    // Exact production_pin_root/read_regular/production_pin_dir classes.
+    // An intentional sibling remains entirely inside the synthetic Temp.
+    let workspace=root.join("read-root");
+    fs::DirBuilder::new().mode(0o700).create(&workspace)?;
+    fs::DirBuilder::new().mode(0o700).create(workspace.join("nested"))?;
+    fs::write(workspace.join("nested/synthetic.txt"),b"ordinary synthetic data")?;
+    fs::write(root.join("outside-synthetic.txt"),b"synthetic sibling")?;
+    symlink("nested/synthetic.txt",workspace.join("final-link"))?;
+    symlink("nested",workspace.join("intermediate-link"))?;
+    symlink("../outside-synthetic.txt",workspace.join("escape-link"))?;
+    let bound=openat2(&workspace,O_DIRECTORY)?;
+    let dir=open_relative(&bound,b"nested",O_DIRECTORY,true)?;
+    if !dir.metadata()?.is_dir(){return Err(io::Error::other("unexpected synthetic directory type"));}
+    let pin=open_relative(&bound,b"nested/synthetic.txt",O_PATH,true)?;
+    let before=md(&pin)?;
+    let readable=File::open(format!("/proc/self/fd/{}",pin.as_raw_fd()))?;
+    let mut ok=comparison("read-scope","pinned-procfd",&before,&md(&readable)?);
+    ok&=read_all(&readable,before.len,MAX)?==b"ordinary synthetic data";
+    ok&=comparison("read-scope","procfd-after-read",&before,&md(&readable)?);
+    for(role,rel,flags)in [
+        ("final-link",b"final-link".as_slice(),O_PATH),
+        ("intermediate-link",b"intermediate-link/synthetic.txt".as_slice(),O_PATH),
+        ("list-directory-link",b"intermediate-link".as_slice(),O_DIRECTORY),
+        ("symlink-root-escape",b"escape-link".as_slice(),O_PATH),
+        ("parent-root-escape",b"../outside-synthetic.txt".as_slice(),O_PATH)
+    ]{
+        let refused=open_relative(&bound,rel,flags,true).is_err();
+        println!("check=read-scope role={role} refused={refused}");
+        ok&=refused;
+    }
+    Ok(ok)
 }
 fn metadata_probe()->io::Result<bool>{
     let root=temp()?;
@@ -169,9 +206,10 @@ fn metadata_probe()->io::Result<bool>{
     let detected=!comparison("mutation","intentional-replacement",&before,&md(&fresh)?);
     println!("check=mutation detected={detected}");
     ok&=detected;
+    ok&=read_scope_probe(&root.0)?;
     Ok(ok)
 }
-fn seal_probe()->io::Result<bool>{
+fn seal_probe(extra_flags:u32)->io::Result<bool>{
     let root=temp()?;
     let staged=root.0.join("fixture-seal-image");
     let own=std::env::current_exe()?;
@@ -185,7 +223,7 @@ fn seal_probe()->io::Result<bool>{
     if !bytes.starts_with(b"\x7fELF"){return Err(io::Error::other("synthetic image is not ELF"));}
     if !comparison("seal-source","pin-after-copy",&before,&md(&pin)?){return Ok(false);}
     let name=CString::new("synthetic-native-task").map_err(io::Error::other)?;
-    let raw=unsafe{syscall(SYS_MEMFD as _,name.as_ptr(),3u32)};
+    let raw=unsafe{syscall(SYS_MEMFD as _,name.as_ptr(),3u32|extra_flags)};
     if raw<0{println!("check=memfd_create errno={:?}",io::Error::last_os_error().raw_os_error());return Ok(false);}
     let mut image=unsafe{File::from_raw_fd(raw as i32)};
     image.write_all(&bytes)?;
@@ -220,8 +258,9 @@ fn main(){
     if args.as_slice()==["--sealed-child"]{std::process::exit(42);}
     let (label,result)=match args.as_slice(){
         [a]if a=="--metadata"=>("METADATA",metadata_probe()),
-        [a]if a=="--seal"=>("SEAL",seal_probe()),
-        _=>{eprintln!("usage: runtime-profile-probe --metadata | --seal");std::process::exit(2);}
+        [a]if a=="--seal"=>("SEAL",seal_probe(0)),
+        [a]if a=="--seal-exec"=>("SEAL_EXEC_EXPERIMENT",seal_probe(0x10)),
+        _=>{eprintln!("usage: runtime-profile-probe --metadata | --seal | --seal-exec (experimental; not current runtime)");std::process::exit(2);}
     };
     match result{
         Ok(true)=>println!("SYNTHETIC_{label}=PASS"),
