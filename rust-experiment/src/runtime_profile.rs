@@ -519,6 +519,15 @@ pub(crate) fn read_owner_recipe(path:&Path)->Result<Vec<u8>>{
     if path.canonicalize().map_err(|_|Error::UnsafeState)?!=path{return Err(Error::UnsafeState)}
     read_private(path,24_000)
 }
+/// Exact owner-signed combined activation review shares the release
+/// checker's 64 KiB bound, not the unrelated 24,000-byte recipe bound.
+/// No other file or reader is expanded.
+pub(crate) fn read_owner_activation_review(path:&Path)->Result<Vec<u8>>{
+    if path.file_name().and_then(|s|s.to_str())!=Some("activation-review.unapproved.json"){return Err(Error::UnsafeState)}
+    private_dir(path.parent().ok_or(Error::UnsafeState)?)?;
+    if path.canonicalize().map_err(|_|Error::UnsafeState)?!=path{return Err(Error::UnsafeState)}
+    read_private(path,64*1024)
+}
 fn prep(conn:&Connection)->Result<()>{
     conn.busy_timeout(Duration::from_secs(3))?;conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;Ok(())
 }
