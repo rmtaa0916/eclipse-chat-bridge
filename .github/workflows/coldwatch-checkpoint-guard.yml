@@ -1,0 +1,26 @@
+name: Fixed Coldwatch checkpoint guard tests
+on:
+  push:
+    branches: [experiment/coldwatch-checkpoint-guard-20261225]
+    paths:
+      - rust-experiment/src/checkpoint_guard.rs
+      - rust-experiment/src/bin/coldwatch_checkpoint_guard.rs
+      - .github/workflows/coldwatch-checkpoint-guard.yml
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --lib checkpoint_guard::tests
+      - run: CHECKPOINT_TEST_NODE="$(command -v node)" cargo test --locked --lib checkpoint_guard::tests::reviewed_node_fixed_test -- --ignored --exact
+      - run: cargo check --locked --bin coldwatch_checkpoint_guard
