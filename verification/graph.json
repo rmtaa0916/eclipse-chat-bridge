@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "cf67653fa599054fee0fc7a8f0ccb1e1a4cd50b3",
-    "incremental_method": "Append verified focused gate evidence and independent client bootstrap; preserve broad regression and tablet activation blockers; no private operational identifiers or data."
+    "incremental_from": "b16e1c86f2f7a93917a75e80357741c8f09bbc07",
+    "incremental_method": "Append public source-focused combined, profile-rotation, MCP and immutable-version gate evidence; separate workflow failure and live verification pending. No private operational details."
   },
   "nodes": [
     {
@@ -1567,6 +1567,37 @@
       "id": "decision:transport-renewal-distinct-from-action-scope",
       "type": "decision",
       "result": "Transport renewal does not extend action authorization. First combined generation scope cannot exceed inherited owner-reviewed registry expiry; renewed scope requires explicit owner review. No implicit permission expansion."
+    },
+    {
+      "id": "evidence:first-generation-combined-final-arm64",
+      "type": "evidence",
+      "result": "19 focused tests plus binary builds passed, eight actual signed Git/Rust/Node actions inside fixtures, exact direct ACK, historical receipts and native dynamic classes. Narrow canonical native backing-path fixture also passed. Separate continuity workflow failed; live activation and production benchmark not established.",
+      "source_commit": "c1c236d982a8e699f5d1ac595e7908dcacfd63f2",
+      "workflow_runs": [
+        51781546287,
+        51781982812
+      ]
+    },
+    {
+      "id": "evidence:owner-profile-rotation-signed-activation-arm64",
+      "type": "evidence",
+      "result": "Exact owner-reviewed same-tool profile refresh, same-provider root/recipe digest mapping, old status-only selector and immutable old histories, signed new active parent/empty fresh journals; focused ARM64 release check green. Retains existing expiry. Separate continuity workflow failed; no live activation claim.",
+      "source_commit": "1e426543d1f33e0d24f9c628e1546bcab04461a3",
+      "workflow_run": 51788016127
+    },
+    {
+      "id": "evidence:gemini-local-mcp-focused-arm64",
+      "type": "evidence",
+      "result": "Three focused ARM64 tests passed local stdio MCP typed submit/status/ACK tool list, no shell, no replacement ID, independent provider key refusal. No daemon or live provider enrollment; current actual client product compatibility must be tested. Separate continuity workflow failed.",
+      "source_commit": "7c490f36d4aa32eae12be31d5b9b03c050cce7c7",
+      "workflow_run": 51781531602
+    },
+    {
+      "id": "evidence:reviewed-clasp-immutable-version-focused",
+      "type": "evidence",
+      "result": "Focused canonical content/version/CLI checks and shared signed regression gate passed. Existing account, exact installed compatibility, authenticated provider version creation/readback and production deployment remain unverified; no implicit force or authority.",
+      "source_commit": "b8d56619b1d02028310db438e3639abfa875cd76",
+      "workflow_run": 51781733117
     }
   ],
   "edges": [
@@ -3264,6 +3295,41 @@
       "source": "decision:transport-renewal-distinct-from-action-scope",
       "target": "component:owner-reusable-capability-classes",
       "type": "constrains"
+    },
+    {
+      "source": "evidence:first-generation-combined-final-arm64",
+      "target": "evidence:combined-capability-first-generation-focused-arm64",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:first-generation-combined-final-arm64",
+      "target": "evidence:reusable-checkpoint-build-focused-arm64",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:owner-profile-rotation-signed-activation-arm64",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:owner-profile-rotation-signed-activation-arm64",
+      "target": "component:retained-two-generation-receipt-chain",
+      "type": "protects"
+    },
+    {
+      "source": "evidence:owner-profile-rotation-signed-activation-arm64",
+      "target": "decision:transport-renewal-distinct-from-action-scope",
+      "type": "constrained_by"
+    },
+    {
+      "source": "evidence:gemini-local-mcp-focused-arm64",
+      "target": "evidence:gemini-independent-client-bootstrap-focused",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:reviewed-clasp-immutable-version-focused",
+      "target": "proposal:typed-reusable-git-clasp-planner",
+      "type": "extends"
     }
   ]
 }
