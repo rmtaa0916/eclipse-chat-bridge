@@ -736,6 +736,18 @@ pub fn prepare_same_rights_renewal_successor(paths:&WorkerPaths,routes:&LocalRev
  let binding=format!("{:x}",Sha256::digest(serde_json::to_vec(&("same-rights-renewal-v1",current_policy.digest(),current_registry.digest(),candidate_registry.digest(),old_cap.digest(),new_cap.digest(),old_issuer.policy_digest(),new_issuer.policy_digest(),expiry)).map_err(|_|Error::Scope)?));
  prepare_capability_chain_successor_inner(paths,routes,scope,history,selected,current_args,current_policy,current_registry,candidate_registry,new_cap,new_issuer,current_ingress,next_ingress_root,next_review_root,next_manifest_path,guard,Some(&binding))
 }
+/// Explicit additive trusted-script generation; no registry/native authority
+/// extension, all prior proofs retained under the original capability digest.
+pub fn prepare_script_scope_expansion_successor(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
+ selected:&GenerationReviewSelection,current_args:&[String],current_policy:&RootPolicy,current_registry:&crate::installed_recipes::RegisteredRegistry,
+ candidate_registry:&crate::installed_recipes::RegisteredRegistry,old_cap:&crate::owner_capabilities::CapabilityPolicy,new_cap:&crate::owner_capabilities::CapabilityPolicy,
+ issuer:&crate::production_native_fs::NativeFsIssuer,profiles:&Path,current_ingress:&crate::https_ingress::Ingress,next_ingress_root:&Path,next_review_root:&Path,next_manifest_path:&Path,guard:&Interlock)->Result<(ScopeGenerationManifest,String,crate::generation_chain::ArchiveChainManifest,String)>{
+ if current_registry.digest()!=candidate_registry.digest()||!selected.capability_generation_authorized(old_cap.digest())||current_ingress.capability_policy_digest().map_err(|_|Error::Scope)?.as_deref()!=Some(old_cap.digest())||current_args.get(10).map(|p|Path::new(p))!=Some(profiles){return Err(Error::Scope)}
+ old_cap.verify_script_scope_expansion(new_cap,routes,current_policy,profiles).map_err(|_|Error::Approval)?;
+ old_cap.verify_native_transport(issuer,routes,current_policy).map_err(|_|Error::Approval)?;new_cap.verify_native_transport(issuer,routes,current_policy).map_err(|_|Error::Approval)?;
+ let binding=format!("{:x}",Sha256::digest(serde_json::to_vec(&("script-scope-expansion-v1",current_policy.digest(),current_registry.digest(),old_cap.digest(),new_cap.digest(),issuer.policy_digest(),profiles)).map_err(|_|Error::Scope)?));
+ prepare_capability_chain_successor_inner(paths,routes,scope,history,selected,current_args,current_policy,current_registry,candidate_registry,new_cap,issuer,current_ingress,next_ingress_root,next_review_root,next_manifest_path,guard,Some(&binding))
+}
 fn prepare_capability_chain_successor_inner(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
  selected:&GenerationReviewSelection,current_args:&[String],current_policy:&RootPolicy,current_registry:&crate::installed_recipes::RegisteredRegistry,
  candidate_registry:&crate::installed_recipes::RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,current_ingress:&crate::https_ingress::Ingress,next_ingress_root:&Path,next_review_root:&Path,next_manifest_path:&Path,guard:&Interlock,renewal_binding:Option<&str>)->Result<(ScopeGenerationManifest,String,crate::generation_chain::ArchiveChainManifest,String)>{

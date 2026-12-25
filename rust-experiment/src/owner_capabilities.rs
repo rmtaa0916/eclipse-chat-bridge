@@ -224,6 +224,61 @@ impl CapabilityPolicy{
  }
  pub fn digest(&self)->&str{&self.digest}
  pub fn expires_at(&self)->u64{self.policy.expires_at}
+ /// Explicit additive script eligibility only. Every prior class remains
+ /// byte-equivalent; new classes bind an existing trusted project/provider
+ /// and profile. They are trusted user-level execution, not a sandbox.
+ fn script_expansion_policy(&self,additions:&[CapabilityRule],routes:&LocalReviewRoutes,roots:&RootPolicy,profiles:&Path,issued:u64)->R<Policy>{
+  use crate::capability_tool_adapters::ExecutionBoundary;use crate::protocol::Protocol;
+  if additions.is_empty()||self.policy.rules.len()+additions.len()>MAX_RULES||issued<self.policy.issued_at||issued>=self.policy.expires_at{return Err(Error::Scope)}
+  let mut out=self.policy.clone();out.issued_at=issued;
+  let mut ids=out.rules.iter().map(|r|(r.provider.clone(),r.capability_id.clone())).collect::<BTreeSet<_>>();
+  for r in additions{
+   let profile=match &r.class{CapabilityClass::TrustedWorkspaceScripts{execution_boundary:ExecutionBoundary::TrustedUserLevel,profile_digest,..}|CapabilityClass::TrustedInlineWorkspaceScript{execution_boundary:ExecutionBoundary::TrustedUserLevel,profile_digest,..}=>profile_digest,_=>return Err(Error::Scope)};
+   if !ids.insert((r.provider.clone(),r.capability_id.clone()))||!self.policy.rules.iter().any(|old|old.provider==r.provider&&old.root_alias==r.root_alias&&matches!(&old.class,CapabilityClass::ReviewedTool{scope,..} if scope.execution_boundary==ExecutionBoundary::TrustedUserLevel && &scope.profile_digest==profile)){return Err(Error::Scope)}
+   let(provider,name)=match r.provider.as_str(){"chatgpt"=>(Protocol::Chatgpt,"chatgpt"),"gemini"=>(Protocol::Gemini,"gemini"),_=>return Err(Error::Scope)};
+   let runner=crate::runtime_profile::ProfileRunner::open(&profiles.join(format!("rust-runtime-{name}")),routes.doc_for(provider),profile).map_err(|_|Error::Scope)?;
+   match &r.class{
+    CapabilityClass::TrustedWorkspaceScripts{scripts,..}=>{for spec in scripts{crate::trusted_workspace_script::Snapshot::from_owner_file(roots,&r.root_alias,&spec.entrypoint,&spec.source_sha256).map_err(|_|Error::Scope)?;runner.verify_reviewed_tool_hash(spec.interpreter.tool()).map_err(|_|Error::Scope)?;}},
+    CapabilityClass::TrustedInlineWorkspaceScript{interpreters,..}=>{for interpreter in interpreters{runner.verify_reviewed_tool_hash(interpreter.tool()).map_err(|_|Error::Scope)?;}},
+    _=>return Err(Error::Scope)
+   }
+   out.rules.push(r.clone());
+  }
+  Self::validate(&out,routes,roots,now()?)?;Ok(out)
+ }
+ pub fn verify_script_scope_expansion(&self,candidate:&Self,routes:&LocalReviewRoutes,roots:&RootPolicy,profiles:&Path)->R<()>{
+  let old=Self::load(&self.path,&self.digest,routes,roots)?;let new=Self::load(&candidate.path,&candidate.digest,routes,roots)?;
+  if old.path==new.path||old.digest==new.digest||new.policy.expires_at!=old.policy.expires_at||!new.policy.rules.starts_with(&old.policy.rules)||new.policy.rules.len()<=old.policy.rules.len()||old.script_expansion_policy(&new.policy.rules[old.policy.rules.len()..],routes,roots,profiles,new.policy.issued_at)?!=new.policy{return Err(Error::Scope)}Ok(())
+ }
+ /// Candidate-only write, awaiting signed owner generation review.
+ pub fn stage_script_scope_expansion(&self,destination:&Path,additions:&[CapabilityRule],routes:&LocalReviewRoutes,roots:&RootPolicy,profiles:&Path)->R<String>{
+  let old=Self::load(&self.path,&self.digest,routes,roots)?;let issued=now()?;if destination==old.path{return Err(Error::Scope)}
+  let p=old.script_expansion_policy(additions,routes,roots,profiles,issued)?;
+  let parent=destination.parent().ok_or(Error::Scope)?;let m=fs::symlink_metadata(parent).map_err(|_|Error::Scope)?;
+  if !destination.is_absolute()||parent.canonicalize().map_err(|_|Error::Scope)?!=parent||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=0o700{return Err(Error::Scope)}
+  let raw=serde_json::to_vec(&p).map_err(|_|Error::Invalid)?;if raw.len()>MAX_POLICY{return Err(Error::Invalid)}
+  let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(destination).map_err(|_|Error::Storage)?;
+  f.write_all(&raw).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;File::open(parent).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  let digest=sha(&raw);let new=Self::load(destination,&digest,routes,roots)?;old.verify_script_scope_expansion(&new,routes,roots,profiles)?;Ok(digest)
+ }
+ /// Default review plan: only existing trusted tool provider/project/profile
+ /// tuples and installed reviewed interpreter aliases. No guessed installation
+ /// or new roots/account scopes; owner sees full exact candidate before review.
+ pub fn script_expansion_candidates(&self,routes:&LocalReviewRoutes,roots:&RootPolicy,profiles:&Path)->R<Vec<CapabilityRule>>{
+  use crate::{capability_tool_adapters::ExecutionBoundary,protocol::Protocol,trusted_workspace_script::{Interpreter,Limits}};
+  let old=Self::load(&self.path,&self.digest,routes,roots)?;let mut seen=BTreeSet::new();let mut out=Vec::new();
+  for r in &old.policy.rules{
+   let CapabilityClass::ReviewedTool{scope,..}=&r.class else{continue};if scope.execution_boundary!=ExecutionBoundary::TrustedUserLevel||r.root_alias=="chat-run-docs"||!seen.insert((r.provider.clone(),r.root_alias.clone(),scope.profile_digest.clone())){continue}
+   let(provider,name)=match r.provider.as_str(){"chatgpt"=>(Protocol::Chatgpt,"chatgpt"),"gemini"=>(Protocol::Gemini,"gemini"),_=>return Err(Error::Scope)};
+   let runner=crate::runtime_profile::ProfileRunner::open(&profiles.join(format!("rust-runtime-{name}")),routes.doc_for(provider),&scope.profile_digest).map_err(|_|Error::Scope)?;
+   let interpreters=[Interpreter::Bash,Interpreter::Sh,Interpreter::Python3,Interpreter::Python,Interpreter::Node].into_iter().filter(|i|runner.verify_reviewed_tool_hash(i.tool()).is_ok()).collect::<BTreeSet<_>>();
+   if interpreters.is_empty(){continue}
+   let capability_id=format!("{}-trusted-inline",r.root_alias);
+   if old.policy.rules.iter().any(|v|v.provider==r.provider&&v.capability_id==capability_id){continue}
+   out.push(CapabilityRule{capability_id,provider:r.provider.clone(),root_alias:r.root_alias.clone(),class:CapabilityClass::TrustedInlineWorkspaceScript{execution_boundary:ExecutionBoundary::TrustedUserLevel,trust_acknowledgement:"trusted_owner_uid_no_filesystem_or_network_sandbox".into(),profile_digest:scope.profile_digest.clone(),interpreters,cwd_prefixes:vec![String::new()],arguments:vec![],timeout_seconds:60,max_script_bytes:16384,limits:Limits{address_space_mib:4096,file_size_mib:64}}});
+  }
+  if out.is_empty(){return Err(Error::Scope)}old.script_expansion_policy(&out,routes,roots,profiles,now()?)?;Ok(out)
+ }
  fn same_rights_native_rotation(&self,old_native:&str,new_native:&str,issued:u64,expiry:u64)->R<Policy>{
   if !hex(old_native)||!hex(new_native)||old_native==new_native||issued<self.policy.issued_at||expiry<=self.policy.expires_at||expiry.checked_sub(issued).is_none_or(|v|v>7*86400){return Err(Error::Scope)}
   let mut next=self.policy.clone();next.issued_at=issued;next.expires_at=expiry;let mut count=0;
@@ -332,6 +387,25 @@ impl CapabilityPolicy{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn explicit_script_scope_expansion_preserves_old_rules_and_expiry(){
+  use std::os::unix::fs::DirBuilderExt;use crate::{runtime_profile::{RuntimeProfile,ReviewedPath,ReviewedTool,ProfileRunner},capability_tool_adapters::{ExecutionBoundary,ToolCategory,ToolScope},trusted_workspace_script::Interpreter,protocol::Protocol};
+  let mut nonce=[0;8];getrandom::getrandom(&mut nonce).unwrap();let base=std::env::temp_dir().canonicalize().unwrap().join(format!("script-expansion-{}",sha(&nonce)));fs::DirBuilder::new().mode(0o700).create(&base).unwrap();struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(base.clone());
+  let root=base.join("project");fs::DirBuilder::new().mode(0o700).create(&root).unwrap();let profiles=base.join("profiles");fs::DirBuilder::new().mode(0o700).create(&profiles).unwrap();
+  let path=|p:&str|ReviewedPath{path:PathBuf::from(p),canonical:PathBuf::from(p).canonicalize().unwrap()};
+  let profile=RuntimeProfile::review_local("script-profile",&[path("/usr/bin")],&[],None,&[ReviewedTool{alias:"git".into(),executable:path("/usr/bin/git")},ReviewedTool{alias:"bash".into(),executable:path("/usr/bin/bash")}]).unwrap();
+  let routes=LocalReviewRoutes::new("script-expansion-chat-doc","script-expansion-gemini-doc").unwrap();let runner=ProfileRunner::create(&profiles.join("rust-runtime-chatgpt"),routes.doc_for(Protocol::Chatgpt),profile).unwrap();let digest=runner.profile_digest().to_owned();drop(runner);
+  let write=|p:&Path,raw:&[u8]|OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).unwrap().write_all(raw).unwrap();
+  let rp=base.join("roots.json");write(&rp,&serde_json::to_vec(&serde_json::json!({"schema_version":1,"roots":[{"alias":"project-fixture","path":root,"virtual_root":"/root/projects/project","profile_digests":[digest.clone()]}]})).unwrap());
+  let roots=RootPolicy::load_private(&rp).unwrap();let n=now().unwrap();
+  let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+300,rules:vec![CapabilityRule{capability_id:"reviewed-tool".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),class:CapabilityClass::ReviewedTool{scope:ToolScope{execution_boundary:ExecutionBoundary::TrustedUserLevel,build_checkpoints:BTreeSet::new(),root_alias:"project-fixture".into(),profile_digest:digest,categories:[ToolCategory::GitHistory].into_iter().collect(),git_destination:None,clasp_destination:None,build_tasks:BTreeSet::new()},credentials:Default::default()}}]};
+  let a=base.join("old.json");let raw=serde_json::to_vec(&p).unwrap();write(&a,&raw);let old=CapabilityPolicy::load(&a,&sha(&raw),&routes,&roots).unwrap();
+  let additions=old.script_expansion_candidates(&routes,&roots,&profiles).unwrap();assert_eq!(additions.len(),1);
+  if let CapabilityClass::TrustedInlineWorkspaceScript{interpreters,..}=&additions[0].class{assert_eq!(interpreters,&[Interpreter::Bash].into_iter().collect())}else{panic!("expected inline scope")}
+  let b=base.join("new.json");let d=old.stage_script_scope_expansion(&b,&additions,&routes,&roots,&profiles).unwrap();let new=CapabilityPolicy::load(&b,&d,&routes,&roots).unwrap();assert!(old.verify_script_scope_expansion(&new,&routes,&roots,&profiles).is_ok());assert_eq!(new.policy.expires_at,p.expires_at);
+  let mut bad=additions.clone();bad[0].provider="gemini".into();assert!(old.script_expansion_policy(&bad,&routes,&roots,&profiles,n).is_err());
+  let mut bad=additions.clone();if let CapabilityClass::TrustedInlineWorkspaceScript{interpreters,..}=&mut bad[0].class{interpreters.insert(Interpreter::Node);}assert!(old.script_expansion_policy(&bad,&routes,&roots,&profiles,n).is_err());
+  let mut altered=new.policy.clone();altered.rules[0].capability_id="changed-old-rule".into();let bad_path=base.join("altered.json");let raw=serde_json::to_vec(&altered).unwrap();write(&bad_path,&raw);let other=CapabilityPolicy::load(&bad_path,&sha(&raw),&routes,&roots).unwrap();assert!(old.verify_script_scope_expansion(&other,&routes,&roots,&profiles).is_err());
+ }
  #[test]fn same_rights_renewal_changes_only_native_policy_reference_and_expiry(){
   use std::os::unix::fs::DirBuilderExt;
   let mut nonce=[0;8];getrandom::getrandom(&mut nonce).unwrap();let base=std::env::temp_dir().canonicalize().unwrap().join(format!("renew-capability-{}",sha(&nonce)));fs::DirBuilder::new().mode(0o700).create(&base).unwrap();struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(base.clone());

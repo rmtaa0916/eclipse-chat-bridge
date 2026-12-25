@@ -221,7 +221,7 @@ impl Ingress{
     if !crate::protocol::valid_id(b.selector())||!historic.insert((b.provider.clone(),b.selector().to_owned(),b.profile_digest.clone(),b.recipe_digest.clone()))||scope.recipes.contains(b)||!scope.recipes.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.selector()==b.selector()&&r.profile_digest!=b.profile_digest){return Err(Error::Scope)}
    }
    if scope.historical_capability_scopes.len()>4{return Err(Error::Scope)}let mut historic_cap_digests=std::collections::BTreeSet::new();
-   for c in &scope.historical_capability_scopes{decode::<32>(&c.policy_digest)?;let active=scope.capability_scope.as_ref().ok_or(Error::Scope)?;if c.policy_digest==active.policy_digest||c.bindings!=active.bindings||!historic_cap_digests.insert(c.policy_digest.clone()){return Err(Error::Scope)}}
+   for c in &scope.historical_capability_scopes{decode::<32>(&c.policy_digest)?;let active=scope.capability_scope.as_ref().ok_or(Error::Scope)?;if c.policy_digest==active.policy_digest||!c.bindings.iter().all(|b|active.bindings.contains(b))||!historic_cap_digests.insert(c.policy_digest.clone()){return Err(Error::Scope)}}
    if let Some(cap)=&scope.capability_scope{decode::<32>(&cap.policy_digest)?;if cap.bindings.is_empty()||cap.bindings.len()>32{return Err(Error::Scope)}let mut seen=std::collections::BTreeSet::new();for b in &cap.bindings{protocol(&b.provider)?;if !seen.insert((b.provider.clone(),b.capability_id.clone()))||!p.rules.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.is_none()&&r.actions==["run_capability"]){return Err(Error::Scope)}}}
    if p.rules.iter().any(|r|!scope.recipes.iter().any(|b|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str()))&&!scope.capability_scope.as_ref().is_some_and(|cap|cap.bindings.iter().any(|b|b.provider==r.provider&&b.root_alias==r.root_alias&&r.profile_digest.is_none()&&r.actions==["run_capability"]))){return Err(Error::Scope)}
   }
@@ -414,6 +414,43 @@ impl Ingress{
   if approval["body"]["review_sha256"]!=sha(&serde_json::to_vec(review).map_err(|_|Error::Malformed)?)||approval["body"]["generation_manifest_sha256"]!=manifest_sha||approval["body"]["prior_scope_digest"]!=preview["prior_scope_digest"]||approval["body"]["new_scope_digest"]!=preview["transport_scope_digest"]||review["archive_chain_sha256"]!=chain_sha||review["capability_scope_preview"]!=*preview||review["capability_policy_sha256"]!=new_cap.digest(){return Err(Error::Authentication)}
   let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
   self.materialize_exact_generation(new_root,&self.policy,candidate,routes_path,roots_path,manifest_sha,preview,owner)
+ }
+ /// Explicit additive trusted script scope successor, with no action
+ /// authority renewal. Prior capability policy remains status-only.
+ pub fn preview_script_scope_expansion(&self,registry:&RegisteredRegistry,old_cap:&crate::owner_capabilities::CapabilityPolicy,new_cap:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,profiles:&Path)->R<serde_json::Value>{
+  self.script_scope_expansion_at(registry,old_cap,new_cap,issuer,profiles,now()?)
+ }
+ fn script_scope_expansion_at(&self,registry:&RegisteredRegistry,old_cap:&crate::owner_capabilities::CapabilityPolicy,new_cap:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,profiles:&Path,n:u64)->R<serde_json::Value>{
+  if n>now()?||now()?.saturating_sub(n)>600{return Err(Error::Expired)}
+  old_cap.verify_script_scope_expansion(new_cap,&self.routes,&self.policy,profiles).map_err(|_|Error::Scope)?;
+  old_cap.verify_native_transport(issuer,&self.routes,&self.policy).map_err(|_|Error::Scope)?;new_cap.verify_native_transport(issuer,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
+  let(old,old_digest)=self.parity_anchor()?;let prev=old.registered_only.as_ref().ok_or(Error::Scope)?;let prior_cap=prev.capability_scope.as_ref().ok_or(Error::Scope)?;
+  if prev.registry_digest!=registry.digest()||prior_cap.policy_digest!=old_cap.digest()||prev.historical_capability_scopes.len()>=4||new_cap.expires_at()!=old_cap.expires_at(){return Err(Error::Scope)}
+  let mut bindings=new_cap.native_bindings(&self.routes,&self.policy).map_err(|_|Error::Scope)?;bindings.extend(new_cap.reviewed_tool_bindings(&self.routes,&self.policy).map_err(|_|Error::Scope)?);
+  let actual=bindings.into_iter().map(|(provider,root_alias,capability_id)|CapabilityTransportBinding{provider,root_alias,capability_id}).collect::<Vec<_>>();
+  if actual.len()<=prior_cap.bindings.len()||!prior_cap.bindings.iter().all(|b|actual.contains(b))||actual.iter().any(|b|!old.rules.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.is_none()&&r.actions==["run_capability"])){return Err(Error::Scope)}
+  let renewal=self.transport_renewal_status()?;
+  if renewal["opt_in"]!=true||renewal["enabled"]!=true||renewal["revoked"]!=false||renewal["transport_scope_digest"]!=old_digest{return Err(Error::Scope)}
+  let authority=old.expires_at.min(new_cap.expires_at()).min(registry.https_expiry()).min(issuer.capability_expiry().map_err(|_|Error::Scope)?);
+  let lease=renewal["lease_expires_at"].as_u64().ok_or(Error::Scope)?.min(authority);
+  let horizon=renewal["standing_expires_at"].as_u64().ok_or(Error::Scope)?.min(authority);
+  if lease<=now()?||lease<=n||horizon<=now()?{return Err(Error::Expired)}
+  let mut owner=old.clone();owner.issued_at=n;owner.expires_at=lease;let next=owner.registered_only.as_mut().ok_or(Error::Scope)?;
+  next.historical_capability_scopes.push(prior_cap.clone());next.capability_scope=Some(CapabilityTransportScope{policy_digest:new_cap.digest().into(),bindings:actual});
+  let raw=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;if raw.len()>24000{return Err(Error::Capacity)}
+  Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&raw),"prior_scope_digest":old_digest,"server_public_key":public_key(&self.server_key()?),"candidate_only":true,"script_scope_expansion":true,"renewal_horizon":horizon,"registry_digest":registry.digest(),"prior_capability_policy_digest":old_cap.digest(),"new_capability_policy_digest":new_cap.digest(),"native_policy_digest":issuer.policy_digest(),"expiry_unchanged":authority}))
+ }
+ pub fn validate_script_scope_expansion(&self,registry:&RegisteredRegistry,old_cap:&crate::owner_capabilities::CapabilityPolicy,new_cap:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,profiles:&Path,preview:&serde_json::Value)->R<()>{
+  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+  if self.script_scope_expansion_at(registry,old_cap,new_cap,issuer,profiles,owner.issued_at)?!=*preview{return Err(Error::Conflict)}Ok(())
+ }
+ pub fn materialize_script_scope_expansion(&self,new_root:&Path,registry:&RegisteredRegistry,old_cap:&crate::owner_capabilities::CapabilityPolicy,new_cap:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,profiles:&Path,routes_path:&Path,roots_path:&Path,manifest_sha:&str,chain_sha:&str,preview:&serde_json::Value,review:&serde_json::Value,approval:&serde_json::Value)->R<serde_json::Value>{
+  if new_root==self.root||new_root.exists()||new_root.parent()!=self.root.parent()||!new_root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-")){return Err(Error::Scope)}
+  decode::<32>(manifest_sha)?;decode::<32>(chain_sha)?;self.validate_script_scope_expansion(registry,old_cap,new_cap,issuer,profiles,preview)?;
+  let pin=public_key(&self.server_key()?);verify_generation_owner_review(approval,&pin,now()?,true)?;
+  if approval["body"]["review_sha256"]!=sha(&serde_json::to_vec(review).map_err(|_|Error::Malformed)?)||approval["body"]["generation_manifest_sha256"]!=manifest_sha||approval["body"]["prior_scope_digest"]!=preview["prior_scope_digest"]||approval["body"]["new_scope_digest"]!=preview["transport_scope_digest"]||review["archive_chain_sha256"]!=chain_sha||review["capability_scope_preview"]!=*preview||review["capability_policy_sha256"]!=new_cap.digest(){return Err(Error::Authentication)}
+  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+  self.materialize_exact_generation(new_root,&self.policy,registry,routes_path,roots_path,manifest_sha,preview,owner)
  }
  pub fn preview_capability_scope(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{self.preview_capability_scope_at(registry,capabilities,issuer,now()?)}
  pub fn validate_capability_scope_preview(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,preview:&serde_json::Value)->R<()>{
@@ -1216,7 +1253,9 @@ pub fn verify_parity_response(server_public:&str,expected_payload_json:&str,resp
    let new_cap=new_reg.capability_scope.as_ref().ok_or(Error::Scope)?;
    if old_cap!=new_cap{
     let mut historic=old_reg.historical_capability_scopes.clone();historic.push(old_cap.clone());
-    if new_cap.policy_digest==old_cap.policy_digest||new_cap.bindings!=old_cap.bindings||old.rules!=new.rules||old.root_policy_digest!=new.root_policy_digest||old_reg.recipes!=new_reg.recipes||old_reg.historical_status_recipes!=new_reg.historical_status_recipes||old_reg.registry_digest==new_reg.registry_digest||new.expires_at<=old.expires_at||new.issued_at<old.issued_at||new_reg.historical_capability_scopes!=historic{return Err(Error::Scope)}
+    let renewal=old_reg.registry_digest!=new_reg.registry_digest&&new_cap.bindings==old_cap.bindings&&new.expires_at>old.expires_at;
+    let script_expansion=old_reg.registry_digest==new_reg.registry_digest&&new_cap.bindings.len()>old_cap.bindings.len()&&old_cap.bindings.iter().all(|b|new_cap.bindings.contains(b))&&new.expires_at<=old.expires_at;
+    if new_cap.policy_digest==old_cap.policy_digest||(!renewal&&!script_expansion)||old.rules!=new.rules||old.root_policy_digest!=new.root_policy_digest||old_reg.recipes!=new_reg.recipes||old_reg.historical_status_recipes!=new_reg.historical_status_recipes||new.issued_at<old.issued_at||new_reg.historical_capability_scopes!=historic{return Err(Error::Scope)}
    }else if old_reg.historical_capability_scopes!=new_reg.historical_capability_scopes{return Err(Error::Scope)}
   }else if !new_reg.historical_capability_scopes.is_empty(){return Err(Error::Scope)}
   if old_reg.capability_scope.is_none()&&new_reg.capability_scope.is_some()&&old.root_policy_digest==new.root_policy_digest&&(old_reg.recipes!=new_reg.recipes||old_reg.registry_digest!=new_reg.registry_digest){return Err(Error::Scope)}
@@ -1446,6 +1485,11 @@ mod registered_selector_tests{
   assert!(sign_parity(&signed,&key,"chatgpt","fixture-root",None,Some(&"d".repeat(64)),&wire,Operation::Status).is_ok());assert!(sign_parity(&signed,&key,"chatgpt","fixture-root",None,Some(&"d".repeat(64)),&wire,Operation::Submit).is_err());
   let mut bad=new.clone();bad.registered_only.as_mut().unwrap().capability_scope.as_mut().unwrap().bindings[0].capability_id="extra-right".into();assert!(verify_generation_rebind(&prior,&setup(&bad),&manifest).is_err());
   let mut bad=new.clone();bad.registered_only.as_mut().unwrap().historical_capability_scopes.clear();assert!(verify_generation_rebind(&prior,&setup(&bad),&manifest).is_err());
+  // An explicit additive-script transition preserves original expiry and registry,
+  // all old bindings, and old scope as status-only. No old rights removed.
+  let mut expanded=new.clone();expanded.expires_at=old.expires_at;let scope=expanded.registered_only.as_mut().unwrap();scope.registry_digest=old.registered_only.as_ref().unwrap().registry_digest.clone();scope.capability_scope.as_mut().unwrap().bindings.push(CapabilityTransportBinding{provider:"chatgpt".into(),root_alias:"fixture-root".into(),capability_id:"trusted-script".into()});
+  assert!(verify_generation_rebind(&prior,&setup(&expanded),&manifest).is_ok());
+  let mut bad=expanded;bad.registered_only.as_mut().unwrap().capability_scope.as_mut().unwrap().bindings.remove(0);assert!(verify_generation_rebind(&prior,&setup(&bad),&manifest).is_err());
  }
  #[test]fn profile_refresh_historical_signing_is_status_only(){
   let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();let key=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();let pin=public_key(&key);let n=now().unwrap();let manifest="e".repeat(64);

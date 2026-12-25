@@ -1,0 +1,24 @@
+name: Reviewed additive script scope generation
+on:
+  push:
+    branches: [experiment/owner-reviewed-script-scope-expansion-20261226]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: |
+          cargo test --locked --lib explicit_script_scope_expansion
+          cargo test --locked --lib same_rights_renewal_old_capability_is_status_only
+          cargo test --locked --bin production_registered_release_check
+          cargo test --locked --bin stage_owner_script_scope_expansion
+          cargo check --locked --bin production_bridge_visual --bin stage_owner_script_scope_expansion
