@@ -547,6 +547,8 @@ impl ProfileRunner{
         self.profile.tool_pin(alias)?;
         Ok(())
     }
+    /// Local-only canonical location of an independently reverified tool.
+    pub(crate) fn verified_tool_canonical_path(&self,alias:&str)->Result<PathBuf>{self.checked_profile()?;let(tool,_pin)=self.profile.tool_pin(alias)?;Ok(tool.file.canonical.clone())}
     fn checked_profile(&self)->Result<()>{
         private_dir(&self.root)?;
         if read_private(&self.root.join("identity"),512)?!=format!("{MARKER}\n{}\n{}\n",self.doc,self.digest).as_bytes(){return Err(Error::Changed)}
@@ -662,7 +664,12 @@ impl ProfileRunner{
     pub(crate) fn execute_production_recipe(&mut self,doc:&str,grant:&str,request:&ToolRequest,digest:&str,scope:&str,cwd:File)->Result<ToolReceipt>{
         let expected:String=self.conn.query_row("SELECT grant_id FROM grants WHERE id=?1",[&request.id],|r|r.get(0)).optional()?.ok_or(Error::MissingApproval)?;
         if expected!=grant{return Err(Error::GrantMismatch)}
-        self.execute_bound_cwd(doc,request,None,Some(digest),Some(scope),Some(cwd))
+        self.execute_bound_cwd(doc,request,None,Some(digest),Some(scope),Some(cwd),None)
+    }
+    pub(crate) fn execute_checkpoint_production_recipe(&mut self,doc:&str,grant:&str,request:&ToolRequest,digest:&str,scope:&str,cwd:File,checkpoint:&crate::checkpoint_guard::CheckedCheckpoint)->Result<ToolReceipt>{
+        let expected:String=self.conn.query_row("SELECT grant_id FROM grants WHERE id=?1",[&request.id],|r|r.get(0)).optional()?.ok_or(Error::MissingApproval)?;
+        if expected!=grant{return Err(Error::GrantMismatch)}
+        self.execute_bound_cwd(doc,request,None,Some(digest),Some(scope),Some(cwd),Some(checkpoint))
     }
     pub(crate) fn approve_scoped_recipe(&mut self,grant:&str,request:&ToolRequest,expires:u64,digest:&str,scope:&str)->Result<()>{
         self.approve_bound(grant,request,expires,None,Some(digest),Some(scope))
@@ -707,9 +714,9 @@ impl ProfileRunner{
         self.execute_bound(doc,request,None,None,None)
     }
     fn execute_bound(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>)->Result<ToolReceipt>{
-        self.execute_bound_cwd(doc,request,native_hash,recipe_digest,scope,None)
+        self.execute_bound_cwd(doc,request,native_hash,recipe_digest,scope,None,None)
     }
-    fn execute_bound_cwd(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>)->Result<ToolReceipt>{
+    fn execute_bound_cwd(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>,checkpoint:Option<&crate::checkpoint_guard::CheckedCheckpoint>)->Result<ToolReceipt>{
         if doc!=self.doc{return Err(Error::WrongDocument)}
         let fp=bound_fingerprint(request,native_hash,recipe_digest,scope)?;
         if request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
@@ -719,6 +726,7 @@ impl ProfileRunner{
         let exec=sealed.as_ref().unwrap_or(&pin);
         let production=external.is_some()&&scope.is_some()&&recipe_digest.is_some();
         let cwd=match external{Some(c)=>{exact_cwd(&c,&c)?;c},None=>self.cwd_pin(&request.cwd)?};
+        if let Some(c)=checkpoint{c.verify_pinned_cwd(&cwd).map_err(|_|Error::Changed)?;c.verify_after().map_err(|_|Error::Changed)?;}
         let now=unix_now()?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous:Option<(String,String,String,u64,String)>=tx.query_row("SELECT grant_id,fingerprint,request,expires,state FROM grants WHERE id=?1",[&request.id],
@@ -731,7 +739,9 @@ impl ProfileRunner{
         if tx.execute("UPDATE grants SET state='RUNNING' WHERE id=?1 AND state='APPROVED'",[&request.id])?!=1{return Err(Error::Consumed)}
         tx.commit()?;
         // Actual command arguments are loaded from the local stored approval.
-        let mut receipt=supervise(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None});
+        let mut receipt=supervise(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None},checkpoint.is_some_and(|c|c.is_git()));
+        // A changed checkpoint after launch is uncertain, never a successful terminal receipt or replay.
+        if let Some(c)=checkpoint{c.verify_after().map_err(|_|Error::Uncertain)?;c.verify_pinned_cwd(&cwd).map_err(|_|Error::Uncertain)?;}
         receipt.native_artifact_sha256=native_hash.map(str::to_owned);
         receipt.recipe_digest=recipe_digest.map(str::to_owned);
         receipt.recipe_scope_digest=scope.map(str::to_owned);
@@ -814,7 +824,7 @@ pub(crate) fn execute_production_native(permit:crate::production_dispatch::Nativ
     let local=prepared.selection.task.tool_request()?;
     let tool=prepared.profile.tools.iter().find(|t|t.alias==local.tool).ok_or(Error::GrantMismatch)?;
     if tool.sha256!=prepared.selection.task.artifact_sha256{return Err(Error::GrantMismatch)}
-    let mut receipt=supervise(&prepared.profile,tool,&prepared.image,&prepared.cwd,&local,&prepared.selection.request_fingerprint,Some(prepared.selection.grant_id()));
+    let mut receipt=supervise(&prepared.profile,tool,&prepared.image,&prepared.cwd,&local,&prepared.selection.request_fingerprint,Some(prepared.selection.grant_id()),false);
     receipt.native_artifact_sha256=Some(prepared.selection.task.artifact_sha256.clone());
     Ok(receipt)
 }
@@ -855,7 +865,7 @@ fn bounded_lossy(data:&[u8],max:usize)->(String,bool){
     if truncated{let mut n=max;while !s.is_char_boundary(n){n-=1}s.truncate(n)}
     (s,truncated)
 }
-fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>)->ToolReceipt{
+fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>,fixed_linked_git:bool)->ToolReceipt{
     let start=Instant::now();
     let mut receipt=ToolReceipt{id:local.id.clone(),fingerprint:fp.into(),profile_digest:local.profile_digest.clone(),
         tool:local.tool.clone(),stop:Stop::SpawnError,exit_code:None,signal:None,elapsed_ms:0,stdout:String::new(),stderr:String::new(),
@@ -868,6 +878,7 @@ fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&
     let mut cmd=Command::new(format!("/proc/self/fd/{execfd}"));
     cmd.arg0(&tool.file.path).args(&local.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     if profile.apply_env(&mut cmd).is_err(){return receipt}
+    if fixed_linked_git{cmd.env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_ATTR_NOSYSTEM","1").env("GIT_OPTIONAL_LOCKS","0").env("GIT_NO_LAZY_FETCH","1").env("GIT_ALLOW_PROTOCOL","").env("GIT_TERMINAL_PROMPT","0").env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS").env("GIT_NO_REPLACE_OBJECTS","1").env_remove("GIT_DIR").env_remove("GIT_COMMON_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE").env_remove("GIT_OBJECT_DIRECTORY").env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");}
     unsafe{cmd.pre_exec(move||{
         if libc::fchdir(cwd_fd)!=0{return Err(io::Error::last_os_error())}
         let flags=libc::fcntl(execfd,libc::F_GETFD);
