@@ -6,7 +6,7 @@
 use crate::{production_review::BackgroundProof,protocol::{Protocol,Action,extended::ExtendedAction}};
 use ring::signature::{Ed25519KeyPair,KeyPair};
 use serde::{Serialize,Deserialize};
-use std::{fs::{self,File,OpenOptions},io::{Read,Write},os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},time::{Duration,Instant}};
+use std::{ffi::CString,fs::{self,File,OpenOptions},io::{Read,Write},os::unix::{fs::{MetadataExt,OpenOptionsExt},io::{AsRawFd,FromRawFd}},path::{Path,PathBuf},time::{Duration,Instant}};
 use wire::{Provider,Operation,Grant,SignedGrant,SignedReceipt,Status};
 type R<T>=Result<T,crate::production_dispatch::Error>;
 use crate::production_dispatch::Error;
@@ -41,6 +41,53 @@ fn private_ipc(pin:&Pin)->R<()>{
  // Native Android validates actual uid separately. Debian PRoot translates
  // uid but must still see exact device/inode and owner-private directory.
  if !p.is_absolute()||p.canonicalize().map_err(|_|Error::Scope)?!=*p||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700||(m.dev(),m.ino())!=(pin.dev,pin.ino){return Err(Error::Scope)}Ok(())
+}
+/// Exact create-new spool publication through a pinned owner IPC directory.
+/// The previous hard-link implementation is not supported on some Android
+/// filesystems. One no-replace rename is allowed; no overwrite, ordinary
+/// rename fallback, path search or replay. A kernel/runtime refusal is a hold.
+fn publish_atomic_new(pin:&Pin,final_path:&Path,raw:&[u8],ack:bool)->R<()>{
+ private_ipc(pin)?;
+ if final_path.parent()!=Some(pin.physical.as_path())||raw.is_empty()||raw.len()>wire::MAX_ENVELOPE{return Err(Error::Held)}
+ let final_name=final_path.file_name().and_then(|v|v.to_str()).ok_or(Error::Held)?;
+ let prefix=if ack{"ack-"}else{"request-"};
+ let digest=final_name.strip_prefix(prefix).and_then(|s|s.strip_suffix(".json")).ok_or(Error::Held)?;
+ if !wire::hex_valid(digest,32){return Err(Error::Held)}
+ let dir=OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&pin.physical).map_err(|_|Error::Held)?;
+ let valid_dir=|m:&fs::Metadata|m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o777==0o700&&(m.dev(),m.ino())==(pin.dev,pin.ino);
+ if !valid_dir(&dir.metadata().map_err(|_|Error::Held)?){return Err(Error::Held)}
+ let mut nonce=[0;16];getrandom::getrandom(&mut nonce).map_err(|_|Error::Held)?;
+ let tmp_name=format!(".issuer-{}",wire::hex(&nonce));let tmp_path=pin.physical.join(&tmp_name);
+ let old=CString::new(tmp_name.as_bytes()).map_err(|_|Error::Held)?;let new=CString::new(final_name.as_bytes()).map_err(|_|Error::Held)?;
+ let fd=unsafe{libc::openat(dir.as_raw_fd(),old.as_ptr(),libc::O_WRONLY|libc::O_CREAT|libc::O_EXCL|libc::O_NOFOLLOW|libc::O_CLOEXEC,0o600 as libc::mode_t)};
+ if fd<0{return Err(Error::Held)}
+ let mut f=unsafe{File::from_raw_fd(fd)};let initial=f.metadata().map_err(|_|Error::Held)?;
+ let same_file=|m:&fs::Metadata|m.is_file()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o777==0o600&&m.nlink()==1&&(m.dev(),m.ino())==(initial.dev(),initial.ino());
+ if !same_file(&initial){return Err(Error::Held)}
+ let cleanup=||{
+  // Never remove a final name or an uncertain replacement. Only this
+  // private create-new, pinned temporary inode may be discarded on refusal.
+  if fs::symlink_metadata(&tmp_path).is_ok_and(|m|same_file(&m)){
+   let _=unsafe{libc::unlinkat(dir.as_raw_fd(),old.as_ptr(),0)};
+  }
+ };
+ if f.write_all(raw).and_then(|_|f.sync_all()).is_err(){cleanup();return Err(Error::Held)}
+ let after=f.metadata().map_err(|_|Error::Held)?;
+ if !same_file(&after)||after.len()!=raw.len() as u64||!fs::symlink_metadata(&tmp_path).is_ok_and(|m|same_file(&m)&&m.len()==after.len()){return Err(Error::Held)}
+ private_ipc(pin)?;
+ if !valid_dir(&dir.metadata().map_err(|_|Error::Held)?){return Err(Error::Held)}
+ // Only Linux RENAME_NOREPLACE, both names relative to the same pinned
+ // directory descriptor. PRoot/kernel support must pass the device fixture.
+ let result=unsafe{libc::syscall(libc::SYS_renameat2,dir.as_raw_fd(),old.as_ptr(),dir.as_raw_fd(),new.as_ptr(),libc::RENAME_NOREPLACE)};
+ if result!=0{cleanup();return Err(Error::Held)}
+ dir.sync_all().map_err(|_|Error::Held)?;private_ipc(pin)?;
+ if !valid_dir(&dir.metadata().map_err(|_|Error::Held)?){return Err(Error::Held)}
+ match fs::symlink_metadata(final_path){
+  Ok(m)=>{if !same_file(&m)||m.len()!=raw.len() as u64||local_read(final_path,wire::MAX_ENVELOPE)?!=raw{return Err(Error::Held)}},
+  Err(e) if ack&&e.kind()==std::io::ErrorKind::NotFound=>(), // authenticated ACK may already have been retired
+  Err(_)=>return Err(Error::Held),
+ }
+ Ok(())
 }
 fn selected_action(proof:&BackgroundProof)->R<wire::Action>{
  let relative=proof.target_relative().ok_or(Error::Root)?.to_owned();
@@ -142,16 +189,8 @@ impl NativeRecord{
  /// Exactly one creation attempt, after the durable dispatcher row. No call
  /// from recovery; replay is never used to repair a missing publication.
  pub(crate) fn publish_once(&self)->R<()>{
-  private_ipc(&self.ipc)?;let raw=self.raw()?;let final_path=self.path("request")?;
-  let mut nonce=[0;16];getrandom::getrandom(&mut nonce).map_err(|_|Error::Held)?;
-  let tmp=self.ipc.physical.join(format!(".issuer-{}",wire::hex(&nonce)));
-  let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&tmp).map_err(|_|Error::Held)?;
-  f.write_all(&raw).and_then(|_|f.sync_all()).map_err(|_|Error::Held)?;drop(f);
-  // A hard link can never replace an existing spool request. Native peer
-  // refuses transient link count >1; later read sees the single durable file.
-  let linked=fs::hard_link(&tmp,&final_path).map_err(|_|Error::Held);let removed=fs::remove_file(&tmp).map_err(|_|Error::Held);linked?;removed?;
-  File::open(&self.ipc.physical).and_then(|f|f.sync_all()).map_err(|_|Error::Held)?;
-  private_ipc(&self.ipc)?;if local_read(&final_path,wire::MAX_ENVELOPE)?!=raw{return Err(Error::Held)}Ok(())
+  let raw=self.raw()?;let final_path=self.path("request")?;
+  publish_atomic_new(&self.ipc,&final_path,&raw,false)
  }
  pub(crate) fn response(&self)->R<Option<SignedReceipt>>{
   private_ipc(&self.ipc)?;let p=self.path("response")?;
@@ -186,14 +225,7 @@ impl NativeRecord{
   let body=wire::Ack::for_verified_publication(g,&envelope,&response,&self.receipt_public_key,verified.receipt_digest(),now).ok_or(Error::Receipt)?;
   let signed=wire::SignedAck::sign_after_publication(body,&key).ok_or(Error::Receipt)?;
   let raw=serde_json::to_vec(&signed).map_err(|_|Error::Receipt)?;
-  let mut nonce=[0;16];getrandom::getrandom(&mut nonce).map_err(|_|Error::Held)?;let tmp=self.ipc.physical.join(format!(".issuer-ack-{}",wire::hex(&nonce)));
-  let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&tmp).map_err(|_|Error::Held)?;
-  f.write_all(&raw).and_then(|_|f.sync_all()).map_err(|_|Error::Held)?;drop(f);let linked=fs::hard_link(&tmp,&ack_path).map_err(|_|Error::Held);let removed=fs::remove_file(&tmp).map_err(|_|Error::Held);linked?;removed?;
-  File::open(&self.ipc.physical).and_then(|f|f.sync_all()).map_err(|_|Error::Held)?;
-  // Native peer is allowed to retire ACK after durable authenticated
-  // consumption. Missing immediately after publication is not permission to
-  // replay a request; ACK itself is cleanup-only and can be retried if needed.
-  if ack_path.exists()&&local_read(&ack_path,wire::MAX_ENVELOPE)?!=raw{return Err(Error::Receipt)}Ok(())
+  publish_atomic_new(&self.ipc,&ack_path,&raw,true)
  }
  pub(crate) fn projection(&self,receipt:&SignedReceipt)->R<(&'static str,serde_json::Value)>{
   if !self.grant.verify(&self.issuer_public_key)||!receipt.verify_for(&self.receipt_public_key,&self.grant.grant){return Err(Error::Receipt)}
@@ -208,5 +240,30 @@ impl NativeRecord{
   if doc.is_empty()||g.provider!=provider(r.protocol)||g.request_id!=r.id||g.grant_id!=grant_id||g.request_fingerprint!=r.fingerprint||g.route_digest!=route||g.global_gate_digest!=global_digest{return Err(Error::Receipt)}
   let signed:SignedReceipt=serde_json::from_value(receipt.result.get("native_receipt").ok_or(Error::Receipt)?.clone()).map_err(|_|Error::Receipt)?;
   let(status,value)=self.projection(&signed)?;if receipt.status!=status||receipt.result!=value{return Err(Error::Receipt)}Ok(())
+ }
+}
+
+#[cfg(test)]mod atomic_publication_tests{
+ use super::*;
+ struct Fixture(PathBuf,u64,u64);
+ impl Drop for Fixture{fn drop(&mut self){if fs::symlink_metadata(&self.0).is_ok_and(|m|m.is_dir()&&(m.dev(),m.ino())==(self.1,self.2)){for f in fs::read_dir(&self.0).into_iter().flatten().flatten(){let _=fs::remove_file(f.path());}let _=fs::remove_dir(&self.0);}}}
+ #[test]fn native_ipc_noreplace_publication_exact_collision_and_ack(){
+  use std::os::unix::fs::DirBuilderExt;
+  let parent=std::env::var_os("ECLIPSE_NATIVE_IPC_FIXTURE_ROOT").map(PathBuf::from).unwrap_or_else(||std::env::temp_dir());
+  let parent=parent.canonicalize().unwrap();let mut nonce=[0;16];getrandom::getrandom(&mut nonce).unwrap();
+  let dir=parent.join(format!("eclipse-native-ipc-test-{}",wire::hex(&nonce)));
+  fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();let m=fs::symlink_metadata(&dir).unwrap();
+  let _fixture=Fixture(dir.clone(),m.dev(),m.ino());
+  let p=Pin{physical:dir.clone(),dev:m.dev(),ino:m.ino(),uid:m.uid()};
+  let request=dir.join(format!("request-{}.json","a".repeat(64)));let ack=dir.join(format!("ack-{}.json","b".repeat(64)));
+  assert!(publish_atomic_new(&p,&request,b"first-synthetic",false).is_ok(),"RENAME_NOREPLACE required on actual IPC runtime");
+  assert_eq!(local_read(&request,1024).unwrap(),b"first-synthetic");
+  assert!(publish_atomic_new(&p,&request,b"collision",false).is_err());
+  assert_eq!(local_read(&request,1024).unwrap(),b"first-synthetic");
+  assert!(publish_atomic_new(&p,&ack,b"synthetic-ack",true).is_ok());
+  assert_eq!(local_read(&ack,1024).unwrap(),b"synthetic-ack");
+  let mutated=Pin{ino:p.ino.saturating_add(1),..p.clone()};let extra=dir.join(format!("request-{}.json","c".repeat(64)));
+  assert!(publish_atomic_new(&mutated,&extra,b"refused",false).is_err());assert!(!extra.exists());
+  assert_eq!(fs::read_dir(&dir).unwrap().count(),2);
  }
 }
