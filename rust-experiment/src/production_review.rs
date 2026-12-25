@@ -43,32 +43,38 @@ impl RootIdentity{
  fn from_input(mut r:RootInput)->Result<Self>{if !protocol::valid_id(&r.alias)||!r.path.is_absolute()||r.path.components().count()<3||!r.virtual_root.starts_with("/root/projects/")||!safe_relative(Path::new(&r.virtual_root).strip_prefix("/root/projects").map_err(|_|Error::Root)?)||r.virtual_root.ends_with('/')||r.virtual_root.contains("//")||r.virtual_root.split('/').any(|v|v=="."||v=="..")||r.virtual_root.contains('\\')||r.profile_digests.len()>32||r.profile_digests.iter().any(|d|!digest_ok(d)){return Err(Error::Root)}r.profile_digests.sort();if r.profile_digests.windows(2).any(|v|v[0]==v[1]){return Err(Error::Root)}let m=fs::symlink_metadata(&r.path).map_err(|_|Error::Root)?;if !m.is_dir()||m.uid()!=uid()||m.mode()&0o022!=0||r.path.canonicalize().map_err(|_|Error::Root)?!=r.path||!safe_relative(r.path.strip_prefix("/").map_err(|_|Error::Root)?){return Err(Error::Root)}Ok(Self{alias:r.alias,path:r.path,virtual_root:r.virtual_root,profile_digests:r.profile_digests,device:m.dev(),inode:m.ino()})}
  fn verify(&self)->Result<()> {let m=fs::symlink_metadata(&self.path).map_err(|_|Error::Root)?;if !m.is_dir()||m.uid()!=uid()||m.mode()&0o022!=0||m.dev()!=self.device||m.ino()!=self.inode||self.path.canonicalize().map_err(|_|Error::Root)?!=self.path{return Err(Error::Root)}Ok(())}
  fn digest(&self)->Result<String>{Ok(sha(&serde_json::to_vec(self).map_err(|_|Error::Root)?))}
- fn target(&self,path:&str,dir:bool)->Result<String>{self.verify()?;let p=Path::new(path);let rel=if p.is_absolute(){p.strip_prefix(&self.virtual_root).map_err(|_|Error::Root)?}else{p};if !safe_relative(rel)||path.contains("//")||path.ends_with('/')||path.split('/').any(|x|x=="."||x==".."){return Err(Error::Root)}let joined=self.path.join(rel);let m=fs::symlink_metadata(&joined).map_err(|_|Error::Root)?;if joined.canonicalize().map_err(|_|Error::Root)?!=joined||m.uid()!=uid()||m.mode()&0o022!=0||(dir&&!m.is_dir())||(!dir&&(!m.is_file()||m.nlink()!=1)){return Err(Error::Root)}Ok(rel.to_str().ok_or(Error::Root)?.into())}
+ /// Lexical confinement for proposal validation: no target stat or open.
+ fn relative_target<'a>(&self,path:&'a str)->Result<&'a Path>{
+  let p=Path::new(path);let rel=if p.is_absolute(){p.strip_prefix(&self.virtual_root).map_err(|_|Error::Root)?}else{p};
+  if !safe_relative(rel)||path.contains("//")||path.ends_with('/')||path.split('/').any(|x|x=="."||x==".."){return Err(Error::Root)}
+  Ok(rel)
+ }
+ fn target(&self,path:&str,dir:bool)->Result<String>{self.verify()?;let rel=self.relative_target(path)?;let joined=self.path.join(rel);let m=fs::symlink_metadata(&joined).map_err(|_|Error::Root)?;if joined.canonicalize().map_err(|_|Error::Root)?!=joined||m.uid()!=uid()||m.mode()&0o022!=0||(dir&&!m.is_dir())||(!dir&&(!m.is_file()||m.nlink()!=1)){return Err(Error::Root)}Ok(rel.to_str().ok_or(Error::Root)?.into())}
 }
 #[derive(Clone)]pub struct RootPolicy{roots:Vec<RootIdentity>,digest:String}
 impl RootPolicy{
  pub fn load_private(path:&Path)->Result<Self>{let bytes=read_local(path)?;let file:PolicyFile=serde_json::from_slice(&bytes).map_err(|_|Error::Root)?;if file.schema_version!=1||file.roots.is_empty()||file.roots.len()>MAX_ROOTS{return Err(Error::Root)}let mut roots=file.roots.into_iter().map(RootIdentity::from_input).collect::<Result<Vec<_>>>()?;roots.sort_by(|a,b|a.alias.cmp(&b.alias));for(i,a)in roots.iter().enumerate(){for b in &roots[i+1..]{if a.alias==b.alias||a.path.starts_with(&b.path)||b.path.starts_with(&a.path)||Path::new(&a.virtual_root).starts_with(&b.virtual_root)||Path::new(&b.virtual_root).starts_with(&a.virtual_root){return Err(Error::Root)}}}let digest=sha(&serde_json::to_vec(&roots).map_err(|_|Error::Root)?);Ok(Self{roots,digest})}
  pub fn digest(&self)->&str{&self.digest}
- /// Check the exact currently supported background operation and its owner
- /// root/profile selection. This is proposal validation, NOT authorization.
- /// A status request may refer to an already completed file that no longer
- /// exists; only new submissions need the live target inspection.
  /// Enumerate the existing owner-approved root aliases and profile digests
  /// for a local proposal-transport enrollment. No physical filesystem path
  /// or additional authorization is returned.
  pub fn direct_transport_roots(&self)->Result<Vec<(String,Vec<String>)>>{
   self.roots.iter().map(|r|{r.verify()?;Ok((r.alias.clone(),r.profile_digests.clone()))}).collect()
  }
+ /// Check exact action and owner root/profile with lexical confinement, NOT
+ /// authorization. A target may not exist; no target metadata is inspected.
+ /// Full target verification belongs to independent local review/dispatch.
  pub(crate) fn validate_direct_status_scope(&self,r:&ExtendedRequest,alias:&str,profile:Option<&str>)->Result<()>{
   if r.device_requirement!=DeviceRequirement::Background||
      extended::parse_review_transport_request(r.protocol,&r.payload.to_string()).map_err(|_|Error::InvalidRequest)?!=*r{return Err(Error::InvalidRequest)}
   let root=self.root(alias)?;
   match &r.action{
-   ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..}) if profile.is_none()=>Ok(()),
+   ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..}) if profile.is_none()=>{},
    ExtendedAction::Run{timeout_seconds:1..=60,..}|ExtendedAction::RunRust{timeout_seconds:1..=60,..}|ExtendedAction::RunRegistered{..}
-    if profile.is_some_and(|d|digest_ok(d)&&root.profile_digests.iter().any(|x|x==d))=>Ok(()),
-   _=>Err(Error::Unsupported)
+    if profile.is_some_and(|d|digest_ok(d)&&root.profile_digests.iter().any(|x|x==d))=>{},
+   _=>return Err(Error::Unsupported)
   }
+  inspect_request_mode(r,root,profile,false).map(|_|())
  }
  pub(crate) fn validate_direct_request(&self,r:&ExtendedRequest,alias:&str,profile:Option<&str>)->Result<()>{
   self.validate_direct_status_scope(r,alias,profile)?;
@@ -120,17 +126,19 @@ impl RootPolicy{
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct RequestFile{schema_version:u32,provider:String,doc_id:String,grant_id:String,root_alias:String,profile_digest:Option<String>,issued_at:u64,expires_at:u64,request_json:String,#[serde(default)]registered_registry_digest:Option<String>}
 #[derive(Clone,Serialize,Deserialize,PartialEq,Eq)]#[serde(deny_unknown_fields)]struct Binding{schema_version:u32,route_digest:String,root_policy_digest:String,root_alias:String,root_digest:String,target_relative:Option<String>,provider:String,doc_id:String,request_id:String,fingerprint:String,grant_id:String,profile_digest:Option<String>,issued_at:u64,expires_at:u64,request_json:String,file_digest:String,#[serde(default,skip_serializing_if="Option::is_none")]registered_registry_digest:Option<String>}
 impl Binding{fn digest(&self)->Result<String>{Ok(sha(&serde_json::to_vec(self).map_err(|_|Error::InvalidRequest)?))}}
-fn inspect_request(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&str>)->Result<Option<String>>{
+fn inspect_request(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&str>)->Result<Option<String>>{inspect_request_mode(r,root,profile,true)}
+fn inspect_request_mode(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&str>,live_target:bool)->Result<Option<String>>{
+ let target=|path:&str,dir:bool|->Result<String>{if live_target{root.target(path,dir)}else{Ok(root.relative_target(path)?.to_str().ok_or(Error::Root)?.into())}};
  if r.device_requirement!=DeviceRequirement::Background||deceptive_text(&r.payload.to_string()){return Err(Error::Unsupported)}
  if let Some(p)=profile{if !digest_ok(p)||!root.profile_digests.iter().any(|d|d==p)||!matches!(r.action,ExtendedAction::Run{..}|ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..}){return Err(Error::Unsupported)}}
  let target=match &r.action{
-  ExtendedAction::Existing(Action::ReadFile{path,..})=>Some(root.target(path,false)?),
-  ExtendedAction::Existing(Action::ListFiles{path})=>Some(root.target(path,true)?),
+  ExtendedAction::Existing(Action::ReadFile{path,..})=>Some(target(path,false)?),
+  ExtendedAction::Existing(Action::ListFiles{path})=>Some(target(path,true)?),
   ExtendedAction::Existing(Action::ReadResult{..})=>None,
   ExtendedAction::Existing(Action::FindResult{query,..})=>{if sensitive_text(query){return Err(Error::Unsupported)}None},
   ExtendedAction::ContextSnapshot{project,goal}=>{if project!=&root.alias&&Path::new(&root.virtual_root).file_name().and_then(|s|s.to_str())!=Some(project){return Err(Error::Root)}if sensitive_text(goal){return Err(Error::Unsupported)}Some(String::new())},
-  ExtendedAction::ContextOverview{root:path,query,..}|ExtendedAction::ContextSearch{root:path,query,..}=>{if query.as_ref().is_some_and(|q|sensitive_text(q)){return Err(Error::Unsupported)}Some(root.target(path,true)?)},
-  ExtendedAction::Run{script,cwd,timeout_seconds}=>{if *timeout_seconds>60||sensitive_text(script){return Err(Error::Unsupported)}Some(root.target(cwd,true)?)},
+  ExtendedAction::ContextOverview{root:path,query,..}|ExtendedAction::ContextSearch{root:path,query,..}=>{if query.as_ref().is_some_and(|q|sensitive_text(q)){return Err(Error::Unsupported)}Some(target(path,true)?)},
+  ExtendedAction::Run{script,cwd,timeout_seconds}=>{if *timeout_seconds>60||sensitive_text(script){return Err(Error::Unsupported)}Some(target(cwd,true)?)},
   ExtendedAction::RunRegistered{..}=>{if profile.is_none(){return Err(Error::Unsupported)}Some(String::new())},
   // Native requests bind the locally reviewed profile and artifact digest to
   // the exact canonical request. Only the production dispatcher may verify
@@ -139,7 +147,7 @@ fn inspect_request(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&str>)->
    if profile.is_none()||!digest_ok(artifact_sha256)||sensitive_text(artifact)||!Path::new(cwd).is_absolute()||!(1..=60).contains(timeout_seconds){return Err(Error::Unsupported)}
    let argv:Vec<String>=serde_json::from_str(argv_json).map_err(|_|Error::InvalidRequest)?;
    if serde_json::to_string(&argv).map_err(|_|Error::InvalidRequest)?!=*argv_json||argv.iter().any(|arg|sensitive_text(arg)||deceptive_text(arg)||arg.chars().any(char::is_control)){return Err(Error::Unsupported)}
-   Some(root.target(cwd,true)?)
+   Some(target(cwd,true)?)
   },
  };Ok(target)
 }
@@ -625,6 +633,15 @@ fn local_confirmation(c:&ReviewCandidate)->OperatorConfirmation{OperatorConfirma
  fs::remove_file(t.0.join("project/demo.txt")).unwrap();
  assert!(policy.validate_direct_status_scope(&exact,"fixture-root",None).is_ok());
  assert!(policy.validate_direct_request(&exact,"fixture-root",None).is_err());
+ let missing=request(p,json!({"id":"direct-future-file-001","action":"read_file","path":"not-present.txt"}));
+ assert!(policy.validate_direct_status_scope(&missing,"fixture-root",None).is_ok());
+ assert!(policy.validate_direct_request(&missing,"fixture-root",None).is_err());
+ for path in ["/root/projects/another-project/outside.txt","../outside.txt","private/.secret","./demo.txt","credentials.json","bad//path","deceptive\u{202e}.txt"]{
+  let raw=json!({"id":"direct-lexical-refusal-001","action":"read_file","path":path}).to_string();
+  if let Ok(r)=extended::parse_review_transport_request(p,&raw){assert!(policy.validate_direct_status_scope(&r,"fixture-root",None).is_err(),"lexical scope should refuse {path}");}
+ }
+ let outside=request(p,json!({"id":"direct-outside-command-001","action":"run","script":"printf test","cwd":"/root/projects/another-project","timeout_seconds":5}));
+ assert!(policy.validate_direct_status_scope(&outside,"fixture-root",Some(&profile)).is_err());
 }
 #[test]fn direct_registered_manual_and_standing_selectors_use_existing_exact_registry(){
  let(t,routes,policy,mut q)=setup();let p=Protocol::Chatgpt;let profile="a".repeat(64);
