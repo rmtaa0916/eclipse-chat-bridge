@@ -292,7 +292,7 @@ impl ProductionReceiptJournal{
  }
 }
 
-#[cfg(test)]mod tests{
+#[cfg(test)]pub(crate) mod tests{
  use super::*;use crate::docs_sync::{TextRun,MANAGED_START,MANAGED_END,CHAT_START,CHAT_END,GEM_START,GEM_END};
  fn routes()->LocalReviewRoutes{LocalReviewRoutes::new("synthetic-chatgpt-document-001","synthetic-gemini-document-002").unwrap()}
  fn pair(p:Protocol,id:&str)->(ExtendedRequest,DispatchReceipt){let r=extended::parse_extended_request(p,&serde_json::json!({"id":id,"action":"read_file","path":"demo/example.txt"}).to_string()).unwrap();let v=DispatchReceipt{request_id:id.into(),fingerprint:r.fingerprint.clone(),action:"read_file".into(),status:"completed".into(),elapsed_ms:1,result:serde_json::json!({"status":"completed","content":"synthetic data"})};(r,v)}
@@ -346,6 +346,10 @@ impl ProductionReceiptJournal{
    assert!(journal.is_confirmed(routes.doc_for(p),&a.id,&digest(&v).unwrap()).unwrap());
    assert!(journal.is_confirmed(routes.doc_for(p),&b.id,&digest(&w).unwrap()).unwrap());
   }
+ }
+ pub(crate) fn confirm_native_ack_fixture(j:&mut ProductionReceiptJournal,r:&LocalReviewRoutes,p:Protocol){
+  let mut wire=Mock{doc:snapshot(r,p),writes:0,uncertain:false,conflict:false};
+  assert_eq!(j.deliver_candidate(p,&mut wire),Ok(Outcome::Applied));
  }
  #[test]fn registered_receipt_exact_mock_delivery_both_providers(){
   let routes=routes();for p in [Protocol::Chatgpt,Protocol::Gemini]{
