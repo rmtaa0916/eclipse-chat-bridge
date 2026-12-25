@@ -1,0 +1,24 @@
+name: HTTPS fixture owner installer
+on:
+  push:
+    branches: [experiment/https-fixture-owner-install]
+permissions:
+  contents: read
+jobs:
+  installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check exact installer and source digest
+        run: |
+          rustc --edition=2024 --test rust-experiment/tools/https_fixture_install.rs -o "$RUNNER_TEMP/https-fixture-installer-tests"
+          "$RUNNER_TEMP/https-fixture-installer-tests"
+          rustc --edition=2024 -O rust-experiment/tools/https_fixture_install.rs -o "$RUNNER_TEMP/https-fixture-installer"
+          sha256sum rust-experiment/tools/https_fixture_install.rs
