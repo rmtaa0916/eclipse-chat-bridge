@@ -313,6 +313,46 @@ impl Ingress{
  /// Nonactive dynamic capability transport scope preview: retain all
  /// existing registered selector bindings and client identities; add only
  /// already owner-enrolled native capability IDs/root pairs and exact policy SHA.
+ /// One owner-reviewed first generation may add the exact linked spatial
+ /// registry and reusable native classes in a single signed transport rebind.
+ pub fn preview_initial_capability_generation(&self,candidate_policy:&RootPolicy,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profiles:&Path,routes_path:&Path,roots_path:&Path,manifest_sha:&str,duration_hours:u64,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{
+  self.initial_capability_preview_at(candidate_policy,prior,candidate,profiles,routes_path,roots_path,manifest_sha,duration_hours,capabilities,issuer,now()?)
+ }
+ fn initial_capability_preview_at(&self,candidate_policy:&RootPolicy,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profiles:&Path,routes_path:&Path,roots_path:&Path,manifest_sha:&str,duration_hours:u64,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,n:u64)->R<serde_json::Value>{
+  let preview=self.generation_preview_at(candidate_policy,prior,candidate,profiles,routes_path,roots_path,manifest_sha,duration_hours,n)?;
+  self.extend_initial_capability_preview(candidate_policy,candidate,capabilities,issuer,preview,n)
+ }
+ fn extend_initial_capability_preview(&self,candidate_policy:&RootPolicy,candidate:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,mut preview:serde_json::Value,n:u64)->R<serde_json::Value>{
+  capabilities.verify_native_transport(issuer,&self.routes,candidate_policy).map_err(|_|Error::Scope)?;
+  let mut owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+  let old=self.parity_anchor()?.0;let mut bindings=Vec::new();
+  let mut selected=capabilities.native_bindings(&self.routes,candidate_policy).map_err(|_|Error::Scope)?;selected.extend(capabilities.reviewed_tool_bindings(&self.routes,candidate_policy).map_err(|_|Error::Scope)?);for(provider,root_alias,capability_id)in selected{
+   let pin=old.rules.iter().find(|r|r.provider==provider).ok_or(Error::Scope)?.client_public_key.clone();
+   let rule=ParityRule{provider:provider.clone(),client_public_key:pin,root_alias:root_alias.clone(),profile_digest:None,actions:vec!["run_capability".into()]};
+   if !owner.rules.contains(&rule){owner.rules.push(rule)}bindings.push(CapabilityTransportBinding{provider,root_alias,capability_id});
+  }
+  if bindings.is_empty()||owner.rules.len()>16{return Err(Error::Capacity)}
+  let authority=capabilities.expires_at().min(candidate.https_expiry()).min(issuer.capability_expiry().map_err(|_|Error::Scope)?);
+  let horizon=preview["renewal_horizon"].as_u64().ok_or(Error::Scope)?.min(authority);
+  owner.expires_at=owner.expires_at.min(authority);if owner.expires_at<=now()?||owner.expires_at<=n{return Err(Error::Expired)}
+  owner.registered_only.as_mut().ok_or(Error::Scope)?.capability_scope=Some(CapabilityTransportScope{policy_digest:capabilities.digest().into(),bindings});
+  let raw=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;if raw.len()>24000{return Err(Error::Capacity)}
+  preview["transport_scope_digest"]=serde_json::json!(sha(&raw));preview["scope"]=serde_json::to_value(owner).map_err(|_|Error::Malformed)?;
+  preview["renewal_horizon"]=serde_json::json!(horizon);preview["initial_capability_generation"]=serde_json::json!(true);Ok(preview)
+ }
+ pub fn validate_initial_capability_generation(&self,candidate_policy:&RootPolicy,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profiles:&Path,routes_path:&Path,roots_path:&Path,manifest_sha:&str,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,preview:&serde_json::Value)->R<()>{
+  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+  let duration=preview["duration_hours"].as_u64().ok_or(Error::Malformed)?;
+  if self.initial_capability_preview_at(candidate_policy,prior,candidate,profiles,routes_path,roots_path,manifest_sha,duration,capabilities,issuer,owner.issued_at)?!=*preview{return Err(Error::Conflict)}Ok(())
+ }
+ pub fn materialize_initial_capability_generation(&self,new_root:&Path,candidate_policy:&RootPolicy,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profiles:&Path,routes_path:&Path,roots_path:&Path,manifest_sha:&str,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,preview:&serde_json::Value,review:&serde_json::Value,approval:&serde_json::Value)->R<serde_json::Value>{
+  if new_root==self.root||new_root.exists()||new_root.parent()!=self.root.parent()||!new_root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-")){return Err(Error::Scope)}
+  self.validate_initial_capability_generation(candidate_policy,prior,candidate,profiles,routes_path,roots_path,manifest_sha,capabilities,issuer,preview)?;
+  let pin=public_key(&self.server_key()?);verify_generation_owner_review(approval,&pin,now()?,true)?;
+  if approval["body"]["review_sha256"]!=sha(&serde_json::to_vec(review).map_err(|_|Error::Malformed)?)||approval["body"]["generation_manifest_sha256"]!=manifest_sha||approval["body"]["prior_scope_digest"]!=preview["prior_scope_digest"]||approval["body"]["new_scope_digest"]!=preview["transport_scope_digest"]||review["capability_scope_preview"]!=*preview||review["capability_policy_sha256"]!=capabilities.digest(){return Err(Error::Authentication)}
+  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+  self.materialize_exact_generation(new_root,candidate_policy,candidate,routes_path,roots_path,manifest_sha,preview,owner)
+ }
  pub fn preview_capability_scope(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{self.preview_capability_scope_at(registry,capabilities,issuer,now()?)}
  pub fn validate_capability_scope_preview(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,preview:&serde_json::Value)->R<()>{
  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
@@ -324,7 +364,7 @@ impl Ingress{
   let(old,old_digest)=self.parity_anchor()?;let restricted=old.registered_only.as_ref().ok_or(Error::Scope)?;
   if restricted.registry_digest!=registry.digest()||restricted.capability_scope.is_some(){return Err(Error::Scope)}
   let mut owner=old.clone();let mut bindings=Vec::new();
-  for(provider,root_alias,capability_id)in capabilities.native_bindings(&self.routes,&self.policy).map_err(|_|Error::Scope)?{
+  let mut selected=capabilities.native_bindings(&self.routes,&self.policy).map_err(|_|Error::Scope)?;selected.extend(capabilities.reviewed_tool_bindings(&self.routes,&self.policy).map_err(|_|Error::Scope)?);for(provider,root_alias,capability_id)in selected{
    let pin=old.rules.iter().find(|r|r.provider==provider).ok_or(Error::Scope)?.client_public_key.clone();
    let rule=ParityRule{provider:provider.clone(),client_public_key:pin,root_alias:root_alias.clone(),profile_digest:None,actions:vec!["run_capability".into()]};
    if !owner.rules.contains(&rule){owner.rules.push(rule)}bindings.push(CapabilityTransportBinding{provider,root_alias,capability_id});
@@ -453,6 +493,9 @@ impl Ingress{
   let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
   let duration=preview["duration_hours"].as_u64().ok_or(Error::Malformed)?;
   if self.generation_preview_at(candidate_policy,prior_registry,candidate_registry,profile_parent,routes_path,candidate_roots_path,manifest_sha,duration,owner.issued_at)?!=*preview{return Err(Error::Conflict)}
+  self.materialize_exact_generation(new_root,candidate_policy,candidate_registry,routes_path,candidate_roots_path,manifest_sha,preview,owner)
+ }
+ fn materialize_exact_generation(&self,new_root:&Path,candidate_policy:&RootPolicy,candidate_registry:&RegisteredRegistry,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,preview:&serde_json::Value,owner:ParityPolicy)->R<serde_json::Value>{
   let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:candidate_registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
   let pkcs8=crate::runtime_profile::read_owner_recipe(&self.root.join("server-key.pk8")).map_err(|_|Error::Scope)?;
   Self::init_with_key(new_root,&self.routes,candidate_policy,&disabled,&pkcs8)?;
@@ -688,6 +731,18 @@ impl Ingress{
  /// Exact reusable scope proposals are only admitted by the matching local
  /// owner capability policy. The signed transport envelope alone cannot mint
  /// a grant; invalid class/path/provider remains an inert proposal.
+ pub(crate) fn admit_reviewed_tool(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,queue:&mut ApprovalQueue,profile_parent:&std::path::Path)->R<bool>{
+  let (live,_)=queue.live_approval_inventory().map_err(|_|Error::Busy)?;if !live.is_empty(){return Ok(false)}
+  let(owner,_)=self.parity_owner()?;let restricted=owner.registered_only.as_ref().ok_or(Error::Scope)?;
+  if restricted.capability_scope.as_ref().is_none_or(|c|c.policy_digest!=capabilities.digest()){return Err(Error::Scope)}
+  for v in self.pending_scan(Some(registry))?.0{
+   let Ok(a)=capabilities.authorize_tool_extended(&v.request,&self.routes,&self.policy)else{continue};if !crate::reviewed_tool_execution::supports(&a){continue}
+   let plan=a.tool_plan().ok_or(Error::Scope)?;let path=profile_parent.join(if v.request.protocol==crate::protocol::Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
+   let Ok(runner)=crate::runtime_profile::ProfileRunner::open(&path,self.routes.doc_for(v.request.protocol),&plan.profile_digest)else{continue};
+   if crate::reviewed_tool_execution::candidate(&a,&runner,&self.policy).is_err(){continue}
+   if queue.approve_reviewed_tool_capability(capabilities,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
+  }Ok(false)
+ }
  pub(crate) fn admit_native_capability(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,queue:&mut ApprovalQueue)->R<bool>{
   if !queue.list_approved().map_err(|_|Error::Busy)?.is_empty(){return Ok(false)}
   let(owner,_)=self.parity_owner()?;let restricted=owner.registered_only.as_ref().ok_or(Error::Scope)?;
@@ -863,6 +918,14 @@ pub(crate) fn test_sign(ingress:&Ingress,registry:&RegisteredRegistry,key:&Ed255
 }
 #[cfg(test)]pub(crate) fn test_capability_scope(root:&Path,prior:&Ingress,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->(Ingress,serde_json::Value){
  let preview=prior.preview_capability_scope(registry,capabilities,issuer).unwrap();let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).unwrap();
+ // The initial-generation overlay is exercised separately from physical
+ // linked-worktree staging; it preserves the exact existing registered
+ // bindings and independently binds new native/trusted classes.
+ let(old,old_sha)=prior.parity_anchor().unwrap();
+ let mut synthetic=old.clone();synthetic.issued_at=owner.issued_at;synthetic.expires_at=owner.expires_at;
+ let base=serde_json::json!({"scope":synthetic,"transport_scope_digest":old_sha,"renewal_horizon":preview["renewal_horizon"]});
+ let first=prior.extend_initial_capability_preview(policy,registry,capabilities,issuer,base,owner.issued_at).unwrap();
+ assert_eq!(first["scope"],preview["scope"]);assert_eq!(first["scope"]["registered_only"]["recipes"],serde_json::to_value(&old.registered_only.unwrap().recipes).unwrap());assert_eq!(first["initial_capability_generation"],true);
  let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
  let pkcs8=crate::runtime_profile::read_owner_recipe(&prior.root.join("server-key.pk8")).unwrap();Ingress::init_with_key(root,routes,policy,&disabled,&pkcs8).unwrap();let raw=serde_json::to_vec(&owner).unwrap();write_private(&root.join("owner-v2.json"),&raw).unwrap();
  let active=Ingress::open(root,routes,policy).unwrap();let setup=active.registered_only_public_setup().unwrap();(active,setup)
