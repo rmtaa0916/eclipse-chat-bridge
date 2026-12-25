@@ -7,7 +7,7 @@ unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;}
 #[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
 const O_CLOEXEC:i32=1<<19;
 const SAFE_OPEN:i32=O_NOFOLLOW|O_CLOEXEC;
-const EXACT:&str="CANDIDATE_PENDING";
+const EXACT:&str="2cdee9a411bec3b6bdfb3cddcddf23b681fcbd14";
 const PRIOR:&str="7b287c71411b8acb3d058217b294d711a1944ac5";
 const PROBE_PATH:&str="rust-experiment/tools/continuous_lifecycle_preflight.rs";
 const PROBE_SHA:&str="0a6342f78541276df32be51333934839e63db9c379169467057cc41e22fec1c3";
@@ -256,7 +256,7 @@ fn build(state:&Path)->Result<PathBuf,String>{
  lifecycle_probe(&repo,state,&bin.join("rustc"))?;
  println!("Running exact synthetic encrypted registered-only parity, existing owner authority, receipt, OAuth recovery and continuous tunnel checks on this tablet.");
  for (filter,min,label) in [
-  ("managed_transport::tests",4,"Managed transport ownership, opt-in and child cleanup"),
+  ("managed_transport::tests",7,"Managed transport ownership, opt-in and child cleanup"),
   ("encrypted_registered_only_exact_dispatch_and_negative_actions",1,"Restricted encrypted Git dispatch, negative broad requests and exact one-use receipts"),
   ("https_ingress_crypto::tests",5,"Authenticated encryption, tamper, expiry, replay and session bounds"),
   ("direct_registered_manual_and_standing_selectors_use_existing_exact_registry",1,"Existing exact registered owner authority"),
