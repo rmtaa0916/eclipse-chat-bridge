@@ -55,17 +55,22 @@ fn checkpoint_manifest(path:&Path,digest:&str,guard:&str,profile:&str)->R<crate:
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 pub enum ArgumentBound{
+ GitHubRepository,
+ Sha256,
  Literal{choices:Vec<String>},
  Integer{min:i64,max:i64},
  RelativePath{prefixes:Vec<String>,extensions:Vec<String>},
 }
 impl ArgumentBound{
  fn valid(&self)->bool{match self{
+ Self::GitHubRepository|Self::Sha256=>true,
  Self::Literal{choices}=>!choices.is_empty()&&choices.len()<=32&&choices.iter().all(|v|v.len()<=256&&!v.chars().any(char::is_control)),
  Self::Integer{min,max}=>min<=max,
  Self::RelativePath{prefixes,extensions}=>prefixes_valid(prefixes,false)&&!extensions.is_empty()&&extensions.len()<=16&&extensions.iter().all(|v|valid_name(v)),
  }}
  fn accepts(&self,s:&str)->bool{match self{
+ Self::GitHubRepository=>s.split_once('/').is_some_and(|(o,r)|(1..=39).contains(&o.len())&&o.as_bytes()[0].is_ascii_alphanumeric()&&o.as_bytes()[o.len()-1].is_ascii_alphanumeric()&&o.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')&&(1..=100).contains(&r.len())&&r!="."&&r!=".."&&!r.starts_with('-')&&r.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))),
+ Self::Sha256=>hex(s),
  Self::Literal{choices}=>choices.iter().any(|v|v==s),
  Self::Integer{min,max}=>s.parse::<i64>().ok().is_some_and(|n|n>=*min&&n<=*max&&n.to_string()==s),
  Self::RelativePath{prefixes,extensions}=>relative(s,false)&&prefixes.iter().any(|p|prefix_matches(s,p))&&allowed_suffix(s,extensions),
@@ -490,3 +495,5 @@ impl CapabilityPolicy{
   assert!(class.accepts(&valid(vec!["--count","4","inputs/file.txt"])));for a in [vec!["--count","9","inputs/file.txt"],vec!["--count","04","inputs/file.txt"],vec!["--count","4","../file.txt"],vec!["--count","4","inputs/file.sh"],vec!["--count","4","inputs/file.txt",";rm"]]{assert!(!class.accepts(&valid(a)));}
  }
 }
+
+#[cfg(test)]mod github_artifact_argument_tests{use super::*;#[test]fn arbitrary_github_repository_bound_without_urls(){let b=ArgumentBound::GitHubRepository;assert!(b.accepts("owner/repo"));assert!(b.accepts("third-party/.github"));for s in ["https://github.com/a/b","a/b/c","a/..","a/%2f","a/r?x","-a/r"]{assert!(!b.accepts(s));}assert!(ArgumentBound::Sha256.accepts(&"a".repeat(64)));assert!(!ArgumentBound::Sha256.accepts(&"X".repeat(64)));}}
