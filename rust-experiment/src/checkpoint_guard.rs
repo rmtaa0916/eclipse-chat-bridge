@@ -17,7 +17,7 @@ fn sha(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
 fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn owner()->u32{unsafe{libc::geteuid()}}
 fn identity(a:&Metadata,b:&Metadata)->bool{a.dev()==b.dev()&&a.ino()==b.ino()&&a.uid()==b.uid()&&a.mode()==b.mode()&&a.nlink()==b.nlink()&&a.len()==b.len()&&a.mtime()==b.mtime()&&a.mtime_nsec()==b.mtime_nsec()&&a.ctime()==b.ctime()&&a.ctime_nsec()==b.ctime_nsec()}
-fn safe_rel(p:&Path)->bool{!p.as_os_str().is_empty()&&!p.is_absolute()&&p.components().all(|c|matches!(c,Component::Normal(_)))&&p.to_str().is_some_and(|s|s.len()<=512&&!s.chars().any(char::is_control)&&!s.contains('\\')&&!s.contains("//"))}
+fn safe_rel(p:&Path)->bool{!p.as_os_str().is_empty()&&!p.is_absolute()&&p.components().all(|c|match c{Component::Normal(n)=>n.to_str().is_some_and(|s|{let x=s.to_ascii_lowercase();!x.starts_with(".env")&&!matches!(x.as_str(),".git"|".ssh"|".gnupg"|".aws"|".kube"|"credentials.json"|"token.json"|".clasprc.json")}),_=>false})&&p.to_str().is_some_and(|s|s.len()<=512&&!s.chars().any(char::is_control)&&!s.contains('\\')&&!s.contains("//"))}
 fn clean_dir(p:&Path)->R<Metadata>{let m=fs::symlink_metadata(p).map_err(|_|"Checkpoint directory unavailable")?;if !p.is_absolute()||!m.is_dir()||m.uid()!=owner()||m.mode()&0o022!=0||p.canonicalize().map_err(|_|"Checkpoint canonical directory unavailable")?!=p{return fail("Checkpoint directory or ownership refused")}Ok(m)}
 fn read_digest(p:&Path,max:u64,required_mode:Option<u32>)->R<(u64,String)>{
  let a=fs::symlink_metadata(p).map_err(|_|"Checkpoint file unavailable")?;
@@ -193,6 +193,7 @@ impl CheckedCheckpoint{
   runner.approve_local("synthetic-checkpoint-grant",&request,crate::runtime_profile::unix_now().unwrap()+60).unwrap();
   let receipt=runner.execute(doc,&request).unwrap();assert_eq!(receipt.stop,Stop::Completed);assert_eq!(receipt.exit_code,Some(0));assert!(receipt.stdout.contains("fixed checkpoint fixture"));assert!(checked.verify_after().is_ok());
  }
+ #[test]fn sensitive_input_is_not_hashed(){let(_f,_work,root,_lock,m)=fixture();put(&root.join(".env"),b"synthetic-not-a-secret",0o600);assert!(m.verify().is_err());}
  #[test]fn dependency_external_link_refused(){
   let(f,_work,root,_lock,m)=fixture();fs::remove_file(root.join("node_modules/.bin/vite")).unwrap();symlink(f.0.join("guard"),root.join("node_modules/.bin/vite")).unwrap();assert!(m.verify().is_err());
  }
