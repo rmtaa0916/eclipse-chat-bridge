@@ -290,6 +290,28 @@ impl Ingress{
   Ok(serde_json::json!({"scope":owner,"transport_scope_digest":scope,"server_public_key":public_key(&self.server_key()?)}))
  }
 
+ /// Owner-local preview-only successor of the signed registered scope.
+ /// Dedicated native recipes bind exact typed action and native owner policy
+ /// via their distinct recipe digest. Existing registered rules unchanged.
+ /// No approval marker, inbox, key or active launcher is changed here.
+ pub fn preview_native_selector_scope(&self,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profile_parent:&Path,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{
+  let ids=prior.verify_additive_native_selectors(candidate,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
+  let(old,old_digest)=self.parity_anchor()?;let previous=old.registered_only.as_ref().ok_or(Error::Scope)?;
+  if previous.registry_digest!=prior.digest()||old.rules.iter().any(|r|r.actions!=["run_registered"]){return Err(Error::Scope)}
+  let renewal=self.transport_renewal_status()?;
+  if renewal["opt_in"].as_bool()==Some(false){if old.expires_at<=now()?{return Err(Error::Expired)}}else if renewal["enabled"].as_bool()!=Some(true)||renewal["revoked"].as_bool()!=Some(false){return Err(Error::Scope)}
+  let mut rules=old.rules.clone();let mut bindings=previous.recipes.clone();
+  for id in ids{
+   let exact=candidate.native_transport_enrollment(&id,&self.routes,&self.policy,profile_parent,issuer).map_err(|_|Error::Scope)?;
+   let old_rule=rules.iter().find(|r|r.provider=="chatgpt"&&r.root_alias==exact.root_alias&&r.profile_digest.as_deref()==Some(exact.profile_digest.as_str())).ok_or(Error::Scope)?;
+   if old_rule.actions!=["run_registered"]{return Err(Error::Scope)}
+   bindings.push(RegisteredBinding{provider:exact.provider,root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest,recipe_id:Some(id)});
+  }
+  let n=now()?;let expires=old.expires_at.min(candidate.https_expiry());if expires<=n{return Err(Error::Expired)}
+  let owner=ParityPolicy{schema_version:2,route_digest:old.route_digest,root_policy_digest:old.root_policy_digest,issued_at:n,expires_at:expires,rules:std::mem::take(&mut rules),registered_only:Some(RegisteredOnly{registry_digest:candidate.digest().into(),recipes:bindings})};
+  let bytes=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;
+  Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&bytes),"prior_scope_digest":old_digest,"server_public_key":public_key(&self.server_key()?),"candidate_only":true}))
+ }
  /// Preview only: verify the precise additive local registry and retain all
  /// already-bound client pins; no new server/client key or approval created.
  pub fn preview_registered_generation(&self,candidate_policy:&RootPolicy,prior_registry:&RegisteredRegistry,candidate_registry:&RegisteredRegistry,profile_parent:&Path,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,duration_hours:u64)->R<serde_json::Value>{
@@ -726,6 +748,13 @@ pub(crate) fn test_sign(ingress:&Ingress,registry:&RegisteredRegistry,key:&Ed255
  Ingress::init(root,routes,policy,&disabled).unwrap();let bytes=serde_json::to_vec(&owner).unwrap();write_private(&root.join("owner-v2.json"),&bytes).unwrap();
  let i=Ingress::open(root,routes,policy).unwrap();let setup=serde_json::json!({"scope":owner,"transport_scope_digest":sha(&bytes),"server_public_key":public_key(&i.server_key().unwrap())});
  (i,client,setup)
+}
+#[cfg(test)]pub(crate) fn test_native_selector_scope(root:&Path,old:&Ingress,routes:&LocalReviewRoutes,policy:&RootPolicy,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profiles:&Path,issuer:&crate::production_native_fs::NativeFsIssuer)->(Ingress,serde_json::Value){
+ let preview=old.preview_native_selector_scope(prior,candidate,profiles,issuer).unwrap();
+ let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).unwrap();
+ let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:candidate.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
+ Ingress::init(root,routes,policy,&disabled).unwrap();let bytes=serde_json::to_vec(&owner).unwrap();write_private(&root.join("owner-v2.json"),&bytes).unwrap();
+ let ingress=Ingress::open(root,routes,policy).unwrap();let setup=ingress.registered_only_public_setup().unwrap();(ingress,setup)
 }
 #[cfg(test)]pub(crate) fn test_enable_registered_renewal(ingress:&Ingress,routes_path:&Path,roots_path:&Path)->serde_json::Value{renewal::test_enable(ingress,routes_path,roots_path)}
 /// Verified response at the caller side, bound to the exact signed request
