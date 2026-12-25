@@ -1114,6 +1114,48 @@
       "id": "evidence:https-cloud-proxy-live-unresolved",
       "type": "evidence",
       "result": "Current exact registered-only tablet signed discovery generation 1 and renewal certificate authenticated. Cloud direct DNS failed, proxy-aware client reached configured network but returned generic transport unavailable in 4.14 seconds; existing trusted curl connection works. No authenticated terminal receipt or absence yet, same-ID status-only retained; no replay, no TLS bypass. Sanitized TLS/transport diagnosis underway separately."
+    },
+    {
+      "id": "evidence:managed-registered-transport-live-admission",
+      "type": "evidence",
+      "result": "Actual Android owner installed managed normal BRIDGE wrapper, dashboard HTTPS online/Docs fallback, fresh signed discovery epoch and generation 23, OS-trust Rust client authenticated. Existing exact same-ID status verified Unknown/absent before one authorized Git proposal; authenticated encrypted v2 submit returned Accepted (9.15s); repeated same-ID statuses remained Accepted. No authenticated terminal receipt or execution claimed."
+    },
+    {
+      "id": "evidence:managed-registered-expired-admission-diagnostic",
+      "type": "evidence",
+      "result": "Actual read-only tablet diagnostic: exact proposal provider/fingerprint match, expiry 347s past, zero unexpired/older pending proposals, current original registry digest matched and expiry was +70695s, exact standing Git rule present. Exact approval/global state/dispatch/receipt absent; zero events and one-use permits; approved history 4 expired and 0 unexpired, reserved history 35, no ChatGPT pending receipts. One normal worker and linked managed ingress child, lock held. Old timing log age 5646s but old journal is event-only, not heartbeat. Consequence: expired unadmitted, no observed execution. Stale expired rows alone not proven blocker because existing authentic expiry filtering already skipped them; serial Docs network waits possible, not established as sole cause."
+    },
+    {
+      "id": "component:registered-direct-admission-freshness",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/https_ingress.rs",
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/production_gate.rs",
+        "rust-experiment/src/worker_poll.rs",
+        "rust-experiment/src/bin/production_bridge.rs"
+      ],
+      "result": "Compatible signed review_required with expired_unadmitted reason only when proposal expired and exact global grant/permit/event/history absent, no terminal receipt/replay. Existing approval proof validation retained and authentic expired approvals counted/skipped, never deleted or overwritten. Bounded direct-first scheduling (three native cycle opportunities per fresh inbox hint), new direct arrival yields between remote Docs calls; receipt/recovery priority and one-use permit unchanged. Bounded 60s cycle heartbeat and typed admission counts/no-secret reasons. No action scope or registry expiry change."
+    },
+    {
+      "id": "evidence:registered-direct-admission-focused-gate",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51729639131",
+      "result": "Exact staged repair f9b2d78ae09c8ec7f8c54cb452a42aa23bcf7251: 18 focused tests each native ARM64 and x86, no failures, exact worker/server/client compile. Real encrypted fixture verifies expired durable proposal yields authenticated review_required/expired_unadmitted, immutable expired prior approval retained while fresh exact Git through one-use permit produces signed terminal receipt. Bounded direct priority, heartbeat journal and prior receipt/prepermit recovery groups passed. Prior complete production verification reused for unchanged components; no new broad CI run or live tablet result claimed."
+    },
+    {
+      "id": "evidence:registered-direct-admission-repair-installer",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51729706642",
+      "result": "Exact staged guarded helper 0d149ba9d3d04aa3c505d86bd53ab5836974f5ab SHA256 2c60a2c770753f1666aabb487d156b0ef9e34150f6c90b0bd82fb741fd1bacd2. Native ARM64/x86 8/8 helper tests and optimized build. Existing explicit signed autostart and renewal marker, exact registry/keys/discovery/history/receipts retained; actual tablet focused tests and drain before stopping only current normal BRIDGE worker and its owned transport. No new scope/Doc/client or replay. Pending live repair verification."
+    },
+    {
+      "id": "evidence:https-encrypted-os-trust-client-live",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51727008915",
+      "result": "Exact OS-trust Rust client e18a13ad705c450436da087d50cdda6d1111e67b verified configured trust/TLS handshake and authenticated signed same-ID Unknown with independent Docs absence; then same exact authorized harmless Git submit Accepted, repeated authenticated statuses Accepted only. No receipt or command execution claimed. TLS validation, exact client/server pins and encrypted messages retained; no bypass."
     }
   ],
   "edges": [
@@ -2196,6 +2238,71 @@
       "source": "evidence:https-cloud-proxy-live-unresolved",
       "target": "component:https-encrypted-client-proxy",
       "type": "constrains"
+    },
+    {
+      "source": "evidence:managed-registered-transport-live-admission",
+      "target": "component:bridge-managed-registered-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:managed-registered-transport-live-admission",
+      "target": "component:https-registered-only",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:managed-registered-expired-admission-diagnostic",
+      "target": "component:registered-direct-admission-freshness",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:managed-registered-expired-admission-diagnostic",
+      "target": "evidence:managed-registered-transport-live-admission",
+      "type": "refines"
+    },
+    {
+      "source": "component:registered-direct-admission-freshness",
+      "target": "component:https-registered-only",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-direct-admission-freshness",
+      "target": "component:worker",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-direct-admission-freshness",
+      "target": "component:authorization",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-direct-admission-freshness",
+      "target": "component:dispatch",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:registered-direct-admission-focused-gate",
+      "target": "component:registered-direct-admission-freshness",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-direct-admission-repair-installer",
+      "target": "component:registered-direct-admission-freshness",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-encrypted-os-trust-client-live",
+      "target": "component:https-encrypted-client-proxy",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-encrypted-os-trust-client-live",
+      "target": "evidence:https-cloud-proxy-live-unresolved",
+      "type": "refines"
+    },
+    {
+      "source": "evidence:https-encrypted-os-trust-client-live",
+      "target": "evidence:managed-registered-transport-live-admission",
+      "type": "supports"
     }
   ]
 }
