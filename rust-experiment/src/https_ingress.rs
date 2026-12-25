@@ -20,6 +20,9 @@ const PARITY_DOMAIN:&str="ECLIPSE_HTTPS_INGRESS_V2";
 type R<T>=Result<T,Error>;
 fn db(e:rusqlite::Error)->Error{match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::Busy,_=>Error::Storage}}
 fn now()->R<u64>{unix_now().map_err(|_|Error::Expired)}
+/// An exact previously live row may have expired and been purged between
+/// bounded snapshot reads. A still-live disappearance is an integrity fault.
+fn snapshot_disappeared(prior_expiry:u64,n:u64)->R<()>{if n>=prior_expiry{Ok(())}else{Err(Error::Conflict)}}
 fn reusable_inventory_error(e:crate::production_review::Error)->Error{
  use crate::production_review::Error as Q;
  if e!=Q::Busy{eprintln!("Capability approval inventory refused: {e:?}");}
@@ -728,14 +731,14 @@ impl Ingress{
    let raw={
     let c=self.db_mode(true)?;
     let row:Option<(String,String,String,u64)>=c.query_row("SELECT provider,fingerprint,envelope,expires_at FROM proposals WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(db)?;
-    let Some((provider,fingerprint,raw,current_expiry))=row else{return Err(Error::Conflict)};
+    let Some((provider,fingerprint,raw,current_expiry))=row else{snapshot_disappeared(expiry,now()?)?;refused.record(Error::Expired);continue};
     if provider!=p||fingerprint!=fp||current_expiry!=expiry{return Err(Error::Conflict)}raw
    };
    let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
    match self.authenticate_any(registry,&e){
     Ok(v)=>{
      if v.request.id!=id||code(v.request.protocol)!=p||v.request.fingerprint!=fp||v.expires!=expiry{return Err(Error::Conflict)}
-     match self.proposal_presence(&v.request)?{ProposalPresence::Live=>result.push(v),ProposalPresence::Expired=>refused.record(Error::Expired),ProposalPresence::Absent=>return Err(Error::Conflict)}
+     match self.proposal_presence(&v.request)?{ProposalPresence::Live=>result.push(v),ProposalPresence::Expired=>refused.record(Error::Expired),ProposalPresence::Absent=>{snapshot_disappeared(expiry,now()?)?;refused.record(Error::Expired)}}
     },
     Err(e)=>refused.record(e)
    }
@@ -1484,5 +1487,10 @@ mod generation_activation_certificate_tests{
   assert_eq!(reusable_grant_result(Err(Q::Confirmation)),Err(Error::Scope));
   assert_eq!(reusable_grant_result(Err(Q::Storage)),Err(Error::Storage));
   assert_eq!(reusable_grant_result(Ok(false)),Ok(false));
+ }
+ #[test]fn missing_snapshot_is_inert_only_after_exact_expiry(){
+  assert_eq!(snapshot_disappeared(101,100),Err(Error::Conflict));
+  assert_eq!(snapshot_disappeared(101,101),Ok(()));
+  assert_eq!(snapshot_disappeared(101,102),Ok(()));
  }
 }
