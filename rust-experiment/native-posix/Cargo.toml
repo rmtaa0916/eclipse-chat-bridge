@@ -1,0 +1,13 @@
+# Standalone fixture library only. Keeps Android ABI trial independent of the
+# existing Linux-only crate's openat2 and process access code. No deploy target.
+[package]
+name = "eclipse-native-posix-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../tests/native_termux_fs.rs"
+
+[dependencies]
+libc = "=0.2.192"
