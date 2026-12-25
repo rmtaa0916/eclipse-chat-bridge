@@ -786,7 +786,7 @@ fn prepare_capability_chain_successor_inner(paths:&WorkerPaths,routes:&LocalRevi
 /// Explicit owner-pinned generation selector; existing live worker uses
 /// its existing queue until a separately reviewed launcher integrates
 /// this selector. No alternate worker, process, transport or task spawned.
-pub struct GenerationReviewSelection{manifest:ScopeGenerationManifest,routes:LocalReviewRoutes,old_policy:RootPolicy,new_policy:RootPolicy,candidate_registry:crate::installed_recipes::RegisteredRegistry,prior_ingress:crate::https_ingress::Ingress,chain:Option<crate::generation_chain::RetainedGenerationChain>,activated_capability_digest:Option<String>}
+pub struct GenerationReviewSelection{manifest:ScopeGenerationManifest,routes:LocalReviewRoutes,old_policy:RootPolicy,new_policy:RootPolicy,candidate_registry:crate::installed_recipes::RegisteredRegistry,prior_ingress:crate::https_ingress::Ingress,chain:Option<crate::generation_chain::RetainedGenerationChain>,activated_capability_digest:Option<String>,dashboard_ingress:Option<crate::https_ingress::Ingress>}
 /// Read a pinned owner-private installed release file. Owner-only 0700
 /// is intentional: PRoot fake-root permission translation can transiently
 /// chmod 0500 paths. Require consistent complete real descriptor and path
@@ -932,7 +932,7 @@ pub fn generation_from_launch_args(paths:&WorkerPaths,routes:&LocalReviewRoutes,
   let manifest:ScopeGenerationManifest=serde_json::from_slice(&raw).map_err(|_|Error::Scope)?;
   let chain=crate::generation_chain::RetainedGenerationChain::load(&chain_path,chain_sha,paths,routes,scope,history,current_policy,Path::new(&args[12]),&manifest.active_review_root)?;
   if !chain.ends_at(Path::new(&args[13]),&args[14])||manifest.preview.prior_policy_digest!=old.digest()||manifest.preview.candidate_registry_digest!=candidate.digest(){return Err(Error::Scope)}
-  let selected=GenerationReviewSelection{manifest,routes:routes.clone(),old_policy:old.clone(),new_policy:current_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:Some(chain),activated_capability_digest:None};
+  let selected=GenerationReviewSelection{manifest,routes:routes.clone(),old_policy:old.clone(),new_policy:current_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:Some(chain),activated_capability_digest:None,dashboard_ingress:None};
   selected.retired_identities()?;selected
  }else{
   let prior=crate::installed_recipes::RegisteredRegistry::load(Path::new(&args[16]),routes,&old).map_err(|_|Error::Approval)?;
@@ -943,6 +943,7 @@ pub fn generation_from_launch_args(paths:&WorkerPaths,routes:&LocalReviewRoutes,
   if review["capability_policy_sha256"].as_str()!=Some(digest.as_str())||review["capability_scope_preview"]["transport_scope_digest"]!=approval["body"]["new_scope_digest"]||review["capability_scope_preview"]["scope"]["registered_only"]["capability_scope"]["policy_digest"].as_str()!=Some(digest.as_str()){return Err(Error::Scope)}
   selected.activated_capability_digest=Some(digest);
  }
+ selected.dashboard_ingress=Some(active);
  Ok(selected)
 }
 /// Owner-local repair preflight. No worker, transport listener, admission,
@@ -1008,7 +1009,7 @@ impl GenerationReviewSelection{
   verify_generation_queue_path(&m.prior_review_root,&m.active_review_root)?;
   let (preview,digest)=preview_coldwatch_scope_generation(paths,routes,scope,history,old_policy,new_policy,prior,candidate)?;
   if m.preview!=preview||m.preview_digest!=digest{return Err(Error::Hold)}
-  let result=Self{manifest:m,routes:routes.clone(),old_policy:old_policy.clone(),new_policy:new_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:None,activated_capability_digest:None};
+  let result=Self{manifest:m,routes:routes.clone(),old_policy:old_policy.clone(),new_policy:new_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:None,activated_capability_digest:None,dashboard_ingress:None};
   // Validate actual prior IDs and active queue identity on every load;
   // do not return an unguarded active queue path to dispatch code.
   let _=result.retired_identities()?;
@@ -1149,9 +1150,14 @@ pub fn verify_generation_drained_release(paths:&WorkerPaths,routes:&LocalReviewR
 /// Redacted dashboard snapshot from exact durable owner-review/gate/receipt data.
 pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy)->Result<crate::terminal_dashboard::Dashboard>{
  let q=ApprovalQueue::open(&paths.review,routes,policy).map_err(|_|Error::Approval)?;
- dashboard_for_queue(paths,routes,scope,history,q)
+ dashboard_for_queue(paths,routes,scope,history,q,None)
 }
-fn dashboard_for_queue(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,mut q:ApprovalQueue)->Result<crate::terminal_dashboard::Dashboard>{
+// Delivery ACK status is presentation only; archived signed receipts and
+// all uncertain holds remain intact.
+fn dashboard_ack(generation:Option<&GenerationReviewSelection>,r:&ExtendedRequest,digest:&str,doc:&str,route:&str)->bool{
+ generation.is_some_and(|gen|gen.dashboard_ingress.as_ref().is_some_and(|i|i.dashboard_delivery_ack(r,digest,doc,route))||gen.prior_ingress.dashboard_delivery_ack(r,digest,doc,route)||gen.chain.as_ref().is_some_and(|c|c.dashboard_delivery_ack(r,digest,doc,route)))
+}
+fn dashboard_for_queue(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,mut q:ApprovalQueue,generation:Option<&GenerationReviewSelection>)->Result<crate::terminal_dashboard::Dashboard>{
  use crate::terminal_dashboard as ui;
  let g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
  let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
@@ -1174,11 +1180,10 @@ fn dashboard_for_queue(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope
    lane.abandoned+=1;continue
   }
   if let Some(t)=g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?{
-   if j.direct_only(&proof).map_err(|_|Error::Receipt)?{
-     if t.state=="COMPLETED"{lane.completed+=1;lane.last_event=ui::LastEvent::Completed}else{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}
-   }else if j.is_confirmed(proof.doc_id(),&r.id,&t.receipt_digest).map_err(|_|Error::Receipt)?{
-     if t.state=="COMPLETED"{lane.completed+=1;lane.last_event=ui::LastEvent::ReceiptConfirmed}else{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}
-   }else{lane.waiting+=1;lane.last_event=ui::LastEvent::Completed}
+   let direct=j.direct_only(&proof).map_err(|_|Error::Receipt)?;
+   let delivered=j.is_confirmed(proof.doc_id(),&r.id,&t.receipt_digest).map_err(|_|Error::Receipt)?;
+   let addressed=delivered||(direct&&t.state=="FAILED"&&dashboard_ack(generation,r,&t.receipt_digest,proof.doc_id(),routes.route_digest()));
+   lane.record_terminal(&t.state,direct,addressed);
   }else if g.state(&r.id).map_err(|_|Error::History)?.as_deref()==Some("RUNNING"){
    lane.working+=1;lane.last_event=ui::LastEvent::Started
   }else{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}
@@ -1194,13 +1199,16 @@ pub fn dashboard_snapshot_generation(paths:&WorkerPaths,routes:&LocalReviewRoute
   let mut lanes=[ui::Lane::empty(),ui::Lane::empty()];for p in chain.retained_proofs(routes)?{let r=p.request();let lane=&mut lanes[usize::from(r.protocol==Protocol::Gemini)];
    if g.state_for(p.doc_id(),r).map_err(|_|Error::History)?.as_deref()==Some("ABANDONED_HOLD"){lane.abandoned+=1;continue}
    let t=g.terminal_digest(p.doc_id(),r).map_err(|_|Error::Receipt)?.ok_or(Error::Receipt)?;
-   if j.direct_only(&p).map_err(|_|Error::Receipt)?||j.is_confirmed(p.doc_id(),&r.id,&t.receipt_digest).map_err(|_|Error::Receipt)?{if t.state=="COMPLETED"{lane.completed+=1}else{lane.needs_attention+=1}}else{lane.waiting+=1}
+   let direct=j.direct_only(&p).map_err(|_|Error::Receipt)?;
+   let delivered=j.is_confirmed(p.doc_id(),&r.id,&t.receipt_digest).map_err(|_|Error::Receipt)?;
+   let addressed=delivered||(direct&&t.state=="FAILED"&&dashboard_ack(Some(generation),r,&t.receipt_digest,p.doc_id(),routes.route_digest()));
+   lane.record_terminal(&t.state,direct,addressed);
   }
   ui::Dashboard{status:ui::Status::Running,chatgpt:lanes[0],gemini:lanes[1],next_action:ui::NextAction::WaitForRequests}
- }else{dashboard_for_queue(paths,routes,scope,history,generation.open_retained_for_recovery()?)?};
- let active=dashboard_for_queue(paths,routes,scope,history,generation.open_active_review()?)?;
+ }else{dashboard_for_queue(paths,routes,scope,history,generation.open_retained_for_recovery()?,Some(generation))?};
+ let active=dashboard_for_queue(paths,routes,scope,history,generation.open_active_review()?,Some(generation))?;
  fn merge(a:ui::Lane,b:ui::Lane)->ui::Lane{
-  let mut lane=ui::Lane{waiting:a.waiting.saturating_add(b.waiting),working:a.working.saturating_add(b.working),completed:a.completed.saturating_add(b.completed),needs_attention:a.needs_attention.saturating_add(b.needs_attention),abandoned:a.abandoned.saturating_add(b.abandoned),last_event:ui::LastEvent::NoActivity};
+  let mut lane=ui::Lane{waiting:a.waiting.saturating_add(b.waiting),working:a.working.saturating_add(b.working),completed:a.completed.saturating_add(b.completed),needs_attention:a.needs_attention.saturating_add(b.needs_attention),abandoned:a.abandoned.saturating_add(b.abandoned),failed:a.failed.saturating_add(b.failed),last_event:ui::LastEvent::NoActivity};
   lane.last_event=if lane.needs_attention>0{ui::LastEvent::NeedsAttention}else if lane.working>0{ui::LastEvent::Started}else if lane.waiting>0{ui::LastEvent::WaitingForRequest}else if lane.completed>0{ui::LastEvent::ReceiptConfirmed}else{ui::LastEvent::NoActivity};lane
  }
  let chatgpt=merge(prior.chatgpt,active.chatgpt);let gemini=merge(prior.gemini,active.gemini);
