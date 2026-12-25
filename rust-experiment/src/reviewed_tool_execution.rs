@@ -1,0 +1,95 @@
+//! Concrete trusted user-level reviewed-tool verifier and one-use runner.
+//! This is NOT filesystem sandboxing. Confined or unimplemented checks refuse.
+use crate::{capability_tool_adapters::{ToolOperation,RequiredCheck,ToolPlan},owner_capabilities::{CapabilityAdmission,CapabilityPolicy,CapabilityAction},provider_credential_scope::{OwnerCredentialScope,CredentialInvocation},production_review::{RootPolicy,LocalReviewRoutes,BackgroundProof},runtime_profile::{ProfileRunner,ToolRequest,ToolReceipt,Stop}};
+use sha2::{Digest,Sha256};use std::{collections::BTreeMap,fs::{File,Metadata},io::Read,os::unix::{io::{AsRawFd,FromRawFd},fs::MetadataExt},time::Instant};
+type R<T>=Result<T,crate::production_dispatch::Error>;
+use crate::production_dispatch::Error;
+fn sha(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
+fn oid(s:&str)->bool{s.len()==40&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn stamp(m:&Metadata)->(u64,u64,u64,u64,u32,u32,i64,i64,i64,i64){(m.dev(),m.ino(),m.len(),m.nlink(),m.uid(),m.mode(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())}
+fn owner()->u32{unsafe{libc::geteuid()}}
+fn open_child(root:&File,name:&str,dir:bool)->R<File>{if name.contains('/')||name.is_empty()||name=="."||name==".."{return Err(Error::Root)}let n=std::ffi::CString::new(name).map_err(|_|Error::Root)?;
+ let fd=unsafe{libc::openat(root.as_raw_fd(),n.as_ptr(),libc::O_RDONLY|libc::O_CLOEXEC|libc::O_NOFOLLOW|libc::O_NONBLOCK|if dir{libc::O_DIRECTORY}else{0})};if fd<0{return Err(Error::Root)}let f=unsafe{File::from_raw_fd(fd)};let m=f.metadata().map_err(|_|Error::Root)?;if m.uid()!=owner()||m.mode()&0o7022!=0||(if dir{!m.is_dir()}else{!m.is_file()||m.nlink()!=1}){return Err(Error::Root)}Ok(f)}
+fn read_file(root:&File,name:&str,cap:u64)->R<Vec<u8>>{let f=open_child(root,name,false)?;let m=f.metadata().map_err(|_|Error::Root)?;if m.len()>cap{return Err(Error::Root)}let mut b=vec![];(&f).take(cap+1).read_to_end(&mut b).map_err(|_|Error::Root)?;if b.len()as u64!=m.len()||stamp(&f.metadata().map_err(|_|Error::Root)?)!=stamp(&m){return Err(Error::Root)}Ok(b)}
+fn absent(root:&File,name:&str)->R<()> {let n=std::ffi::CString::new(name).map_err(|_|Error::Root)?;let mut m=std::mem::MaybeUninit::<libc::stat>::uninit();let rc=unsafe{libc::fstatat(root.as_raw_fd(),n.as_ptr(),m.as_mut_ptr(),libc::AT_SYMLINK_NOFOLLOW)};if rc==0||std::io::Error::last_os_error().raw_os_error()!=Some(libc::ENOENT){return Err(Error::Root)}Ok(())}
+/// Conservative ordinary project config. No include, URL rewrites,
+/// external filters, worktree/alternates or arbitrary helper directives.
+fn ordinary_git(root:&File)->R<String>{let g=open_child(root,".git",true)?;absent(&g,"commondir")?;absent(&g,"config.worktree")?;
+ let objects=open_child(&g,"objects",true)?;let info=open_child(&objects,"info",true)?;absent(&info,"alternates")?;absent(&info,"http-alternates")?;
+ let raw=read_file(&g,"config",64*1024)?;let text=std::str::from_utf8(&raw).map_err(|_|Error::Root)?;let mut section=String::new();
+ for line in text.lines(){let s=line.trim();if s.is_empty()||s.starts_with('#')||s.starts_with(';'){continue}if s.contains('\\')||s.chars().any(|c|c.is_control()&&c!='\t'){return Err(Error::Root)}
+  if s.starts_with('[')&&s.ends_with(']'){let sec=s[1..s.len()-1].trim().to_ascii_lowercase();section=if sec=="core"||sec=="user"{sec}else if sec.starts_with("remote \"")&&sec.ends_with('"'){"remote".into()}else if sec.starts_with("branch \"")&&sec.ends_with('"'){"branch".into()}else{return Err(Error::Root)};continue}
+  let(k,v)=s.split_once('=').ok_or(Error::Root)?;let k=k.trim().to_ascii_lowercase();let v=v.trim();
+  let allowed=match section.as_str(){"core"=>match k.as_str(){"repositoryformatversion"=>v=="0","bare"=>v=="false","filemode"|"logallrefupdates"|"ignorecase"|"symlinks"|"precomposeunicode"=>matches!(v,"true"|"false"),_=>false},"user"=>matches!(k.as_str(),"name"|"email"),"remote"=>matches!(k.as_str(),"url"|"fetch"|"pushurl"),"branch"=>matches!(k.as_str(),"remote"|"merge"),_=>false};if !allowed{return Err(Error::Root)}
+ }Ok(sha(&raw))}
+fn safe_stage(root:&File,paths:&[String])->R<()> {for p in paths{let mut parts=p.split('/').peekable();let mut current=root.try_clone().map_err(|_|Error::Root)?;while let Some(n)=parts.next(){current=open_child(&current,n,parts.peek().is_some())?;}}Ok(())}
+fn clasp_binding(root:&File,script_id:&str)->R<String>{let raw=read_file(root,".clasp.json",32*1024)?;let v:serde_json::Value=serde_json::from_slice(&raw).map_err(|_|Error::Root)?;if v["scriptId"].as_str()!=Some(script_id){return Err(Error::Root)}
+ if let Some(dir)=v.get("rootDir"){let p=dir.as_str().ok_or(Error::Root)?;if !p.is_empty()&&p!="."{let mut current=root.try_clone().map_err(|_|Error::Root)?;for n in p.split('/'){current=open_child(&current,n,true)?;}}}Ok(sha(&raw))}
+fn git_env()->BTreeMap<String,String>{[("GIT_CONFIG_NOSYSTEM","1"),("GIT_CONFIG_GLOBAL","/dev/null"),("GIT_CONFIG_SYSTEM","/dev/null"),("GIT_TERMINAL_PROMPT","0")].into_iter().map(|(a,b)|(a.into(),b.into())).collect()}
+pub(crate) enum PreflightKind{GitHead,GitHeadTree,GitHeadParent,GitObject(String),ClaspVersion,GitHubAccount}
+impl PreflightKind{pub(crate) fn command(self)->(&'static str,Vec<String>){let a=|v:&[&str]|v.iter().map(|s|(*s).into()).collect();match self{Self::GitHead=>("git",a(&["--no-optional-locks","--no-pager","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","rev-parse","--verify","HEAD"])),Self::GitHeadTree=>("git",a(&["--no-optional-locks","--no-pager","rev-parse","--verify","HEAD^{tree}"])),Self::GitHeadParent=>("git",a(&["--no-optional-locks","--no-pager","rev-parse","--verify","HEAD^"])),Self::GitObject(o)=>("git",a(&["--no-optional-locks","--no-pager","cat-file","-t",&o])),Self::ClaspVersion=>("clasp",a(&["--version"])),Self::GitHubAccount=>("gh",a(&["api","--hostname","github.com","user","--jq",".login"]))}}}
+/// No unsupported check may be represented as satisfied. Confined remains a
+/// distinct unavailable route here. Additional write/build/deploy witnesses
+/// require implementation before their categories can be admitted.
+pub(crate) fn supports(admission:&CapabilityAdmission)->bool{let Some(p)=admission.tool_plan()else{return false};if !p.checks.contains(&RequiredCheck::TrustedUserLevelBoundary)||p.checks.contains(&RequiredCheck::ExecutionIsolation){return false}
+ let CapabilityAction::ReviewedTool{operation}=&admission.request().action else{return false};
+ matches!(operation,ToolOperation::GitHead{}|ToolOperation::GitStatus{}|ToolOperation::GitLog{..}|ToolOperation::GitDiffStat{..}|ToolOperation::GitStage{..}|ToolOperation::GitCommit{..}|ToolOperation::GitFetch{}|ToolOperation::ClaspStatus{}|ToolOperation::ClaspDeployments{})}
+struct LocalReady{request:ToolRequest,plan_digest:String,binding:String,scope:String,cwd:File,env:BTreeMap<String,String>,config_sha:String,credentials:Option<(OwnerCredentialScope,CredentialInvocation)>,post_commit:Option<(String,String)>,prepared_at:Instant}
+fn ready(admission:&CapabilityAdmission,runner:&ProfileRunner,policy:&RootPolicy)->R<LocalReady>{
+ if !supports(admission){return Err(Error::Unsupported)}let p=admission.tool_plan().ok_or(Error::Unsupported)?;let plan_digest=p.fingerprint().map_err(|_|Error::Approval)?;let mut req=p.profile_request().map_err(|_|Error::Approval)?;
+ runner.verify_reviewed_tool_hash(&p.tool).map_err(|_|Error::Profile)?;
+ let (scope,cwd)=runner.production_recipe_scope(policy,&p.root_alias,&req).map_err(|_|Error::Profile)?;
+ let mut env=if p.tool=="git"{git_env()}else{BTreeMap::new()};let mut credentials=None;
+ if let Some(reference)=admission.credential_ref(){let c=OwnerCredentialScope::load(&reference.path,&reference.sha256).map_err(|_|Error::Approval)?;let inv=c.prepare_admission(admission,runner).map_err(|_|Error::Approval)?;req.args=inv.args().to_vec();req.fingerprint().map_err(|_|Error::Profile)?;env.extend(inv.env().clone());credentials=Some((c,inv))}
+ let config_sha=verify_checks(admission,p,runner,&cwd,&env,credentials.as_ref(),true)?;
+ let cred=credentials.as_ref().map(|(_,v)|v.binding_digest()).unwrap_or("-");
+ let binding=sha(&serde_json::to_vec(&("eclipse-trusted-tool-runtime-v1",admission.fingerprint(),&plan_digest,cred,&scope,&req,&env,&config_sha)).map_err(|_|Error::Approval)?);
+ let post_commit=match &admission.request().action{CapabilityAction::ReviewedTool{operation:ToolOperation::GitCommit{expected_head,expected_index_tree,..}}=>Some((expected_head.clone(),expected_index_tree.clone())),_=>None};Ok(LocalReady{request:req,plan_digest,binding,scope,cwd,env,config_sha,credentials,post_commit,prepared_at:Instant::now()})
+}
+fn verify_checks(admission:&CapabilityAdmission,plan:&ToolPlan,runner:&ProfileRunner,cwd:&File,env:&BTreeMap<String,String>,credentials:Option<&(OwnerCredentialScope,CredentialInvocation)>,initial:bool)->R<String>{
+ let mut config=if plan.tool=="git"{ordinary_git(cwd)?}else{String::new()};for check in &plan.checks{match check{
+ RequiredCheck::ProfileToolIdentity=>runner.verify_reviewed_tool_hash(&plan.tool).map_err(|_|Error::Profile)?,
+ RequiredCheck::RootIdentity|RequiredCheck::OwnerGrantAndExpiry|RequiredCheck::TrustedUserLevelBoundary=>{},
+ RequiredCheck::OrdinaryGitConfigAndNoExternalHooks=>{if config.is_empty(){return Err(Error::Root)}},
+ RequiredCheck::ExactHead{oid:want}=>if runner.reviewed_tool_preflight(cwd,PreflightKind::GitHead,env).map_err(|_|Error::Profile)?!=*want{return Err(Error::Conflict)},
+ RequiredCheck::SourceCommitInApprovedProject{oid:want}=>{if !oid(want)||runner.reviewed_tool_preflight(cwd,PreflightKind::GitObject(want.clone()),env).map_err(|_|Error::Profile)?!="commit"{return Err(Error::Conflict)}},
+ RequiredCheck::SafeGitStagePaths{paths}=>safe_stage(cwd,paths)?,
+ RequiredCheck::ExactIndexTree{oid:want}=>{let g=open_child(cwd,".git",true)?;let index=read_file(&g,"index",16*1024*1024)?;if crate::trusted_git_index::exact_index_tree(&index).map_err(|_|Error::Root)?!=*want{return Err(Error::Conflict)}},
+ RequiredCheck::ApprovedGitHttpsDestination{..}=>{let(_,inv)=credentials.ok_or(Error::Approval)?;let account=inv.account_check().ok_or(Error::Approval)?;if initial{let who=runner.reviewed_tool_preflight(cwd,PreflightKind::GitHubAccount,env).map_err(|_|Error::Profile)?;if !account.matches_login(&who){return Err(Error::Approval)}}},
+ RequiredCheck::ClaspLocalScriptBinding{script_id,dialect}=>{if credentials.is_none(){return Err(Error::Approval)}config=clasp_binding(cwd,script_id)?;if initial{let v=runner.reviewed_tool_preflight(cwd,PreflightKind::ClaspVersion,&BTreeMap::new()).map_err(|_|Error::Profile)?;let major=v.trim_start_matches('v').split('.').next().unwrap_or("");if major!=match dialect{crate::capability_tool_adapters::ClaspDialect::V2=>"2",crate::capability_tool_adapters::ClaspDialect::V3=>"3"}{return Err(Error::Profile)}}},
+ _=>return Err(Error::Unsupported)
+ }}
+ if let Some((c,inv))=credentials{c.recheck_admission(admission,inv).map_err(|_|Error::Approval)?}if config.is_empty(){return Err(Error::Unsupported)}Ok(config)
+}
+/// Read-only preflight before standing queue enrollment. Never starts a
+/// mutating git/clasp command or creates a grant.
+pub(crate) fn candidate(admission:&CapabilityAdmission,runner:&ProfileRunner,policy:&RootPolicy)->R<()>{ready(admission,runner,policy).map(|_|())}
+pub(crate) struct PreparedReviewedTool{runner:ProfileRunner,local:LocalReady,policy:RootPolicy,capabilities:CapabilityPolicy,grant:String,expires:u64,doc:String}
+impl PreparedReviewedTool{
+ pub(crate) fn prepare(proof:&BackgroundProof,routes:&LocalReviewRoutes,policy:&RootPolicy,capabilities:&CapabilityPolicy,mut runner:ProfileRunner)->R<Self>{
+  let admission=capabilities.authorize_tool_extended(proof.request(),routes,policy).map_err(|_|Error::Approval)?;
+  if proof.root_alias()!=admission.request().root_alias||proof.expires_at()!=admission.request().expires_at{return Err(Error::Conflict)}
+  let local=ready(&admission,&runner,policy)?;let grant=proof.grant_id().to_owned();let expires=proof.expires_at();let doc=proof.doc_id().to_owned();
+  let cwd=local.cwd.try_clone().map_err(|_|Error::Root)?;
+  if runner.approve_production_recipe(&grant,&local.request,expires,&local.binding,&local.scope,cwd).is_err(){runner.verify_scoped_recipe_approved(&doc,&grant,&local.request,&local.binding,&local.scope,expires).map_err(|_|Error::Approval)?}
+  Ok(Self{runner,local,policy:policy.clone(),capabilities:capabilities.clone(),grant,expires,doc})
+ }
+ pub(crate) fn binding(&self)->&str{&self.local.binding}pub(crate) fn scope(&self)->&str{&self.local.scope}pub(crate) fn plan_digest(&self)->&str{&self.local.plan_digest}pub(crate) fn profile_digest(&self)->&str{&self.local.request.profile_digest}
+ pub(crate) fn recheck(&self,proof:&BackgroundProof,routes:&LocalReviewRoutes)->R<()>{
+  if self.local.prepared_at.elapsed().as_secs()>30||proof.grant_id()!=self.grant||proof.expires_at()!=self.expires||proof.doc_id()!=self.doc{return Err(Error::PreparedExpired)}
+  let a=self.capabilities.authorize_tool_extended(proof.request(),routes,&self.policy).map_err(|_|Error::Approval)?;let p=a.tool_plan().ok_or(Error::Approval)?;
+  if p.fingerprint().map_err(|_|Error::Approval)?!=self.local.plan_digest{return Err(Error::Conflict)}
+  let (s,cwd)=self.runner.production_recipe_scope(&self.policy,proof.root_alias(),&self.local.request).map_err(|_|Error::Profile)?;if s!=self.local.scope{return Err(Error::Conflict)}
+  let before=self.local.cwd.metadata().map_err(|_|Error::Root)?;let after=cwd.metadata().map_err(|_|Error::Root)?;if (before.dev(),before.ino())!=(after.dev(),after.ino()){return Err(Error::Root)}
+  if verify_checks(&a,p,&self.runner,&cwd,&self.local.env,self.local.credentials.as_ref(),false)?!=self.local.config_sha{return Err(Error::Conflict)}
+  self.runner.verify_scoped_recipe_approved(&self.doc,&self.grant,&self.local.request,&self.local.binding,&self.local.scope,self.expires).map_err(|_|Error::Approval)
+ }
+ pub(crate) fn execute(mut self,permit:crate::production_dispatch::ReviewedToolRunPermit)->R<ToolReceipt>{
+  let post_cwd=self.local.cwd.try_clone().map_err(|_|Error::Root)?;let x=self.runner.execute_production_reviewed_tool(permit,&self.doc,&self.grant,&self.local.request,&self.local.binding,&self.local.scope,self.local.cwd,&self.local.env).map_err(|_|Error::Held)?;
+  let terminal=self.runner.verify_scoped_recipe_terminal(&self.doc,&self.grant,&self.local.request,&self.local.binding,&self.local.scope).map_err(|_|Error::Held)?;
+  if x!=terminal||x.cleanup_incomplete||x.stop==Stop::SupervisionError{return Err(Error::Held)}if let Some((head,tree))=self.local.post_commit{if x.stop!=Stop::Completed{return Err(Error::Held)}if x.exit_code==Some(0){let parent=self.runner.reviewed_tool_preflight(&post_cwd,PreflightKind::GitHeadParent,&self.local.env).map_err(|_|Error::Held)?;let actual_tree=self.runner.reviewed_tool_preflight(&post_cwd,PreflightKind::GitHeadTree,&self.local.env).map_err(|_|Error::Held)?;if parent!=head||actual_tree!=tree{return Err(Error::Held)}}}Ok(x)
+ }
+}
+#[cfg(test)]mod tests{use super::*;
+ #[test]fn ordinary_config_refuses_include_filter_and_external_worktree(){use std::{fs,os::unix::fs::DirBuilderExt};let mut nonce=[0;8];getrandom::getrandom(&mut nonce).unwrap();let path=std::env::temp_dir().join(format!("trusted-git-config-{}",sha(&nonce)));fs::DirBuilder::new().mode(0o700).create(&path).unwrap();struct Cleanup(std::path::PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(path.clone());fs::create_dir_all(path.join(".git/objects/info")).unwrap();let f=File::open(&path).unwrap();let cfg=path.join(".git/config");fs::write(&cfg,"[core]\nrepositoryformatversion = 0\nbare = false\nfilemode = true\n").unwrap();assert!(ordinary_git(&f).is_ok());for bad in ["[include]\npath = /etc/secret\n","[filter \"bad\"]\nprocess = sh\n","[core]\nworktree = /etc\n"]{fs::write(&cfg,bad).unwrap();assert!(ordinary_git(&f).is_err());}fs::write(&cfg,"[core]\nrepositoryformatversion = 0\nbare = false\n").unwrap();fs::write(path.join(".git/objects/info/alternates"),"/other").unwrap();assert!(ordinary_git(&f).is_err());}
+}
