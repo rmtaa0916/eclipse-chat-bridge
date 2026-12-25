@@ -583,6 +583,13 @@ impl ProfileRunner{
     pub fn reviewed_profile(&self)->Result<RuntimeProfile>{self.checked_profile()?;Ok(self.profile.clone())}
     /// Reverify a locally reviewed auxiliary executable (e.g. CLI JS wrapper)
     /// before an exact interpreter grant. No bytes or path are exposed.
+    /// Only for a distinct staged generation before activation. No prior
+    /// profile grant or receipt may be copied into a fresh journal.
+    pub fn verify_empty_generation_profile(&self)->Result<()>{
+        self.checked_profile()?;
+        let count:i64=self.conn.query_row("SELECT count(*) FROM grants",[],|r|r.get(0))?;
+        if count!=0{return Err(Error::UnsafeState)}Ok(())
+    }
     pub fn verify_reviewed_tool_hash(&self,alias:&str)->Result<()>{
         self.checked_profile()?;
         self.profile.tool_pin(alias)?;
