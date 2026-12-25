@@ -100,7 +100,22 @@ pub fn owner_command(mode:&str,root:&Path,routes_path:&Path,policy_path:&Path)->
  /// Rebind existing automatic transport only after the combined exact
  /// owner-local generation approval. Preserve old config, keys and marker,
  /// use a fresh signed generation-specific marker, no service start.
- pub fn materialize_generation_autostart(prior_root:&Path,active_root:&Path,routes:&LocalReviewRoutes,prior_policy:&RootPolicy,candidate_policy:&RootPolicy,manifest_sha:&str,candidate_registry:&crate::installed_recipes::RegisteredRegistry)->Result<(),String>{
+ 
+ /// Owner-local release guard. Reuse exact existing discovery owner lock
+ /// and the actual production loopback listener; no tunnel or service starts.
+ pub struct GenerationTransportIdleGuard{_publisher:PublisherState,_listener:std::net::TcpListener}
+ pub fn acquire_generation_transport_idle(prior_root:&Path,routes:&LocalReviewRoutes,prior_policy:&RootPolicy)->Result<GenerationTransportIdleGuard,String>{
+  let owner=prior_root.parent().ok_or("Prior owner root missing")?;
+  if prior_root!=owner.join("rust-https-ingress-owner"){return Err("Exact existing ingress root required".into())}
+  let(_ingress,cfg,b,marker)=context(prior_root,routes,prior_policy)?;
+  // The lock/port protects even an explicitly disabled automatic startup;
+  // never reinterpret that state as authorization to start a new service.
+  let _=enabled(&marker,&b)?;
+  let publisher=PublisherState::open(&cfg.state_dir,&cfg.discovery_doc,&cfg.server_public_key).map_err(|_|"Existing discovery owner is active or unavailable")?;
+  let listener=wire::bind().map_err(|_|"Existing loopback ingress is active or unavailable")?;
+  Ok(GenerationTransportIdleGuard{_publisher:publisher,_listener:listener})
+ }
+pub fn materialize_generation_autostart(prior_root:&Path,active_root:&Path,routes:&LocalReviewRoutes,prior_policy:&RootPolicy,candidate_policy:&RootPolicy,manifest_sha:&str,candidate_registry:&crate::installed_recipes::RegisteredRegistry)->Result<(),String>{
   let parent=prior_root.parent().ok_or("Prior transport parent missing")?;
   if prior_root!=parent.join("rust-https-ingress-owner")||active_root.parent()!=Some(parent)||!generation_root(active_root){return Err("Distinct exact sibling generation required".into())}
   if revoked(parent)?||!exists(&parent.join(MARKER))?{return Ok(())}
