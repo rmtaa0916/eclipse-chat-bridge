@@ -24,6 +24,14 @@ impl ProductionGate{
   let value=Self{inner,route_digest:route.into(),root:root.into(),root_digest:production_root_identity(root)?,db_identity:(db.dev(),db.ino())};
   value.check_root()?;Ok(value)
  }
+ pub(crate) fn release_drained(&self,now:u64)->Result<bool>{
+  self.check_root()?;
+  Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD') OR (state IN ('APPROVED','QUEUED') AND expires>?1)",[now],|r|r.get::<_,u64>(0))?==0)
+ }
+ pub(crate) fn registered_records_present(&self)->Result<bool>{
+  self.check_root()?;
+  Ok(self.inner.conn.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE action='run_registered')",[],|r|r.get::<_,bool>(0))?)
+ }
  fn check_root(&self)->Result<()>{
   let m=private_file(&self.root.join("global.sqlite"))?;
   if (m.dev(),m.ino())!=self.db_identity||production_root_identity(&self.root)?!=self.root_digest{return Err(Error::Scope)}Ok(())

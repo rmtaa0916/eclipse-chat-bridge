@@ -282,6 +282,20 @@ impl ApprovalQueue{
  /// Does not claim, execute or expose any raw output; consumers still need
  /// the full independent production gate and fresh provider observation.
  pub fn list_approved(&mut self)->Result<Vec<BackgroundProof>> {let t=self.clock()?;let rows=self.select_ids("APPROVED")?;let mut out=Vec::new();for(p,doc,id) in rows{match self.lookup(p,&doc,&id){Ok(proof) if proof.expires_at()>t=>out.push(proof),Ok(_)|Err(Error::Expired)=>(),Err(e)=>return Err(e)}}Ok(out)}
+ /// Compatibility rollback guard; inspect every durable approval, including
+ /// expired or reserved records that must remain preserved.
+ pub(crate) fn registered_records_present(&self)->Result<bool>{
+  self.check_identity()?;
+  let mut q=self.conn.prepare("SELECT body FROM approvals LIMIT ?1")?;
+  let rows=q.query_map([MAX_GRANTS+1],|r|r.get::<_,String>(0))?;
+  let mut count=0i64;for row in rows{
+   count+=1;if count>MAX_GRANTS{return Err(Error::Capacity)}
+   let b:Binding=serde_json::from_str(&row?).map_err(|_|Error::Storage)?;
+   let p=provider(&b.provider)?;
+   let r=extended::parse_review_transport_request(p,&b.request_json).map_err(|_|Error::Storage)?;
+   if matches!(r.action,ExtendedAction::RunRegistered{..}){return Ok(true)}
+  }Ok(false)
+ }
  /// Receipt-only reserved inventory survives restart. No new authorization.
  pub fn list_reserved(&mut self)->Result<Vec<BackgroundProof>>{let rows=self.select_ids("RESERVED")?;rows.into_iter().map(|(p,doc,id)|self.lookup_reserved(p,&doc,&id)).collect()}
  fn select_ids(&self,state:&str)->Result<Vec<(Protocol,String,String)>>{let mut q=self.conn.prepare("SELECT provider,doc,id FROM approvals WHERE state=?1 ORDER BY id LIMIT ?2")?;let mut out=Vec::new();for row in q.query_map(params![state,MAX_GRANTS+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?{let(p,d,id)=row?;out.push((provider(&p)?,d,id));}if out.len()>MAX_GRANTS as usize{return Err(Error::Capacity)}Ok(out)}

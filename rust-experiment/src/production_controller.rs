@@ -223,6 +223,24 @@ pub fn cycle_registered_fixture<T:RefreshTransport>(paths:&WorkerPaths,routes:&L
  Ok(Cycle::Idle)
 }
 
+/// Local release check, with the independent legacy launch lock held by the
+/// operator's updater. Read-only inspection and no queued execution.
+pub fn verify_drained_release(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,rollback_to_old:bool)->Result<()>{
+ let mut q=ApprovalQueue::open(&paths.review,routes,policy).map_err(|_|Error::Approval)?;
+ let g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ if !q.list_approved().map_err(|_|Error::Approval)?.is_empty()||!g.release_drained(now()?).map_err(|_|Error::Lease)?||!d.release_drained().map_err(|_|Error::Storage)?{return Err(Error::Hold)}
+ if rollback_to_old&&(q.registered_records_present().map_err(|_|Error::Approval)?||g.registered_records_present().map_err(|_|Error::History)?||d.registered_records_present().map_err(|_|Error::Storage)?){return Err(Error::Hold)}
+ let mut witnessed=false;
+ for proof in q.list_reserved().map_err(|_|Error::Approval)?{
+  let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
+  if !j.is_confirmed(verified.document_id(),&proof.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{return Err(Error::Hold)}
+  witnessed=true;
+ }
+ if !witnessed||j.pending_count(Protocol::Chatgpt).map_err(|_|Error::Receipt)?>0||j.pending_count(Protocol::Gemini).map_err(|_|Error::Receipt)?>0{return Err(Error::Hold)}
+ Ok(())
+}
 /// Redacted dashboard snapshot from exact durable owner-review/gate/receipt data.
 pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy)->Result<crate::terminal_dashboard::Dashboard>{
  use crate::terminal_dashboard as ui;
