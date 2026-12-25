@@ -62,7 +62,7 @@ pub enum CapabilityClass{
  NativeCreateNew{native_policy_sha256:String,prefixes:Vec<String>,extensions:Vec<String>,max_text_bytes:u64},
  ReviewedBuild{profile_digest:String,checkpoint_file:PathBuf,checkpoint_sha256:String,guard_artifact_sha256:String,tasks:BTreeSet<ReviewedTask>,timeout_seconds:u64,max_output_bytes:u64},
  TrustedArtifact{profile_digest:String,artifact:String,artifact_sha256:String,cwd_prefixes:Vec<String>,arguments:Vec<ArgumentBound>,timeout_seconds:u64,max_output_bytes:u64},
- ReviewedTool{scope:crate::capability_tool_adapters::ToolScope},
+ ReviewedTool{scope:crate::capability_tool_adapters::ToolScope,credentials:crate::provider_credential_scope::CredentialRefs},
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -102,7 +102,7 @@ impl CapabilityClass{
    Self::NativeCreateNew{native_policy_sha256,prefixes,extensions,max_text_bytes}=>hex(native_policy_sha256)&&prefixes_valid(prefixes,false)&&!extensions.is_empty()&&extensions.len()<=8&&extensions.iter().all(|v|matches!(v.as_str(),"txt"|"json"|"md"|"csv"|"yaml"|"yml"))&&(1..=8192).contains(max_text_bytes),
    Self::ReviewedBuild{profile_digest,checkpoint_file,checkpoint_sha256,guard_artifact_sha256,tasks,timeout_seconds,max_output_bytes}=>profiles.contains(profile_digest)&&hex(profile_digest)&&checkpoint_file.is_absolute()&&hex(checkpoint_sha256)&&hex(guard_artifact_sha256)&&!tasks.is_empty()&&(1..=60).contains(timeout_seconds)&&(1..=24000).contains(max_output_bytes),
    Self::TrustedArtifact{profile_digest,artifact,artifact_sha256,cwd_prefixes,arguments,timeout_seconds,max_output_bytes}=>profiles.contains(profile_digest)&&hex(profile_digest)&&valid_name(artifact)&&hex(artifact_sha256)&&prefixes_valid(cwd_prefixes,true)&&arguments.len()<=16&&arguments.iter().all(ArgumentBound::valid)&&(1..=60).contains(timeout_seconds)&&(1..=24000).contains(max_output_bytes),
-   Self::ReviewedTool{scope}=>profiles.contains(&scope.profile_digest)&&scope.validate().is_ok(),
+   Self::ReviewedTool{scope,credentials}=>profiles.contains(&scope.profile_digest)&&scope.validate().is_ok()&&credentials.valid_for(scope),
   }
  }
  fn accepts(&self,action:&CapabilityAction)->bool{match(self,action){
@@ -126,6 +126,7 @@ impl CapabilityAdmission{
  /// Only authenticated reusable tool admissions carry this deterministic plan.
  /// It is not an execution permit; all mandatory checks remain outstanding.
  pub fn tool_plan(&self)->Option<&crate::capability_tool_adapters::ToolPlan>{self.tool_plan.as_ref()}
+ pub(crate) fn credential_ref(&self)->Option<&crate::provider_credential_scope::CredentialRef>{let plan=self.tool_plan.as_ref()?;match &self.rule.class{CapabilityClass::ReviewedTool{credentials,..}=>credentials.selected(plan.category),_=>None}}
 }
 pub struct CapabilityPolicy{path:PathBuf,digest:String,policy:Policy}
 impl CapabilityPolicy{
@@ -136,7 +137,7 @@ impl CapabilityPolicy{
    if !valid_name(&r.capability_id)||!matches!(r.provider.as_str(),"chatgpt"|"gemini")||!seen.insert((r.provider.clone(),r.capability_id.clone())){return Err(Error::Scope)}
    let(_,profiles)=enrolled.iter().find(|(alias,_)|alias==&r.root_alias).ok_or(Error::Scope)?;
    if !r.class.validate(profiles){return Err(Error::Scope)}
-   if let CapabilityClass::ReviewedTool{scope}=&r.class{if scope.root_alias!=r.root_alias{return Err(Error::Scope)}}
+   if let CapabilityClass::ReviewedTool{scope,..}=&r.class{if scope.root_alias!=r.root_alias{return Err(Error::Scope)}}
   }Ok(())
  }
  /// Explicit owner approval of reusable classes, not per-request commands.
@@ -146,7 +147,9 @@ impl CapabilityPolicy{
   let raw=local_private_bytes(plan,MAX_POLICY)?;let plan:OwnerPlan=serde_json::from_slice(&raw).map_err(|_|Error::Invalid)?;
   if plan.schema_version!=1||!(1..=168).contains(&plan.duration_hours){return Err(Error::Invalid)}
   let n=now()?;let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+plan.duration_hours*3600,rules:plan.rules};
-  Self::validate(&p,routes,roots,n)?;let raw=serde_json::to_vec(&p).map_err(|_|Error::Invalid)?;let digest=sha(&raw);if raw.len()>MAX_POLICY{return Err(Error::Invalid)}
+  Self::validate(&p,routes,roots,n)?;
+  for r in &p.rules{if let CapabilityClass::ReviewedTool{scope,credentials}=&r.class{for label in credentials.review_for(scope,n).map_err(|_|Error::Scope)?{println!("Reviewed provider: {label}");}}}
+  let raw=serde_json::to_vec(&p).map_err(|_|Error::Invalid)?;let digest=sha(&raw);if raw.len()>MAX_POLICY{return Err(Error::Invalid)}
   let parent=destination.parent().ok_or(Error::Scope)?;let m=fs::symlink_metadata(parent).map_err(|_|Error::Scope)?;
   if !destination.is_absolute()||!parent.is_dir()||parent.canonicalize().map_err(|_|Error::Scope)?!=parent||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700{return Err(Error::Scope)}
   println!("Review reusable owner capability classes. Matching requests need no repeated local command enrollment; every request retains exact fingerprint, bounded scope, expiry and single-use dispatch. No shell authority.\n{}\nType ENABLE CAPABILITY {digest} or Enter cancels.",serde_json::to_string_pretty(&p).map_err(|_|Error::Invalid)?);
@@ -181,7 +184,7 @@ impl CapabilityPolicy{
   // A build references exact reviewed bytes; existing checkpoint guard must
   // independently validate the full source/dependencies before actual run.
   if let CapabilityClass::ReviewedBuild{checkpoint_file,checkpoint_sha256,..}=&rule.class{if sha(&local_private_bytes(checkpoint_file,8*1024*1024)?)!=*checkpoint_sha256{return Err(Error::Scope)}}
-  let tool_plan=match (&rule.class,&r.action){(CapabilityClass::ReviewedTool{scope},CapabilityAction::ReviewedTool{operation})=>Some(scope.plan(&crate::capability_tool_adapters::ToolPlanRequest{id:r.id.clone(),root_alias:r.root_alias.clone(),operation:operation.clone()}).map_err(|_|Error::Scope)?),_=>None};
+  let tool_plan=match (&rule.class,&r.action){(CapabilityClass::ReviewedTool{scope,..},CapabilityAction::ReviewedTool{operation})=>Some(scope.plan(&crate::capability_tool_adapters::ToolPlanRequest{id:r.id.clone(),root_alias:r.root_alias.clone(),operation:operation.clone()}).map_err(|_|Error::Scope)?),_=>None};
   Ok(CapabilityAdmission{request:r.clone(),fingerprint:r.fingerprint()?,rule:rule.clone(),policy_expiry:self.policy.expires_at,tool_plan})
  }
 }
@@ -196,7 +199,7 @@ impl CapabilityPolicy{
   let profile="a".repeat(64);let rp=base.join("roots.json");write(&rp,&serde_json::to_vec(&serde_json::json!({"schema_version":1,"roots":[{"alias":"project-fixture","path":root,"virtual_root":"/root/projects/project","profile_digests":[profile.clone()]}]})).unwrap());
   let roots=RootPolicy::load_private(&rp).unwrap();let routes=LocalReviewRoutes::new("synthetic-tool-chat-doc","synthetic-tool-gemini-doc").unwrap();let n=now().unwrap();
   let scope=ToolScope{root_alias:"project-fixture".into(),profile_digest:profile,categories:[ToolCategory::GitHistory].into_iter().collect(),git_destination:None,clasp_destination:None,build_tasks:BTreeSet::new()};
-  let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+300,rules:vec![CapabilityRule{capability_id:"reviewed-tool".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),class:CapabilityClass::ReviewedTool{scope}}]};
+  let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+300,rules:vec![CapabilityRule{capability_id:"reviewed-tool".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),class:CapabilityClass::ReviewedTool{scope,credentials:Default::default()}}]};
   let file=base.join("capabilities.json");let raw=serde_json::to_vec(&p).unwrap();write(&file,&raw);let digest=sha(&raw);let policy=CapabilityPolicy::load(&file,&digest,&routes,&roots).unwrap();
   let mut req=CapabilityRequest{schema_version:1,id:"auto-tool-first".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),policy_sha256:digest,capability_id:"reviewed-tool".into(),issued_at:n,expires_at:n+60,action:CapabilityAction::ReviewedTool{operation:ToolOperation::GitHead{}}};
   let a=policy.authorize_at(Protocol::Chatgpt,&req,&routes,&roots,n).unwrap();let ap=a.tool_plan().unwrap();assert_eq!(ap.profile_request().unwrap().id,req.id);

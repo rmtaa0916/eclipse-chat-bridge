@@ -177,3 +177,5 @@ pub mod production_native_fs;
 pub mod owner_capabilities;
 
 pub mod capability_tool_adapters;
+
+pub mod provider_credential_scope;

@@ -547,6 +547,8 @@ impl ProfileRunner{
         self.profile.tool_pin(alias)?;
         Ok(())
     }
+    /// Local-only canonical location of an independently reverified tool.
+    pub(crate) fn verified_tool_canonical_path(&self,alias:&str)->Result<PathBuf>{self.checked_profile()?;let(tool,_pin)=self.profile.tool_pin(alias)?;Ok(tool.file.canonical.clone())}
     fn checked_profile(&self)->Result<()>{
         private_dir(&self.root)?;
         if read_private(&self.root.join("identity"),512)?!=format!("{MARKER}\n{}\n{}\n",self.doc,self.digest).as_bytes(){return Err(Error::Changed)}
