@@ -26,7 +26,7 @@ impl ProductionGate{
  }
  pub(crate) fn release_drained(&self,now:u64)->Result<bool>{
   self.check_root()?;
-  Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD') OR (state IN ('APPROVED','QUEUED') AND expires>?1)",[now],|r|r.get::<_,u64>(0))?==0)
+  Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD','NOT_EXECUTED_HOLD') OR (state IN ('APPROVED','QUEUED') AND expires>?1)",[now],|r|r.get::<_,u64>(0))?==0)
  }
  pub(crate) fn registered_records_present(&self)->Result<bool>{
   self.check_root()?;
@@ -91,6 +91,24 @@ impl ProductionGate{
   self.inner.consume_dispatch_permit(lease,&b.doc_id,proof.request(),&b.grant_id,&b.digest()?,b.profile_digest.as_deref(),dispatcher_root_digest,now)
  }
  pub fn renew(&mut self,lease:&ExecutionLease,now:u64,ttl:u64)->Result<bool>{self.check_root()?;self.inner.renew(lease,now,ttl)}
+ /// Record a proved pre-permit refusal. An exact live lease and the
+ /// transactionally absent one-use dispatch permit are both mandatory.
+ /// This is not an execution receipt, is never eligible for replay, and
+ /// does not permit relaxing any authorization or release gate.
+ pub(crate) fn finish_prepermit_refused(&mut self,lease:&ExecutionLease,proof:&BackgroundProof,dispatcher:&ProductionDispatcher,now:u64)->Result<bool>{
+  let root=dispatcher.dispatch_root_digest().map_err(|_|Error::ReceiptMismatch)?;
+  let(b,_)=self.stored_binding(proof,Some(&root))?;
+  let r=proof.request();
+  if lease.request_id!=r.id||lease.provider!=b.provider||lease.doc_id!=b.doc_id||lease.fingerprint!=b.fingerprint||
+     lease.action!=b.action||lease.grant_id!=b.grant_id||lease.approval_digest!=b.digest()?||lease.profile_digest!=b.profile_digest{return Ok(false)}
+  self.inner.observe_trusted_clock(now)?;
+  let tx=self.inner.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Gate::assert_clock(&tx,now)?;
+  if !Gate::owns(&tx,lease,now)?{return Ok(false)}
+  let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_permits WHERE id=?1)",[&r.id],|row|row.get(0))?;
+  if exists{return Ok(false)}
+  if tx.execute("UPDATE requests SET state='NOT_EXECUTED_HOLD',lease_token=NULL,worker=NULL,lease_expires=NULL WHERE id=?1 AND state='RUNNING' AND receipt_digest IS NULL",[&r.id])?!=1{return Ok(false)}
+  event(&tx,&r.id,"PRE_PERMIT_REFUSED_NOT_EXECUTED",now)?;tx.commit()?;Ok(true)
+ }
  pub fn finish_uncertain(&mut self,lease:&ExecutionLease,now:u64)->Result<bool>{self.check_root()?;self.inner.finish(lease,now,Completion::Uncertain,None)}
  pub fn recover_expired(&mut self,now:u64)->Result<usize>{self.check_root()?;self.inner.recover_expired(now)}
  pub fn state(&self,id:&str)->Result<Option<String>>{self.check_root()?;self.inner.state(id)}

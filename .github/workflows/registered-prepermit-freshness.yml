@@ -1,0 +1,28 @@
+name: Registered prepermit freshness regression
+on:
+  push:
+    branches: [experiment/registered-prepermit-freshness-20261225]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Full offline library regression
+        working-directory: rust-experiment
+        run: cargo test --locked --lib
+      - name: Check worker binary
+        working-directory: rust-experiment
+        run: cargo check --locked --bin production_bridge_visual
