@@ -1,0 +1,23 @@
+name: Retained generation chain
+on:
+  push:
+    branches: [experiment/retained-generation-chain-20261225]
+    paths: ['.github/workflows/retained-generation-chain.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 66adfce1c76b8f42391570f991e75882db76e5ff
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --lib generation_chain_rejects_duplicate_requests_or_grants_and_routes_two_layers
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib two_generation_chain_routes_old_terminal_receipts_and_fences_ids
+        working-directory: rust-experiment
