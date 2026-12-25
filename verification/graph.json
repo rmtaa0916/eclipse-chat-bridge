@@ -645,6 +645,16 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51708052811",
       "result": "Owner bootstrap 8c76a440fc533be8d96ae65a562dd664811385a2 SHA256 282dc9dbe04e27e2ff064037f63bed0d1a48e345dd4a3d25e9cbe4d28687ea03: 3/3 tests and optimized build both architectures. New private worktree, cached toolchain, separate trial gateway/tunnel; no production deployment."
+    },
+    {
+      "id": "evidence:https-fixture-live-smoke",
+      "type": "evidence",
+      "result": "Owner-local isolated Android/PRoot + separate Quick Tunnel trial. Direct approved cloud terminal health HTTP200 5.628s; first signed attempt TCP connect timeout 6.002s before TLS. Re-signed same logical ID HTTP200 4.229s (TLS established by 3.778s), fixed Git 25ms, exit0, owner-reported server key signature verified. Later connection batch replay HTTP200 3.542s (TLS established by 3.209s), byte-identical receipt and signature; new request on reused connection HTTP200 0.344s, Git 13ms, signature verified; invalid signature HTTP403 0.266s. Prior Docs ChatGPT acknowledgement-to-observed receipt 9.216s, different measurement boundary. Limited fixture compatibility and replay behavior, not production parity, exactly-once external guarantee, or sustained reliability. No endpoint/keys/IDs in repo, no browser or production changes."
+    },
+    {
+      "id": "proposal:https-production-adapter",
+      "type": "proposal",
+      "result": "Not implemented or deployed. Authenticated versioned HTTPS ingress only into existing shared Rust registered admission/review and one-use global queue; owner route/profile/root/recipe authorization unchanged, same cross-transport identity and durable receipt/hold recovery, signed exact receipt, bounded wake/backoff, stable owner-controlled endpoint and reviewed HTTP server. Docs fallback only same ID with verified recovery, no duplicate executor, staged cross-transport tests and explicit deployment gate."
     }
   ],
   "edges": [
@@ -1231,6 +1241,26 @@
     {
       "source": "evidence:https-fixture-installer-ci",
       "target": "component:https-fixture-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-fixture-live-smoke",
+      "target": "component:https-fixture-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-fixture-live-smoke",
+      "target": "evidence:https-fixture-transport-design",
+      "type": "supports"
+    },
+    {
+      "source": "proposal:https-production-adapter",
+      "target": "component:registered-production-worker",
+      "type": "refines"
+    },
+    {
+      "source": "evidence:https-fixture-live-smoke",
+      "target": "proposal:https-production-adapter",
       "type": "supports"
     }
   ]
