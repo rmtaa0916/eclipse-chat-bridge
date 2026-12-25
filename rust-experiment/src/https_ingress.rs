@@ -352,6 +352,24 @@ impl Ingress{
   File::open(new_root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
   Ok(setup)
  }
+
+ /// Startup and service bind must use the exact owner-materialized signed
+ /// generation descriptor, never a caller-supplied alternate setup.
+ pub fn verify_active_generation(&self,prior:&Ingress,manifest_sha:&str,candidate_registry:&RegisteredRegistry)->R<()>{
+  if self.root==prior.root{return Err(Error::Scope)}
+  let stored=crate::runtime_profile::read_owner_recipe(&self.root.join("generation-public-setup.json")).map_err(|_|Error::Scope)?;
+  let setup:serde_json::Value=serde_json::from_slice(&stored).map_err(|_|Error::Malformed)?;
+  let active=self.registered_only_public_setup()?;
+  let old=prior.registered_only_public_setup()?;
+  for field in ["scope","transport_scope_digest","server_public_key"]{if setup[field]!=active[field]{return Err(Error::Conflict)}}
+  if setup["scope"]["registered_only"]["registry_digest"].as_str()!=Some(candidate_registry.digest()){return Err(Error::Scope)}
+  verify_generation_rebind(&old,&setup,manifest_sha)?;
+  let(_,digest)=self.parity_owner()?;
+  if setup["transport_scope_digest"].as_str()!=Some(digest.as_str()){return Err(Error::Scope)}
+  let status=self.transport_renewal_status()?;
+  if setup.get("transport_renewal").is_some()&&(status["enabled"].as_bool()!=Some(true)||status["transport_renewal"]!=setup["transport_renewal"]){return Err(Error::Scope)}
+  Ok(())
+ }
  pub fn enroll_registered_only(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,profile_parent:&Path,clients:&[(String,String)],duration_hours:u64)->R<serde_json::Value>{
   if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::Scope)}
   let owner=Self::restricted_policy(routes,policy,registry,profile_parent,clients,duration_hours)?;
