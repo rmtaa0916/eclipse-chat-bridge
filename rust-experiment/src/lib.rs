@@ -175,3 +175,5 @@ pub mod production_native_fs;
 
 #[cfg(target_os="linux")]
 pub mod owner_capabilities;
+
+pub mod capability_tool_adapters;
