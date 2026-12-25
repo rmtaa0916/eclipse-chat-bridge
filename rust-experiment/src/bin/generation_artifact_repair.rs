@@ -138,8 +138,13 @@ fn run()->R<()>{
  verify()?;if unix_now().map_err(|_|"Clock unavailable")?>expires_at||pinned(&tmp,32768,true)?.1!=new_raw||private(&pending_proof,8192)?!=raw{return Err("Final repair evidence changed; original launcher retained".into())}
  fs::rename(&tmp,&active).map_err(|_|"Launcher atomic repair refused")?;sync_dir(active.parent().ok_or("Launcher parent unavailable")?)?;
  if pinned(&active,32768,true)?.1!=new_raw||private(&pending_proof,8192)?!=raw||!absent(&marker){return Err("Repair incomplete; launcher blocked until reviewed recovery".into())}
- fs::hard_link(&pending_proof,&marker).map_err(|_|"Repair marker publication failed; launcher blocked")?;fs::remove_file(&pending_proof).map_err(|_|"Repair marker still linked; launcher blocked")?;sync_dir(stage)?;
- if private(&marker,8192)?!=raw{return Err("Repair proof readback refused".into())}
+ // Exclusive production/native/transport guards and the private stage are
+ // still held; no other normal writer may enter. Rename the complete synced
+ // proof last, never expose a partial record or rely on Android hard links.
+ if !absent(&marker){return Err("Repair marker already present; refuse replacement".into())}
+ fs::rename(&pending_proof,&marker).map_err(|_|"Repair marker publication failed; launcher blocked")?;sync_dir(stage)?;
+ let final_meta=fs::symlink_metadata(&marker).map_err(|_|"Repair proof metadata unavailable")?;
+ if !final_meta.is_file()||final_meta.nlink()!=1||final_meta.uid()!=unsafe{libc::geteuid()}||final_meta.mode()&0o7777!=0o600||!absent(&pending_proof)||private(&marker,8192)?!=raw{return Err("Repair proof readback refused".into())}
  println!("GENERATION_ARTIFACT_REPAIR_COMMITTED {}\nOriginal approval and commit retained; no worker started. Native pending transaction unchanged.",hash(&raw));Ok(())
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
