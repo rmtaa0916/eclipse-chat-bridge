@@ -1,0 +1,23 @@
+name: Native confirmed publication ACK
+on:
+  push:
+    branches: [experiment/native-fs-confirmed-ack-20261225]
+    paths: ['.github/workflows/native-fs-confirmed-ack.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6c47b159976034228e14bfed3814157d7e02e8d7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --lib native_fs_signed_shared_gate_exact_receipt_and_no_replay
+        working-directory: rust-experiment
+      - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker
+        working-directory: rust-experiment
