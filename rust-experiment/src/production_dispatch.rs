@@ -41,6 +41,10 @@ impl NativeRunPermit{pub(crate) fn matches(&self,s:&NativeSelection)->bool{self.
 /// and local RUNNING transition. This is not interchangeable with RunPermit.
 pub(crate) struct NativeFsRunPermit{proof_digest:String,global_digest:String}
 impl NativeFsRunPermit{pub(crate) fn matches(&self,proof:&BackgroundProof,global:&str)->bool{self.proof_digest==proof.proof_digest()&&self.global_digest==global}}
+/// Only issued after independently checked local terminal AND authenticated
+/// Docs publication confirmation; status-only direct delivery never qualifies.
+pub(crate) struct NativeFsPublicationPermit{id:String,digest:String,root:String}
+impl NativeFsPublicationPermit{pub(crate) fn matches(&self,v:&VerifiedProductionReceipt)->bool{self.id==v.request().id&&self.digest==v.receipt_digest()&&self.root==v.dispatcher_root_digest()}}
 /// Opaque exact terminal evidence for independently typed receipt publication.
 pub struct VerifiedProductionReceipt{doc:String,route:String,request:ExtendedRequest,receipt:DispatchReceipt,receipt_digest:String,root:String}
 impl VerifiedProductionReceipt{pub fn document_id(&self)->&str{&self.doc}pub fn route_digest(&self)->&str{&self.route}pub fn request(&self)->&ExtendedRequest{&self.request}pub fn receipt(&self)->&DispatchReceipt{&self.receipt}pub fn receipt_digest(&self)->&str{&self.receipt_digest}pub fn dispatcher_root_digest(&self)->&str{&self.root}}
@@ -333,6 +337,20 @@ impl ProductionDispatcher{
  if digest!=*recipe_digest||grant!=grant_id||Some(stored_profile.as_str())!=profile||v.get("recipe_digest").and_then(serde_json::Value::as_str)!=Some(digest.as_str())||v.get("recipe_grant_id").and_then(serde_json::Value::as_str)!=Some(grant.as_str())||v.get("recipe_scope_digest").and_then(serde_json::Value::as_str)!=Some(scope.as_str())||v.get("profile_digest").and_then(serde_json::Value::as_str)!=profile||v.get("id").and_then(serde_json::Value::as_str)!=Some(r.id.as_str())||v.get("request_fingerprint").and_then(serde_json::Value::as_str)!=Some(r.fingerprint.as_str()){return Err(Error::Receipt)}}
  match self.native_fs_record(&r.id)?{Some(record)=>record.check_terminal(r,grant_id,doc,self.routes.route_digest(),global_digest,&receipt)?,None if receipt.result.get("native_filesystem").is_some()=>return Err(Error::Receipt),None=>{}}
  Ok(receipt)}
+ pub(crate) fn acknowledge_native_confirmed(&mut self,verified:&VerifiedProductionReceipt,journal:&crate::production_receipts::ProductionReceiptJournal,issuer:&crate::production_native_fs::NativeFsIssuer)->Result<bool>{self.acknowledge_native_delivery(verified,journal,issuer,None)}
+ pub(crate) fn acknowledge_native_delivery(&mut self,verified:&VerifiedProductionReceipt,journal:&crate::production_receipts::ProductionReceiptJournal,issuer:&crate::production_native_fs::NativeFsIssuer,direct:Option<&crate::https_ingress::VerifiedDirectDelivery>)->Result<bool>{
+  let Some(record)=self.native_fs_record(&verified.request().id)?else{return Ok(false)};
+  let root=self.dispatch_root_digest()?;if root!=verified.dispatcher_root_digest()||verified.document_id()!=self.routes.doc_for(verified.request().protocol)||verified.route_digest()!=self.routes.route_digest(){return Err(Error::Receipt)}
+  let row=row(&self.conn,&verified.request().id)?;let receipt=self.verified_terminal_receipt(verified.document_id(),verified.request(),&row.grant,row.profile.as_deref(),&row.global_digest)?;
+  if &receipt!=verified.receipt()||sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Receipt)?)!=verified.receipt_digest(){return Err(Error::Receipt)}
+  if !journal.is_confirmed(verified.document_id(),&verified.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?&&!direct.is_some_and(|a|a.matches(verified)){return Ok(false)}
+  self.conn.execute_batch("CREATE TABLE IF NOT EXISTS native_fs_acknowledged(id TEXT PRIMARY KEY,receipt_digest TEXT NOT NULL);")?;
+  let prior:Option<String>=self.conn.query_row("SELECT receipt_digest FROM native_fs_acknowledged WHERE id=?1",[&verified.request().id],|r|r.get(0)).optional()?;
+  if let Some(prior)=prior{return if prior==verified.receipt_digest(){Ok(true)}else{Err(Error::Receipt)}}
+  let permit=NativeFsPublicationPermit{id:verified.request().id.clone(),digest:verified.receipt_digest().into(),root};
+  record.acknowledge_confirmed(issuer,permit,verified,now()?)?;
+  if self.conn.execute("INSERT INTO native_fs_acknowledged VALUES(?1,?2)",params![verified.request().id,verified.receipt_digest()])?!=1{return Err(Error::Held)}Ok(true)
+ }
  pub fn verified_publication(&self,proof:&BackgroundProof,queue:&mut ApprovalQueue,gate:&ProductionGate)->Result<VerifiedProductionReceipt>{let b=self.binding(proof)?;self.exact_row(proof,&b)?;queue.verify_reserved(proof).map_err(|_|Error::Approval)?;let receipt=self.verified_terminal_receipt(proof.doc_id(),proof.request(),proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|_|Error::Approval)?)?;let digest=sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Receipt)?);let terminal=gate.terminal_digest(proof.doc_id(),proof.request()).map_err(|_|Error::Gate)?.ok_or(Error::Receipt)?;if terminal.receipt_digest!=digest||terminal.state!=receipt.status.to_ascii_uppercase(){return Err(Error::Receipt)}Ok(VerifiedProductionReceipt{doc:proof.doc_id().into(),route:proof.route_digest().into(),request:proof.request().clone(),receipt,receipt_digest:digest,root:self.dispatch_root_digest()?})}
 }
 
@@ -386,7 +404,15 @@ impl ProductionDispatcherStatusReader{
   if terminal.receipt_digest!=digest||terminal.state!=receipt.status.to_ascii_uppercase(){return Err(Error::Receipt)}
   if self.check_root()?!=root{return Err(Error::Scope)}
   Ok(VerifiedStatusReceipt{receipt,receipt_digest:digest})
+ } 
+ /// Receipt publication only, derived from an independently verified
+ /// historical read-only queue proof and exact global terminal digest.
+ /// No mutable retired approval queue can be reopened for execution.
+ pub(crate) fn historical_delivery_proof(&self,proof:&BackgroundProof,queue:&ApprovalReadSnapshot,gate:&ProductionGateStatusReader)->Result<VerifiedProductionReceipt>{
+  let v=self.verified_publication(proof,queue,gate)?;let root=self.check_root()?;
+  Ok(VerifiedProductionReceipt{doc:proof.doc_id().into(),route:proof.route_digest().into(),request:proof.request().clone(),receipt:v.receipt,receipt_digest:v.receipt_digest,root})
  }
+
 }
 
 #[cfg(test)]mod tests{
@@ -457,6 +483,63 @@ impl ProductionDispatcherStatusReader{
   assert!(!ingress.admit_native_capability(&registry,&cap,&mut q).unwrap());assert!(q.lookup(Protocol::Chatgpt,routes.doc_for(Protocol::Chatgpt),&denied.id).is_err());
   assert_eq!(g.state(&denied.id).unwrap(),None);
  }
+ #[test]fn two_generation_chain_routes_old_terminal_receipts_and_fences_ids(){
+  use crate::{https_ingress::{self,Operation},generation_chain::{ArchiveChainManifest,ArchiveLink,RetainedGenerationChain},production_controller::{ScopeGenerationPreview,ScopeGenerationManifest,WorkerPaths},production_review::{ApprovalReadSnapshot,RetiredIdentities},production_receipts::ProductionReceiptJournal};
+  let(t,routes,scope,_old_policy,_old_q,mut d,mut g,_profile)=prepare();let project=t.0.join("project");
+  let rp=|p:&Path|ReviewedPath{path:p.into(),canonical:p.canonicalize().unwrap()};
+  let profile=RuntimeProfile::review_local("generation-chain-fixture",&[rp(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:rp(Path::new("/usr/bin/git"))}]).unwrap();let pd=profile.digest().unwrap();
+  let roots=t.0.join("archive-roots.json");write(&roots,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":[pd]}]}));
+  let policy=RootPolicy::load_private(&roots).unwrap();let profiles=t.0.join("chain-profiles");fs::DirBuilder::new().mode(0o700).create(&profiles).unwrap();
+  let runner_root=profiles.join("rust-runtime-chatgpt");drop(ProfileRunner::create(&runner_root,routes.doc_for(Protocol::Chatgpt),profile).unwrap());
+  let recipe=t.0.join("chain-git.json");write(&recipe,&json!({"schema_version":1,"recipe_id":"registered-git-version","profile_digest":pd,"tool":"git","argv":["--version"],"cwd":".","timeout_seconds":5}));let digest=OwnerRecipe::load_private(&recipe).unwrap().digest().to_owned();
+  let rule=json!({"provider":"chatgpt","recipe_id":"registered-git-version","recipe_digest":digest,"recipe_file":recipe,"root_alias":"fixture-root","profile_digest":pd,"standing":true});
+  let n=now().unwrap();let reg=|idx:u64|{let path=t.0.join(format!("chain-registry-{idx}.json"));write(&path,&json!({"schema_version":1,"route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"issued_at":n,"expires_at":n+600-idx*30,"rules":[rule]}));RegisteredRegistry::load(&path,&routes,&policy).unwrap()};
+  let regs=[reg(0),reg(1),reg(2)];
+  let queues=[t.0.join("rust-prod-review-chain-base"),t.0.join("rust-prod-review-generation-chain-one"),t.0.join("rust-prod-review-generation-chain-two")];
+  let ingresses=[t.0.join("rust-https-ingress-chain-base"),t.0.join("rust-https-ingress-generation-chain-one"),t.0.join("rust-https-ingress-generation-chain-two")];
+  let jroot=t.0.join("rust-prod-receipts-chain");fs::DirBuilder::new().mode(0o700).create(&jroot).unwrap();let mut j=ProductionReceiptJournal::create(&jroot,&routes).unwrap();
+  let hpath=t.0.join("rust-stage-history-rehearsal-prod-fixture/history-rehearsal.sqlite");let history=HistoryBinding::new(&hpath,&sha(&fs::read(&hpath).unwrap())).unwrap();
+  let paths=WorkerPaths{review:queues[0].clone(),dispatcher:t.0.join("rust-prod-dispatch-fixture"),gate:t.0.join("rust-global-admission-production-fixture"),receipts:jroot};
+  let(mut ingress,client,mut setup)=https_ingress::test_registered_only_setup(&ingresses[0],&routes,&policy,&regs[0],&profiles,Protocol::Chatgpt);
+  let mut prior_ids=RetiredIdentities::default();let mut archived=Vec::new();let mut links=Vec::new();
+  let mut q=ApprovalQueue::create(&queues[0],&routes,&policy).unwrap();
+  for index in 0..2{
+   let req=json!({"id":format!("auto-chain-job-{index}"),"action":"run_registered","recipe_id":"registered-git-version","recipe_digest":digest,"device_requirement":"background"});
+   let env=https_ingress::sign_parity(&setup,&client,"chatgpt","fixture-root",Some(&pd),Some(regs[index].digest()),&req,Operation::Submit).unwrap();
+   let v=ingress.submit_parity(Some(&regs[index]),&env).unwrap();assert!(ingress.admit_any(Some(&regs[index]),None,&mut q).unwrap());let proof=q.lookup(Protocol::Chatgpt,routes.doc_for(Protocol::Chatgpt),&v.request().id).unwrap();
+   let runner=ProfileRunner::open(&runner_root,proof.doc_id(),&pd).unwrap();let prep=d.prepare_registered_production_inner(&mut q,&proof,&scope,&policy,&regs[index],runner).unwrap();
+   assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
+   let o=ProductionReviewedObservation::from_https(ingress.observe_any(Some(&regs[index]),&proof).unwrap().unwrap());j.mark_https_origin(&proof,&o).unwrap();
+   let Claim::Granted(lease)=g.claim_background(&proof,"chain-fixture-worker",now().unwrap(),120).unwrap()else{panic!("claim")};
+   let receipt=d.dispatch_https_fixture(&mut q,&proof,&mut g,&lease,&o,prep).unwrap();
+   let rd=sha(&serde_json::to_vec(&receipt).unwrap());assert!(g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd,now().unwrap()).unwrap());assert!(j.direct_only(&proof).unwrap());archived.push((req,rd));
+   drop(q);
+   ApprovalQueue::create_generation_candidate(&queues[index+1],&routes,&policy).unwrap();
+   let snapshot=ApprovalReadSnapshot::open(&queues[index],&routes,&policy).unwrap();let (retained,mut layer_ids)=snapshot.retained_identity_set().unwrap();
+   let(inbox,old_ids)=ingress.retained_generation_inventory().unwrap();layer_ids.request_ids.extend(old_ids);
+   let preview=ScopeGenerationPreview{schema_version:1,prior_policy_digest:policy.digest().into(),candidate_policy_digest:policy.digest().into(),prior_registry_digest:regs[index].digest().into(),candidate_registry_digest:regs[index+1].digest().into(),new_root_digest:"a".repeat(64),prior_queue_identity_digest:retained.identity_digest,prior_queue_inventory_digest:retained.inventory_digest,expired_approvals:0,reserved_approvals:1,verified_terminal:1,verified_abandoned:0,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_digest:history.sha256.clone(),owner_review_and_drain_required:true};
+   let next_snapshot=ApprovalReadSnapshot::open(&queues[index+1],&routes,&policy).unwrap();
+   let manifest=ScopeGenerationManifest{schema_version:1,preview_digest:sha(&serde_json::to_vec(&preview).unwrap()),preview,prior_review_root:queues[index].clone(),active_review_root:queues[index+1].clone(),active_queue_identity_digest:next_snapshot.generation_identity_digest().unwrap(),prior_inbox_inventory_digest:inbox,retired_id_count:layer_ids.request_ids.len()};
+   let stage=t.0.join(format!("chain-stage-{index}"));fs::DirBuilder::new().mode(0o700).create(&stage).unwrap();let manifest_path=stage.join("generation-manifest.json");let raw=serde_json::to_vec(&manifest).unwrap();create_file(&manifest_path).unwrap().write_all(&raw).unwrap();let msha=sha(&raw);
+   let(next,next_setup)=https_ingress::test_chain_rebind(&ingress,&ingresses[index+1],&routes,&policy,&regs[index+1],&msha,&stage);
+   links.push(ArchiveLink{manifest_path,manifest_sha256:msha,prior_policy_path:roots.clone(),prior_ingress_root:ingresses[index].clone(),active_ingress_root:ingresses[index+1].clone()});
+   prior_ids.request_ids.extend(layer_ids.request_ids);prior_ids.grant_ids.extend(layer_ids.grant_ids);
+   q=ApprovalQueue::open_generation(&queues[index+1],&routes,&policy,prior_ids.clone(),&regs[index+1]).unwrap();ingress=next;setup=next_setup;
+  }
+  drop(q);drop(j);drop(d);drop(g);
+  let chain_path=t.0.join("archive-chain.json");let manifest=ArchiveChainManifest{schema_version:1,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_sha256:history.sha256.clone(),links};
+  let raw=serde_json::to_vec(&manifest).unwrap();create_file(&chain_path).unwrap().write_all(&raw).unwrap();
+  let chain=RetainedGenerationChain::load(&chain_path,&sha(&raw),&paths,&routes,&scope,&history,&policy,&ingresses[2],&queues[2]).unwrap();
+  assert_eq!(chain.retired_request_count(),2);let mut active=ApprovalQueue::open_generation(&queues[2],&routes,&policy,chain.retired_identities(),&regs[2]).unwrap();
+  for(req,rd) in &archived{
+   let status=https_ingress::sign_parity(&setup,&client,"chatgpt","fixture-root",Some(&pd),Some(regs[2].digest()),&req,Operation::Status).unwrap();
+   let v=ingress.authenticate_parity(Some(&regs[2]),Operation::Status,&status).unwrap();let result=chain.retained_status(&paths,&routes,&scope,&history,&ingress,&v).unwrap().unwrap();
+   assert_eq!(result["status"],"completed");assert_eq!(result["receipt_digest"],*rd);assert!(!active.approve_registered_standing(&regs[2],v.request()).unwrap());
+  }
+  let mut journal=ProductionReceiptJournal::reopen(&paths.receipts,&routes).unwrap();
+  let r=crate::protocol::extended::parse_review_transport_request(Protocol::Chatgpt,&archived[0].0.to_string()).unwrap();journal.mark_docs_candidate(&r).unwrap();let pending=chain.historical_delivery(&paths,&routes,&scope,&history,&journal).unwrap();assert_eq!(pending.len(),1);assert_eq!(pending[0].receipt_digest(),archived[0].1);journal.record_verified(&pending[0]).unwrap();assert_eq!(journal.pending_count(Protocol::Chatgpt).unwrap(),1);drop(journal);
+  assert!(RetainedGenerationChain::load(&chain_path,&"0".repeat(64),&paths,&routes,&scope,&history,&policy,&ingresses[2],&queues[2]).is_err());
+ }
  #[test]fn native_registered_selectors_signed_transport_and_gate(){
   use crate::{production_native_fs::{NativeFsIssuer,wire},https_ingress::{self,Operation}};
   use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
@@ -485,6 +568,7 @@ impl ProductionDispatcherStatusReader{
   let(old,client,_)=https_ingress::test_registered_only_setup(&t.0.join("rust-https-ingress-native-prior"),&routes,&policy,&prior,&profiles,Protocol::Chatgpt);
   let(ingress,setup)=https_ingress::test_native_selector_scope(&t.0.join("rust-https-ingress-native-next"),&old,&routes,&policy,&prior,&candidate,&profiles,&issuer);
   let qroot=t.0.join("rust-prod-review-native-selector");let mut q=ApprovalQueue::create(&qroot,&routes,&policy).unwrap();
+  let jr=t.0.join("rust-prod-receipts-native-direct-ack");fs::DirBuilder::new().mode(0o700).create(&jr).unwrap();let journal=crate::production_receipts::ProductionReceiptJournal::create(&jr,&routes).unwrap();
   for (index,(id,expected)) in actions.iter().enumerate(){
    let req=json!({"id":format!("auto-native-selector-{index}"),"action":"run_registered","recipe_id":id,"recipe_digest":rules[index+1]["recipe_digest"],"device_requirement":"background"});
    let sign=|r:&serde_json::Value|https_ingress::sign_parity(&setup,&client,"chatgpt","fixture-root",Some(&pd),Some(candidate.digest()),r,Operation::Submit);
@@ -512,7 +596,15 @@ impl ProductionDispatcherStatusReader{
     let receipt=d.dispatch_https_fixture(&mut q,&proof,&mut g,&lease,&o,prep).unwrap();receiver.join().unwrap();
     let rd=sha(&serde_json::to_vec(&receipt).unwrap());
     assert!(g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
-    assert_eq!(d.verified_publication(&proof,&mut q,&g).unwrap().receipt(),&receipt);
+    let verified=d.verified_publication(&proof,&mut q,&g).unwrap();assert_eq!(verified.receipt(),&receipt);
+    assert!(!d.acknowledge_native_delivery(&verified,&journal,&issuer,None).unwrap());assert!(ingress.verified_direct_delivery(&verified).unwrap().is_none());
+    let state=json!({"status":receipt.status,"id":proof.request().id,"fingerprint":proof.request().fingerprint,"receipt_digest":rd,"receipt":receipt,"scope_binding":validated.binding()});
+    let signed=https_ingress::signed_parity_result(&ingress.server_key().unwrap(),&state).unwrap();let response=serde_json::to_vec(&signed).unwrap();
+    let ack=https_ingress::sign_verified_delivery_ack(&setup,&client,&env,&response).unwrap();let status=ingress.authenticate_parity(Some(&candidate),Operation::Status,&ack.envelope).unwrap();let client_pin=wire::hex(client.public_key().as_ref());
+    let mut wrong=ack.clone();wrong.delivery_ack.body.receipt_digest="0".repeat(64);assert!(ingress.record_client_delivery(&status,&wrong,&state,&client_pin).is_err());
+    let mut early=state.clone();early["status"]="hold".into();assert!(ingress.record_client_delivery(&status,&ack,&early,&client_pin).is_err());
+    assert!(ingress.verified_direct_delivery(&verified).unwrap().is_none());ingress.record_client_delivery(&status,&ack,&state,&client_pin).unwrap();ingress.record_client_delivery(&status,&ack,&state,&client_pin).unwrap();
+    let delivery=ingress.verified_direct_delivery(&verified).unwrap().unwrap();assert!(d.acknowledge_native_delivery(&verified,&journal,&issuer,Some(&delivery)).unwrap());
     assert!(!g.consume_production_dispatch_permit(&lease,&proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));
    })
   }
@@ -550,8 +642,16 @@ impl ProductionDispatcherStatusReader{
   assert!(g.finish_uncertain(&lease,now().unwrap()).unwrap());
   assert!(g.verify_native_fs_recovery_permit(&proof,&d.dispatch_root_digest().unwrap()).unwrap());
   assert!(g.reconcile_production_receipt(&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
-  assert_eq!(d.verified_publication(&proof,&mut q,&g).unwrap().receipt(),&receipt);
-  assert_eq!(fs::read_dir(&ipc).unwrap().count(),2);
+  let verified=d.verified_publication(&proof,&mut q,&g).unwrap();assert_eq!(verified.receipt(),&receipt);
+  let jr=t.0.join("rust-prod-receipts-native-ack");fs::DirBuilder::new().mode(0o700).create(&jr).unwrap();let mut journal=crate::production_receipts::ProductionReceiptJournal::create(&jr,&routes).unwrap();
+  assert!(!d.acknowledge_native_confirmed(&verified,&journal,&issuer).unwrap());assert_eq!(fs::read_dir(&ipc).unwrap().count(),2);
+  journal.record_verified(&verified).unwrap();assert!(!d.acknowledge_native_confirmed(&verified,&journal,&issuer).unwrap());
+  crate::production_receipts::tests::confirm_native_ack_fixture(&mut journal,&routes,Protocol::Chatgpt);
+  assert!(journal.is_confirmed(verified.document_id(),&proof.request().id,verified.receipt_digest()).unwrap());
+  assert!(d.acknowledge_native_confirmed(&verified,&journal,&issuer).unwrap());
+  let ack=fs::read_dir(&ipc).unwrap().flatten().find(|p|p.file_name().to_str().unwrap().starts_with("ack-")).unwrap().path();let raw=fs::read(&ack).unwrap();let signed:wire::SignedAck=serde_json::from_slice(&raw).unwrap();assert_eq!(signed.ack.verified_publication_digest,rd);
+  assert!(d.acknowledge_native_confirmed(&verified,&journal,&issuer).unwrap());assert_eq!(fs::read(&ack).unwrap(),raw);
+  assert_eq!(fs::read_dir(&ipc).unwrap().count(),3);
   assert!(d.preflight_native_fs(&mut q,&proof,&issuer).is_err());
   // Altered terminal projection may never be accepted by receipt verifier.
   let mut wrong=receipt.clone();wrong.result["native_result"]["content"]="changed".into();
