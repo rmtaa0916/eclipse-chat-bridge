@@ -175,3 +175,13 @@ pub mod production_native_fs;
 
 #[cfg(target_os="linux")]
 pub mod owner_capabilities;
+
+#[cfg(target_os="linux")]
+pub mod generation_chain;
+
+#[cfg(target_os="linux")]
+pub mod checkpoint_guard;
+
+pub mod capability_tool_adapters;
+
+pub mod provider_credential_scope;
