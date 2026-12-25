@@ -63,7 +63,11 @@ struct ParityRule{provider:String,client_public_key:String,root_alias:String,pro
 #[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
 struct ParityPolicy{schema_version:u8,route_digest:String,root_policy_digest:String,issued_at:u64,expires_at:u64,rules:Vec<ParityRule>,#[serde(default,skip_serializing_if="Option::is_none")]registered_only:Option<RegisteredOnly>}
 #[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
-struct RegisteredOnly{registry_digest:String,recipes:Vec<RegisteredBinding>}
+struct RegisteredOnly{registry_digest:String,recipes:Vec<RegisteredBinding>,#[serde(default,skip_serializing_if="Option::is_none")]capability_scope:Option<CapabilityTransportScope>}
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
+struct CapabilityTransportScope{policy_digest:String,bindings:Vec<CapabilityTransportBinding>}
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
+struct CapabilityTransportBinding{provider:String,root_alias:String,capability_id:String}
 #[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
 struct RegisteredBinding{provider:String,root_alias:String,profile_digest:String,recipe_digest:String,#[serde(default,skip_serializing_if="Option::is_none")]recipe_id:Option<String>}
 impl RegisteredBinding { fn selector(&self)->&str{self.recipe_id.as_deref().unwrap_or("registered-git-version")} fn matches_request(&self,provider:&str,root_alias:&str,profile:Option<&str>,request:&serde_json::Value)->bool{self.provider==provider&&self.root_alias==root_alias&&Some(self.profile_digest.as_str())==profile&&request["recipe_id"].as_str()==Some(self.selector())&&request["recipe_digest"].as_str()==Some(self.recipe_digest.as_str())} }
@@ -80,9 +84,16 @@ fn canonical_parity(raw:&str)->R<ParityPayload>{
 fn parity_binding(p:&ParityPayload,r:&ExtendedRequest)->String{
  sha(format!("ECLIPSE_HTTPS_SCOPE_V2\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",p.provider,p.route_digest,p.root_policy_digest,p.transport_scope_digest,p.registry_digest.as_deref().unwrap_or("-"),p.profile_digest.as_deref().unwrap_or("-"),p.root_alias,r.id,r.fingerprint).as_bytes())
 }
+fn capability_request_matches(restricted:&RegisteredOnly,provider:&str,alias:&str,profile:Option<&str>,request:&ExtendedRequest)->R<()>{
+ let cap=restricted.capability_scope.as_ref().ok_or(Error::Scope)?;
+ let crate::protocol::extended::ExtendedAction::RunCapability{capability_json}=&request.action else{return Err(Error::Scope)};
+ let r=crate::owner_capabilities::CapabilityRequest::parse(capability_json.as_bytes()).map_err(|_|Error::Scope)?;
+ if profile.is_some()||r.provider!=provider||r.root_alias!=alias||r.policy_sha256!=cap.policy_digest||r.fingerprint().map_err(|_|Error::Scope)?!=request.fingerprint||
+ !cap.bindings.iter().any(|b|b.provider==provider&&b.root_alias==alias&&b.capability_id==r.capability_id){return Err(Error::Scope)}Ok(())
+}
 fn parity_action(r:&ExtendedRequest)->R<&str>{
  match r.payload.get("action").and_then(serde_json::Value::as_str){
-  Some(a@("read_file"|"list_files"|"run"|"run_rust"|"run_registered"))=>Ok(a),_=>Err(Error::Scope)
+  Some(a@("read_file"|"list_files"|"run"|"run_rust"|"run_registered"|"run_capability"))=>Ok(a),_=>Err(Error::Scope)
  }
 }
 fn request_version(e:&Envelope)->R<u64>{
@@ -110,7 +121,7 @@ impl ValidatedRequest{
  pub fn profile_digest(&self)->R<Option<String>>{if self.parity{Ok(canonical_parity(&self.envelope.payload_json)?.profile_digest)}else{Ok(Some(canonical(&self.envelope.payload_json)?.profile_digest))}}
  pub(crate) fn matches_proof(&self,proof:&BackgroundProof)->bool{
   if self.parity{
-   canonical_parity(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.profile_digest()==p.profile_digest.as_deref()&&proof.root_alias()==p.root_alias&&(if self.registered_only{proof.registered_registry_digest()==p.registry_digest.as_deref()}else{proof.registered_registry_digest().is_none_or(|d|Some(d)==p.registry_digest.as_deref())}))
+   canonical_parity(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.profile_digest()==p.profile_digest.as_deref()&&proof.root_alias()==p.root_alias&&(if matches!(self.request.action,crate::protocol::extended::ExtendedAction::RunCapability{..}){proof.registered_registry_digest().is_none()&&proof.grant_id().starts_with("capability-")}else if self.registered_only{proof.registered_registry_digest()==p.registry_digest.as_deref()}else{proof.registered_registry_digest().is_none_or(|d|Some(d)==p.registry_digest.as_deref())}))
   }else{
    canonical(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.registered_registry_digest()==Some(p.registry_digest.as_str())&&proof.profile_digest()==Some(p.profile_digest.as_str())&&proof.root_alias()==p.root_alias)
   }
@@ -187,7 +198,8 @@ impl Ingress{
    for b in &scope.recipes{protocol(&b.provider)?;decode::<32>(&b.recipe_digest)?;decode::<32>(&b.profile_digest)?;
     if !crate::protocol::valid_id(b.selector())||!providers.insert((b.provider.clone(),b.selector().to_owned()))||!p.rules.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str())&&r.actions==["run_registered"]){return Err(Error::Scope)}
    }
-   if p.rules.iter().any(|r|!scope.recipes.iter().any(|b|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str()))){return Err(Error::Scope)}
+   if let Some(cap)=&scope.capability_scope{decode::<32>(&cap.policy_digest)?;if cap.bindings.is_empty()||cap.bindings.len()>32{return Err(Error::Scope)}let mut seen=std::collections::BTreeSet::new();for b in &cap.bindings{protocol(&b.provider)?;if !seen.insert((b.provider.clone(),b.capability_id.clone()))||!p.rules.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.is_none()&&r.actions==["run_capability"]){return Err(Error::Scope)}}}
+   if p.rules.iter().any(|r|!scope.recipes.iter().any(|b|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str()))&&!scope.capability_scope.as_ref().is_some_and(|cap|cap.bindings.iter().any(|b|b.provider==r.provider&&b.root_alias==r.root_alias&&r.profile_digest.is_none()&&r.actions==["run_capability"]))){return Err(Error::Scope)}
   }
   let mut keys=std::collections::BTreeMap::new();let mut seen=std::collections::BTreeSet::new();
   for r in &p.rules{
@@ -197,7 +209,7 @@ impl Ingress{
    let (_,profiles)=roots.iter().find(|(a,_)|a==&r.root_alias).ok_or(Error::Scope)?;
    let expected=if let Some(d)=&r.profile_digest{
     if !profiles.contains(d){return Err(Error::Scope)}if p.registered_only.is_some(){vec!["run_registered"]}else{vec!["run","run_rust","run_registered"]}
-   }else{if p.registered_only.is_some(){return Err(Error::Scope)}vec!["read_file","list_files"]};
+   }else{if let Some(restricted)=&p.registered_only{if restricted.capability_scope.as_ref().is_some_and(|cap|cap.bindings.iter().any(|b|b.provider==r.provider&&b.root_alias==r.root_alias)){vec!["run_capability"]}else{return Err(Error::Scope)}}else{vec!["read_file","list_files"]}};
    if r.actions.iter().map(String::as_str).collect::<Vec<_>>()!=expected{return Err(Error::Scope)}
   }
   Ok((p,sha(&raw)))
@@ -231,11 +243,14 @@ impl Ingress{
   self.policy.validate_direct_status_scope(&request,&p.root_alias,p.profile_digest.as_deref()).map_err(|_|Error::Scope)?;
   if let Some(restricted)=&owner.registered_only{
    let registry=registry.ok_or(Error::Scope)?;
-   if action!="run_registered"||p.registry_digest.as_deref()!=Some(restricted.registry_digest.as_str())||registry.digest()!=restricted.registry_digest{return Err(Error::Scope)}
+   if p.registry_digest.as_deref()!=Some(restricted.registry_digest.as_str())||registry.digest()!=restricted.registry_digest{return Err(Error::Scope)}
+   if action=="run_capability"{capability_request_matches(restricted,&p.provider,&p.root_alias,p.profile_digest.as_deref(),&request)?;}else{
+   if action!="run_registered"{return Err(Error::Scope)}
    let expected=restricted.recipes.iter().find(|r|r.matches_request(&p.provider,&p.root_alias,p.profile_digest.as_deref(),&p.request)).ok_or(Error::Scope)?;
    let enrolled=if expected.recipe_id.is_none(){registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?}else{registry.standing_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?.ok_or(Error::Scope)?};
    if enrolled.root_alias!=expected.root_alias||enrolled.profile_digest!=expected.profile_digest||enrolled.recipe_digest!=expected.recipe_digest{return Err(Error::Scope)}
-  }else if action=="run_registered"{
+   }
+  }else if action=="run_capability"{return Err(Error::Scope)}else if action=="run_registered"{
    let registry=registry.ok_or(Error::Scope)?;
    if p.registry_digest.as_deref()!=Some(registry.digest()){return Err(Error::Scope)}
    let enrolled=registry.direct_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?.ok_or(Error::Scope)?;
@@ -278,7 +293,7 @@ impl Ingress{
    rules.push(ParityRule{provider:provider.clone(),client_public_key:key.clone(),root_alias:exact.root_alias.clone(),profile_digest:Some(exact.profile_digest.clone()),actions:vec!["run_registered".into()]});
    recipes.push(RegisteredBinding{provider:provider.clone(),root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest,recipe_id:None});
   }
-  let n=now()?;Ok(ParityPolicy{schema_version:2,route_digest:routes.route_digest().into(),root_policy_digest:policy.digest().into(),issued_at:n,expires_at:n+duration_hours*3600,rules,registered_only:Some(RegisteredOnly{registry_digest:registry.digest().into(),recipes})})
+  let n=now()?;Ok(ParityPolicy{schema_version:2,route_digest:routes.route_digest().into(),root_policy_digest:policy.digest().into(),issued_at:n,expires_at:n+duration_hours*3600,rules,registered_only:Some(RegisteredOnly{registry_digest:registry.digest().into(),recipes,capability_scope:None})})
  }
  /// Distinct encrypted registered-only root. Never replaces or relabels an
  /// existing ingress; v1 owner policy is deliberately invalid even if setup
@@ -294,6 +309,24 @@ impl Ingress{
  /// Dedicated native recipes bind exact typed action and native owner policy
  /// via their distinct recipe digest. Existing registered rules unchanged.
  /// No approval marker, inbox, key or active launcher is changed here.
+ /// Nonactive dynamic capability transport scope preview: retain all
+ /// existing registered selector bindings and client identities; add only
+ /// already owner-enrolled native capability IDs/root pairs and exact policy SHA.
+ pub fn preview_capability_scope(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{
+  capabilities.verify_native_transport(issuer,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
+  let(old,old_digest)=self.parity_anchor()?;let restricted=old.registered_only.as_ref().ok_or(Error::Scope)?;
+  if restricted.registry_digest!=registry.digest()||restricted.capability_scope.is_some(){return Err(Error::Scope)}
+  let mut owner=old.clone();let mut bindings=Vec::new();
+  for(provider,root_alias,capability_id)in capabilities.native_bindings(&self.routes,&self.policy).map_err(|_|Error::Scope)?{
+   let pin=old.rules.iter().find(|r|r.provider==provider).ok_or(Error::Scope)?.client_public_key.clone();
+   let rule=ParityRule{provider:provider.clone(),client_public_key:pin,root_alias:root_alias.clone(),profile_digest:None,actions:vec!["run_capability".into()]};
+   if !owner.rules.contains(&rule){owner.rules.push(rule)}bindings.push(CapabilityTransportBinding{provider,root_alias,capability_id});
+  }
+  if bindings.is_empty()||owner.rules.len()>16{return Err(Error::Capacity)}
+  owner.issued_at=now()?;owner.expires_at=owner.expires_at.min(capabilities.expires_at()).min(registry.https_expiry());if owner.expires_at<=owner.issued_at{return Err(Error::Expired)}
+  owner.registered_only.as_mut().ok_or(Error::Scope)?.capability_scope=Some(CapabilityTransportScope{policy_digest:capabilities.digest().into(),bindings});
+  let raw=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&raw),"prior_scope_digest":old_digest,"server_public_key":public_key(&self.server_key()?),"candidate_only":true}))
+ }
  pub fn preview_native_selector_scope(&self,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profile_parent:&Path,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{
   let ids=prior.verify_additive_native_selectors(candidate,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
   let(old,old_digest)=self.parity_anchor()?;let previous=old.registered_only.as_ref().ok_or(Error::Scope)?;
@@ -308,7 +341,7 @@ impl Ingress{
    bindings.push(RegisteredBinding{provider:exact.provider,root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest,recipe_id:Some(id)});
   }
   let n=now()?;let expires=old.expires_at.min(candidate.https_expiry());if expires<=n{return Err(Error::Expired)}
-  let owner=ParityPolicy{schema_version:2,route_digest:old.route_digest,root_policy_digest:old.root_policy_digest,issued_at:n,expires_at:expires,rules:std::mem::take(&mut rules),registered_only:Some(RegisteredOnly{registry_digest:candidate.digest().into(),recipes:bindings})};
+  let owner=ParityPolicy{schema_version:2,route_digest:old.route_digest,root_policy_digest:old.root_policy_digest,issued_at:n,expires_at:expires,rules:std::mem::take(&mut rules),registered_only:Some(RegisteredOnly{registry_digest:candidate.digest().into(),recipes:bindings,capability_scope:None})};
   let bytes=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;
   Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&bytes),"prior_scope_digest":old_digest,"server_public_key":public_key(&self.server_key()?),"candidate_only":true}))
  }
@@ -339,7 +372,7 @@ impl Ingress{
   let expiry=n.checked_add(duration_hours*3600).ok_or(Error::Expired)?.min(candidate_registry.https_expiry());
   if expiry<=now()?{return Err(Error::Expired)}
   let horizon=if renewal["enabled"].as_bool()==Some(true)&&renewal["revoked"].as_bool()==Some(false){renewal["standing_expires_at"].as_u64().ok_or(Error::Scope)?.min(candidate_registry.https_expiry())}else{0};
-  let owner=ParityPolicy{schema_version:2,route_digest:old.route_digest,root_policy_digest:candidate_policy.digest().into(),issued_at:n,expires_at:expiry,rules,registered_only:Some(RegisteredOnly{registry_digest:candidate_registry.digest().into(),recipes})};
+  let owner=ParityPolicy{schema_version:2,route_digest:old.route_digest,root_policy_digest:candidate_policy.digest().into(),issued_at:n,expires_at:expiry,rules,registered_only:Some(RegisteredOnly{registry_digest:candidate_registry.digest().into(),recipes,capability_scope:None})};
   let bytes=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;if bytes.len()>24000{return Err(Error::Capacity)}
   Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&bytes),"server_public_key":public_key(&self.server_key()?),"prior_scope_digest":old_digest,
    "generation_manifest_sha":manifest_sha,"duration_hours":duration_hours,"renewal_horizon":horizon,
@@ -592,6 +625,18 @@ impl Ingress{
  }
  /// At most one existing standing grant, and never an implicit manual grant.
  /// The parity owner transport policy alone cannot authorize execution.
+ /// Exact reusable scope proposals are only admitted by the matching local
+ /// owner capability policy. The signed transport envelope alone cannot mint
+ /// a grant; invalid class/path/provider remains an inert proposal.
+ pub(crate) fn admit_native_capability(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,queue:&mut ApprovalQueue)->R<bool>{
+  if !queue.list_approved().map_err(|_|Error::Busy)?.is_empty(){return Ok(false)}
+  let(owner,_)=self.parity_owner()?;let restricted=owner.registered_only.as_ref().ok_or(Error::Scope)?;
+  if restricted.capability_scope.as_ref().is_none_or(|c|c.policy_digest!=capabilities.digest()){return Err(Error::Scope)}
+  for v in self.pending_scan(Some(registry))?.0{
+   if !matches!(v.request.action,crate::protocol::extended::ExtendedAction::RunCapability{..}){continue}
+   if capabilities.authorize_native_extended(&v.request,&self.routes,&self.policy).is_ok()&&queue.approve_native_capability(capabilities,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
+  }Ok(false)
+ }
  pub fn admit_any(&self,registry:Option<&RegisteredRegistry>,standing:Option<&StandingAuthorization>,queue:&mut ApprovalQueue)->R<bool>{
   Ok(self.admit_any_detailed(registry,standing,queue)?.outcome=="granted")
  }
@@ -833,8 +878,10 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
   let r=extended::parse_review_transport_request(protocol(provider)?,&request.to_string()).map_err(|_|Error::Malformed)?;
   let action=parity_action(&r)?;if !rule.actions.iter().any(|a|a==action){return Err(Error::Scope)}
   if let Some(restricted)=&owner.registered_only{
-   if action!="run_registered"||!r.id.starts_with("auto-")||registry_digest!=Some(restricted.registry_digest.as_str())||!restricted.recipes.iter().any(|b|b.matches_request(provider,root_alias,profile,request)){return Err(Error::Scope)}
-  }else if action=="run_registered"{decode::<32>(registry_digest.ok_or(Error::Scope)?)?;}else if registry_digest.is_some(){return Err(Error::Scope)}
+   if registry_digest!=Some(restricted.registry_digest.as_str()){return Err(Error::Scope)}
+   if action=="run_capability"{capability_request_matches(restricted,provider,root_alias,profile,&r)?;}
+   else if action!="run_registered"||!r.id.starts_with("auto-")||!restricted.recipes.iter().any(|b|b.matches_request(provider,root_alias,profile,request)){return Err(Error::Scope)}
+  }else if action=="run_capability"{return Err(Error::Scope)}else if action=="run_registered"{decode::<32>(registry_digest.ok_or(Error::Scope)?)?;}else if registry_digest.is_some(){return Err(Error::Scope)}
   let n=now()?;let expiry=renewal::client_expiry(setup,&owner,scope,n)?;
   let p=serde_json::json!({"schema_version":2,"provider":provider,"route_digest":owner.route_digest,"root_policy_digest":owner.root_policy_digest,
    "transport_scope_digest":scope,"registry_digest":registry_digest,"profile_digest":profile,"root_alias":root_alias,"issued_at":n,"expires_at":expiry.min(n+55),"request":request});
@@ -855,7 +902,10 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
   let pin=prior["server_public_key"].as_str().ok_or(Error::Scope)?;
   if old.registered_only.is_none()||new.registered_only.is_none()||old_digest==new_digest||old.route_digest!=new.route_digest||
    prior["transport_scope_digest"].as_str()!=Some(old_digest.as_str())||next["transport_scope_digest"].as_str()!=Some(new_digest.as_str())||next["server_public_key"].as_str()!=Some(pin){return Err(Error::Scope)}
-  if old.rules.iter().any(|r|!new.rules.contains(r))||new.rules.iter().any(|r|r.actions!=["run_registered"]||!old.rules.iter().any(|o|o.provider==r.provider&&o.client_public_key==r.client_public_key)){return Err(Error::Scope)}
+  if old.rules.iter().any(|r|!new.rules.contains(r))||new.rules.iter().any(|r|(r.actions!=["run_registered"]&&!new.registered_only.as_ref().and_then(|x|x.capability_scope.as_ref()).is_some_and(|cap|r.actions==["run_capability"]&&r.profile_digest.is_none()&&cap.bindings.iter().any(|b|b.provider==r.provider&&b.root_alias==r.root_alias)))||!old.rules.iter().any(|o|o.provider==r.provider&&o.client_public_key==r.client_public_key)){return Err(Error::Scope)}
+  let old_reg=old.registered_only.as_ref().ok_or(Error::Scope)?;let new_reg=new.registered_only.as_ref().ok_or(Error::Scope)?;
+  if old_reg.capability_scope.is_some()&&old_reg.capability_scope!=new_reg.capability_scope{return Err(Error::Scope)}
+  if old_reg.capability_scope.is_none()&&new_reg.capability_scope.is_some()&&(old_reg.recipes!=new_reg.recipes||old_reg.registry_digest!=new_reg.registry_digest){return Err(Error::Scope)}
   let expected=serde_json::json!({"schema_version":1,"prior_scope_digest":old_digest,"new_scope_digest":new_digest,"generation_manifest_sha":manifest_sha,"server_public_key":pin});
   let cert=&next["generation_rebind"];
   if cert["body"]!=expected{return Err(Error::Scope)}
@@ -979,7 +1029,7 @@ mod registered_selector_tests{
   let public=public_key(&key);let n=now().unwrap();let manifest="e".repeat(64);
   let old=ParityPolicy{schema_version:2,route_digest:"a".repeat(64),root_policy_digest:"b".repeat(64),issued_at:n,expires_at:n+600,
    rules:vec![ParityRule{provider:"chatgpt".into(),client_public_key:public.clone(),root_alias:"fixture-root".into(),profile_digest:Some("c".repeat(64)),actions:vec!["run_registered".into()]}],
-   registered_only:Some(RegisteredOnly{registry_digest:"d".repeat(64),recipes:vec![RegisteredBinding{provider:"chatgpt".into(),root_alias:"fixture-root".into(),profile_digest:"c".repeat(64),recipe_digest:"f".repeat(64),recipe_id:None}]})};
+   registered_only:Some(RegisteredOnly{registry_digest:"d".repeat(64),capability_scope:None,recipes:vec![RegisteredBinding{provider:"chatgpt".into(),root_alias:"fixture-root".into(),profile_digest:"c".repeat(64),recipe_digest:"f".repeat(64),recipe_id:None}]})};
   let old_digest=sha(&serde_json::to_vec(&old).unwrap());
   let mut new=old.clone();new.root_policy_digest="1".repeat(64);new.registered_only.as_mut().unwrap().registry_digest="2".repeat(64);
   let new_digest=sha(&serde_json::to_vec(&new).unwrap());
@@ -1013,7 +1063,7 @@ mod registered_selector_tests{
   let digest="c".repeat(64);let other="d".repeat(64);
   let owner=ParityPolicy{schema_version:2,route_digest:"e".repeat(64),root_policy_digest:"f".repeat(64),issued_at:n,expires_at:n+120,
    rules:vec![ParityRule{provider:"chatgpt".into(),client_public_key:public_key(&key),root_alias:"coldwatch-root".into(),profile_digest:Some(prof.clone()),actions:vec!["run_registered".into()]}],
-   registered_only:Some(RegisteredOnly{registry_digest:registry.clone(),recipes:vec![
+   registered_only:Some(RegisteredOnly{registry_digest:registry.clone(),capability_scope:None,recipes:vec![
     RegisteredBinding{provider:"chatgpt".into(),root_alias:"coldwatch-root".into(),profile_digest:prof.clone(),recipe_digest:digest.clone(),recipe_id:Some("coldwatch-status".into())},
     RegisteredBinding{provider:"chatgpt".into(),root_alias:"coldwatch-root".into(),profile_digest:prof.clone(),recipe_digest:other.clone(),recipe_id:Some("coldwatch-version".into())}
    ]})};
