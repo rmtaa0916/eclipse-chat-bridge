@@ -167,6 +167,13 @@ impl CapabilityPolicy{
  }
  pub fn digest(&self)->&str{&self.digest}
  pub fn expires_at(&self)->u64{self.policy.expires_at}
+ pub(crate) fn verify_native_transport(&self,issuer:&crate::production_native_fs::NativeFsIssuer,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<()>{
+  self.native_bindings(routes,roots)?;
+  for r in &self.policy.rules{use crate::production_native_fs::wire::Operation;
+   let(sha,op)=match &r.class{CapabilityClass::NativeRead{native_policy_sha256,..}=>(native_policy_sha256,Operation::NativeRead),CapabilityClass::NativeList{native_policy_sha256,..}=>(native_policy_sha256,Operation::NativeList),CapabilityClass::NativeCreateNew{native_policy_sha256,..}=>(native_policy_sha256,Operation::NativeCreateNew),_=>continue};
+   issuer.verify_capability_enrollment(&r.provider,&r.root_alias,op,sha,routes.route_digest(),roots.digest()).map_err(|_|Error::Scope)?;
+  }Ok(())
+ }
  pub(crate) fn native_bindings(&self,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<Vec<(String,String,String)>>{
   self.check_revoked()?;if sha(&local_private_bytes(&self.path,MAX_POLICY).map_err(|_|Error::Revoked)?)!=self.digest{return Err(Error::Revoked)}
   Self::validate(&self.policy,routes,roots,now()?)?;
