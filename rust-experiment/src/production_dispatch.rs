@@ -2,7 +2,7 @@
 //! owner-local proof, fresh provider observation, typed global gate and durable
 //! single-use permits are mandatory. No live launcher or remote authority.
 #![cfg(target_os="linux")]
-use crate::{action_dispatch::DispatchReceipt,approved_runner::{self,ExecutionRequest,PreparedProductionRun,Reason},global_admission::{ApprovalBinding,ExecutionLease,ProductionGate,Scope},production_docs_read::ProductionReviewedObservation,production_review::{ApprovalQueue,BackgroundProof,LocalReviewRoutes},protocol::{Action,Protocol,extended::{self,ExtendedRequest,ExtendedAction,DeviceRequirement}},read_actions,runtime_profile::{self,RuntimeProfile,NativeSelection,PreparedProductionNative,Stop}};
+use crate::{action_dispatch::DispatchReceipt,approved_runner::{self,ExecutionRequest,PreparedProductionRun,Reason},global_admission::{ApprovalBinding,ExecutionLease,ProductionGate,ProductionGateStatusReader,Scope},production_docs_read::ProductionReviewedObservation,production_review::{ApprovalQueue,ApprovalReadSnapshot,BackgroundProof,LocalReviewRoutes},protocol::{Action,Protocol,extended::{self,ExtendedRequest,ExtendedAction,DeviceRequirement}},read_actions,runtime_profile::{self,RuntimeProfile,NativeSelection,PreparedProductionNative,Stop}};
 use crate::installed_recipes::{OwnerRecipe,RecipeSelector,ScopedRecipeBinding,RegisteredRegistry};
 use crate::runtime_profile::ProfileRunner;
 use crate::production_review::RootPolicy;
@@ -38,11 +38,11 @@ impl NativeRunPermit{pub(crate) fn matches(&self,s:&NativeSelection)->bool{self.
 /// Opaque exact terminal evidence for independently typed receipt publication.
 pub struct VerifiedProductionReceipt{doc:String,route:String,request:ExtendedRequest,receipt:DispatchReceipt,receipt_digest:String,root:String}
 impl VerifiedProductionReceipt{pub fn document_id(&self)->&str{&self.doc}pub fn route_digest(&self)->&str{&self.route}pub fn request(&self)->&ExtendedRequest{&self.request}pub fn receipt(&self)->&DispatchReceipt{&self.receipt}pub fn receipt_digest(&self)->&str{&self.receipt_digest}pub fn dispatcher_root_digest(&self)->&str{&self.root}}
-pub struct ProductionDispatcher{root:PathBuf,routes:LocalReviewRoutes,scope:Scope,conn:Connection,_lock:File}
+pub struct ProductionDispatcher{root:PathBuf,routes:LocalReviewRoutes,scope:Scope,conn:Connection,_lock:Option<File>}
 impl ProductionDispatcher{
  fn marker(root:&Path,routes:&LocalReviewRoutes,scope:&Scope)->Result<String>{private_dir(root)?;if !root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with(PREFIX))||Scope::new(&scope.epoch,&scope.chatgpt_doc,&scope.gemini_doc).map_err(|_|Error::Scope)?!=*scope||routes.doc_for(Protocol::Chatgpt)!=scope.chatgpt_doc||routes.doc_for(Protocol::Gemini)!=scope.gemini_doc{return Err(Error::Scope)}let m=fs::symlink_metadata(root).map_err(|_|Error::Scope)?;Ok(format!("rust-production-dispatch-v1\n{}\n{}\n{}\n{}\n{}\n",routes.route_digest(),scope.epoch,m.dev(),m.ino(),sha(root.as_os_str().as_encoded_bytes())))}
- pub fn create(root:&Path,routes:&LocalReviewRoutes,scope:&Scope)->Result<Self>{private_dir(root.parent().ok_or(Error::Scope)?)?;if !root.is_absolute()||!root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with(PREFIX)){return Err(Error::Scope)}fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Scope)?;let marker=Self::marker(root,routes,scope)?;let lock=lock(root,true)?;let mut f=create_file(&root.join("identity"))?;f.write_all(marker.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;create_file(&root.join(DB))?;let conn=db_open(root)?;conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE identity(marker TEXT NOT NULL); CREATE TABLE grants(id TEXT PRIMARY KEY,grant_id TEXT UNIQUE NOT NULL,provider TEXT NOT NULL,doc TEXT NOT NULL,fingerprint TEXT NOT NULL,action TEXT NOT NULL,global_digest TEXT NOT NULL,local_digest TEXT NOT NULL,queue_root TEXT NOT NULL,work_root TEXT NOT NULL,profile_digest TEXT,expires INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('APPROVED','RUNNING','TERMINAL')),receipt TEXT); CREATE TABLE registered_bindings(id TEXT PRIMARY KEY,scope_digest TEXT NOT NULL,recipe_digest TEXT NOT NULL,grant_id TEXT NOT NULL,profile_digest TEXT NOT NULL);")?;conn.execute("INSERT INTO identity VALUES(?1)",[marker])?;File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(Self{root:root.into(),routes:routes.clone(),scope:scope.clone(),conn,_lock:lock})}
- pub fn open(root:&Path,routes:&LocalReviewRoutes,scope:&Scope)->Result<Self>{let m=Self::marker(root,routes,scope)?;let lock=lock(root,false)?;if read_private(&root.join("identity"))?!=m.as_bytes(){return Err(Error::Scope)}let conn=db_open(root)?;let n:i64=conn.query_row("SELECT count(*) FROM identity WHERE marker=?1",[m],|r|r.get(0))?;let all:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;if n!=1||all!=1{return Err(Error::Scope)}Ok(Self{root:root.into(),routes:routes.clone(),scope:scope.clone(),conn,_lock:lock})}
+ pub fn create(root:&Path,routes:&LocalReviewRoutes,scope:&Scope)->Result<Self>{private_dir(root.parent().ok_or(Error::Scope)?)?;if !root.is_absolute()||!root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with(PREFIX)){return Err(Error::Scope)}fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Scope)?;let marker=Self::marker(root,routes,scope)?;let lock=lock(root,true)?;let mut f=create_file(&root.join("identity"))?;f.write_all(marker.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;create_file(&root.join(DB))?;let conn=db_open(root)?;conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE identity(marker TEXT NOT NULL); CREATE TABLE grants(id TEXT PRIMARY KEY,grant_id TEXT UNIQUE NOT NULL,provider TEXT NOT NULL,doc TEXT NOT NULL,fingerprint TEXT NOT NULL,action TEXT NOT NULL,global_digest TEXT NOT NULL,local_digest TEXT NOT NULL,queue_root TEXT NOT NULL,work_root TEXT NOT NULL,profile_digest TEXT,expires INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('APPROVED','RUNNING','TERMINAL')),receipt TEXT); CREATE TABLE registered_bindings(id TEXT PRIMARY KEY,scope_digest TEXT NOT NULL,recipe_digest TEXT NOT NULL,grant_id TEXT NOT NULL,profile_digest TEXT NOT NULL);")?;conn.execute("INSERT INTO identity VALUES(?1)",[marker])?;File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(Self{root:root.into(),routes:routes.clone(),scope:scope.clone(),conn,_lock:Some(lock)})}
+ pub fn open(root:&Path,routes:&LocalReviewRoutes,scope:&Scope)->Result<Self>{let m=Self::marker(root,routes,scope)?;let lock=lock(root,false)?;if read_private(&root.join("identity"))?!=m.as_bytes(){return Err(Error::Scope)}let conn=db_open(root)?;let n:i64=conn.query_row("SELECT count(*) FROM identity WHERE marker=?1",[m],|r|r.get(0))?;let all:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;if n!=1||all!=1{return Err(Error::Scope)}Ok(Self{root:root.into(),routes:routes.clone(),scope:scope.clone(),conn,_lock:Some(lock)})}
  pub(crate) fn release_drained(&self)->Result<bool>{
   self.dispatch_root_digest()?;
   Ok(self.conn.query_row("SELECT count(*) FROM grants WHERE state='RUNNING'",[],|r|r.get::<_,u64>(0))?==0)
@@ -213,6 +213,47 @@ impl ProductionDispatcher{
  if digest!=*recipe_digest||grant!=grant_id||Some(stored_profile.as_str())!=profile||v.get("recipe_digest").and_then(serde_json::Value::as_str)!=Some(digest.as_str())||v.get("recipe_grant_id").and_then(serde_json::Value::as_str)!=Some(grant.as_str())||v.get("recipe_scope_digest").and_then(serde_json::Value::as_str)!=Some(scope.as_str())||v.get("profile_digest").and_then(serde_json::Value::as_str)!=profile||v.get("id").and_then(serde_json::Value::as_str)!=Some(r.id.as_str())||v.get("request_fingerprint").and_then(serde_json::Value::as_str)!=Some(r.fingerprint.as_str()){return Err(Error::Receipt)}}
  Ok(receipt)}
  pub fn verified_publication(&self,proof:&BackgroundProof,queue:&mut ApprovalQueue,gate:&ProductionGate)->Result<VerifiedProductionReceipt>{let b=self.binding(proof)?;self.exact_row(proof,&b)?;queue.verify_reserved(proof).map_err(|_|Error::Approval)?;let receipt=self.verified_terminal_receipt(proof.doc_id(),proof.request(),proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|_|Error::Approval)?)?;let digest=sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Receipt)?);let terminal=gate.terminal_digest(proof.doc_id(),proof.request()).map_err(|_|Error::Gate)?.ok_or(Error::Receipt)?;if terminal.receipt_digest!=digest||terminal.state!=receipt.status.to_ascii_uppercase(){return Err(Error::Receipt)}Ok(VerifiedProductionReceipt{doc:proof.doc_id().into(),route:proof.route_digest().into(),request:proof.request().clone(),receipt,receipt_digest:digest,root:self.dispatch_root_digest()?})}
+}
+
+
+/** Read-only dispatcher view. The wrapped dispatcher is private, has no
+ * flock handle, and uses SQLite READ_ONLY (query_only as additional defense).
+ * Reuse the existing receipt verification, not a second receipt model. */
+pub struct ProductionDispatcherStatusReader{dispatcher:ProductionDispatcher,db_identity:(u64,u64)}
+impl ProductionDispatcherStatusReader{
+ pub fn open(root:&Path,routes:&LocalReviewRoutes,scope:&Scope)->Result<Self>{
+  let marker=ProductionDispatcher::marker(root,routes,scope)?;
+  if read_private(&root.join("identity"))?!=marker.as_bytes(){return Err(Error::Scope)}
+  let path=root.join(DB);let before=private_file(&path)?;
+  for suffix in ["-wal","-shm","-journal"]{
+   let p=root.join(format!("{DB}{suffix}"));
+   match fs::symlink_metadata(&p){Ok(_)=>{private_file(&p)?;},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),Err(_)=>return Err(Error::Scope)}
+  }
+  let conn=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+  conn.busy_timeout(Duration::from_millis(150))?;
+  conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED;")?;
+  let dispatcher=ProductionDispatcher{root:root.into(),routes:routes.clone(),scope:scope.clone(),conn,_lock:None};
+  dispatcher.dispatch_root_digest()?;
+  let after=private_file(&path)?;
+  if (before.dev(),before.ino())!=(after.dev(),after.ino()){return Err(Error::Scope)}
+  Ok(Self{dispatcher,db_identity:(before.dev(),before.ino())})
+ }
+ fn check_root(&self)->Result<String>{
+  let m=private_file(&self.dispatcher.root.join(DB))?;
+  if (m.dev(),m.ino())!=self.db_identity{return Err(Error::Scope)}
+  self.dispatcher.dispatch_root_digest()
+ }
+ pub fn verified_publication(&self,proof:&BackgroundProof,queue:&ApprovalReadSnapshot,gate:&ProductionGateStatusReader)->Result<VerifiedProductionReceipt>{
+  let root=self.check_root()?;
+  let d=&self.dispatcher;let b=d.binding(proof)?;d.exact_row(proof,&b)?;
+  queue.verify_reserved(proof).map_err(|_|Error::Approval)?;
+  let receipt=d.verified_terminal_receipt(proof.doc_id(),proof.request(),proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|_|Error::Approval)?)?;
+  let digest=sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Receipt)?);
+  let terminal=gate.verified_terminal_for(proof,&root).map_err(|_|Error::Gate)?;
+  if terminal.receipt_digest!=digest||terminal.state!=receipt.status.to_ascii_uppercase(){return Err(Error::Receipt)}
+  if self.check_root()?!=root{return Err(Error::Scope)}
+  Ok(VerifiedProductionReceipt{doc:proof.doc_id().into(),route:proof.route_digest().into(),request:proof.request().clone(),receipt,receipt_digest:digest,root})
+ }
 }
 
 #[cfg(test)]mod tests{
@@ -396,6 +437,22 @@ impl ProductionDispatcher{
   // Interrupted terminal acknowledgement can recover only the stored exact receipt.
   assert!(g.reconcile_production_receipt(&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
   let verified=d.verified_publication(&proof,&mut q,&g).unwrap();assert_eq!(verified.receipt(),&receipt);
+  // The genuine worker still holds its exclusive review and dispatch locks.
+  // New status readers must verify the exact receipt without either flock and
+  // must not mutate the durable database bytes or emit a second execution.
+  let gate_bytes=fs::read(groot.join("global.sqlite")).unwrap();
+  let dispatch_bytes=fs::read(droot.join(DB)).unwrap();
+  {
+   let read_gate=ProductionGateStatusReader::open(&groot,scope.clone(),history.clone(),&routes).unwrap();
+   let read_queue=ApprovalReadSnapshot::open(&qroot,&routes,&policy).unwrap();
+   let read_dispatch=ProductionDispatcherStatusReader::open(&droot,&routes,&scope).unwrap();
+   assert_eq!(read_gate.state_for(routes.doc_for(p),&request).unwrap().as_deref(),Some("COMPLETED"));
+   assert_eq!(read_gate.terminal_digest(routes.doc_for(p),&request).unwrap().unwrap().receipt_digest,rd);
+   assert_eq!(read_dispatch.verified_publication(&proof,&read_queue,&read_gate).unwrap().receipt(),&receipt);
+   assert!(read_dispatch.dispatcher.conn.execute("DELETE FROM grants",[]).is_err());
+  }
+  assert_eq!(fs::read(groot.join("global.sqlite")).unwrap(),gate_bytes);
+  assert_eq!(fs::read(droot.join(DB)).unwrap(),dispatch_bytes);
   assert_eq!(j.pending_count(p).unwrap(),0);drop(j);drop(d);drop(g);drop(q);
   let status=https_ingress::test_sign(&ingress,&registry,&key,Operation::Status,id);
   let(code,body)=post("/v1/status",&status);assert_eq!(code,200);

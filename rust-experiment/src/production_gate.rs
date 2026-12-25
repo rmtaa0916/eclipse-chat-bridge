@@ -172,6 +172,55 @@ impl ProductionGate{
   event(&tx,&r.id,"EXACT_PRODUCTION_RECEIPT_RECONCILED",now)?;tx.commit()?;Ok(true)
  }
 }
+
+/** Private typed status snapshot. No execution/admission/clock mutation methods
+ * are exposed. It opens a genuine read-only SQLite transaction (never a
+ * borrowed writable gate and never a synthetic execution authority). */
+pub struct ProductionGateStatusReader{gate:ProductionGate}
+impl ProductionGateStatusReader{
+ pub fn open(root:&Path,scope:Scope,history:HistoryBinding,routes:&LocalReviewRoutes)->Result<Self>{
+  ProductionGate::verify_routes(&scope,routes)?;
+  if !production_root(root){return Err(Error::Scope)}
+  Gate::binding(root,&scope,&history)?;private_dir(root)?;
+  let marker=root.join("identity");
+  if private_file(&marker)?.len()!=PROD_MARKER.len() as u64||fs::read(&marker).map_err(|_|Error::Scope)?!=PROD_MARKER.as_bytes(){return Err(Error::Scope)}
+  let path=root.join("global.sqlite");let before=private_file(&path)?;
+  for suffix in ["-journal","-wal","-shm"]{
+   let mut name=path.as_os_str().to_os_string();name.push(suffix);let p=PathBuf::from(name);
+   match fs::symlink_metadata(&p){Ok(_)=>{private_file(&p)?;},Err(e) if e.kind()==ErrorKind::NotFound=>(),Err(_)=>return Err(Error::Scope)}
+  }
+  let conn=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+  conn.busy_timeout(Duration::from_millis(150))?;
+  conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED;")?;
+  Gate::check_db(&conn,&scope,&history)?;
+  Gate::check_production(&conn,root,Some(routes.route_digest()))?;
+  // No migrate_clock: production schema was checked as VERSION, and a
+  // status request must never write or advance the trusted clock floor.
+  if crate::approved_runner::unix_now().map_err(|_|Error::ClockRollback)?<Gate::clock_floor(&conn)?{return Err(Error::ClockRollback)}
+  let gate=ProductionGate::wrap(Gate{conn,scope,history},root,routes.route_digest())?;
+  if gate.db_identity!=(before.dev(),before.ino()){return Err(Error::Scope)}
+  Ok(Self{gate})
+ }
+ pub fn state_for(&self,doc:&str,r:&ExtendedRequest)->Result<Option<String>>{
+  self.gate.check_root()?;check_request(&self.gate.inner.scope,doc,r)?;
+  let old=row(&self.gate.inner.conn,&r.id)?;
+  match old{None=>Ok(None),Some(v) if v.matches(doc,r)=>Ok(Some(v.state)),_=>Err(Error::InvalidRequest)}
+ }
+ pub fn terminal_digest(&self,doc:&str,r:&ExtendedRequest)->Result<Option<TerminalDigest>>{
+  self.gate.terminal_digest(doc,r)
+ }
+ /// Check independently persisted global approval, immutable historical
+ /// exclusion and the consumed permit's exact dispatcher before projecting
+ /// terminal evidence. Nothing in this API can issue or reconcile permits.
+ pub(crate) fn verified_terminal_for(&self,proof:&BackgroundProof,dispatcher_root:&str)->Result<TerminalDigest>{
+  let (b,_)=self.gate.stored_binding(proof,Some(dispatcher_root))?;let r=proof.request();
+  if self.gate.inner.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?!=HistoryDecision::NotFound{return Err(Error::ReceiptMismatch)}
+  let permitted:Option<String>=self.gate.inner.conn.query_row("SELECT root_digest FROM dispatch_permits WHERE id=?1",[&r.id],|row|row.get(0)).optional()?;
+  if permitted.as_deref()!=Some(dispatcher_root){return Err(Error::ReceiptMismatch)}
+  self.gate.terminal_digest(&b.doc_id,r)?.ok_or(Error::ReceiptMismatch)
+ }
+}
+
 #[cfg(test)]mod tests{
  use super::*;
  use crate::{actual_history,protocol::extended::parse_extended_request};
