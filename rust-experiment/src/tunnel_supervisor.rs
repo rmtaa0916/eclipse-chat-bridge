@@ -110,7 +110,7 @@ fn pause(stop:&AtomicBool,delay:Duration){
 #[derive(Default)]struct Retry{attempts:u32}
 impl Retry{
  fn next(&mut self)->(Duration,bool){
-  if self.attempts>=BURST_ATTEMPTS{self.attempts=0;return(COOLDOWN,true)}
+  if self.attempts>=BURST_ATTEMPTS{self.attempts=1;return(COOLDOWN,true)}
   let delay=if self.attempts==0{0}else{(1u64<<(self.attempts-1)).min(30)};self.attempts+=1;(Duration::from_secs(delay),false)
  }
  fn stable(&mut self){self.attempts=0}
@@ -143,7 +143,7 @@ pub fn revoke(state:&mut PublisherState,publisher:&mut impl Publisher,server:&st
 fn transient<T>(r:Result<T>)->Result<Option<T>>{match r{Ok(v)=>Ok(Some(v)),Err(Error::Network)=>Ok(None),Err(e)=>Err(e)}}
 pub fn serve(state:&mut PublisherState,publisher:&mut impl Publisher,bin:&Path,sha:&str,home:&Path,server:&str,stop:&AtomicBool)->Result<()>{
  if state.revoked()?{return Err(Error::Rollback)}
- let mut retry=Retry::default();let mut last_event=Instant::now()-Duration::from_secs(600);
+ let mut retry=Retry::default();let mut last_event:Option<Instant>=None;
  while !stop.load(Ordering::Relaxed){
   let(delay,cooldown)=retry.next();
   if cooldown{println!("staging_tunnel_cooldown=300s; no child running");}
@@ -151,7 +151,7 @@ pub fn serve(state:&mut PublisherState,publisher:&mut impl Publisher,bin:&Path,s
   // Reconnect only when dedicated signed discovery storage and local ingress
   // are both reachable. Fail closed for integrity errors; network failures
   // cool down automatically, not an unlimited tight restart loop.
-  let Some(latest)=transient(read_remote(state,publisher,server))? else{if last_event.elapsed()>=Duration::from_secs(600){println!("discovery_network_unavailable");last_event=Instant::now();}continue};
+  let Some(latest)=transient(read_remote(state,publisher,server))? else{if last_event.is_none_or(|t|t.elapsed()>=Duration::from_secs(600)){println!("discovery_network_unavailable");last_event=Some(Instant::now());}continue};
   if latest.as_ref().is_some_and(|r|r.record.revoked){return Err(Error::Rollback)}
   if transient(signed_health(LOCAL_ORIGIN,server))?.is_none(){if last_event.elapsed()>=Duration::from_secs(600){println!("local_ingress_unavailable; no tunnel started");last_event=Instant::now();}continue}
   let epoch=tunnel_discovery::random_epoch()?;
@@ -190,7 +190,7 @@ pub fn serve(state:&mut PublisherState,publisher:&mut impl Publisher,bin:&Path,s
  use super::*;use ring::signature::{Ed25519KeyPair,KeyPair};use std::{net::TcpListener,io::{BufRead,BufReader,Write}};
  #[test]fn log_discovery_only_accepts_exact_origin_and_backoff_is_bounded(){
   assert_eq!(log_origin(b"|  https://quick-valid-test.trycloudflare.com  |").unwrap(),"https://quick-valid-test.trycloudflare.com");
-  assert!(log_origin(b"https://quick.trycloudflare.com.evil.test").is_none());let mut r=Retry::default();let mut times=Vec::new();for _ in 0..8{let(d,_)=r.next();times.push(d.as_secs());}assert_eq!(times,vec![0,1,2,4,8,16,300,0]);r.stable();assert_eq!(r.next().0,Duration::ZERO);
+  assert!(log_origin(b"https://quick.trycloudflare.com.evil.test").is_none());let mut r=Retry::default();let mut times=Vec::new();for _ in 0..8{let(d,_)=r.next();times.push(d.as_secs());}assert_eq!(times,vec![0,1,2,4,8,16,300,1]);r.stable();assert_eq!(r.next().0,Duration::ZERO);
  }
  #[test]fn simulated_renewal_uses_new_epoch_and_persisted_generation(){
   struct Mock(Option<SignedRecord>);impl Publisher for Mock{fn read(&mut self)->Result<Option<SignedRecord>>{Ok(self.0.clone())}fn publish(&mut self,r:&SignedRecord)->Result<()>{self.0=Some(r.clone());Ok(())}}

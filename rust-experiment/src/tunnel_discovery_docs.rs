@@ -1,10 +1,11 @@
 //! Dedicated discovery-document publisher. No production Bridge document
 //! writes, no credential material in discovery, strict full-layout checking.
-use crate::{auth::{AuthProvider,GoogleRefresh},docs_http::GoogleDocsTransport,docs_sync::{Snapshot,Patch,Transport},tunnel_discovery::{SignedRecord,Error,Result}};
+use crate::{auth::{AuthProvider,GoogleRefresh,AuthError},docs_http::GoogleDocsTransport,docs_sync::{Snapshot,Patch,Transport},tunnel_discovery::{SignedRecord,Error,Result}};
 use std::{io::Read,path::Path,time::Duration};
 pub const MARKER:&str="ECLIPSE_TUNNEL_DISCOVERY_STAGING_V1";
 pub const START:&str="[ECLIPSE DISCOVERY START]";
 pub const END:&str="[ECLIPSE DISCOVERY END]";
+fn auth_error(e:AuthError)->Error{match e{AuthError::Unavailable=>Error::Network,_=>Error::Authentication}}
 fn valid_id(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
 #[derive(Debug,Clone)]pub struct Layout{pub previous:Option<SignedRecord>,pub start:usize,pub end:usize}
 pub fn layout(doc:&Snapshot,id:&str)->Result<Layout>{
@@ -27,16 +28,20 @@ impl DocsPublisher{
   if !valid_id(id)||production_ids.len()!=2||production_ids[0]==production_ids[1]||production_ids.iter().any(|p|!valid_id(p)||p==id){return Err(Error::Document)}
   crate::tunnel_discovery::bytes::<32>(owner_pin)?;crate::tunnel_discovery::bytes::<32>(server_pin)?;
   Ok(Self{id:id.into(),owner_pin:owner_pin.into(),server_pin:server_pin.into(),
-   auth:AuthProvider::open(auth_dir,GoogleRefresh::default()).map_err(|_|Error::Network)?,
+   auth:AuthProvider::open(auth_dir,GoogleRefresh::default()).map_err(auth_error)?,
    agent:ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build()})
  }
  fn fetch(&mut self)->Result<Snapshot>{
   for attempt in 0..2{
-   let token=self.auth.access_token().map_err(|_|Error::Network)?.to_owned();
+   let token=self.auth.access_token().map_err(auth_error)?.to_owned();
    let mut adapter=GoogleDocsTransport::new(&self.id,&self.id,token).map_err(|_|Error::Document)?;
    match adapter.fetch(&self.id){Ok(doc)=>return Ok(doc),Err(_)=>{
     if attempt==0&&adapter.last_diagnostic().is_some_and(|e|e.issue==crate::docs_http::HttpIssue::Status(401)){self.auth.invalidate();continue}
-    return Err(Error::Network)
+    return Err(match adapter.last_diagnostic().map(|e|e.issue){
+      Some(crate::docs_http::HttpIssue::Status(401|403))=>Error::Authentication,
+      Some(crate::docs_http::HttpIssue::Network|crate::docs_http::HttpIssue::Status(429|500..=599))=>Error::Network,
+      _=>Error::Document
+    })
    }}
   }Err(Error::Network)
  }
@@ -60,7 +65,7 @@ impl Publisher for DocsPublisher{
   let patch=Patch{required_revision:doc.revision,start:old.start,end:old.end,insert:serde_json::to_string(record).map_err(|_|Error::Invalid)?};
   let body=patch.batch_update().to_string();
   if body.len()>8192{return Err(Error::Invalid)}
-  let token=self.auth.access_token().map_err(|_|Error::Network)?.to_owned();
+  let token=self.auth.access_token().map_err(auth_error)?.to_owned();
   let url=format!("https://docs.googleapis.com/v1/documents/{}:batchUpdate",self.id);
   let response=self.agent.post(&url).set("Authorization",&format!("Bearer {token}")).set("Content-Type","application/json").send_string(&body);
   // Retry the exact same signed generation only when networking failed
@@ -85,6 +90,7 @@ fn publication_outcome(old:Option<&SignedRecord>,wanted:&SignedRecord,observed:O
 #[cfg(test)]mod tests{
  use super::*;use crate::docs_sync::TextRun;
  fn doc(text:&str)->Snapshot{Snapshot{id:"fixture".into(),title:"isolated".into(),revision:"r1".into(),runs:vec![TextRun{start:1,end:1+text.encode_utf16().count(),text:text.into()}]}}
+ #[test]fn consent_and_scope_errors_do_not_retry(){assert_eq!(auth_error(AuthError::ConsentRequired),Error::Authentication);assert_eq!(auth_error(AuthError::Scope),Error::Authentication);assert_eq!(auth_error(AuthError::Unavailable),Error::Network);}
  #[test]fn retry_only_exact_prior_on_transient_network(){
   use crate::tunnel_discovery::Record;use ring::signature::Ed25519KeyPair;
   let key=Ed25519KeyPair::from_seed_unchecked(&[9;32]).unwrap();let server=crate::tunnel_discovery::public_key(&key);

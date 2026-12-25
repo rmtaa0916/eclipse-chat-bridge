@@ -7,7 +7,7 @@ use sha2::{Digest,Sha256};
 use url::Url;
 const DOMAIN:&[u8]=b"ECLIPSE-STAGING-TUNNEL-DISCOVERY-V1\n";
 const TTL:u64=180;
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]pub enum Error{Invalid,Signature,Expired,Rollback,Storage,Network,Document,Conflict}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]pub enum Error{Invalid,Signature,Expired,Rollback,Storage,Network,Authentication,Document,Conflict}
 pub type Result<T>=std::result::Result<T,Error>;
 fn hex(input:&[u8])->String{input.iter().map(|b|format!("{b:02x}")).collect()}
 pub fn bytes<const N:usize>(value:&str)->Result<[u8;N]>{
