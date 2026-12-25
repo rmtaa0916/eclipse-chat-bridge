@@ -300,7 +300,8 @@ impl Ingress{
   prior_registry.verify_additive_coldwatch(candidate_registry,&self.routes,&self.policy,candidate_policy).map_err(|_|Error::Scope)?;
   let(old,old_digest)=self.parity_anchor()?;let scope=old.registered_only.as_ref().ok_or(Error::Scope)?;
   if scope.registry_digest!=prior_registry.digest()||old.rules.iter().any(|r|r.actions!=["run_registered"]){return Err(Error::Scope)}
-  let current=self.parity_owner()?;if current.1!=old_digest{return Err(Error::Conflict)}
+  let renewal=self.transport_renewal_status()?;
+  if renewal["opt_in"].as_bool()==Some(false){if old.expires_at<=now()?{return Err(Error::Expired)}}else if renewal["enabled"].as_bool()!=Some(true)||renewal["revoked"].as_bool()!=Some(false)||renewal["transport_scope_digest"].as_str()!=Some(old_digest.as_str()){return Err(Error::Scope)}
   let chat=old.rules.iter().find(|r|r.provider=="chatgpt").ok_or(Error::Scope)?.client_public_key.clone();
   let mut rules=old.rules.clone();let mut recipes=scope.recipes.clone();
   for b in &scope.recipes{
@@ -315,7 +316,6 @@ impl Ingress{
   }
   let expiry=n.checked_add(duration_hours*3600).ok_or(Error::Expired)?.min(candidate_registry.https_expiry());
   if expiry<=now()?{return Err(Error::Expired)}
-  let renewal=self.transport_renewal_status()?;
   let horizon=if renewal["enabled"].as_bool()==Some(true)&&renewal["revoked"].as_bool()==Some(false){renewal["standing_expires_at"].as_u64().ok_or(Error::Scope)?.min(candidate_registry.https_expiry())}else{0};
   let owner=ParityPolicy{schema_version:2,route_digest:old.route_digest,root_policy_digest:candidate_policy.digest().into(),issued_at:n,expires_at:expiry,rules,registered_only:Some(RegisteredOnly{registry_digest:candidate_registry.digest().into(),recipes})};
   let bytes=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;if bytes.len()>24000{return Err(Error::Capacity)}
