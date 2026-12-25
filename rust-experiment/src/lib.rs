@@ -189,3 +189,6 @@ pub mod provider_credential_scope;
 pub(crate) mod reviewed_tool_execution;
 
 pub(crate) mod trusted_git_index;
+
+#[cfg(target_os="linux")]
+pub mod trusted_workspace_script;
