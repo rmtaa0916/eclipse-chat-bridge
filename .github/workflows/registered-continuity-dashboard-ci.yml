@@ -32,7 +32,8 @@ jobs:
         run: cargo test --locked --lib abandoned_registered -- --nocapture
       - name: Compact visual dashboard and unchanged status contract
         working-directory: rust-experiment
-        run: cargo test --locked --lib dashboard::
+        run: |
+          cargo test --locked --lib dashboard::
       - name: Compile exact owner classifier, worker, and HTTPS server
         working-directory: rust-experiment
         run: cargo check --locked --bin production_registered_release_check --bin production_bridge_visual --bin production_background_worker --bin https_ingress_server
