@@ -96,8 +96,27 @@ fn absolute_root(path: &Path) -> Result<File> {
     let raw = path.as_os_str().as_bytes();
     let components = raw[1..].split(|b|*b==b'/').collect::<Vec<_>>();
     if components.len()>128 || components.iter().any(|p|p.is_empty()||*p==b"."||*p==b"..") {return Err(Error::Root)}
-    let mut fd = File::open("/").map_err(|_|Error::Root)?;
-    for p in components { fd=open_at(&fd,p,libc::O_RDONLY|libc::O_DIRECTORY,0)?; }
+    // Android may grant directory search but deny reading/listing ancestors
+    // (notably / and /data). O_PATH pins them without requiring directory
+    // read access. Still require O_DIRECTORY + O_NOFOLLOW for every component;
+    // never use canonicalization on remotely supplied paths.
+    let slash=cstr(b"/")?;
+    let rawfd=unsafe {libc::open(slash.as_ptr(),libc::O_PATH|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)};
+    if rawfd<0 {
+        #[cfg(test)] eprintln!("native-root anchor failed errno={:?}",std::io::Error::last_os_error().raw_os_error());
+        return Err(Error::Root)
+    }
+    let mut fd=unsafe {File::from_raw_fd(rawfd)};
+    for (index,p) in components.into_iter().enumerate() {
+        fd=match open_at(&fd,p,libc::O_PATH|libc::O_DIRECTORY,0) {
+            Ok(f)=>f,
+            Err(e)=>{
+                #[cfg(test)] eprintln!("native-root component={} refused code={:?}",index,e);
+                return Err(e)
+            }
+        };
+        if !met(&fd)?.is_dir(){return Err(Error::Root)}
+    }
     Ok(fd)
 }
 pub struct NativeRoot {
@@ -112,7 +131,10 @@ impl NativeRoot {
         native_host()?;
         let fd = absolute_root(physical)?;
         let m=met(&fd)?;
-        if !safe_dir(&m,identity.device) || RootIdentity::from(&m)!=identity { return Err(Error::Root); }
+        if !safe_dir(&m,identity.device) || RootIdentity::from(&m)!=identity {
+            #[cfg(test)] eprintln!("native-root identity: directory={} owner={} device={} inode={} private={}",m.is_dir(),m.uid()==identity.uid && m.uid()==uid(),m.dev()==identity.device,m.ino()==identity.inode,m.mode()&0o022==0);
+            return Err(Error::Root);
+        }
         Ok(Self{physical:physical.to_owned(),identity,fd})
     }
     fn root_current(&self) -> Result<()> {
@@ -244,7 +266,13 @@ mod tests {
         fn new()->Self{
             let p=std::env::temp_dir().join(format!("eclipse-native-fixture-{}-{}",std::process::id(),TEMP_ID.fetch_add(1,Ordering::Relaxed)));
             fs::create_dir(&p).unwrap();fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();
-            Self(p)
+            // Local fixture bootstrap only: resolve Android's owner-controlled
+            // platform aliases (e.g. /data/data or /data/user/0). The actual
+            // NativeRoot constructor still rejects symlink paths, and remote
+            // input is never canonicalized or used to enroll a physical root.
+            let physical=fs::canonicalize(&p).expect("local fixture physical path");
+            eprintln!("fixture-local-path-alias={}",physical!=p);
+            Self(physical)
         }
         fn root(&self)->NativeRoot {
             NativeRoot::open(&self.0,RootIdentity::from(&fs::metadata(&self.0).unwrap())).unwrap()
