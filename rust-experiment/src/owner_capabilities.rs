@@ -198,12 +198,12 @@ impl CapabilityPolicy{
   let scope=ToolScope{root_alias:"project".into(),profile_digest:profile,categories:[ToolCategory::GitHistory].into_iter().collect(),git_destination:None,clasp_destination:None,build_tasks:BTreeSet::new()};
   let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+300,rules:vec![CapabilityRule{capability_id:"reviewed-tool".into(),provider:"chatgpt".into(),root_alias:"project".into(),class:CapabilityClass::ReviewedTool{scope}}]};
   let file=base.join("capabilities.json");let raw=serde_json::to_vec(&p).unwrap();write(&file,&raw);let digest=sha(&raw);let policy=CapabilityPolicy::load(&file,&digest,&routes,&roots).unwrap();
-  let mut req=CapabilityRequest{schema_version:1,id:"auto-tool-first".into(),provider:"chatgpt".into(),root_alias:"project".into(),policy_sha256:digest,capability_id:"reviewed-tool".into(),issued_at:n,expires_at:n+60,action:CapabilityAction::ReviewedTool{operation:ToolOperation::GitHead}};
+  let mut req=CapabilityRequest{schema_version:1,id:"auto-tool-first".into(),provider:"chatgpt".into(),root_alias:"project".into(),policy_sha256:digest,capability_id:"reviewed-tool".into(),issued_at:n,expires_at:n+60,action:CapabilityAction::ReviewedTool{operation:ToolOperation::GitHead{}}};
   let a=policy.authorize_at(Protocol::Chatgpt,&req,&routes,&roots,n).unwrap();let ap=a.tool_plan().unwrap();assert_eq!(ap.profile_request().unwrap().id,req.id);
   req.id="auto-tool-second".into();req.action=CapabilityAction::ReviewedTool{operation:ToolOperation::GitLog{limit:4}};
   let b=policy.authorize_at(Protocol::Chatgpt,&req,&routes,&roots,n).unwrap();assert_ne!(a.fingerprint(),b.fingerprint());assert_eq!(ap.scope_sha256,b.tool_plan().unwrap().scope_sha256);assert_ne!(ap.fingerprint().unwrap(),b.tool_plan().unwrap().fingerprint().unwrap());
   assert!(policy.authorize_at(Protocol::Gemini,&req,&routes,&roots,n).is_err());
-  req.action=CapabilityAction::ReviewedTool{operation:ToolOperation::GitFetch};assert!(policy.authorize_at(Protocol::Chatgpt,&req,&routes,&roots,n).is_err());
+  req.action=CapabilityAction::ReviewedTool{operation:ToolOperation::GitFetch{}};assert!(policy.authorize_at(Protocol::Chatgpt,&req,&routes,&roots,n).is_err());
   req.action=CapabilityAction::NativeList{relative:String::new()};assert!(policy.authorize_at(Protocol::Chatgpt,&req,&routes,&roots,n).is_err());
  }
  #[test]fn bounded_class_reuses_actions_but_rejects_cross_class_or_escape(){
