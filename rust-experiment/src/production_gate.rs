@@ -1,6 +1,6 @@
 //! Production-only opaque Gate wrapper. No public access to staging Gate.
 use super::*;
-use crate::{production_review::{LocalReviewRoutes,BackgroundProof,ApprovalQueue},production_dispatch::ProductionDispatcher};
+use crate::{production_review::{LocalReviewRoutes,BackgroundProof,ApprovalQueue},production_dispatch::{ProductionDispatcher,RegisteredUnusedWitness}};
 
 pub struct ProductionGate{
  inner:Gate,route_digest:String,root:PathBuf,root_digest:String,db_identity:(u64,u64),
@@ -26,7 +26,7 @@ impl ProductionGate{
  }
  pub(crate) fn release_drained(&self,now:u64)->Result<bool>{
   self.check_root()?;
-  Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD') OR (state IN ('APPROVED','QUEUED') AND expires>?1) OR (state='NOT_EXECUTED_HOLD' AND (receipt_digest IS NOT NULL OR lease_token IS NOT NULL OR lease_expires IS NOT NULL OR EXISTS(SELECT 1 FROM dispatch_permits WHERE dispatch_permits.id=requests.id) OR NOT EXISTS(SELECT 1 FROM events WHERE events.id=requests.id AND kind IN ('PRE_PERMIT_REFUSED_NOT_EXECUTED','REVIEWED_PRIOR_PRE_PERMIT_NOT_EXECUTED'))))",[now],|r|r.get::<_,u64>(0))?==0)
+  Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD') OR (state IN ('APPROVED','QUEUED') AND expires>?1) OR (state='NOT_EXECUTED_HOLD' AND (receipt_digest IS NOT NULL OR lease_token IS NOT NULL OR lease_expires IS NOT NULL OR EXISTS(SELECT 1 FROM dispatch_permits WHERE dispatch_permits.id=requests.id) OR NOT EXISTS(SELECT 1 FROM events WHERE events.id=requests.id AND kind IN ('PRE_PERMIT_REFUSED_NOT_EXECUTED','REVIEWED_PRIOR_PRE_PERMIT_NOT_EXECUTED')))) OR (state='ABANDONED_HOLD' AND (action!='run_registered' OR receipt_digest IS NOT NULL OR lease_token IS NOT NULL OR lease_expires IS NOT NULL OR worker IS NOT NULL OR NOT EXISTS(SELECT 1 FROM dispatch_permits p JOIN production_grants g ON p.id=g.id AND p.root_digest=g.dispatcher_root_digest WHERE p.id=requests.id) OR (SELECT count(*) FROM events WHERE events.id=requests.id)!=6 OR NOT EXISTS(SELECT 1 FROM events WHERE events.id=requests.id AND kind='REVIEWED_POSTPERMIT_ABANDONED')))",[now],|r|r.get::<_,u64>(0))?==0)
  }
  pub(crate) fn registered_records_present(&self)->Result<bool>{
   self.check_root()?;
@@ -124,6 +124,56 @@ impl ProductionGate{
   if tx.execute("UPDATE requests SET state='NOT_EXECUTED_HOLD' WHERE id=?1 AND state='UNCERTAIN_HOLD' AND receipt_digest IS NULL AND lease_token IS NULL AND lease_expires IS NULL AND worker IS NULL",[&r.id])?!=1{return Ok(false)}
   event(&tx,&r.id,"REVIEWED_PRIOR_PRE_PERMIT_NOT_EXECUTED",now)?;tx.commit()?;Ok(true)
  }
+ /// Strict exact event chain for a consumed permit that never reached
+ /// dispatcher RUNNING. The consumed permit is evidence and stays forever.
+ fn abandoned_registered_chain(conn:&Connection,id:&str,root:&str,reviewed:bool)->Result<bool>{
+  let permit:Option<(String,u64)>=conn.query_row("SELECT root_digest,started_at FROM dispatch_permits WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+  let Some((permit_root,permit_at))=permit else{return Ok(false)};
+  if permit_root!=root{return Ok(false)}
+  let mut stmt=conn.prepare("SELECT kind,at FROM events WHERE id=?1 ORDER BY seq LIMIT 7")?;
+  let events=stmt.query_map([id],|q|Ok((q.get::<_,String>(0)?,q.get::<_,u64>(1)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
+  let mut expected=vec!["LOCAL_APPROVED","QUEUED","CLAIMED","DISPATCH_PERMIT_CONSUMED","UNCERTAIN_HOLD"];
+  if reviewed{expected.push("REVIEWED_POSTPERMIT_ABANDONED")}
+  if events.len()!=expected.len()||events.iter().map(|v|v.0.as_str()).ne(expected.iter().copied())||events.windows(2).any(|w|w[0].1>w[1].1)||events[3].1!=permit_at{return Ok(false)}
+  Ok(true)
+ }
+ fn abandoned_registered_state(&self,proof:&BackgroundProof,dispatcher:&ProductionDispatcher,reviewed:bool)->Result<bool>{
+  let root=dispatcher.dispatch_root_digest().map_err(|_|Error::ReceiptMismatch)?;
+  let(b,_)=self.stored_binding(proof,Some(&root))?;let r=proof.request();
+  if self.inner.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?!=HistoryDecision::NotFound{return Ok(false)}
+  if dispatcher.verify_abandoned_registered_dispatch(proof).is_err(){return Ok(false)}
+  let expected=if reviewed{"ABANDONED_HOLD"}else{"UNCERTAIN_HOLD"};
+  let valid:bool=self.inner.conn.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE id=?1 AND state=?2 AND expires=?3 AND receipt_digest IS NULL AND lease_token IS NULL AND lease_expires IS NULL AND worker IS NULL)",params![r.id,expected,b.expires_at],|q|q.get(0))?;
+  if !valid{return Ok(false)}
+  Self::abandoned_registered_chain(&self.inner.conn,&r.id,&root,reviewed)
+ }
+ pub(crate) fn abandoned_registered_eligible(&self,proof:&BackgroundProof,dispatcher:&ProductionDispatcher,witness:&RegisteredUnusedWitness,now:u64)->Result<bool>{
+  let root=dispatcher.dispatch_root_digest().map_err(|_|Error::ReceiptMismatch)?;
+  if now<proof.expires_at()||!witness.matches(proof,&root){return Ok(false)}
+  self.abandoned_registered_state(proof,dispatcher,false)
+ }
+ /// Owner-reviewed exact consumed-before-start classification. Retain
+ /// the reserved proof, dispatcher/runtime records, consumed permit and
+ /// proposal forever. This is not a terminal receipt or permission to replay.
+ pub(crate) fn mark_reviewed_abandoned_registered(&mut self,proof:&BackgroundProof,queue:&mut ApprovalQueue,dispatcher:&ProductionDispatcher,witness:&RegisteredUnusedWitness,now:u64)->Result<bool>{
+  queue.verify_reserved(proof).map_err(|_|Error::ReceiptMismatch)?;
+  if !self.abandoned_registered_eligible(proof,dispatcher,witness,now)?{return Ok(false)}
+  let root=dispatcher.dispatch_root_digest().map_err(|_|Error::ReceiptMismatch)?;let r=proof.request();
+  self.inner.observe_trusted_clock(now)?;
+  let tx=self.inner.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Gate::assert_clock(&tx,now)?;
+  if !Self::abandoned_registered_chain(&tx,&r.id,&root,false)?{return Ok(false)}
+  if tx.execute("UPDATE requests SET state='ABANDONED_HOLD' WHERE id=?1 AND state='UNCERTAIN_HOLD' AND expires<=?2 AND receipt_digest IS NULL AND lease_token IS NULL AND lease_expires IS NULL AND worker IS NULL",params![r.id,now])?!=1{return Ok(false)}
+  event(&tx,&r.id,"REVIEWED_POSTPERMIT_ABANDONED",now)?;tx.commit()?;Ok(true)
+ }
+ /// Future status/release may recognize only the exact durable reviewed
+ /// tombstone, never an arbitrary uncertain hold or fabricated success.
+ pub(crate) fn reviewed_abandoned_registered(&self,proof:&BackgroundProof,dispatcher:&ProductionDispatcher)->Result<bool>{
+  if self.state(&proof.request().id)?.as_deref()!=Some("ABANDONED_HOLD"){return Ok(false)}
+  if !self.abandoned_registered_state(proof,dispatcher,true)?{return Err(Error::ReceiptMismatch)}Ok(true)
+ }
+ pub(crate) fn reviewed_abandoned_count(&self)->Result<usize>{
+  self.check_root()?;Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state='ABANDONED_HOLD'",[],|r|r.get(0))?)
+ }
  pub fn finish_uncertain(&mut self,lease:&ExecutionLease,now:u64)->Result<bool>{self.check_root()?;self.inner.finish(lease,now,Completion::Uncertain,None)}
  pub fn recover_expired(&mut self,now:u64)->Result<usize>{self.check_root()?;self.inner.recover_expired(now)}
  pub fn state(&self,id:&str)->Result<Option<String>>{self.check_root()?;self.inner.state(id)}
@@ -218,6 +268,12 @@ impl ProductionGateStatusReader{
   if row(&self.gate.inner.conn,&r.id)?.is_some()||self.gate.inner.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?!=HistoryDecision::NotFound{return Ok(false)}
   let(on_grant,on_permit,on_event):(bool,bool,bool)=self.gate.inner.conn.query_row("SELECT EXISTS(SELECT 1 FROM production_grants WHERE id=?1),EXISTS(SELECT 1 FROM dispatch_permits WHERE id=?1),EXISTS(SELECT 1 FROM events WHERE id=?1)",[&r.id],|q|Ok((q.get(0)?,q.get(1)?,q.get(2)?)))?;
   Ok(!on_grant&&!on_permit&&!on_event)
+ }
+ pub(crate) fn reviewed_abandoned_snapshot(&self,proof:&BackgroundProof)->Result<bool>{
+  let(b,p)=self.gate.stored_binding(proof,None)?;let r=proof.request();
+  if self.gate.inner.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?!=HistoryDecision::NotFound{return Ok(false)}
+  let valid:bool=self.gate.inner.conn.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE id=?1 AND state='ABANDONED_HOLD' AND expires=?2 AND receipt_digest IS NULL AND lease_token IS NULL AND lease_expires IS NULL AND worker IS NULL)",params![r.id,b.expires_at],|q|q.get(0))?;
+  Ok(valid&&ProductionGate::abandoned_registered_chain(&self.gate.inner.conn,&r.id,&p.dispatcher_root_digest,true)?)
  }
  pub fn terminal_digest(&self,doc:&str,r:&ExtendedRequest)->Result<Option<TerminalDigest>>{
   self.gate.terminal_digest(doc,r)

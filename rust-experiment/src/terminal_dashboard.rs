@@ -17,12 +17,12 @@ impl LastEvent{fn label(self)->&'static str{match self{Self::NoActivity=>"No act
 pub enum NextAction {WaitForRequests,ReviewNeedsAttention,CheckResults,StartPrivateTrial,StopRequested,None}
 impl NextAction{fn label(self)->&'static str{match self{Self::WaitForRequests=>"Wait for reviewed requests.",Self::ReviewNeedsAttention=>"Review held work before retrying.",Self::CheckResults=>"Check the confirmed results.",Self::StartPrivateTrial=>"Start the private test.",Self::StopRequested=>"Wait for active work to finish.",Self::None=>"No action needed."}}}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub struct Lane {pub waiting:u64,pub working:u64,pub completed:u64,pub needs_attention:u64,pub last_event:LastEvent}
+pub struct Lane {pub waiting:u64,pub working:u64,pub completed:u64,pub needs_attention:u64,pub abandoned:u64,pub last_event:LastEvent}
 impl Lane{
-    pub const fn new(waiting:u64,working:u64,completed:u64,needs_attention:u64,last_event:LastEvent)->Self{Self{waiting,working,completed,needs_attention,last_event}}
+    pub const fn new(waiting:u64,working:u64,completed:u64,needs_attention:u64,last_event:LastEvent)->Self{Self{waiting,working,completed,needs_attention,abandoned:0,last_event}}
     pub const fn empty()->Self{Self::new(0,0,0,0,LastEvent::NoActivity)}
     pub fn status(self)->Status{if self.needs_attention>0||self.last_event==LastEvent::NeedsAttention{Status::NeedsAttention}else if self.working>0{Status::Working}else if self.waiting>0{Status::Waiting}else if self.completed>0{Status::Completed}else{Status::Waiting}}
-    pub fn total(self)->u64{self.waiting.saturating_add(self.working).saturating_add(self.completed).saturating_add(self.needs_attention)}
+    pub fn total(self)->u64{self.waiting.saturating_add(self.working).saturating_add(self.completed).saturating_add(self.needs_attention).saturating_add(self.abandoned)}
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct Dashboard {pub status:Status,pub chatgpt:Lane,pub gemini:Lane,pub next_action:NextAction}
@@ -71,11 +71,12 @@ impl Screen{
             self.line(&format!("Waiting {} | Working {}",lane.waiting,lane.working),None);
             self.line(&format!("Done {} | Review {}",lane.completed,lane.needs_attention),None);
         }
+        if lane.abandoned>0{self.line(&format!("Abandoned {} (no replay)",lane.abandoned),None);}
         if lane.total()>0&&self.width>=24{
             let bar_width=(self.width-15).min(24);
             // u128 avoids overflow. Saturating aggregate counts remain display
             // counters, never inferred claims about a measured success rate.
-            let total=lane.waiting as u128+lane.working as u128+lane.completed as u128+lane.needs_attention as u128;
+            let total=lane.waiting as u128+lane.working as u128+lane.completed as u128+lane.needs_attention as u128+lane.abandoned as u128;
             let filled=((lane.completed as u128*bar_width as u128)/total) as usize;
             self.line(&format!("[{}{}] {}/{}", "#".repeat(filled),".".repeat(bar_width-filled),lane.completed,total),None);
         }

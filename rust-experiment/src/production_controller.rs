@@ -217,6 +217,10 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
   (None,false) if presence==ProposalPresence::Live=>"accepted",(None,false) if presence==ProposalPresence::Absent=>"unknown",
   _=>"review_required"
  };
+ if state.as_deref()==Some("ABANDONED_HOLD"){
+  if let Some(p)=proof.as_ref(){if g.reviewed_abandoned_snapshot(p).map_err(|_|Error::History)?{return Ok(serde_json::json!({"status":"review_required","reason":"owner_reviewed_abandoned_no_replay","id":r.id,"fingerprint":r.fingerprint}))}}
+  return Ok(serde_json::json!({"status":"review_required","id":r.id,"fingerprint":r.fingerprint}))
+ }
  if state.is_none()&&proof.is_none()&&presence==ProposalPresence::Expired{
   let absent=g.unadmitted_snapshot(doc,r).map_err(|_|Error::History)?;
   // Compatible signed review state; reason does not claim a terminal
@@ -386,6 +390,40 @@ pub fn reconcile_registered_prepermit_incident(paths:&WorkerPaths,routes:&LocalR
  Ok(())
 }
 
+/// Explicit owner-local review of one exact expired registered Git incident
+/// after a consumed permit but independently verified unused runtime grant.
+/// No replay, no terminal receipt, no permission extension. Existing
+/// reviewed tombstone is idempotent only for the same exact proof.
+pub fn review_abandoned_registered(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,guard:&Interlock,profile_parent:&Path,id:&str,fingerprint:&str,confirmation:Option<&str>)->Result<(String,bool)>{
+ guard.assert_production_intact().map_err(|_|Error::Scope)?;
+ if !crate::protocol::valid_id(id)||!id.starts_with("auto-")||fingerprint.len()!=64||!fingerprint.bytes().all(|v|v.is_ascii_digit()||(b'a'..=b'f').contains(&v)){return Err(Error::Scope)}
+ let mut q=ApprovalQueue::open(&paths.review,routes,policy).map_err(|_|Error::Approval)?;
+ let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ let proof=q.lookup_reserved(Protocol::Chatgpt,routes.doc_for(Protocol::Chatgpt),id).map_err(|_|Error::Approval)?;
+ if proof.request().fingerprint!=fingerprint||now()?<proof.expires_at(){return Err(Error::Scope)}
+ q.verify_reserved(&proof).map_err(|_|Error::Approval)?;
+ j.verify_absent_for_reconciliation(id).map_err(|_|Error::Receipt)?;
+ if !j.direct_only(&proof).map_err(|_|Error::Receipt)?{return Err(Error::Receipt)}
+ let root=d.dispatch_root_digest().map_err(|_|Error::Receipt)?;
+ let digest=format!("{:x}",Sha256::digest(format!("ECLIPSE_REVIEWED_POSTPERMIT_ABANDON_V1\n{id}\n{fingerprint}\n{}\n{root}\n{}\n{}\n{}",proof.proof_digest(),proof.expires_at(),routes.route_digest(),history.sha256).as_bytes()));
+ if g.reviewed_abandoned_registered(&proof,&d).map_err(|_|Error::Receipt)?{return Ok((digest,true))}
+ let registry=crate::installed_recipes::RegisteredRegistry::load(&profile_parent.join("registered-recipes.json"),routes,policy).map_err(|_|Error::Profile)?;
+ registry.https_git_scope(proof.request(),routes,policy).map_err(|_|Error::Approval)?;
+ let runner=crate::runtime_profile::ProfileRunner::open(&profile_parent.join("rust-runtime-chatgpt"),proof.doc_id(),proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)?;
+ let witness=d.abandoned_registered_unused_witness(&proof,policy,&registry,&runner).map_err(|_|Error::Receipt)?;
+ if !g.abandoned_registered_eligible(&proof,&d,&witness,now()?).map_err(|_|Error::Receipt)?{return Err(Error::Hold)}
+ if let Some(owner)=confirmation{
+  if owner!=digest{return Err(Error::Approval)}
+  guard.assert_production_intact().map_err(|_|Error::Scope)?;
+  j.verify_absent_for_reconciliation(id).map_err(|_|Error::Receipt)?;
+  if !g.mark_reviewed_abandoned_registered(&proof,&mut q,&d,&witness,now()?).map_err(|_|Error::Receipt)?{return Err(Error::Hold)}
+  return Ok((digest,true))
+ }
+ Ok((digest,false))
+}
+
 /// A completed direct-only receipt is not a missing Docs delivery. The
 /// terminal digest and exact durable receipt have already been verified.
 /// Actual Docs fallback still requires an independently confirmed publication.
@@ -402,12 +440,19 @@ pub fn verify_drained_release(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope
  let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
  if !q.list_approved().map_err(|_|Error::Approval)?.is_empty()||!g.release_drained(now()?).map_err(|_|Error::Lease)?||!d.release_drained().map_err(|_|Error::Storage)?{return Err(Error::Hold)}
  if rollback_to_old&&(q.registered_records_present().map_err(|_|Error::Approval)?||g.registered_records_present().map_err(|_|Error::History)?||d.registered_records_present().map_err(|_|Error::Storage)?){return Err(Error::Hold)}
- let mut witnessed=false;
+ let mut witnessed=false;let mut reviewed_abandoned=0usize;
  for proof in q.list_reserved().map_err(|_|Error::Approval)?{
+  if g.reviewed_abandoned_registered(&proof,&d).map_err(|_|Error::Receipt)?{
+   q.verify_reserved(&proof).map_err(|_|Error::Approval)?;
+   j.verify_absent_for_reconciliation(&proof.request().id).map_err(|_|Error::Receipt)?;
+   if !j.direct_only(&proof).map_err(|_|Error::Receipt)?{return Err(Error::Receipt)}
+   reviewed_abandoned+=1;continue
+  }
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
   if !release_receipt_satisfied(&j,&proof,&verified)?{return Err(Error::Hold)}
   witnessed=true;
  }
+ if reviewed_abandoned!=g.reviewed_abandoned_count().map_err(|_|Error::History)?{return Err(Error::Hold)}
  if !witnessed||j.pending_count(Protocol::Chatgpt).map_err(|_|Error::Receipt)?>0||j.pending_count(Protocol::Gemini).map_err(|_|Error::Receipt)?>0{return Err(Error::Hold)}
  Ok(())
 }
@@ -428,6 +473,13 @@ pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Sc
  }
  for proof in q.list_reserved().map_err(|e|{eprintln!("Reserved approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();let lane=&mut lanes[usize::from(r.protocol==Protocol::Gemini)];
+  if g.state(&r.id).map_err(|_|Error::History)?.as_deref()==Some("ABANDONED_HOLD"){
+   let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+   if !g.reviewed_abandoned_registered(&proof,&d).map_err(|_|Error::Receipt)?{return Err(Error::Receipt)}
+   j.verify_absent_for_reconciliation(&r.id).map_err(|_|Error::Receipt)?;
+   if !j.direct_only(&proof).map_err(|_|Error::Receipt)?{return Err(Error::Receipt)}
+   lane.abandoned+=1;continue
+  }
   if let Some(t)=g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?{
    if j.direct_only(&proof).map_err(|_|Error::Receipt)?{
      if t.state=="COMPLETED"{lane.completed+=1;lane.last_event=ui::LastEvent::Completed}else{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}

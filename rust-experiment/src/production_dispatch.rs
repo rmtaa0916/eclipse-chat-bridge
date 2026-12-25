@@ -38,6 +38,12 @@ impl NativeRunPermit{pub(crate) fn matches(&self,s:&NativeSelection)->bool{self.
 /// Opaque exact terminal evidence for independently typed receipt publication.
 pub struct VerifiedProductionReceipt{doc:String,route:String,request:ExtendedRequest,receipt:DispatchReceipt,receipt_digest:String,root:String}
 impl VerifiedProductionReceipt{pub fn document_id(&self)->&str{&self.doc}pub fn route_digest(&self)->&str{&self.route}pub fn request(&self)->&ExtendedRequest{&self.request}pub fn receipt(&self)->&DispatchReceipt{&self.receipt}pub fn receipt_digest(&self)->&str{&self.receipt_digest}pub fn dispatcher_root_digest(&self)->&str{&self.root}}
+/// Opaque durable unused-runtime witness for a single exact registered Git
+/// incident. Constructed only by the existing full unused recipe verifier.
+pub(crate) struct RegisteredUnusedWitness{id:String,proof_digest:String,dispatcher_root:String,expiry:u64}
+impl RegisteredUnusedWitness{
+ pub(crate) fn matches(&self,proof:&BackgroundProof,root:&str)->bool{self.id==proof.request().id&&self.proof_digest==proof.proof_digest()&&self.dispatcher_root==root&&self.expiry==proof.expires_at()}
+}
 pub struct ProductionDispatcher{root:PathBuf,routes:LocalReviewRoutes,scope:Scope,conn:Connection,_lock:Option<File>}
 impl ProductionDispatcher{
  fn marker(root:&Path,routes:&LocalReviewRoutes,scope:&Scope)->Result<String>{private_dir(root)?;if !root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with(PREFIX))||Scope::new(&scope.epoch,&scope.chatgpt_doc,&scope.gemini_doc).map_err(|_|Error::Scope)?!=*scope||routes.doc_for(Protocol::Chatgpt)!=scope.chatgpt_doc||routes.doc_for(Protocol::Gemini)!=scope.gemini_doc{return Err(Error::Scope)}let m=fs::symlink_metadata(root).map_err(|_|Error::Scope)?;Ok(format!("rust-production-dispatch-v1\n{}\n{}\n{}\n{}\n{}\n",routes.route_digest(),scope.epoch,m.dev(),m.ino(),sha(root.as_os_str().as_encoded_bytes())))}
@@ -73,6 +79,22 @@ impl ProductionDispatcher{
   let recipe=registry.recipe_for_proof(proof,&self.routes,policy).map_err(|_|Error::Approval)?;
   let selector=RecipeSelector{id:r.id.clone(),recipe_id:recipe_id.clone(),recipe_digest:recipe_digest.clone()};
   recipe.verify_production_unused(runner,policy,proof.root_alias(),proof.doc_id(),&selector,proof.grant_id(),&stored.0,proof.expires_at()).map_err(|_|Error::Approval)
+ }
+ /// Exact dispatcher half of a reviewed abandoned registered hold.
+ /// It is deliberately not a receipt and does not authorize execution.
+ pub(crate) fn verify_abandoned_registered_dispatch(&self,proof:&BackgroundProof)->Result<()>{
+  let r=proof.request();let ExtendedAction::RunRegistered{recipe_id,recipe_digest}=&r.action else{return Err(Error::Unsupported)};
+  if r.protocol!=Protocol::Chatgpt||!r.id.starts_with("auto-")||recipe_id!="registered-git-version"||proof.root_alias()!="fixture-root"||proof.registered_registry_digest().is_none(){return Err(Error::Unsupported)}
+  let b=self.binding(proof)?;let row=self.exact_row(proof,&b)?;
+  if row.state!="APPROVED"||row.receipt.is_some()||now()?<row.expires{return Err(Error::Conflict)}
+  let stored:(String,String,String,String)=self.conn.query_row("SELECT scope_digest,recipe_digest,grant_id,profile_digest FROM registered_bindings WHERE id=?1",[&r.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+  if stored.0.len()!=64||!stored.0.bytes().all(|v|v.is_ascii_digit()||(b'a'..=b'f').contains(&v))||stored.1!=*recipe_digest||stored.2!=proof.grant_id()||Some(stored.3.as_str())!=proof.profile_digest(){return Err(Error::Conflict)}
+  Ok(())
+ }
+ pub(crate) fn abandoned_registered_unused_witness(&self,proof:&BackgroundProof,policy:&RootPolicy,registry:&RegisteredRegistry,runner:&ProfileRunner)->Result<RegisteredUnusedWitness>{
+  self.verify_abandoned_registered_dispatch(proof)?;
+  self.verify_registered_unused(proof,policy,registry,runner)?;
+  Ok(RegisteredUnusedWitness{id:proof.request().id.clone(),proof_digest:proof.proof_digest().into(),dispatcher_root:self.dispatch_root_digest()?,expiry:proof.expires_at()})
  }
  pub fn verify_prepared_binding(&self,proof:&BackgroundProof,b:&ApprovalBinding)->Result<()> {let g=self.exact_row(proof,b)?;if now()?>=g.expires{return Err(Error::Expired)}if g.state=="RUNNING"{return Err(Error::Held)}if g.state!="APPROVED"{return Err(Error::Consumed)}Ok(())}
  /// Isolated owner-reviewed transport only. No production launcher invokes this API.
@@ -490,6 +512,65 @@ impl ProductionDispatcherStatusReader{
   stop.store(true,AOrdering::Release);server.join().unwrap();
  }
 
+ #[test]fn abandoned_registered_consumed_permit_requires_exact_unused_witness_and_survives_restart(){
+  let(t,routes,scope,_old_policy,_old_q,mut d,mut g,_old_profile)=prepare();
+  let provider=Protocol::Chatgpt;let project=t.0.join("project");
+  let review=|p:&Path|ReviewedPath{path:p.to_owned(),canonical:p.canonicalize().unwrap()};
+  let profile=RuntimeProfile::review_local("abandoned-fixture-git",&[review(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:review(Path::new("/usr/bin/git"))}]).unwrap();
+  let digest=profile.digest().unwrap();let roots=t.0.join("abandon-roots.json");
+  write(&roots,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":[digest]}]}));
+  let policy=RootPolicy::load_private(&roots).unwrap();let profiles=t.0.join("abandon-profiles");fs::DirBuilder::new().mode(0o700).create(&profiles).unwrap();
+  let runner_path=profiles.join("rust-runtime-chatgpt");let runner=ProfileRunner::create(&runner_path,routes.doc_for(provider),profile).unwrap();
+  let recipe_file=t.0.join("abandon-owner-recipe.json");write(&recipe_file,&json!({"schema_version":1,"recipe_id":"registered-git-version","profile_digest":digest,"tool":"git","argv":["--version"],"cwd":".","timeout_seconds":5}));
+  let recipe=OwnerRecipe::load_private(&recipe_file).unwrap();let recipe_digest=recipe.digest().to_owned();let registry_file=profiles.join("registered-recipes.json");let n=now().unwrap();
+  write(&registry_file,&json!({"schema_version":1,"route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"issued_at":n,"expires_at":n+600,"rules":[{"provider":"chatgpt","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"recipe_file":recipe_file,"root_alias":"fixture-root","profile_digest":digest,"standing":true}]}));
+  let registry=RegisteredRegistry::load(&registry_file,&routes,&policy).unwrap();
+  let qroot=t.0.join("rust-prod-review-abandoned");let mut q=ApprovalQueue::create(&qroot,&routes,&policy).unwrap();
+  let id="auto-abandoned-registered-fixture";let request=json!({"id":id,"action":"run_registered","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"device_requirement":"background"});
+  // Genuine owner-reviewed synthetic proof with deliberately short TTL;
+  // this test does not edit proof expiry or execute a tool.
+  let n=now().unwrap();let file=t.0.join("abandon-proof.json");
+  write(&file,&json!({"schema_version":1,"provider":"chatgpt","doc_id":routes.doc_for(provider),"grant_id":format!("registered-{}-abandonfixture",&registry.digest()[..12]),"root_alias":"fixture-root","profile_digest":digest,"issued_at":n,"expires_at":n+10,"request_json":request.to_string(),"registered_registry_digest":registry.digest()}));
+  let candidate=q.review_file(&file).unwrap();let proof=q.approve_local(&candidate,confirm_fixture_local(&candidate)).unwrap();
+  let prep=d.prepare_registered_production_inner(&mut q,&proof,&scope,&policy,&registry,runner).unwrap();
+  assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);
+  assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
+  let Claim::Granted(lease)=g.claim_background(&proof,"abandoned-fixture",now().unwrap(),120).unwrap()else{panic!("claim")};
+  let root=d.dispatch_root_digest().unwrap();assert!(g.consume_production_dispatch_permit(&lease,&proof,&root,now().unwrap()).unwrap());
+  q.reserve_for_future_dispatch(&proof).unwrap();assert!(g.finish_uncertain(&lease,now().unwrap()).unwrap());drop(prep);
+  assert!(!g.release_drained(now().unwrap()).unwrap());assert!(d.verify_abandoned_registered_dispatch(&proof).is_err());
+  while now().unwrap()<proof.expires_at(){std::thread::sleep(Duration::from_millis(100));}
+  let runner=ProfileRunner::open(&runner_path,proof.doc_id(),proof.profile_digest().unwrap()).unwrap();
+  let runtime=Connection::open(runner_path.join("runtime-grants.sqlite")).unwrap();
+  runtime.execute("UPDATE grants SET receipt='{}' WHERE id=?1",[id]).unwrap();assert!(d.abandoned_registered_unused_witness(&proof,&policy,&registry,&runner).is_err());
+  runtime.execute("UPDATE grants SET receipt=NULL WHERE id=?1",[id]).unwrap();drop(runtime);
+  d.conn.execute("UPDATE grants SET receipt='{}' WHERE id=?1",[id]).unwrap();assert!(d.abandoned_registered_unused_witness(&proof,&policy,&registry,&runner).is_err());
+  d.conn.execute("UPDATE grants SET receipt=NULL WHERE id=?1",[id]).unwrap();
+  let witness=d.abandoned_registered_unused_witness(&proof,&policy,&registry,&runner).unwrap();
+  let groot=t.0.join("rust-global-admission-production-fixture");let sql=Connection::open(groot.join("global.sqlite")).unwrap();
+  sql.execute("UPDATE dispatch_permits SET root_digest=?1 WHERE id=?2",params!["f".repeat(64),id]).unwrap();
+  assert!(!g.abandoned_registered_eligible(&proof,&d,&witness,now().unwrap()).unwrap());
+  sql.execute("UPDATE dispatch_permits SET root_digest=?1 WHERE id=?2",params![&root,id]).unwrap();
+  sql.execute("INSERT INTO events(id,kind,at) VALUES(?1,'RENEWED',?2)",params![id,now().unwrap()]).unwrap();
+  assert!(!g.abandoned_registered_eligible(&proof,&d,&witness,now().unwrap()).unwrap());
+  sql.execute("DELETE FROM events WHERE id=?1 AND kind='RENEWED'",[id]).unwrap();
+  assert!(g.abandoned_registered_eligible(&proof,&d,&witness,now().unwrap()).unwrap());
+  assert!(g.mark_reviewed_abandoned_registered(&proof,&mut q,&d,&witness,now().unwrap()).unwrap());
+  assert_eq!(g.state(id).unwrap().as_deref(),Some("ABANDONED_HOLD"));assert!(g.reviewed_abandoned_registered(&proof,&d).unwrap());
+  assert_eq!(g.reviewed_abandoned_count().unwrap(),1);assert!(g.release_drained(now().unwrap()).unwrap());
+  assert_eq!(sql.query_row("SELECT count(*) FROM dispatch_permits WHERE id=?1",[id],|r|r.get::<_,u32>(0)).unwrap(),1);drop(sql);
+  assert!(!g.consume_production_dispatch_permit(&lease,&proof,&root,now().unwrap()).unwrap_or(false));
+  assert!(!g.mark_reviewed_abandoned_registered(&proof,&mut q,&d,&witness,now().unwrap()).unwrap());
+  let hpath=t.0.join("rust-stage-history-rehearsal-prod-fixture/history-rehearsal.sqlite");let history=HistoryBinding::new(&hpath,&sha(&fs::read(&hpath).unwrap())).unwrap();drop(g);
+  let mut g=ProductionGate::reopen(&groot,scope.clone(),history,&routes).unwrap();
+  assert!(g.reviewed_abandoned_registered(&proof,&d).unwrap());assert!(!matches!(g.claim_background(&proof,"no-replay",now().unwrap(),120),Ok(Claim::Granted(_))));
+  // A different uncertain job still prevents release; original exact tombstone
+  // cannot clear another job or mint a permit.
+  let other=approve(&t.0,&mut q,Protocol::Chatgpt,"abandoned-other-hold",json!({"action":"list_files","path":"trial","device_requirement":"background"}),None);
+  d.prepare_local(&mut q,&other,&scope,None).unwrap();g.approve_background(&other,&mut q,&d,now().unwrap()).unwrap();g.admit_background(&other,now().unwrap()).unwrap();
+  let Claim::Granted(other_lease)=g.claim_background(&other,"other-hold",now().unwrap(),120).unwrap()else{panic!("other claim")};g.finish_uncertain(&other_lease,now().unwrap()).unwrap();
+  assert!(!g.release_drained(now().unwrap()).unwrap());assert!(g.reviewed_abandoned_registered(&proof,&d).unwrap());
+ }
  #[test]fn https_and_docs_share_exact_registered_approval_permit_and_receipt(){
   use crate::https_ingress::{self,Operation};
   let(t,routes,scope,_old_policy,_old_q,mut d,mut g,_old_profile)=prepare();
