@@ -1272,6 +1272,41 @@ impl Ingress{
   verify_generation_artifact_repair(&signed,commit,approval,&pin)?;Ok(signed)
  }
 }
+/// A second independently owner-reviewed artifact correction extends
+/// exactly one prior durable repair. Neither signed receipt is rewritten.
+const ARTIFACT_REPAIR_V2_DOMAIN:&str="ECLIPSE_GENERATION_ARTIFACT_REPAIR_V2";
+fn artifact_repair_v2_body(body:&serde_json::Value,first:&serde_json::Value,commit:&serde_json::Value,approval:&serde_json::Value,pin:&str)->R<(u64,u64)>{
+ const KEYS:&[&str]=&["schema_version","reason","original_commit_sha256","original_approval_sha256","original_review_sha256","generation_manifest_sha256","ingress_setup_sha256","prior_scope_digest","new_scope_digest","server_public_key","previous_repair_sha256","previous_launcher_sha256","previous_binary_sha256","previous_source_sha","new_launcher_sha256","new_binary_sha256","new_source_sha","review_bytes","approved_at","expires_at","owner_review_sha256","committed_at"];
+ let mut plan=body.as_object().ok_or(Error::Malformed)?.clone();
+ if plan.len()!=KEYS.len()||KEYS.iter().any(|k|!plan.contains_key(*k))||body["schema_version"]!=2||body["reason"]!="native_ipc_regular_publication_and_hold_continuity"{return Err(Error::Scope)}
+ verify_generation_artifact_repair(first,commit,approval,pin)?;
+ let old=&first["body"];
+ for key in ["original_commit_sha256","original_approval_sha256","original_review_sha256","generation_manifest_sha256","ingress_setup_sha256","prior_scope_digest","new_scope_digest","server_public_key","review_bytes"]{if body[key]!=old[key]{return Err(Error::Scope)}}
+ if body["previous_repair_sha256"]!=sha(&serde_json::to_vec(first).map_err(|_|Error::Malformed)?)||body["previous_launcher_sha256"]!=old["new_launcher_sha256"]||body["previous_binary_sha256"]!=old["new_binary_sha256"]||body["previous_source_sha"]!=old["new_source_sha"]||body["server_public_key"]!=pin{return Err(Error::Scope)}
+ for key in ["previous_repair_sha256","previous_launcher_sha256","previous_binary_sha256","new_launcher_sha256","new_binary_sha256","owner_review_sha256"]{decode::<32>(body[key].as_str().ok_or(Error::Malformed)?)?;}
+ for key in ["previous_source_sha","new_source_sha"]{decode::<20>(body[key].as_str().ok_or(Error::Malformed)?)?;}
+ if body["new_launcher_sha256"]==old["original_launcher_sha256"]||body["new_launcher_sha256"]==body["previous_launcher_sha256"]||body["new_binary_sha256"]==old["original_binary_sha256"]||body["new_binary_sha256"]==body["previous_binary_sha256"]||body["new_source_sha"]==old["original_source_sha"]||body["new_source_sha"]==body["previous_source_sha"]{return Err(Error::Scope)}
+ let approved=body["approved_at"].as_u64().ok_or(Error::Malformed)?;let expires=body["expires_at"].as_u64().ok_or(Error::Malformed)?;let repaired=body["committed_at"].as_u64().ok_or(Error::Malformed)?;
+ if approved<old["committed_at"].as_u64().ok_or(Error::Malformed)?||expires<=approved||expires-approved>300||repaired<approved||repaired>expires||repaired>now()?{return Err(Error::Expired)}
+ plan.remove("owner_review_sha256");plan.remove("committed_at");
+ if body["owner_review_sha256"]!=sha(&serde_json::to_vec(&serde_json::Value::Object(plan)).map_err(|_|Error::Malformed)?){return Err(Error::Conflict)}
+ Ok((repaired,expires))
+}
+pub fn verify_generation_artifact_repair_v2(signed:&serde_json::Value,first:&serde_json::Value,commit:&serde_json::Value,approval:&serde_json::Value,prior_pin:&str)->R<()>{
+ if signed.as_object().is_none_or(|m|m.len()!=2){return Err(Error::Malformed)}
+ artifact_repair_v2_body(&signed["body"],first,commit,approval,prior_pin)?;
+ UnparsedPublicKey::new(&ED25519,decode::<32>(prior_pin)?).verify(generation_signature_message(ARTIFACT_REPAIR_V2_DOMAIN,&signed["body"])?.as_bytes(),&decode::<64>(signed["signature"].as_str().ok_or(Error::Malformed)?)?).map_err(|_|Error::Authentication)
+}
+impl Ingress{
+ /// Existing prior owner key only, with fresh local owner artifact consent.
+ pub fn sign_generation_artifact_repair_v2(&self,body:&serde_json::Value,first:&serde_json::Value,commit:&serde_json::Value,approval:&serde_json::Value)->R<serde_json::Value>{
+  let key=self.server_key()?;let pin=public_key(&key);let(_,scope)=self.parity_anchor()?;
+  if body["prior_scope_digest"]!=scope||body["server_public_key"]!=pin{return Err(Error::Scope)}
+  let(t,expires)=artifact_repair_v2_body(body,first,commit,approval,&pin)?;let n=now()?;if n>expires||n.saturating_sub(t)>5{return Err(Error::Expired)}
+  let signed=serde_json::json!({"body":body,"signature":hex(key.sign(generation_signature_message(ARTIFACT_REPAIR_V2_DOMAIN,body)?.as_bytes()).as_ref())});
+  verify_generation_artifact_repair_v2(&signed,first,commit,approval,&pin)?;Ok(signed)
+ }
+}
 pub fn bind_transport_renewal(setup:&serde_json::Value,certificate:&serde_json::Value)->R<serde_json::Value>{renewal::bind_client(setup,certificate,now()?)}
 /// Caller must supply a freshly verified exact Docs state. The planner cannot
 /// query Docs or send anything, and never treats a timeout as nonexecution.
@@ -1399,6 +1434,11 @@ mod generation_activation_certificate_tests{
   let finish=|v:serde_json::Value|{let mut body=v;body["owner_review_sha256"]=sha(&serde_json::to_vec(&body).unwrap()).into();body["committed_at"]=n.into();sign(ARTIFACT_REPAIR_DOMAIN,&body)};
   let signed=finish(plan.clone());assert!(verify_generation_artifact_repair(&signed,&commit,&approval,&pin).is_ok());
   for(k,v)in [("new_scope_digest",serde_json::json!("0".repeat(64))),("original_commit_sha256",serde_json::json!("0".repeat(64))),("review_bytes",serde_json::json!(65537)),("review_bytes",serde_json::json!(24000)),("new_binary_sha256",old["candidate_binary_sha256"].clone())]{let mut bad=plan.clone();bad[k]=v;assert!(verify_generation_artifact_repair(&finish(bad),&commit,&approval,&pin).is_err());}
+  let second_plan=serde_json::json!({"schema_version":2,"reason":"native_ipc_regular_publication_and_hold_continuity","original_commit_sha256":plan["original_commit_sha256"],"original_approval_sha256":plan["original_approval_sha256"],"original_review_sha256":plan["original_review_sha256"],"generation_manifest_sha256":plan["generation_manifest_sha256"],"ingress_setup_sha256":plan["ingress_setup_sha256"],"prior_scope_digest":plan["prior_scope_digest"],"new_scope_digest":plan["new_scope_digest"],"server_public_key":pin,"previous_repair_sha256":sha(&serde_json::to_vec(&signed).unwrap()),"previous_launcher_sha256":plan["new_launcher_sha256"],"previous_binary_sha256":plan["new_binary_sha256"],"previous_source_sha":plan["new_source_sha"],"new_launcher_sha256":"7".repeat(64),"new_binary_sha256":"8".repeat(64),"new_source_sha":"9".repeat(40),"review_bytes":45348,"approved_at":n,"expires_at":n+120});
+  let sign_second=|mut v:serde_json::Value|{v["owner_review_sha256"]=sha(&serde_json::to_vec(&v).unwrap()).into();v["committed_at"]=n.into();sign(ARTIFACT_REPAIR_V2_DOMAIN,&v)};
+  let second=sign_second(second_plan.clone());assert!(verify_generation_artifact_repair_v2(&second,&signed,&commit,&approval,&pin).is_ok());
+  for(k,v)in [("previous_repair_sha256",serde_json::json!("0".repeat(64))),("new_scope_digest",serde_json::json!("0".repeat(64))),("new_binary_sha256",old["candidate_binary_sha256"].clone()),("new_source_sha",plan["new_source_sha"].clone())]{let mut bad=second_plan.clone();bad[k]=v;assert!(verify_generation_artifact_repair_v2(&sign_second(bad),&signed,&commit,&approval,&pin).is_err());}
+  let mut wrong=second.clone();wrong["body"]["new_binary_sha256"]="0".repeat(64).into();assert!(verify_generation_artifact_repair_v2(&wrong,&signed,&commit,&approval,&pin).is_err());
   let mut tampered=signed;tampered["body"]["new_binary_sha256"]="9".repeat(64).into();assert!(verify_generation_artifact_repair(&tampered,&commit,&approval,&pin).is_err());
  }
  #[test] fn exact_owner_review_and_commit_bind_all_fields_and_time(){
