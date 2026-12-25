@@ -44,7 +44,7 @@ fn run()->Result<(),String>{
  if a[0]=="init-after-review"{WorkerPaths::initialize_after_review(root,&routes,&scope,&history,&policy).map_err(|e|format!("Post-drain initialization refused: {e:?}"))?;println!("Final history and reviewed worker state initialized. No jobs executed.");return Ok(())}
  let paths=WorkerPaths::under(root).map_err(|_|"Worker state unavailable")?;
  let generation=if generation_mode{Some(production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&policy,&a[..19]).map_err(|e|format!("Owner-pinned generation refused: {e:?}"))?)}else{None};
- if native_fs.is_some()&&generation.as_ref().is_some_and(|g|!g.is_chained()){return Err("Native scope requires separately owner-committed chained generation".into())}
+ if native_fs.is_some()&&generation.as_ref().is_some_and(|g|!g.is_chained()&&capability_policy.as_ref().is_none_or(|c|!g.capability_generation_authorized(c.digest()))){return Err("Native scope requires exact signed owner-committed generation".into())}
  // Explicit owner-local review for the selected generation. The guarded
  // queue is released while the owner reviews and reopened with the same
  // manifest/retired IDs before persisting one exact registered approval.
