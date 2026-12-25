@@ -3,6 +3,10 @@
 //! legacy restart, permission changes, remote enrollment, or unreviewed code.
 use std::{env,fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal,Seek,SeekFrom},os::fd::AsRawFd,os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,},path::Path,process::{Command,Stdio},time::{Instant,Duration}};
 unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;}
+#[cfg(target_arch="aarch64")]const O_NOFOLLOW:i32=1<<15;
+#[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
+const O_CLOEXEC:i32=1<<19;
+const SAFE_OPEN:i32=O_NOFOLLOW|O_CLOEXEC;
 const EXACT:&str="dc763a4640694a6a5483fe92f7bde93fec8d2169";
 const PRIOR:&str="07233a6a3ffd36183dafcc31da77360ad7e38147";
 const TRIAL:&str="/root/.local/state/eclipse-rust-native-trial-61a00b8";
@@ -58,7 +62,7 @@ fn private_file(p:&Path,max:u64)->Result<fs::Metadata,String>{
 }
 fn read_private(p:&Path,max:u64)->Result<Vec<u8>,String>{
  let m=private_file(p,max)?;
- let f=OpenOptions::new().read(true).custom_flags(0x20000|0x80000).open(p).map_err(|_|"Private file open refused")?;
+ let f=OpenOptions::new().read(true).custom_flags(SAFE_OPEN).open(p).map_err(|_|"Private file open refused")?;
  let a=f.metadata().map_err(|_|"Private descriptor refused")?;
  if (m.dev(),m.ino(),m.len(),m.mode())!=(a.dev(),a.ino(),a.len(),a.mode()){return Err("Private file changed".into())}
  let mut bytes=Vec::new();f.take(max+1).read_to_end(&mut bytes).map_err(|_|"Private file read refused")?;
@@ -77,7 +81,7 @@ fn clipboard(text:&str){
  }}
 }
 fn write_new(p:&Path,data:&[u8],mode:u32)->Result<(),String>{
- let mut f=OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(0x20000|0x80000).open(p).map_err(|_|"New private file refused")?;
+ let mut f=OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(SAFE_OPEN).open(p).map_err(|_|"New private file refused")?;
  f.write_all(data).and_then(|_|f.sync_all()).map_err(|_|"New private file sync refused".into())
 }
 fn sync_dir(p:&Path)->Result<(),String>{File::open(p).and_then(|f|f.sync_all()).map_err(|_|"Private directory sync refused".into())}
@@ -126,7 +130,7 @@ fn verified_exec_digest(p:&Path)->Result<String,String>{
  let observed=fs::symlink_metadata(p).map_err(|_|"Staged executable unavailable")?;
  if !executable_mode(observed.mode()){return Err(format!("Staged executable mode refused: path={:04o}; expected owner-private 0700",observed.mode()&0o7777))}
  let before=private_file(p,256*1024*1024)?;
- let mut file=OpenOptions::new().read(true).custom_flags(0x20000|0x80000).open(p).map_err(|_|"Staged executable descriptor refused")?;
+ let mut file=OpenOptions::new().read(true).custom_flags(SAFE_OPEN).open(p).map_err(|_|"Staged executable descriptor refused")?;
  let fd=file.metadata().map_err(|_|"Staged executable descriptor unavailable")?;
  exact_exec_identity(&before,&fd)?;
  let hash=pinned_digest(&mut file,fd.len())?;
@@ -152,7 +156,7 @@ fn source_stable(p:&Path,file:&File,baseline:&fs::Metadata)->Result<(),String>{
 }
 fn stage_binary(source:&Path,dest:&Path)->Result<(),String>{
  let baseline=source_metadata(source)?;
- let mut input=OpenOptions::new().read(true).custom_flags(0x20000|0x80000).open(source).map_err(|_|"Candidate source descriptor refused")?;
+ let mut input=OpenOptions::new().read(true).custom_flags(SAFE_OPEN).open(source).map_err(|_|"Candidate source descriptor refused")?;
  source_stable(source,&input,&baseline)?;
  let expected=pinned_digest(&mut input,baseline.len())?;
  source_stable(source,&input,&baseline)?;
@@ -162,7 +166,7 @@ fn stage_binary(source:&Path,dest:&Path)->Result<(),String>{
   return Ok(())
  }
  input.seek(SeekFrom::Start(0)).map_err(|_|"Candidate source seek refused")?;
- let mut f=OpenOptions::new().create_new(true).write(true).mode(0o700).custom_flags(0x20000|0x80000).open(dest).map_err(|_|"Release binary refused")?;
+ let mut f=OpenOptions::new().create_new(true).write(true).mode(0o700).custom_flags(SAFE_OPEN).open(dest).map_err(|_|"Release binary refused")?;
  let copied=io::copy(&mut input,&mut f).map_err(|_|"Release binary copy refused")?;
  f.sync_all().map_err(|_|"Release binary sync refused")?;drop(f);
  if copied!=baseline.len(){return Err("Candidate source copy length mismatch".into())}
@@ -221,7 +225,7 @@ fn build(release:&Path)->Result<(),String>{
 fn acquire_idle_lock()->Result<File,String>{
  let path=Path::new(LEGACY).join("legacy-launch.lock");
  let m=private_file(&path,4096)?;
- let file=OpenOptions::new().read(true).write(true).custom_flags(0x20000|0x80000).open(&path).map_err(|_|"Legacy lock open refused")?;
+ let file=OpenOptions::new().read(true).write(true).custom_flags(SAFE_OPEN).open(&path).map_err(|_|"Legacy lock open refused")?;
  let a=file.metadata().map_err(|_|"Legacy lock descriptor unavailable")?;
  if (m.dev(),m.ino())!=(a.dev(),a.ino()){return Err("Legacy lock replaced".into())}
  let until=Instant::now()+Duration::from_secs(120);let mut told=false;
@@ -294,7 +298,7 @@ fn main(){if let Err(e)=go(){let report=format!("REGISTERED_RELEASE_STOPPED\n{e}
  #[test]fn pinned_hash_checks_every_byte_and_rejects_mode_and_symlinks(){
   let dir=fixture();let p=dir.join("binary");write_new(&p,b"abc",0o700).unwrap();
   assert_eq!(verified_exec_digest(&p).unwrap(),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  let link=dir.join("link");std::os::unix::fs::symlink(&p,&link).unwrap();assert!(verified_exec_digest(&link).is_err());
+  let link=dir.join("link");std::os::unix::fs::symlink(&p,&link).unwrap();assert!(verified_exec_digest(&link).is_err());assert!(OpenOptions::new().read(true).custom_flags(SAFE_OPEN).open(&link).is_err());
   fs::set_permissions(&p,fs::Permissions::from_mode(0o750)).unwrap();assert!(verified_exec_digest(&p).is_err());
   fs::remove_dir_all(dir).unwrap();
  }
