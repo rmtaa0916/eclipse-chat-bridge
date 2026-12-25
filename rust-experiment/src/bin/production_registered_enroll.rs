@@ -38,7 +38,13 @@ fn run()->Result<(),String>{
  }
  if !std::io::stdin().is_terminal()||!std::io::stdout().is_terminal(){return Err("Owner local terminal required.".into())}
  let destination=parent.join("registered-recipes.json");
- if fs::symlink_metadata(&destination).is_ok(){return Err("Existing registered registry retained. Owner must explicitly revoke it before another enrollment.".into())}
+ if fs::symlink_metadata(&destination).is_ok(){
+  if a[0]!="git-version"{return Err("Existing registered registry retained. Owner must explicitly revoke it before another enrollment.".into())}
+  let registry=RegisteredRegistry::load(&destination,&routes,&policy).map_err(|e|format!("Existing registry retained but refused: {e:?}"))?;
+  let templates=registry.existing_git_version_templates(&routes,&policy,parent,&a[4]).map_err(|e|format!("Existing registry retained; exact previous Git-version scope not verified: {e:?}"))?;
+  let report=format!("REGISTERED_PRODUCTION_ENROLLED\n{}\n",serde_json::to_string(&templates).map_err(|_|"Report encoding")?);
+  print!("{report}");clipboard(&report);return Ok(())
+ }
  if a[0]=="enroll"{RegisteredRegistry::enroll(Path::new(&a[4]),&destination,&routes,&policy,parent).map_err(|e|format!("Enrollment refused: {e:?}"))?;return Ok(())}
  let root_alias=&a[4];
  if profiles.iter().any(|(_,_,git,roots)|!*git||!roots.contains(root_alias)){return Err("Git or exact chosen root is not enrolled for both providers. No authorization changed. Use preflight to see available root aliases.".into())}

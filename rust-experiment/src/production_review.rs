@@ -396,7 +396,7 @@ fn local_confirmation(c:&ReviewCandidate)->OperatorConfirmation{OperatorConfirma
  assert!(q.prepare_remote_review_batch(p,"fixture-root",None,&[r.clone()]).is_err());
  assert!(q.prepare_remote_review_batch(p,"fixture-root",Some(&"c".repeat(64)),&[r.clone()]).is_err());
  assert!(q.prepare_remote_review_batch(Protocol::Gemini,"fixture-root",Some(&digest),&[r.clone()]).is_err());
- assert!(q.prepare_review_batch(p,"fixture-root",Some(&digest),&[r.clone()],Some(&digest)).is_err());
+ assert!(q.prepare_review_batch(p,"fixture-root",Some(&digest),&[r.clone()],Some(&digest),false).is_err());
  let batch=q.prepare_remote_review_batch(p,"fixture-root",Some(&digest),&[r.clone()]).unwrap();let candidate=&batch.candidates()[0];
  assert!(matches!(q.lookup(p,CHAT,&r.id),Err(Error::Missing)));
  assert_eq!(candidate.binding.target_relative.as_deref(),Some("trial"));

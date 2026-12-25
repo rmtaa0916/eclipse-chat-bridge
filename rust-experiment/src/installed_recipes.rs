@@ -198,6 +198,27 @@ impl RegisteredRegistry{
       proof.grant_id().starts_with("registered-")!=proof.registered_registry_digest().is_some(){return Err(Error::GrantMismatch)}
   rule.load_recipe()
  }
+ /// Resume only an already locally enrolled exact Git-version fixture
+ /// scope, without granting new authority or changing its expiry.
+ pub fn existing_git_version_templates(&self,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,profile_parent:&Path,alias:&str)->Result<Vec<serde_json::Value>>{
+  self.exact_live(routes,policy)?;
+  if self.file.rules.len()!=2{return Err(Error::GrantMismatch)}
+  let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|Error::Storage)?;
+  let nonce=nonce.iter().map(|b|format!("{b:02x}")).collect::<String>();
+  let mut templates=Vec::new();
+  for provider in [crate::protocol::Protocol::Chatgpt,crate::protocol::Protocol::Gemini]{
+   let name=if provider==crate::protocol::Protocol::Chatgpt{"chatgpt"}else{"gemini"};
+   let rule=self.file.rules.iter().find(|r|r.protocol().ok()==Some(provider)).ok_or(Error::GrantMismatch)?;
+   let recipe=rule.load_recipe()?;
+   if !rule.standing||rule.root_alias!=alias||rule.recipe_id!="registered-git-version"||recipe.initial.tool!="git"||
+      recipe.initial.argv!=vec!["--version".to_owned()]||recipe.initial.cwd!="."||recipe.initial.timeout_seconds!=5{return Err(Error::GrantMismatch)}
+   let runner=ProfileRunner::open(&profile_parent.join(format!("rust-runtime-{name}")),routes.doc_for(provider),&rule.profile_digest)?;
+   runner.production_recipe_scope(policy,alias,&recipe.initial.request("recipe-reuse-check")?)?;
+   runner.verify_reviewed_tool_hash("git")?;
+   templates.push(serde_json::json!({"provider":name,"request":{"id":format!("auto-registered-git-{name}-{}", &nonce[..12]),"action":"run_registered","recipe_id":"registered-git-version","recipe_digest":recipe.digest(),"device_requirement":"background"}}));
+  }
+  Ok(templates)
+ }
  /// Owner-selected private input; validates and shows exact executable
  /// aliases, arguments, cwd, timeout and local root before one TTY consent.
  /// Never reads an input from Docs or changes the existing root policy.
