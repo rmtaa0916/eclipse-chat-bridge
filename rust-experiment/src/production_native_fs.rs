@@ -87,6 +87,10 @@ impl NativeFsIssuer{
   if native.native_policy_sha256!=self.policy_sha||p.route_digest!=route||p.bridge_root_policy_digest!=root_policy||!native.action.valid()||!p.rules.iter().any(|r|r.alias==alias&&r.providers.contains(&Provider::Chatgpt)&&r.operations.contains(&native.action.operation())){return Err(Error::Scope)}
   Ok(())
  }
+ pub(crate) fn verify_capability_enrollment(&self,provider_name:&str,root_alias:&str,operation:Operation,policy_sha:&str,route:&str,root_policy:&str)->R<()>{
+  let(p,_)=self.policy()?;let provider=match provider_name{"chatgpt"=>Provider::Chatgpt,"gemini"=>Provider::Gemini,_=>return Err(Error::Scope)};
+  if self.policy_sha!=policy_sha||p.route_digest!=route||p.bridge_root_policy_digest!=root_policy||p.expires_at<=crate::approved_runner::unix_now().map_err(|_|Error::Expired)?||!p.rules.iter().any(|r|r.alias==root_alias&&r.providers.contains(&provider)&&r.operations.contains(&operation)){return Err(Error::Scope)}Ok(())
+ }
  pub(crate) fn validate_capability(&self,proof:&BackgroundProof,admission:&crate::owner_capabilities::CapabilityAdmission,now:u64)->R<wire::Action>{
   let(sha,action)=admission.native_action().ok_or(Error::Unsupported)?;let(p,_)=self.policy()?;
   if sha!=self.policy_sha||admission.fingerprint()!=proof.request().fingerprint||admission.request().id!=proof.request().id||admission.request().root_alias!=proof.root_alias()||proof.profile_digest().is_some()||p.route_digest!=proof.route_digest()||p.bridge_root_policy_digest!=proof.root_policy_digest()||p.expires_at<=now||proof.expires_at()<=now||proof.expires_at()>admission.request().expires_at||!p.rules.iter().any(|r|r.alias==proof.root_alias()&&r.providers.contains(&provider(proof.request().protocol))&&r.operations.contains(&action.operation())){return Err(Error::Scope)}
