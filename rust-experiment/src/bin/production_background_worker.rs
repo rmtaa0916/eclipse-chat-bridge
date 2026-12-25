@@ -4,14 +4,27 @@
 #[cfg(target_os="linux")]
 fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{auth::{AuthProvider,GoogleRefresh},global_admission::{HistoryBinding,Scope},
- production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization,ApprovalQueue},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,timing_log::TimingLog},
+ production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,timing_log::TimingLog},
  production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,protocol::Protocol,
  android_notifications::{NativeConfig,Notifier,Event,TOAST_PATH,NOTIFICATION_PATH}};
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
  use sha2::{Digest,Sha256};
  let a:Vec<_>=env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY [HTTPS_INGRESS_ROOT]]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.");return Ok(())}
- if !((matches!(a.first().map(String::as_str),Some("init"|"init-after-review"|"status-watch"))&&a.len()==7)||(matches!(a.first().map(String::as_str),Some("fixture"|"serve"))&&(a.len()==10||a.len()==11))||(a.first().map(String::as_str)==Some("resume")&&(a.len()==11||a.len()==12||a.len()==13))){return Err("Use --help. Explicit private local paths are required.".into())}
+ let generation_mode=matches!(a.first().map(String::as_str),Some("resume-generation"|"status-watch-generation"|"review-generation"));
+ let resume_mode=matches!(a.first().map(String::as_str),Some("resume"|"resume-generation"));
+ let watch_mode=matches!(a.first().map(String::as_str),Some("status-watch"|"status-watch-generation"));
+ if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY [HTTPS_INGRESS_ROOT]]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nResume requires a previously confirmed receipt and intact legacy fence; standing policy optional.\nresume-generation|status-watch-generation ROOT ROUTES CANDIDATE_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST DRAIN_MANIFEST_SHA PROFILE_PARENT - ACTIVE_INGRESS_ROOT GENERATION_MANIFEST GENERATION_MANIFEST_SHA OLD_POLICY OLD_REGISTRY CANDIDATE_REGISTRY OLD_INGRESS_ROOT\nreview-generation adds one exact request file.");return Ok(())}
+ let valid=match a.first().map(String::as_str){
+  Some("init"|"init-after-review")=>a.len()==7,
+  Some("status-watch")=>a.len()==7,
+  Some("fixture"|"serve")=>a.len()==10||a.len()==11,
+  Some("resume")=>matches!(a.len(),11|12|13),
+  Some("resume-generation"|"status-watch-generation")=>a.len()==19,
+  Some("review-generation")=>a.len()==20,
+  _=>false
+ };
+ if !valid{return Err("Use --help. Explicit private local paths are required.".into())}
+
  let root=Path::new(&a[1]);let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Private routes refused")?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Working root policy refused")?;
  let history=HistoryBinding::new(Path::new(&a[4]),&a[5]).map_err(|_|"Historical index unavailable")?;
@@ -19,7 +32,20 @@ fn run()->Result<(),String>{
  if a[0]=="init"{WorkerPaths::initialize(root,&routes,&scope,&history,&policy).map_err(|e|format!("Local initialization refused: {e:?}"))?;println!("Local worker state initialized. No jobs executed.");return Ok(())}
  if a[0]=="init-after-review"{WorkerPaths::initialize_after_review(root,&routes,&scope,&history,&policy).map_err(|e|format!("Post-drain initialization refused: {e:?}"))?;println!("Final history and reviewed worker state initialized. No jobs executed.");return Ok(())}
  let paths=WorkerPaths::under(root).map_err(|_|"Worker state unavailable")?;
- if a[0]=="status-watch"{
+ let generation=if generation_mode{Some(production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&policy,&a[..19]).map_err(|e|format!("Owner-pinned generation refused: {e:?}"))?)}else{None};
+ // Explicit owner-local review for the selected generation. The guarded
+ // queue is released while the owner reviews and reopened with the same
+ // manifest/retired IDs before persisting one exact registered approval.
+ if a[0]=="review-generation"{
+  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner local terminal required.".into())}
+  let selected=generation.as_ref().ok_or("Generation unavailable")?;
+  let queue=selected.open_active_review().map_err(|e|format!("Review queue refused: {e:?}"))?;
+  let candidate=queue.review_file(Path::new(&a[19])).map_err(|e|format!("Request refused: {e:?}"))?;drop(queue);
+  let approval=eclipse_bridge_rust_experiment::production_review::confirm_local_tty(&candidate).map_err(|e|format!("Review cancelled: {e:?}"))?;
+  selected.open_active_review().map_err(|e|format!("Review queue refused: {e:?}"))?.approve_local(&candidate,approval).map_err(|e|format!("Exact approval refused: {e:?}"))?;
+  println!("One exact registered request approved locally. No action executed.");return Ok(())
+ }
+ if watch_mode{
   use std::{fs::OpenOptions,os::unix::{fs::OpenOptionsExt,io::AsRawFd}};
   let mut last=None;
   loop{
@@ -28,7 +54,7 @@ fn run()->Result<(),String>{
    if rc==0{println!("Execution worker is stopped. Run BRIDGE to resume.");return Ok(())}
    if std::io::Error::last_os_error().kind()!=std::io::ErrorKind::WouldBlock{return Err("Cannot verify worker lock.".into())}
    drop(lock);
-   match production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy){
+   match if let Some(selected)=generation.as_ref(){production_controller::dashboard_snapshot_generation(&paths,&routes,&scope,&history,selected)}else{production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy)}{
     Ok(current) if last.as_ref()!=Some(&current)=>{print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));io::stdout().flush().ok();last=Some(current);}
     _=>{}
    }
@@ -50,8 +76,8 @@ fn run()->Result<(),String>{
   println!("Private fixture cycle returned. Verified deliveries: {delivered}.");return Ok(())
  }
  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Production launch requires the owner's local terminal review.".into())}
- let drain=if a[0]=="resume"{
-   let witness=production_controller::resume_witness(&paths,&routes,&scope,&history,&policy).map_err(|e|format!("Previously verified installation refused: {e:?}"))?;
+ let drain=if resume_mode{
+   let witness=if let Some(selected)=generation.as_ref(){selected.resume_witness(&paths,&scope,&history)}else{production_controller::resume_witness(&paths,&routes,&scope,&history,&policy)}.map_err(|e|format!("Previously verified installation refused: {e:?}"))?;
    DrainGuard::acquire_resume(Path::new(&a[8]),&a[9],&witness,routes.route_digest()).map_err(|e|e.code())?
  }else{DrainGuard::acquire_production(Path::new(&a[8]),&a[9]).map_err(|e|e.code())?};
  if !drain.matches_history(&history){return Err("Historical snapshot does not match the drained legacy service.".into())}
@@ -60,11 +86,11 @@ fn run()->Result<(),String>{
  let digest=binding.digest().map_err(|_|"Drain binding unavailable")?;
  let route_digest=routes.route_digest().to_owned();
  let consent=format!("{:x}",Sha256::digest(format!("production-activate-v1\n{digest}\n{route_digest}\n{}",policy.digest()).as_bytes()));
- let standing_config=match a.get(11){Some(path)=>match StandingAuthorization::load(Path::new(path),&routes,&policy){Ok(v)=>Some(v),Err(_)=>{println!("Standing authorization expired or unavailable. Manual review remains available.");None}},None=>None};
- if a[0]=="resume"&&standing_config.is_some(){
+ let standing_config=if generation_mode{None}else{match a.get(11){Some(path)=>match StandingAuthorization::load(Path::new(path),&routes,&policy){Ok(v)=>Some(v),Err(_)=>{println!("Standing authorization expired or unavailable. Manual review remains available.");None}},None=>None}};
+ if resume_mode&&(standing_config.is_some()||generation.is_some()){
   // A local TTY invocation of the registered resume command is the owner action.
   // A previously confirmed native receipt and exact intact fence are mandatory.
-  println!("Resuming the previously verified Bridge with its existing standing authorization.");
+  if generation_mode{println!("Resuming the owner-reviewed registered generation.");}else{println!("Resuming the previously verified Bridge with its existing standing authorization.");}
  }else{
  println!("Rust background Bridge ready for local review.\nLegacy service drained and restart fenced.\nRoute digest: {route_digest}\nHistory: {}\nType ACTIVATE {consent} to start the native worker. Enter cancels.",history.sha256);
  print!("> ");io::stdout().flush().map_err(|_|"Terminal unavailable")?;
@@ -94,7 +120,7 @@ fn run()->Result<(),String>{
  // Existing launcher arguments and Docs-only behavior remain unchanged.
  let ingress=match a.get(12){Some(root)=>Some(eclipse_bridge_rust_experiment::https_ingress::Ingress::open(Path::new(root),&routes,&policy).map_err(|_|"Direct ingress root refused")?),None=>None};
  if ingress.is_some(){println!("Owner-enrolled HTTPS ingress enabled; same registered worker and queue.");}
- let registry_path=profile_parent.map(|p|p.join("registered-recipes.json"));
+ let registry_path=if generation_mode{Some(Path::new(&a[17]).to_path_buf())}else{profile_parent.map(|p|p.join("registered-recipes.json"))};
  while !STOP.load(Ordering::Acquire){
   let ingress_stamp=ingress.as_ref().and_then(|v|v.wake_stamp().ok());
   drain.assert_fence_intact().map_err(|e|e.code())?;
@@ -112,7 +138,7 @@ fn run()->Result<(),String>{
     let attempt=(||->Result<(),String>{
      // One grant immediately before dispatch. Waiting behind a slow profiled
      // command must not consume the next provider's authorization lifetime.
-     { let mut q=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(v)=>v,Err(_)=>return Ok(())};
+     { let Some(mut q)=production_controller::open_review_for_worker(&paths,&routes,&policy,generation.as_ref()).map_err(|e|format!("Review generation refused: {e:?}"))? else{return Ok(())};
        if !q.list_approved().map_err(|e|format!("Standing queue inventory: {e:?}"))?.is_empty(){return Ok(())} }
      for offset in 0..2{
       let i=(next_provider+offset)%2;let p=[Protocol::Chatgpt,Protocol::Gemini][i];
@@ -128,9 +154,9 @@ fn run()->Result<(),String>{
       // Receipt-only candidates include manual IDs and run_rust. They may
       // match an already verified direct receipt, never grant permission.
       // The separate standing vector is the ONLY automatic intake source.
-      production_controller::note_docs_candidates(&paths,&routes,inventories.receipt_candidates()).map_err(|_|"Docs fallback inventory unavailable")?;
+      if let Some(selected)=generation.as_ref(){production_controller::note_docs_candidates_generation(&paths,&routes,&scope,&history,selected,inventories.receipt_candidates())}else{production_controller::note_docs_candidates(&paths,&routes,inventories.receipt_candidates())}.map_err(|_|"Docs fallback inventory unavailable")?;
       let pending=inventories.into_standing_candidates();
-      let mut queue=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(q)=>q,Err(e)=>{eprintln!("Standing queue retry: {e:?}");continue}};
+      let Some(mut queue)=production_controller::open_review_for_worker(&paths,&routes,&policy,generation.as_ref()).map_err(|e|format!("Review generation refused: {e:?}"))? else{continue};
       let mut granted=false;for request in pending{
        let allowed=if matches!(request.action,eclipse_bridge_rust_experiment::protocol::extended::ExtendedAction::RunRegistered{..}){
         match registry.as_ref(){Some(r)=>match queue.approve_registered_standing(r,&request){Ok(v)=>v,Err(e)=>{eprintln!("Registered standing review refused: {e:?}");false}},None=>false}
@@ -150,11 +176,14 @@ fn run()->Result<(),String>{
    }
   }
   let cycle_started=std::time::Instant::now();
-  let (cycle_result,cycle_timing)=production_controller::cycle_with_https_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),|proof|{
+  let load_profile=|proof:&eclipse_bridge_rust_experiment::production_review::BackgroundProof|{
    match proof.profile_digest(){None=>Ok(None),Some(d)=>{let parent=a.get(10).ok_or(Error::Profile)?;
     let p=Path::new(parent).join(if proof.request().protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
     ProfileRunner::open(&p,proof.doc_id(),d).and_then(|v|v.reviewed_profile()).map(Some).map_err(|_|Error::Profile)}}
-  });
+  };
+  let (cycle_result,cycle_timing)=if let Some(selected)=generation.as_ref(){
+   production_controller::cycle_with_generation_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),selected,load_profile)
+  }else{production_controller::cycle_with_https_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),load_profile)};
   let confirmed=matches!(cycle_result,Ok(Cycle::Delivered|Cycle::Recovered|Cycle::DirectReady));
   if confirmed{cadence.delivered(origin.elapsed());}
   if intake_granted||intake_failed||!matches!(cycle_result,Ok(Cycle::Idle)){
@@ -176,7 +205,7 @@ fn run()->Result<(),String>{
    Err(e)=>return Err(format!("Bridge stopped safely: {e:?}. Legacy hold retained.")),
   }
   if failures==0 {
-    if let Ok(current)=production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy){
+    if let Ok(current)=if let Some(selected)=generation.as_ref(){production_controller::dashboard_snapshot_generation(&paths,&routes,&scope,&history,selected)}else{production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy)}{
       if dashboard.as_ref()!=Some(&current){print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));dashboard=Some(current);}
     }
   }

@@ -65,7 +65,8 @@ struct ParityPolicy{schema_version:u8,route_digest:String,root_policy_digest:Str
 #[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
 struct RegisteredOnly{registry_digest:String,recipes:Vec<RegisteredBinding>}
 #[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
-struct RegisteredBinding{provider:String,root_alias:String,profile_digest:String,recipe_digest:String}
+struct RegisteredBinding{provider:String,root_alias:String,profile_digest:String,recipe_digest:String,#[serde(default,skip_serializing_if="Option::is_none")]recipe_id:Option<String>}
+impl RegisteredBinding { fn selector(&self)->&str{self.recipe_id.as_deref().unwrap_or("registered-git-version")} fn matches_request(&self,provider:&str,root_alias:&str,profile:Option<&str>,request:&serde_json::Value)->bool{self.provider==provider&&self.root_alias==root_alias&&Some(self.profile_digest.as_str())==profile&&request["recipe_id"].as_str()==Some(self.selector())&&request["recipe_digest"].as_str()==Some(self.recipe_digest.as_str())} }
 #[derive(Clone,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
 struct ParityPayload{schema_version:u8,provider:String,route_digest:String,root_policy_digest:String,transport_scope_digest:String,registry_digest:Option<String>,profile_digest:Option<String>,root_alias:String,issued_at:u64,expires_at:u64,request:serde_json::Value}
 fn parity_signature_bytes(op:Operation,payload:&str)->String{format!("{PARITY_DOMAIN}\n{}\n{payload}\n",op.name())}
@@ -181,11 +182,12 @@ impl Ingress{
   let roots=self.policy.direct_transport_roots().map_err(|_|Error::Scope)?;
   if let Some(scope)=&p.registered_only{
    decode::<32>(&scope.registry_digest)?;
-   if !(1..=2).contains(&p.rules.len())||scope.recipes.len()!=p.rules.len(){return Err(Error::Scope)}
+   if !(1..=16).contains(&scope.recipes.len())||p.rules.len()>16{return Err(Error::Scope)}
    let mut providers=std::collections::BTreeSet::new();
    for b in &scope.recipes{protocol(&b.provider)?;decode::<32>(&b.recipe_digest)?;decode::<32>(&b.profile_digest)?;
-    if !providers.insert(b.provider.clone())||!p.rules.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str())&&r.actions==["run_registered"]){return Err(Error::Scope)}
+    if !crate::protocol::valid_id(b.selector())||!providers.insert((b.provider.clone(),b.selector().to_owned()))||!p.rules.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str())&&r.actions==["run_registered"]){return Err(Error::Scope)}
    }
+   if p.rules.iter().any(|r|!scope.recipes.iter().any(|b|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str()))){return Err(Error::Scope)}
   }
   let mut keys=std::collections::BTreeMap::new();let mut seen=std::collections::BTreeSet::new();
   for r in &p.rules{
@@ -230,8 +232,8 @@ impl Ingress{
   if let Some(restricted)=&owner.registered_only{
    let registry=registry.ok_or(Error::Scope)?;
    if action!="run_registered"||p.registry_digest.as_deref()!=Some(restricted.registry_digest.as_str())||registry.digest()!=restricted.registry_digest{return Err(Error::Scope)}
-   let expected=restricted.recipes.iter().find(|r|r.provider==p.provider&&r.root_alias==p.root_alias&&Some(r.profile_digest.as_str())==p.profile_digest.as_deref()).ok_or(Error::Scope)?;
-   let enrolled=registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
+   let expected=restricted.recipes.iter().find(|r|r.matches_request(&p.provider,&p.root_alias,p.profile_digest.as_deref(),&p.request)).ok_or(Error::Scope)?;
+   let enrolled=if expected.recipe_id.is_none(){registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?}else{registry.standing_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?.ok_or(Error::Scope)?};
    if enrolled.root_alias!=expected.root_alias||enrolled.profile_digest!=expected.profile_digest||enrolled.recipe_digest!=expected.recipe_digest{return Err(Error::Scope)}
   }else if action=="run_registered"{
    let registry=registry.ok_or(Error::Scope)?;
@@ -274,7 +276,7 @@ impl Ingress{
    let p=protocol(provider)?;if !seen.insert(provider.clone())||decode::<32>(key)?.iter().all(|v|*v==0){return Err(Error::Scope)}
    let exact=registry.https_git_enrollment(p,routes,policy,profile_parent).map_err(|_|Error::Scope)?;
    rules.push(ParityRule{provider:provider.clone(),client_public_key:key.clone(),root_alias:exact.root_alias.clone(),profile_digest:Some(exact.profile_digest.clone()),actions:vec!["run_registered".into()]});
-   recipes.push(RegisteredBinding{provider:provider.clone(),root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest});
+   recipes.push(RegisteredBinding{provider:provider.clone(),root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest,recipe_id:None});
   }
   let n=now()?;Ok(ParityPolicy{schema_version:2,route_digest:routes.route_digest().into(),root_policy_digest:policy.digest().into(),issued_at:n,expires_at:n+duration_hours*3600,rules,registered_only:Some(RegisteredOnly{registry_digest:registry.digest().into(),recipes})})
  }
@@ -286,6 +288,87 @@ impl Ingress{
   let(owner,scope)=self.parity_anchor()?;
   if owner.registered_only.is_none(){return Err(Error::Scope)}
   Ok(serde_json::json!({"scope":owner,"transport_scope_digest":scope,"server_public_key":public_key(&self.server_key()?)}))
+ }
+
+ /// Preview only: verify the precise additive local registry and retain all
+ /// already-bound client pins; no new server/client key or approval created.
+ pub fn preview_registered_generation(&self,candidate_policy:&RootPolicy,prior_registry:&RegisteredRegistry,candidate_registry:&RegisteredRegistry,profile_parent:&Path,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,duration_hours:u64)->R<serde_json::Value>{
+  self.generation_preview_at(candidate_policy,prior_registry,candidate_registry,profile_parent,routes_path,candidate_roots_path,manifest_sha,duration_hours,now()?)
+ }
+ fn generation_preview_at(&self,candidate_policy:&RootPolicy,prior_registry:&RegisteredRegistry,candidate_registry:&RegisteredRegistry,profile_parent:&Path,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,duration_hours:u64,n:u64)->R<serde_json::Value>{
+  decode::<32>(manifest_sha)?;if !(1..=168).contains(&duration_hours)||n>now()?||now()?.saturating_sub(n)>600{return Err(Error::Expired)}
+  prior_registry.verify_additive_coldwatch(candidate_registry,&self.routes,&self.policy,candidate_policy).map_err(|_|Error::Scope)?;
+  let(old,old_digest)=self.parity_anchor()?;let scope=old.registered_only.as_ref().ok_or(Error::Scope)?;
+  if scope.registry_digest!=prior_registry.digest()||old.rules.iter().any(|r|r.actions!=["run_registered"]){return Err(Error::Scope)}
+  let current=self.parity_owner()?;if current.1!=old_digest{return Err(Error::Conflict)}
+  let chat=old.rules.iter().find(|r|r.provider=="chatgpt").ok_or(Error::Scope)?.client_public_key.clone();
+  let mut rules=old.rules.clone();let mut recipes=scope.recipes.clone();
+  for b in &scope.recipes{
+   let exact=candidate_registry.https_generation_enrollment(protocol(&b.provider)?,b.selector(),&self.routes,candidate_policy,profile_parent).map_err(|_|Error::Scope)?;
+   if exact.recipe_digest!=b.recipe_digest||exact.root_alias!=b.root_alias||exact.profile_digest!=b.profile_digest{return Err(Error::Scope)}
+  }
+  for id in ["coldwatch-git-head","coldwatch-git-status","coldwatch-spatial-tracked-files"]{
+   let exact=candidate_registry.https_generation_enrollment(Protocol::Chatgpt,id,&self.routes,candidate_policy,profile_parent).map_err(|_|Error::Scope)?;
+   let rule=ParityRule{provider:"chatgpt".into(),client_public_key:chat.clone(),root_alias:exact.root_alias.clone(),profile_digest:Some(exact.profile_digest.clone()),actions:vec!["run_registered".into()]};
+   if !rules.contains(&rule){rules.push(rule)}
+   recipes.push(RegisteredBinding{provider:"chatgpt".into(),root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest,recipe_id:Some(id.into())});
+  }
+  let expiry=n.checked_add(duration_hours*3600).ok_or(Error::Expired)?.min(candidate_registry.https_expiry());
+  if expiry<=now()?{return Err(Error::Expired)}
+  let renewal=self.transport_renewal_status()?;
+  let horizon=if renewal["enabled"].as_bool()==Some(true)&&renewal["revoked"].as_bool()==Some(false){renewal["standing_expires_at"].as_u64().ok_or(Error::Scope)?.min(candidate_registry.https_expiry())}else{0};
+  let owner=ParityPolicy{schema_version:2,route_digest:old.route_digest,root_policy_digest:candidate_policy.digest().into(),issued_at:n,expires_at:expiry,rules,registered_only:Some(RegisteredOnly{registry_digest:candidate_registry.digest().into(),recipes})};
+  let bytes=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;if bytes.len()>24000{return Err(Error::Capacity)}
+  Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&bytes),"server_public_key":public_key(&self.server_key()?),"prior_scope_digest":old_digest,
+   "generation_manifest_sha":manifest_sha,"duration_hours":duration_hours,"renewal_horizon":horizon,
+   "routes_file_sha":sha(&crate::runtime_profile::read_owner_recipe(routes_path).map_err(|_|Error::Scope)?),
+   "candidate_roots_file_sha":sha(&crate::runtime_profile::read_owner_recipe(candidate_roots_path).map_err(|_|Error::Scope)?)}))
+ }
+ /// Called ONLY by the owner-local guarded release checker AFTER exact
+ /// combined approval. Distinct create-new generation, no old DB mutation.
+ pub fn materialize_registered_generation(&self,new_root:&Path,candidate_policy:&RootPolicy,prior_registry:&RegisteredRegistry,candidate_registry:&RegisteredRegistry,profile_parent:&Path,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,preview:&serde_json::Value)->R<serde_json::Value>{
+  if new_root==self.root||new_root.exists(){return Err(Error::Conflict)}
+  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+  let duration=preview["duration_hours"].as_u64().ok_or(Error::Malformed)?;
+  if self.generation_preview_at(candidate_policy,prior_registry,candidate_registry,profile_parent,routes_path,candidate_roots_path,manifest_sha,duration,owner.issued_at)?!=*preview{return Err(Error::Conflict)}
+  let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:candidate_registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
+  let pkcs8=crate::runtime_profile::read_owner_recipe(&self.root.join("server-key.pk8")).map_err(|_|Error::Scope)?;
+  Self::init_with_key(new_root,&self.routes,candidate_policy,&disabled,&pkcs8)?;
+  let bytes=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;
+  write_private(&new_root.join("owner-v2.json"),&bytes)?;File::open(new_root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  let active=Self::open(new_root,&self.routes,candidate_policy)?;
+  if !active.registered_only_mode()?||public_key(&active.server_key()?)!=preview["server_public_key"].as_str().ok_or(Error::Scope)?{return Err(Error::Scope)}
+  let mut setup=active.registered_only_public_setup()?;
+  let horizon=preview["renewal_horizon"].as_u64().ok_or(Error::Malformed)?;
+  if horizon>now()?{
+   let renewal=renewal::install_generation_renewal(&active,routes_path,candidate_roots_path,horizon)?;
+   setup["transport_renewal"]=renewal["transport_renewal"].clone();
+  }
+  let body=serde_json::json!({"schema_version":1,"prior_scope_digest":preview["prior_scope_digest"],"new_scope_digest":setup["transport_scope_digest"],"generation_manifest_sha":manifest_sha,"server_public_key":setup["server_public_key"]});
+  let raw=serde_json::to_string(&body).map_err(|_|Error::Malformed)?;
+  let signature=hex(active.server_key()?.sign(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{raw}\n").as_bytes()).as_ref());
+  setup["generation_rebind"]=serde_json::json!({"body":body,"signature":signature});
+  write_private(&new_root.join("generation-public-setup.json"),&serde_json::to_vec(&setup).map_err(|_|Error::Malformed)?)?;
+  File::open(new_root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  Ok(setup)
+ }
+
+ /// Startup and service bind must use the exact owner-materialized signed
+ /// generation descriptor, never a caller-supplied alternate setup.
+ pub fn verify_active_generation(&self,prior:&Ingress,manifest_sha:&str,candidate_registry:&RegisteredRegistry)->R<()>{
+  if self.root==prior.root{return Err(Error::Scope)}
+  let stored=crate::runtime_profile::read_owner_recipe(&self.root.join("generation-public-setup.json")).map_err(|_|Error::Scope)?;
+  let setup:serde_json::Value=serde_json::from_slice(&stored).map_err(|_|Error::Malformed)?;
+  let active=self.registered_only_public_setup()?;
+  let old=prior.registered_only_public_setup()?;
+  for field in ["scope","transport_scope_digest","server_public_key"]{if setup[field]!=active[field]{return Err(Error::Conflict)}}
+  if setup["scope"]["registered_only"]["registry_digest"].as_str()!=Some(candidate_registry.digest()){return Err(Error::Scope)}
+  verify_generation_rebind(&old,&setup,manifest_sha)?;
+  let(_,digest)=self.parity_owner()?;
+  if setup["transport_scope_digest"].as_str()!=Some(digest.as_str()){return Err(Error::Scope)}
+  let status=self.transport_renewal_status()?;
+  if setup.get("transport_renewal").is_some()&&(status["enabled"].as_bool()!=Some(true)||status["transport_renewal"]!=setup["transport_renewal"]){return Err(Error::Scope)}
+  Ok(())
  }
  pub fn enroll_registered_only(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,profile_parent:&Path,clients:&[(String,String)],duration_hours:u64)->R<serde_json::Value>{
   if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::Scope)}
@@ -378,6 +461,42 @@ impl Ingress{
    (format!("{:x}",h.finalize()),ids)
   };
   if self.identity()?!=root_identity{return Err(Error::Scope)}Ok(result)
+ }
+
+ /// Verify an already-authenticated current-generation status request against
+ /// the immutable old encrypted proposal and its independently retained proof.
+ /// Never grants approval, submits an old envelope, or uses an expired lease
+ /// to authorize a new action. Only the caller's new signed STATUS is current.
+ pub(crate) fn authenticate_retained_status(&self,active:&Ingress,validated:&ValidatedRequest,proof:&BackgroundProof)->R<()>{
+  if !validated.parity||!validated.registered_only||self.root==active.root||self.routes.route_digest()!=active.routes.route_digest(){return Err(Error::Scope)}
+  if public_key(&self.server_key()?)!=public_key(&active.server_key()?){return Err(Error::Scope)}
+  let current=canonical_parity(&validated.envelope.payload_json)?;
+  let (current_owner,current_digest)=active.parity_owner()?;
+  if current_owner.registered_only.is_none()||current.transport_scope_digest!=current_digest||current.route_digest!=current_owner.route_digest||
+     current.root_policy_digest!=current_owner.root_policy_digest||current.expires_at<=now()?{return Err(Error::Scope)}
+  let current_key=active.parity_client_pin(&current.provider)?;
+  UnparsedPublicKey::new(&ED25519,decode::<32>(&current_key)?).verify(parity_signature_bytes(Operation::Status,&validated.envelope.payload_json).as_bytes(),&decode::<64>(&validated.envelope.signature)?).map_err(|_|Error::Authentication)?;
+  let (old_owner,old_digest)=self.parity_anchor()?;
+  let old_scope=old_owner.registered_only.as_ref().ok_or(Error::Scope)?;
+  let r=validated.request();
+  let c=self.db_mode(true)?;
+  let (provider,fp,raw,expiry):(String,String,String,u64)=c.query_row("SELECT provider,fingerprint,envelope,expires_at FROM proposals WHERE id=?1",[&r.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(db)?;
+  let archived:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
+  let old=canonical_parity(&archived.payload_json)?;
+  if old.provider!=current.provider||provider!=current.provider||fp!=r.fingerprint||expiry!=old.expires_at||
+     old.request!=current.request||old.root_alias!=current.root_alias||old.profile_digest!=current.profile_digest||
+     old.route_digest!=old_owner.route_digest||old.root_policy_digest!=old_owner.root_policy_digest||
+     old.transport_scope_digest!=old_digest||old.registry_digest.as_deref()!=Some(old_scope.registry_digest.as_str())||
+     old.expires_at<=old.issued_at||old.expires_at-old.issued_at>60||old.issued_at<old_owner.issued_at||
+     !old_scope.recipes.iter().any(|b|b.matches_request(&old.provider,&old.root_alias,old.profile_digest.as_deref(),&old.request)){return Err(Error::Scope)}
+  let old_key=old_owner.rules.iter().find(|rule|rule.provider==old.provider&&rule.root_alias==old.root_alias&&rule.profile_digest==old.profile_digest&&rule.actions==["run_registered"]).ok_or(Error::Scope)?;
+  if old_key.client_public_key!=current_key{return Err(Error::Authentication)}
+  UnparsedPublicKey::new(&ED25519,decode::<32>(&old_key.client_public_key)?).verify(parity_signature_bytes(Operation::Submit,&archived.payload_json).as_bytes(),&decode::<64>(&archived.signature)?).map_err(|_|Error::Authentication)?;
+  let req=extended::parse_review_transport_request(protocol(&old.provider)?,&old.request.to_string()).map_err(|_|Error::Malformed)?;
+  if &req!=r||proof.request()!=r||proof.doc_id()!=self.routes.doc_for(r.protocol)||proof.route_digest()!=old.route_digest||
+     proof.root_policy_digest()!=old.root_policy_digest||proof.root_alias()!=old.root_alias||proof.profile_digest()!=old.profile_digest.as_deref()||
+     proof.registered_registry_digest()!=old.registry_digest.as_deref(){return Err(Error::Scope)}
+  Ok(())
  }
  pub fn contains(&self,r:&ExtendedRequest)->R<bool>{Ok(self.proposal_presence(r)?!=ProposalPresence::Absent)}
  /// Scheduling hint only, not admission/authentication. A fresh direct inbox
@@ -518,12 +637,16 @@ impl Ingress{
   Ok(())
  }
  fn init(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,owner:&OwnerPolicy)->R<()>{
+  let pkcs8=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_|Error::Storage)?;
+  Self::init_with_key(root,routes,policy,owner,pkcs8.as_ref())
+ }
+ fn init_with_key(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,owner:&OwnerPolicy,pkcs8:&[u8])->R<()>{
+  Ed25519KeyPair::from_pkcs8(pkcs8).map_err(|_|Error::Scope)?;
   private_dir(root.parent().ok_or(Error::Scope)?)?;
   if !root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("rust-https-ingress-")){return Err(Error::Scope)}
   fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Storage)?;Self::check_root(root)?;
   write_private(&root.join("owner.json"),&serde_json::to_vec(owner).map_err(|_|Error::Malformed)?)?;
-  let pkcs8=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_|Error::Storage)?;
-  write_private(&root.join("server-key.pk8"),pkcs8.as_ref())?;write_private(&root.join(DB),b"")?;
+  write_private(&root.join("server-key.pk8"),pkcs8)?;write_private(&root.join(DB),b"")?;
   let value=Self{root:root.into(),routes:routes.clone(),policy:policy.clone()};
   let c=Connection::open_with_flags(root.join(DB),OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(db)?;
   c.pragma_update(None,"application_id",APP).map_err(db)?;
@@ -674,8 +797,7 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
   let r=extended::parse_review_transport_request(protocol(provider)?,&request.to_string()).map_err(|_|Error::Malformed)?;
   let action=parity_action(&r)?;if !rule.actions.iter().any(|a|a==action){return Err(Error::Scope)}
   if let Some(restricted)=&owner.registered_only{
-   let exact=restricted.recipes.iter().find(|r|r.provider==provider&&r.root_alias==root_alias&&Some(r.profile_digest.as_str())==profile).ok_or(Error::Scope)?;
-   if action!="run_registered"||registry_digest!=Some(restricted.registry_digest.as_str())||request["recipe_id"]!="registered-git-version"||request["recipe_digest"].as_str()!=Some(exact.recipe_digest.as_str()){return Err(Error::Scope)}
+   if action!="run_registered"||!r.id.starts_with("auto-")||registry_digest!=Some(restricted.registry_digest.as_str())||!restricted.recipes.iter().any(|b|b.matches_request(provider,root_alias,profile,request)){return Err(Error::Scope)}
   }else if action=="run_registered"{decode::<32>(registry_digest.ok_or(Error::Scope)?)?;}else if registry_digest.is_some(){return Err(Error::Scope)}
   let n=now()?;let expiry=renewal::client_expiry(setup,&owner,scope,n)?;
   let p=serde_json::json!({"schema_version":2,"provider":provider,"route_digest":owner.route_digest,"root_policy_digest":owner.root_policy_digest,
@@ -685,6 +807,27 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
  }
 /// Bind a public-only owner-signed renewal certificate to an existing exact
 /// client setup. No signing key or secret is included, no network action.
+
+ /// Verify a signed generation transition using the already pinned server
+ /// key and independently supplied owner-reviewed manifest digest.
+ pub fn verify_generation_rebind(prior:&serde_json::Value,next:&serde_json::Value,manifest_sha:&str)->R<()>{
+  decode::<32>(manifest_sha)?;
+  let old:ParityPolicy=serde_json::from_value(prior["scope"].clone()).map_err(|_|Error::Malformed)?;
+  let new:ParityPolicy=serde_json::from_value(next["scope"].clone()).map_err(|_|Error::Malformed)?;
+  let old_digest=sha(&serde_json::to_vec(&old).map_err(|_|Error::Malformed)?);
+  let new_digest=sha(&serde_json::to_vec(&new).map_err(|_|Error::Malformed)?);
+  let pin=prior["server_public_key"].as_str().ok_or(Error::Scope)?;
+  if old.registered_only.is_none()||new.registered_only.is_none()||old_digest==new_digest||old.route_digest!=new.route_digest||
+   prior["transport_scope_digest"].as_str()!=Some(old_digest.as_str())||next["transport_scope_digest"].as_str()!=Some(new_digest.as_str())||next["server_public_key"].as_str()!=Some(pin){return Err(Error::Scope)}
+  if old.rules.iter().any(|r|!new.rules.contains(r))||new.rules.iter().any(|r|r.actions!=["run_registered"]||!old.rules.iter().any(|o|o.provider==r.provider&&o.client_public_key==r.client_public_key)){return Err(Error::Scope)}
+  let expected=serde_json::json!({"schema_version":1,"prior_scope_digest":old_digest,"new_scope_digest":new_digest,"generation_manifest_sha":manifest_sha,"server_public_key":pin});
+  let cert=&next["generation_rebind"];
+  if cert["body"]!=expected{return Err(Error::Scope)}
+  let raw=serde_json::to_string(&expected).map_err(|_|Error::Malformed)?;
+  UnparsedPublicKey::new(&ED25519,decode::<32>(pin)?).verify(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{raw}\n").as_bytes(),&decode::<64>(cert["signature"].as_str().ok_or(Error::Malformed)?)?).map_err(|_|Error::Authentication)?;
+  if let Some(cert)=next.get("transport_renewal"){renewal::bind_client(next,cert,now()?)?;}
+  Ok(())
+ }
 pub fn bind_transport_renewal(setup:&serde_json::Value,certificate:&serde_json::Value)->R<serde_json::Value>{renewal::bind_client(setup,certificate,now()?)}
 /// Caller must supply a freshly verified exact Docs state. The planner cannot
 /// query Docs or send anything, and never treats a timeout as nonexecution.
@@ -719,5 +862,66 @@ mod client_tests{
   assert_eq!(fallback(&verify_response(&public_key(&key),&payload,&sign("running")).unwrap(),DocsState::VerifiedAbsent),Fallback::Wait);
   assert_eq!(fallback(&verify_response(&public_key(&key),&payload,&sign("hold")).unwrap(),DocsState::VerifiedAbsent),Fallback::Review);
   let mut bad=p.clone();bad["provider"]=serde_json::json!("gemini");assert!(verify_response(&public_key(&key),&bad.to_string(),&sign("accepted")).is_err());
+ }
+}
+#[cfg(test)]
+mod registered_selector_tests{
+ use super::*;
+ #[test] fn signed_generation_rebind_rejects_wrong_manifest_or_pin(){
+  let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+  let key=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();
+  let public=public_key(&key);let n=now().unwrap();let manifest="e".repeat(64);
+  let old=ParityPolicy{schema_version:2,route_digest:"a".repeat(64),root_policy_digest:"b".repeat(64),issued_at:n,expires_at:n+600,
+   rules:vec![ParityRule{provider:"chatgpt".into(),client_public_key:public.clone(),root_alias:"fixture-root".into(),profile_digest:Some("c".repeat(64)),actions:vec!["run_registered".into()]}],
+   registered_only:Some(RegisteredOnly{registry_digest:"d".repeat(64),recipes:vec![RegisteredBinding{provider:"chatgpt".into(),root_alias:"fixture-root".into(),profile_digest:"c".repeat(64),recipe_digest:"f".repeat(64),recipe_id:None}]})};
+  let old_digest=sha(&serde_json::to_vec(&old).unwrap());
+  let mut new=old.clone();new.root_policy_digest="1".repeat(64);new.registered_only.as_mut().unwrap().registry_digest="2".repeat(64);
+  let new_digest=sha(&serde_json::to_vec(&new).unwrap());
+  let before=serde_json::json!({"scope":old,"transport_scope_digest":old_digest,"server_public_key":public});
+  let body=serde_json::json!({"schema_version":1,"prior_scope_digest":old_digest,"new_scope_digest":new_digest,"generation_manifest_sha":manifest,"server_public_key":public});
+  let text=serde_json::to_string(&body).unwrap();
+  let signature=hex(key.sign(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{text}\n").as_bytes()).as_ref());
+  let next=serde_json::json!({"scope":new,"transport_scope_digest":new_digest,"server_public_key":public,"generation_rebind":{"body":body,"signature":signature}});
+  assert!(verify_generation_rebind(&before,&next,&manifest).is_ok());
+  assert!(verify_generation_rebind(&before,&next,&"0".repeat(64)).is_err());
+  let mut tampered=next.clone();tampered["generation_rebind"]["signature"]="0".repeat(128).into();
+  assert!(verify_generation_rebind(&before,&tampered,&manifest).is_err());
+  tampered=next.clone();tampered["server_public_key"]="0".repeat(64).into();
+  assert!(verify_generation_rebind(&before,&tampered,&manifest).is_err());
+ }
+
+ #[test] fn legacy_binding_keeps_exact_serialization_and_git_only(){
+  let legacy=r#"{"provider":"chatgpt","root_alias":"fixture-root","profile_digest":"p","recipe_digest":"d"}"#;
+  let binding:RegisteredBinding=serde_json::from_str(legacy).unwrap();
+  assert_eq!(serde_json::to_string(&binding).unwrap(),legacy);
+  let mut r=serde_json::json!({"recipe_id":"registered-git-version","recipe_digest":"d"});
+  assert!(binding.matches_request("chatgpt","fixture-root",Some("p"),&r));
+  r["recipe_id"]="coldwatch-status".into();
+  assert!(!binding.matches_request("chatgpt","fixture-root",Some("p"),&r));
+ }
+ #[test] fn exact_new_selector_signer_rejects_other_actions_and_scope(){
+  let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+  let key=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();
+  let n=now().unwrap();
+  let prof="a".repeat(64);let registry="b".repeat(64);
+  let digest="c".repeat(64);let other="d".repeat(64);
+  let owner=ParityPolicy{schema_version:2,route_digest:"e".repeat(64),root_policy_digest:"f".repeat(64),issued_at:n,expires_at:n+120,
+   rules:vec![ParityRule{provider:"chatgpt".into(),client_public_key:public_key(&key),root_alias:"coldwatch-root".into(),profile_digest:Some(prof.clone()),actions:vec!["run_registered".into()]}],
+   registered_only:Some(RegisteredOnly{registry_digest:registry.clone(),recipes:vec![
+    RegisteredBinding{provider:"chatgpt".into(),root_alias:"coldwatch-root".into(),profile_digest:prof.clone(),recipe_digest:digest.clone(),recipe_id:Some("coldwatch-status".into())},
+    RegisteredBinding{provider:"chatgpt".into(),root_alias:"coldwatch-root".into(),profile_digest:prof.clone(),recipe_digest:other.clone(),recipe_id:Some("coldwatch-version".into())}
+   ]})};
+  let setup=serde_json::json!({"scope":owner,"transport_scope_digest":sha(&serde_json::to_vec(&owner).unwrap()),"server_public_key":public_key(&key)});
+  let r=serde_json::json!({"id":"auto-coldwatch-check","action":"run_registered","recipe_id":"coldwatch-status","recipe_digest":digest,"device_requirement":"background"});
+  let sign=|r:&serde_json::Value|sign_parity(&setup,&key,"chatgpt","coldwatch-root",Some(&prof),Some(&registry),r,Operation::Submit);
+  assert!(sign(&r).is_ok());let mut wrong=r.clone();wrong["recipe_id"]="coldwatch-version".into();assert!(sign(&wrong).is_err());
+  wrong["recipe_digest"]=other.into();assert!(sign(&wrong).is_ok());
+  wrong["recipe_id"]="unknown".into();assert!(sign(&wrong).is_err());
+  wrong=r.clone();wrong["id"]="manual-check".into();assert!(sign(&wrong).is_err());
+  let run=serde_json::json!({"id":"auto-coldwatch-check","action":"run","cwd":".","script":"git status","timeout_seconds":5,"device_requirement":"background"});
+  assert!(sign(&run).is_err());
+  assert!(sign_parity(&setup,&key,"gemini","coldwatch-root",Some(&prof),Some(&registry),&r,Operation::Submit).is_err());
+  assert!(sign_parity(&setup,&key,"chatgpt","fixture-root",Some(&prof),Some(&registry),&r,Operation::Submit).is_err());
+  assert!(sign_parity(&setup,&key,"chatgpt","coldwatch-root",Some(&prof),Some(&"0".repeat(64)),&r,Operation::Submit).is_err());
  }
 }

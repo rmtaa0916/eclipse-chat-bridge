@@ -180,6 +180,14 @@ impl ProductionGate{
   if ids.len()>256{return Err(Error::ReceiptMismatch)}
   Ok(ids)
  }
+ /// Shared gate terminal/abandoned identity inventory for strict two-generation
+ /// release verification; every record must have its exact retained proof.
+ pub(crate) fn generation_receipt_ids(&self)->Result<std::collections::BTreeSet<String>>{
+  self.check_root()?;let mut s=self.inner.conn.prepare("SELECT id FROM requests WHERE state IN ('COMPLETED','FAILED','ABANDONED_HOLD') ORDER BY id LIMIT 1025")?;
+  let mut ids=std::collections::BTreeSet::new();
+  for row in s.query_map([],|r|r.get::<_,String>(0))?{if !ids.insert(row?)||ids.len()>1024{return Err(Error::ReceiptMismatch)}}
+  Ok(ids)
+ }
  pub(crate) fn reviewed_abandoned_count(&self)->Result<usize>{
   self.check_root()?;Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state='ABANDONED_HOLD'",[],|r|r.get(0))?)
  }

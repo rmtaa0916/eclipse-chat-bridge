@@ -1,0 +1,41 @@
+name: Guarded exact Coldwatch generation worker routing
+on:
+  push:
+    branches: [experiment/coldwatch-generation-worker-wiring-20261225]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Exact generation scope, guarded queue and retained identities
+        working-directory: rust-experiment
+        run: |
+          cargo test --locked --lib additive_
+          cargo test --locked --lib generation_manifest_binds
+          cargo test --locked --lib https_and_docs_share_exact_registered_approval_permit_and_receipt
+      - name: Existing HTTPS admission, hold and signed rebind
+        working-directory: rust-experiment
+        run: |
+          cargo test --locked --lib encrypted_registered_only_exact_dispatch_and_negative_actions
+          cargo test --locked --lib abandoned_registered
+          cargo test --locked --lib generation_rebind
+      - name: Compile both workers and guarded owner tools
+        working-directory: rust-experiment
+        run: cargo check --locked --bin production_registered_enroll --bin production_bridge_visual --bin production_background_worker --bin production_registered_release_check --bin https_ingress_server

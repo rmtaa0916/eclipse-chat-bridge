@@ -246,6 +246,30 @@ impl RegisteredRegistry{
   runner.verify_reviewed_tool_hash("git")?;
   Ok(checked)
  }
+
+ /// Existing registry rule plus the exact installed reviewed Git executable.
+ /// The caller must independently verify additive candidate registry scope.
+ pub(crate) fn https_generation_enrollment(&self,p:crate::protocol::Protocol,recipe_id:&str,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,profile_parent:&Path)->Result<RegisteredRule>{
+  self.exact_live(routes,policy)?;
+  if !matches!(recipe_id,"registered-git-version"|"coldwatch-git-head"|"coldwatch-git-status"|"coldwatch-spatial-tracked-files"){return Err(Error::GrantMismatch)}
+  if recipe_id=="registered-git-version"{return self.https_git_enrollment(p,routes,policy,profile_parent)}
+  if p!=crate::protocol::Protocol::Chatgpt{return Err(Error::GrantMismatch)}
+  let rule=self.file.rules.iter().find(|r|r.protocol().ok()==Some(p)&&r.recipe_id==recipe_id).ok_or(Error::GrantMismatch)?;
+  let req=crate::protocol::extended::parse_review_transport_request(p,&serde_json::json!({"id":"auto-https-enrollment-check","action":"run_registered","recipe_id":rule.recipe_id,"recipe_digest":rule.recipe_digest,"device_requirement":"background"}).to_string()).map_err(|_|Error::InvalidRequest)?;
+  let checked=self.standing_scope(&req,routes,policy)?.ok_or(Error::GrantMismatch)?;
+  let recipe=checked.load_recipe()?;
+  let (argv,timeout):(&[&str],u64)=match recipe_id{
+   "coldwatch-git-head"=>(&["--no-optional-locks","--no-pager","rev-parse","--verify","HEAD"],5),
+   "coldwatch-git-status"=>(&["--no-optional-locks","--no-pager","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","status","--porcelain=v1","--untracked-files=no","--ignore-submodules=all"],10),
+   "coldwatch-spatial-tracked-files"=>(&["--no-optional-locks","--no-pager","ls-files","--","webapp/coldwatch/spatial"],5),
+   _=>return Err(Error::GrantMismatch)
+  };
+  if checked.root_alias!="coldwatch"||recipe.initial.tool!="git"||recipe.initial.cwd!="."||recipe.initial.timeout_seconds!=timeout||recipe.initial.argv.iter().map(String::as_str).ne(argv.iter().copied()){return Err(Error::GrantMismatch)}
+  let runner=ProfileRunner::open(&profile_parent.join("rust-runtime-chatgpt"),routes.doc_for(p),&checked.profile_digest)?;
+  runner.production_recipe_scope(policy,&checked.root_alias,&recipe.initial.request("https-enrollment-check")?)?;
+  runner.verify_reviewed_tool_hash("git")?;
+  Ok(checked)
+ }
  pub(crate) fn https_expiry(&self)->u64{self.file.expires_at}
  pub(crate) fn recipe_for_proof(&self,proof:&crate::production_review::BackgroundProof,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<OwnerRecipe>{
   let r=proof.request();
@@ -348,6 +372,21 @@ mod tests{
   let a=root.join("prior-registry.json");let b=root.join("candidate-registry.json");write_json(&a,&registry(&old_policy,vec![prior_rule],now+600));write_json(&b,&registry(&new_policy,new_rules.clone(),now+500));
   let prior=RegisteredRegistry::load(&a,&routes,&old_policy).unwrap();let candidate=RegisteredRegistry::load(&b,&routes,&new_policy).unwrap();
   assert_eq!(prior.verify_additive_coldwatch(&candidate,&routes,&old_policy,&new_policy).unwrap(),profile);
+  // Production generation queue uses the exact candidate registry and
+  // retained identity set; ordinary opening cannot bypass either.
+  let qroot=root.join("rust-prod-review-generation-coldwatch");
+  crate::production_review::ApprovalQueue::create_generation_candidate(&qroot,&routes,&new_policy).unwrap();
+  assert!(crate::production_review::ApprovalQueue::open(&qroot,&routes,&new_policy).is_err());
+  let mut retired=crate::production_review::RetiredIdentities::default();retired.request_ids.insert("auto-retired-coldwatch-fixture".into());
+  let mut q=crate::production_review::ApprovalQueue::open_generation(&qroot,&routes,&new_policy,retired,&candidate).unwrap();
+  let digest=new_rules[1]["recipe_digest"].as_str().unwrap();
+  let selector=|id:&str,recipe:&str,digest:&str|crate::protocol::extended::parse_review_transport_request(crate::protocol::Protocol::Chatgpt,&json!({"id":id,"action":"run_registered","recipe_id":recipe,"recipe_digest":digest,"device_requirement":"background"}).to_string()).unwrap();
+  assert!(!q.approve_registered_standing(&candidate,&selector("auto-retired-coldwatch-fixture","coldwatch-git-head",digest)).unwrap());
+  assert!(!q.approve_registered_standing(&candidate,&selector("auto-unenrolled-coldwatch-fixture","not-enrolled",digest)).unwrap());
+  assert!(q.approve_registered_standing(&candidate,&selector("auto-new-coldwatch-fixture","coldwatch-git-head",digest)).unwrap());
+  assert_eq!(q.list_approved().unwrap().len(),1);
+  drop(q);
+
   let bad=root.join("bad-scope.json");let mut rules=new_rules.clone();rules[0]["root_alias"]=json!("coldwatch");write_json(&bad,&registry(&new_policy,rules,now+500));
   assert!(prior.verify_additive_coldwatch(&RegisteredRegistry::load(&bad,&routes,&new_policy).unwrap(),&routes,&old_policy,&new_policy).is_err());
   let expiry=root.join("bad-expiry.json");write_json(&expiry,&registry(&new_policy,new_rules.clone(),now+601));
