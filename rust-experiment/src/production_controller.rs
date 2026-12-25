@@ -300,11 +300,15 @@ pub(crate) fn held_mode_candidate_allowed(proof:&BackgroundProof,routes:&LocalRe
 /// Explicit opt-in native filesystem cycle for an already owner-enrolled
 /// local issuer. Only Docs approvals are used here; registered-only HTTPS/V3
 /// authority is not silently expanded. Existing ordinary cycle unchanged.
-pub fn cycle_with_native_fs<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
- mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,issuer:&crate::production_native_fs::NativeFsIssuer,load_profile:F)->Result<Cycle>
+pub fn cycle_with_native_fs_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,standing:Option<&StandingAuthorization>,generation:Option<&GenerationReviewSelection>,issuer:&crate::production_native_fs::NativeFsIssuer,load_profile:F)->(Result<Cycle>,CycleTiming)
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>>{
- if !matches!(mode,NativeMode::Production{..}){return Err(Error::Scope)}
- cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,Some(issuer),load_profile,&mut CycleTiming::default())
+ let started=std::time::Instant::now();let mut timing=CycleTiming::default();
+ // Generation-specific native authority is not enrolled by the current
+ // registered-only scope transaction; keep it closed until separate review.
+ if !matches!(mode,NativeMode::Production{..})||generation.is_some(){return (Err(Error::Scope),timing)}
+ let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,standing,None,Some(issuer),load_profile,&mut timing);
+ timing.total_ms=elapsed_ms(started);(result,timing)
 }
 fn cycle_inner<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,standing:Option<&StandingAuthorization>,generation:Option<&GenerationReviewSelection>,native_fs:Option<&crate::production_native_fs::NativeFsIssuer>,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
@@ -384,7 +388,10 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
    else{d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?}
   }};
   timing.prepare_ms=Some(elapsed_ms(prepare_started));let observed_at=std::time::Instant::now();
+  // Native filesystem pilot is Docs-only; registered HTTPS/V3 remains
+  // unchanged. A new transport action scope needs independent enrollment.
   let direct=match(https,registry,mode){
+   _ if native_fs.is_some_and(|i|i.matches_operation(&proof))=>None,
    (Some(ingress),_,NativeMode::Production{..})=>match ingress.observe_any(registry,&proof){Ok(v)=>v,Err(_)=>None},
    _=>None
   };
