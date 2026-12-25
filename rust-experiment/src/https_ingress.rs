@@ -65,7 +65,8 @@ struct ParityPolicy{schema_version:u8,route_digest:String,root_policy_digest:Str
 #[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
 struct RegisteredOnly{registry_digest:String,recipes:Vec<RegisteredBinding>}
 #[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
-struct RegisteredBinding{provider:String,root_alias:String,profile_digest:String,recipe_digest:String}
+struct RegisteredBinding{provider:String,root_alias:String,profile_digest:String,recipe_digest:String,#[serde(default,skip_serializing_if="Option::is_none")]recipe_id:Option<String>}
+impl RegisteredBinding { fn selector(&self)->&str{self.recipe_id.as_deref().unwrap_or("registered-git-version")} fn matches_request(&self,provider:&str,root_alias:&str,profile:Option<&str>,request:&serde_json::Value)->bool{self.provider==provider&&self.root_alias==root_alias&&Some(self.profile_digest.as_str())==profile&&request["recipe_id"].as_str()==Some(self.selector())&&request["recipe_digest"].as_str()==Some(self.recipe_digest.as_str())} }
 #[derive(Clone,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
 struct ParityPayload{schema_version:u8,provider:String,route_digest:String,root_policy_digest:String,transport_scope_digest:String,registry_digest:Option<String>,profile_digest:Option<String>,root_alias:String,issued_at:u64,expires_at:u64,request:serde_json::Value}
 fn parity_signature_bytes(op:Operation,payload:&str)->String{format!("{PARITY_DOMAIN}\n{}\n{payload}\n",op.name())}
@@ -181,11 +182,12 @@ impl Ingress{
   let roots=self.policy.direct_transport_roots().map_err(|_|Error::Scope)?;
   if let Some(scope)=&p.registered_only{
    decode::<32>(&scope.registry_digest)?;
-   if !(1..=2).contains(&p.rules.len())||scope.recipes.len()!=p.rules.len(){return Err(Error::Scope)}
+   if !(1..=16).contains(&scope.recipes.len())||p.rules.len()>16{return Err(Error::Scope)}
    let mut providers=std::collections::BTreeSet::new();
    for b in &scope.recipes{protocol(&b.provider)?;decode::<32>(&b.recipe_digest)?;decode::<32>(&b.profile_digest)?;
-    if !providers.insert(b.provider.clone())||!p.rules.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str())&&r.actions==["run_registered"]){return Err(Error::Scope)}
+    if !crate::protocol::valid_id(b.selector())||!providers.insert((b.provider.clone(),b.selector().to_owned()))||!p.rules.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str())&&r.actions==["run_registered"]){return Err(Error::Scope)}
    }
+   if p.rules.iter().any(|r|!scope.recipes.iter().any(|b|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str()))){return Err(Error::Scope)}
   }
   let mut keys=std::collections::BTreeMap::new();let mut seen=std::collections::BTreeSet::new();
   for r in &p.rules{
@@ -230,8 +232,8 @@ impl Ingress{
   if let Some(restricted)=&owner.registered_only{
    let registry=registry.ok_or(Error::Scope)?;
    if action!="run_registered"||p.registry_digest.as_deref()!=Some(restricted.registry_digest.as_str())||registry.digest()!=restricted.registry_digest{return Err(Error::Scope)}
-   let expected=restricted.recipes.iter().find(|r|r.provider==p.provider&&r.root_alias==p.root_alias&&Some(r.profile_digest.as_str())==p.profile_digest.as_deref()).ok_or(Error::Scope)?;
-   let enrolled=registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
+   let expected=restricted.recipes.iter().find(|r|r.matches_request(&p.provider,&p.root_alias,p.profile_digest.as_deref(),&p.request)).ok_or(Error::Scope)?;
+   let enrolled=if expected.recipe_id.is_none(){registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?}else{registry.standing_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?.ok_or(Error::Scope)?};
    if enrolled.root_alias!=expected.root_alias||enrolled.profile_digest!=expected.profile_digest||enrolled.recipe_digest!=expected.recipe_digest{return Err(Error::Scope)}
   }else if action=="run_registered"{
    let registry=registry.ok_or(Error::Scope)?;
@@ -274,7 +276,7 @@ impl Ingress{
    let p=protocol(provider)?;if !seen.insert(provider.clone())||decode::<32>(key)?.iter().all(|v|*v==0){return Err(Error::Scope)}
    let exact=registry.https_git_enrollment(p,routes,policy,profile_parent).map_err(|_|Error::Scope)?;
    rules.push(ParityRule{provider:provider.clone(),client_public_key:key.clone(),root_alias:exact.root_alias.clone(),profile_digest:Some(exact.profile_digest.clone()),actions:vec!["run_registered".into()]});
-   recipes.push(RegisteredBinding{provider:provider.clone(),root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest});
+   recipes.push(RegisteredBinding{provider:provider.clone(),root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest,recipe_id:None});
   }
   let n=now()?;Ok(ParityPolicy{schema_version:2,route_digest:routes.route_digest().into(),root_policy_digest:policy.digest().into(),issued_at:n,expires_at:n+duration_hours*3600,rules,registered_only:Some(RegisteredOnly{registry_digest:registry.digest().into(),recipes})})
  }
@@ -650,8 +652,7 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
   let r=extended::parse_review_transport_request(protocol(provider)?,&request.to_string()).map_err(|_|Error::Malformed)?;
   let action=parity_action(&r)?;if !rule.actions.iter().any(|a|a==action){return Err(Error::Scope)}
   if let Some(restricted)=&owner.registered_only{
-   let exact=restricted.recipes.iter().find(|r|r.provider==provider&&r.root_alias==root_alias&&Some(r.profile_digest.as_str())==profile).ok_or(Error::Scope)?;
-   if action!="run_registered"||registry_digest!=Some(restricted.registry_digest.as_str())||request["recipe_id"]!="registered-git-version"||request["recipe_digest"].as_str()!=Some(exact.recipe_digest.as_str()){return Err(Error::Scope)}
+   if action!="run_registered"||!r.id.starts_with("auto-")||registry_digest!=Some(restricted.registry_digest.as_str())||!restricted.recipes.iter().any(|b|b.matches_request(provider,root_alias,profile,request)){return Err(Error::Scope)}
   }else if action=="run_registered"{decode::<32>(registry_digest.ok_or(Error::Scope)?)?;}else if registry_digest.is_some(){return Err(Error::Scope)}
   let n=now()?;let expiry=renewal::client_expiry(setup,&owner,scope,n)?;
   let p=serde_json::json!({"schema_version":2,"provider":provider,"route_digest":owner.route_digest,"root_policy_digest":owner.root_policy_digest,
@@ -695,5 +696,44 @@ mod client_tests{
   assert_eq!(fallback(&verify_response(&public_key(&key),&payload,&sign("running")).unwrap(),DocsState::VerifiedAbsent),Fallback::Wait);
   assert_eq!(fallback(&verify_response(&public_key(&key),&payload,&sign("hold")).unwrap(),DocsState::VerifiedAbsent),Fallback::Review);
   let mut bad=p.clone();bad["provider"]=serde_json::json!("gemini");assert!(verify_response(&public_key(&key),&bad.to_string(),&sign("accepted")).is_err());
+ }
+}
+
+#[cfg(test)]
+mod registered_selector_tests{
+ use super::*;
+ #[test] fn legacy_binding_keeps_exact_serialization_and_git_only(){
+  let legacy=r#"{"provider":"chatgpt","root_alias":"fixture-root","profile_digest":"p","recipe_digest":"d"}"#;
+  let binding:RegisteredBinding=serde_json::from_str(legacy).unwrap();
+  assert_eq!(serde_json::to_string(&binding).unwrap(),legacy);
+  let mut r=serde_json::json!({"recipe_id":"registered-git-version","recipe_digest":"d"});
+  assert!(binding.matches_request("chatgpt","fixture-root",Some("p"),&r));
+  r["recipe_id"]="coldwatch-status".into();
+  assert!(!binding.matches_request("chatgpt","fixture-root",Some("p"),&r));
+ }
+ #[test] fn exact_new_selector_signer_rejects_other_actions_and_scope(){
+  let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+  let key=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();
+  let n=now().unwrap();
+  let prof="a".repeat(64);let registry="b".repeat(64);
+  let digest="c".repeat(64);let other="d".repeat(64);
+  let owner=ParityPolicy{schema_version:2,route_digest:"e".repeat(64),root_policy_digest:"f".repeat(64),issued_at:n,expires_at:n+120,
+   rules:vec![ParityRule{provider:"chatgpt".into(),client_public_key:public_key(&key),root_alias:"coldwatch-root".into(),profile_digest:Some(prof.clone()),actions:vec!["run_registered".into()]}],
+   registered_only:Some(RegisteredOnly{registry_digest:registry.clone(),recipes:vec![
+    RegisteredBinding{provider:"chatgpt".into(),root_alias:"coldwatch-root".into(),profile_digest:prof.clone(),recipe_digest:digest.clone(),recipe_id:Some("coldwatch-status".into())},
+    RegisteredBinding{provider:"chatgpt".into(),root_alias:"coldwatch-root".into(),profile_digest:prof.clone(),recipe_digest:other.clone(),recipe_id:Some("coldwatch-version".into())}
+   ]})};
+  let setup=serde_json::json!({"scope":owner,"transport_scope_digest":sha(&serde_json::to_vec(&owner).unwrap()),"server_public_key":public_key(&key)});
+  let r=serde_json::json!({"id":"auto-coldwatch-check","action":"run_registered","recipe_id":"coldwatch-status","recipe_digest":digest,"device_requirement":"background"});
+  let sign=|r:&serde_json::Value|sign_parity(&setup,&key,"chatgpt","coldwatch-root",Some(&prof),Some(&registry),r,Operation::Submit);
+  assert!(sign(&r).is_ok());let mut wrong=r.clone();wrong["recipe_id"]="coldwatch-version".into();assert!(sign(&wrong).is_err());
+  wrong["recipe_digest"]=other.into();assert!(sign(&wrong).is_ok());
+  wrong["recipe_id"]="unknown".into();assert!(sign(&wrong).is_err());
+  wrong=r.clone();wrong["id"]="manual-check".into();assert!(sign(&wrong).is_err());
+  let run=serde_json::json!({"id":"auto-coldwatch-check","action":"run","cwd":".","script":"git status","timeout_seconds":5,"device_requirement":"background"});
+  assert!(sign(&run).is_err());
+  assert!(sign_parity(&setup,&key,"gemini","coldwatch-root",Some(&prof),Some(&registry),&r,Operation::Submit).is_err());
+  assert!(sign_parity(&setup,&key,"chatgpt","fixture-root",Some(&prof),Some(&registry),&r,Operation::Submit).is_err());
+  assert!(sign_parity(&setup,&key,"chatgpt","coldwatch-root",Some(&prof),Some(&"0".repeat(64)),&r,Operation::Submit).is_err());
  }
 }
