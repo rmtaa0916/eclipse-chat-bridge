@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "e8156ea4469afbeb4479ad08a34b4c891ba888ee",
-    "incremental_method": "Add actual native filesystem fixture and unexercised hardlink branch, staged signed adapter/issuer, successor-focused gates and actual preflight blocker, update existing restored capture evidence. Separate actual evidence from staged tests; no private carrier details."
+    "incremental_from": "548580efb1711c71f3ee8f7109c11ded2e2109bf",
+    "incremental_method": "Stable-ID append verified native reusable capability, owner capability, signed typed transport, exact direct receipt ACK, two-generation retained history and linked-worktree preflight evidence. Update prior blocker evidence only with newer observed state; separate staging, actual dependency preparation, remote status-only abandonment and pending live activation. No private request, endpoint, pin, path or carrier records."
   },
   "nodes": [
     {
@@ -1394,7 +1394,7 @@
     {
       "id": "evidence:coldwatch-actual-supervised-capture-restored",
       "type": "evidence",
-      "result": "Actual owner-reviewed dedicated service created and running, capture and logging services running; worker/application startup and upload markers verified. Fresh monitoring record independently confirmed end-to-end in authoritative destination. Existing PRoot classifier reported zero exact and one other-watch candidate, so exact process ownership is not verified; no duplicate or restart attempted. Current service left running. Boot auto-start intentionally disabled and unexpected exit requests stop rather than uncontrolled restart. Subsequent live destination checks confirmed three distinct fresh accepted captures since restoration and separately observed OCR-rejected attempts; successful capture does not guarantee every reading passes OCR. Service remains undisturbed; no broader recovery or uptime claim."
+      "result": "Actual owner-reviewed dedicated service created and running, capture and logging services running; worker/application startup and upload markers verified. Fresh monitoring record independently confirmed end-to-end in authoritative destination. Existing PRoot classifier reported zero exact and one other-watch candidate, so exact process ownership is not verified; no duplicate or restart attempted. Current service left running. Boot auto-start intentionally disabled and unexpected exit requests stop rather than uncontrolled restart. Subsequent live destination checks confirmed three distinct fresh accepted captures since restoration and separately observed OCR-rejected attempts; successful capture does not guarantee every reading passes OCR. Service remains undisturbed; no broader recovery or uptime claim. Latest observed destination evidence remains fresh; no new capture recovery or production restart."
     },
     {
       "id": "component:coldwatch-native-readonly-lineage",
@@ -1435,7 +1435,7 @@
       "paths": [
         "rust-experiment/src/production_controller.rs"
       ],
-      "result": "Staged shared grant issuer f78cb8495c7b892cd615e3099c1366c9eee208da integrates exact native allowance with controller. Focused tests pending at this checkpoint. Existing gate, receipts and no replay boundary remain required."
+      "result": "Staged shared grant issuer f78cb8495c7b892cd615e3099c1366c9eee208da integrates exact native allowance with controller. Focused tests pending at this checkpoint. Existing gate, receipts and no replay boundary remain required. Subsequently exact focused shared-gate tests passed; real native handoff and activation remain pending."
     },
     {
       "id": "evidence:registered-successor-notifications-combined-ci",
@@ -1445,7 +1445,102 @@
     {
       "id": "evidence:registered-successor-tablet-preflight-blocked",
       "type": "evidence",
-      "result": "Actual tablet successor preparation advanced through core and native preflight but stopped at ordinary-checkout requirement. Candidate source/checkout identity cannot be assumed; existing active owner scope remains unchanged. No successful activation or new task capability claimed."
+      "result": "Actual tablet successor preparation advanced through core and native preflight but stopped at ordinary-checkout requirement. Candidate source/checkout identity cannot be assumed; existing active owner scope remains unchanged. No successful activation or new task capability claimed. Linked-worktree guard and actual dependency preparation subsequently advanced; production activation is still not verified."
+    },
+    {
+      "id": "component:owner-reusable-capability-classes",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/bin/owner_capabilities.rs",
+        "rust-experiment/src/owner_capabilities.rs"
+      ],
+      "result": "Owner-local reusable capability enrollment and preflight by approved project scope, provider and typed action class, rather than per-filename or per-command allowlist. Exact signed request, expiration/revocation, existing global gate, receipt and replay controls remain mandatory. Staged, not activated."
+    },
+    {
+      "id": "evidence:owner-reusable-capability-classes-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51771397082",
+      "result": "Exact staged 8183c46089ccd653617f9ec49091714dccdd5f6f: 3 owner capability tests and 1 real Git read-only recipe exact-scope/single-use test passed; owner_capabilities binary cargo check passed. This does not establish live scope enrollment."
+    },
+    {
+      "id": "evidence:android-native-reusable-relative-paths-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51771100147",
+      "result": "Exact bca9dad0dba38c7fe8d4a232c5138dcdecd11f71: 8/8 ARM64 focused adapter tests passed, including multiple safe nested filenames under one unchanged owner policy, typed action revocation, protected path/content refusal, exact signed claim and no-clobber. Test execution 2.04 s; no Android cross-ABI or production authority inference."
+    },
+    {
+      "id": "evidence:android-native-shared-issuer-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51766640708",
+      "result": "Exact f78cb8495c7b892cd615e3099c1366c9eee208da: 1 native filesystem signed shared-gate exact receipt/no replay test and 1 real read/list both-provider receipt recovery test passed; two production binaries cargo check passed. Shared issuer is staged; actual native Android cross-ABI handoff pending."
+    },
+    {
+      "id": "component:typed-native-https-selector",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/https_ingress.rs"
+      ],
+      "result": "Dedicated signed native filesystem selector routes through existing shared registry/gate with exact typed actions rather than arbitrary remote paths or scripts. Remote owner authority not widened automatically. Candidate only."
+    },
+    {
+      "id": "evidence:typed-native-https-selector-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51767786549",
+      "result": "Exact 99824ea06e230ccc68d3ca54e5a7af727f4b3d88: signed native selector/transport/gate test and shared native receipt/no replay test passed, plus worker/dashboard cargo check. Synthetic transport only; no live typed native operation confirmed."
+    },
+    {
+      "id": "component:authenticated-direct-receipt-ack",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/production_dispatch.rs"
+      ],
+      "result": "Direct authenticated delivery ACK is separate from mere terminal status availability. Exact result digest, terminal gate and authenticated receipt witness are required before native cleanup; wrong digest or nonterminal requests refuse. Uncertain effects are held, never replayed."
+    },
+    {
+      "id": "evidence:authenticated-direct-receipt-ack-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51772263565",
+      "result": "Exact 51b516ba4ebe711940ad834e23aef77f811cd5ac: signed selector/gate and native exact receipt/no replay fixtures passed with added authenticated direct delivery ACK/wrong digest/nonterminal denial and exact cleanup coverage; HTTPS client/dashboard cargo check passed. Not activated."
+    },
+    {
+      "id": "component:retained-two-generation-receipt-chain",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/production_dispatch.rs",
+        "rust-experiment/src/production_controller.rs"
+      ],
+      "result": "Two successive signed generations can retain old terminal receipt status routing and fence prior request/grant identities, rather than treating historical receipt visibility as authority to replay. Duplicate request or grant identities rejected. Candidate only; live cutover and retained status verification required."
+    },
+    {
+      "id": "evidence:retained-two-generation-receipt-chain-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51770301736",
+      "result": "Exact 66adfce1c76b8f42391570f991e75882db76e5ff two successive signed-generation tests passed; later exact 3f3539f9e825a4a6677d7975868b500b0333d3f3 chained dashboard qualified read-only status reader, the same two focused tests and two binary checks passed (runs 51768921985 and 51770301736). Tests are successive overlapping evidence, not four independent invariants. No live rebind inferred."
+    },
+    {
+      "id": "evidence:successor-linked-worktree-preflight-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51768190238",
+      "result": "Exact 714f47bea6fc602dea856df8a23124d2ac2b4f21 linked-worktree checkpoint guard and fixed tools/root aliases/selector checks: 7 passed, 1 ignored, relevant five production binaries checked (51768190238). Exact separate prepare-helper a88ed5fde84e390360d4b2ef9d54b3d4d7270a36: 8 focused tests passed (51768263804). Actual dependency stage subsequently passed using existing dependency cache; owner-reviewed production activation not established."
+    },
+    {
+      "id": "evidence:separate-carrier-expired-status-only-ack",
+      "type": "evidence",
+      "result": "An expired status-only handshake in a separate carrier received exact owner-reviewed terminal rejection and authenticated acknowledgement verified remotely. No inner response or execution confirmed; no replay. Remote acknowledgement is not proof that local slot cleanup or generation activation completed. Private request details are deliberately excluded."
+    },
+    {
+      "id": "proposal:typed-reusable-git-clasp-planner",
+      "type": "proposal",
+      "result": "Reusable typed Git and CLASP operation planner staged; owner capability classes and exact per-request receipt chain still required. No live Git/CLASP write or deployment authority inferred."
+    },
+    {
+      "id": "decision:matched-live-transport-comparison-pending",
+      "type": "decision",
+      "result": "No additional paid service or API cost. Equivalent production path latency/throughput/CPU/memory comparison remains pending actual activated and verified command/receipt paths; isolated or non-equivalent workloads cannot establish a matched production benchmark."
     }
   ],
   "edges": [
@@ -2998,6 +3093,116 @@
       "source": "evidence:registered-successor-tablet-preflight-blocked",
       "target": "evidence:registered-successor-notifications-combined-ci",
       "type": "requires"
+    },
+    {
+      "source": "component:owner-reusable-capability-classes",
+      "target": "component:authorization",
+      "type": "refines"
+    },
+    {
+      "source": "component:owner-reusable-capability-classes",
+      "target": "component:owner-registered-recipes",
+      "type": "refines"
+    },
+    {
+      "source": "evidence:owner-reusable-capability-classes-ci",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:android-native-reusable-relative-paths-ci",
+      "target": "component:android-native-signed-spool-enrollment",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:android-native-reusable-relative-paths-ci",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:android-native-shared-issuer-ci",
+      "target": "component:android-native-shared-issuer",
+      "type": "supports"
+    },
+    {
+      "source": "component:typed-native-https-selector",
+      "target": "component:android-native-shared-issuer",
+      "type": "requires"
+    },
+    {
+      "source": "component:typed-native-https-selector",
+      "target": "component:https-registered-only",
+      "type": "refines"
+    },
+    {
+      "source": "evidence:typed-native-https-selector-ci",
+      "target": "component:typed-native-https-selector",
+      "type": "supports"
+    },
+    {
+      "source": "component:authenticated-direct-receipt-ack",
+      "target": "component:https-read-only-status",
+      "type": "refines"
+    },
+    {
+      "source": "component:authenticated-direct-receipt-ack",
+      "target": "component:android-native-signed-spool-enrollment",
+      "type": "constrains"
+    },
+    {
+      "source": "evidence:authenticated-direct-receipt-ack-ci",
+      "target": "component:authenticated-direct-receipt-ack",
+      "type": "supports"
+    },
+    {
+      "source": "component:retained-two-generation-receipt-chain",
+      "target": "component:registered-generation-signed-historical-status-rebind",
+      "type": "refines"
+    },
+    {
+      "source": "component:retained-two-generation-receipt-chain",
+      "target": "component:registered-generation-retired-id-fence",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:retained-two-generation-receipt-chain-ci",
+      "target": "component:retained-two-generation-receipt-chain",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:successor-linked-worktree-preflight-ci",
+      "target": "evidence:registered-successor-tablet-preflight-blocked",
+      "type": "addresses"
+    },
+    {
+      "source": "evidence:successor-linked-worktree-preflight-ci",
+      "target": "component:registered-generation-signed-activation-commit",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:separate-carrier-expired-status-only-ack",
+      "target": "component:registered-owner-reviewed-abandonment",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:separate-carrier-expired-status-only-ack",
+      "target": "component:retained-two-generation-receipt-chain",
+      "type": "constrains"
+    },
+    {
+      "source": "proposal:typed-reusable-git-clasp-planner",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "requires"
+    },
+    {
+      "source": "decision:matched-live-transport-comparison-pending",
+      "target": "check:rust-python-matched-benchmark",
+      "type": "constrains"
+    },
+    {
+      "source": "decision:matched-live-transport-comparison-pending",
+      "target": "evidence:registered-live-paired-benchmark",
+      "type": "constrains"
     }
   ]
 }
