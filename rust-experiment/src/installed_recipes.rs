@@ -287,7 +287,7 @@ impl RegisteredRegistry{
   for old in &self.file.rules{
    if old.recipe_id!="registered-git-version"||!providers.insert(old.provider.clone()){return Err(Error::GrantMismatch)}
    let next=candidate.file.rules.iter().find(|r|r.provider==old.provider&&r.recipe_id==old.recipe_id).ok_or(Error::GrantMismatch)?;
-   if next.root_alias!=old.root_alias||next.standing!=old.standing||map.insert(old.profile_digest.clone(),next.profile_digest.clone()).is_some(){return Err(Error::GrantMismatch)}
+   if next.root_alias!=old.root_alias||next.standing!=old.standing||map.insert(old.profile_digest.clone(),next.profile_digest.clone()).is_some_and(|existing|existing!=next.profile_digest){return Err(Error::GrantMismatch)}
    if next.profile_digest==old.profile_digest {if next!=old{return Err(Error::GrantMismatch)}}else if next.recipe_file==old.recipe_file||next.recipe_digest==old.recipe_digest{return Err(Error::GrantMismatch)}
    let mut prior_recipe=old.load_recipe()?.initial;let next_recipe=next.load_recipe()?.initial;
    prior_recipe.profile_digest=next.profile_digest.clone();if prior_recipe!=next_recipe{return Err(Error::GrantMismatch)}
