@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "a57878db8b5357b59890cae431155ee8266366a0",
-    "incremental_method": "Stable-ID append verified candidate tests and separately staged integration, no generated scan or live installation claim."
+    "incremental_from": "49c28028f1d80dbbe8c5e80704ccd463ec9a4286",
+    "incremental_method": "Update existing stable evidence node with completed exact combined focused gate (overlapping filters not summed); no device activation claim."
   },
   "nodes": [
     {
@@ -1346,7 +1346,7 @@
         "rust-experiment/src/https_ingress_service.rs",
         "rust-experiment/src/managed_transport.rs"
       ],
-      "result": "Staged signed exact generation rebind validates prior/next scope, retained pins and manifest, new registry + existing owner-approved same server/client identity. Old retained exact submitted identity/proof can return verified historical status and receipt only under authenticated current signer and old binding; prior ID submit rejected before any inbox write. Managed child and service integrated in candidate to stay one owner process/one active worker; focus tests pending. Separate existing carrier compatibility/rebind and final owner activation remain outstanding."
+      "result": "Staged signed exact generation rebind validates prior/next scope, retained pins and manifest, new registry + existing owner-approved same server/client identity. Old retained exact submitted identity/proof can return verified historical status and receipt only under authenticated current signer and old binding; prior ID submit rejected before any inbox write. Managed child and service integrated in candidate to stay one owner process/one active worker; focused combined transport tests passed. Separate existing carrier compatibility/rebind and final owner activation remain outstanding."
     },
     {
       "id": "evidence:registered-generation-signed-historical-rebind-ci",
@@ -1357,7 +1357,8 @@
     {
       "id": "evidence:registered-generation-managed-service-candidate",
       "type": "evidence",
-      "result": "Combined managed generation service candidate 8e5c23a349b137fc755054c76a5597974336a210 staged over verified 910001b, with historical auth/status-only routing, managed child and active status path integration. Focused integration not yet verified at checkpoint; inherited unrelated workflow configuration failure is not actual test evidence. Separate existing carrier rebind and final owner activation not yet ready. No production deployment."
+      "result": "Combined managed generation service candidate 8e5c23a349b137fc755054c76a5597974336a210 staged over verified 910001b, with historical auth/status-only routing, managed child and active status path integration. Focused CI passed: 3 selector/rebind, 8 renewal and 8 overlapping generation-filter executions (not disjoint or summed); four production binaries cargo check passed. Separate existing carrier rebind, actual tablet test and final owner activation remain outstanding. No production deployment.",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51757245653"
     }
   ],
   "edges": [
