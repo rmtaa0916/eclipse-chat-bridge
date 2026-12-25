@@ -26,3 +26,6 @@ jobs:
           if "$RUNNER_TEMP/registered-production-upgrade"; then exit 1; fi
           rustc --edition=2024 -D warnings --test rust-experiment/tools/registered_production_upgrade.rs -o "$RUNNER_TEMP/registered-production-upgrade-tests"
           "$RUNNER_TEMP/registered-production-upgrade-tests"
+          rustc --edition=2024 -D warnings -O rust-experiment/tools/registered_receipt_hold_diagnostic.rs -o "$RUNNER_TEMP/registered-hold-diagnostic"
+          printf 'bee89d3270dfcf02cba2fe164759f9209c419b70c63235ae98a1be1b4648d789  rust-experiment/tools/registered_receipt_hold_diagnostic.rs\n' | sha256sum -c -
+          "$RUNNER_TEMP/registered-hold-diagnostic"
