@@ -535,6 +535,12 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51698054992",
       "result": "Actual ARM64 CI median Rust vs Python: Git 30.670 vs 250.980ms (8.18× faster), FIFO queue 1.695 vs 5.304ms (3.13× faster), cold process+parse 4.304 vs 55.576ms (12.91× faster); strict warm parse 2.887 vs 0.965ms, descriptor-safe read/list 0.922 vs 0.410ms slower. Rust self RSS 3.3–5.7MiB vs Python ~20.4MiB. Legacy Git explicit 250ms poll; Rust more Git CPU. Not full production or Android benchmark."
+    },
+    {
+      "id": "evidence:bridge-polling-source",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/blob/89f881ccb8f474a963750a889f9ff47573cfbb49/rust-experiment/src/bin/production_bridge.rs#L102-L127",
+      "result": "Legacy watch.run_script poll sleeps 250ms; legacy watcher intake defaults 5s minimum 3s, actual prior setting unverified. Rust standing registered intake min 10s, one grant per intake, rotates providers; 5s regular controller wait. Architecture/latency dominates live timing; no Python production-network claim."
     }
   ],
   "edges": [
@@ -1022,6 +1028,16 @@
       "source": "check:rust-python-matched-benchmark",
       "target": "component:verification",
       "type": "measures"
+    },
+    {
+      "source": "evidence:bridge-polling-source",
+      "target": "component:registered-production-worker",
+      "type": "refines"
+    },
+    {
+      "source": "evidence:bridge-polling-source",
+      "target": "check:rust-python-matched-benchmark",
+      "type": "refines"
     }
   ]
 }
