@@ -29,7 +29,40 @@ fn write_new(path:&Path,bytes:&[u8])->Result<(),String>{
     let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|_|"owner enrollment file already exists or unavailable")?;
     f.write_all(bytes).and_then(|_|f.sync_all()).map_err(|_|"owner enrollment durability failed".into())
 }
+fn stage_renewal(args:&[std::ffi::OsString])->Result<(),String>{
+    if !cfg!(target_os="android")||args.len()!=6{return Err("usage: native_fs_enroll --stage-renewal PRIOR_POLICY PRIOR_SHA RECEIPT_KEY NEW_POLICY NEW_EXPIRY".into())}
+    let old=Path::new(&args[1]);let sha=args[2].to_str().ok_or("invalid prior policy digest")?;
+    let key=Path::new(&args[3]);let destination=Path::new(&args[4]);
+    let expiry=args[5].to_str().ok_or("invalid successor expiry")?.parse::<u64>().map_err(|_|"invalid successor expiry")?;
+    let adapter=Adapter::load(old,sha,key).map_err(|_|"exact prior native policy refused")?;
+    let mut policy=adapter.renewal_policy(expiry).map_err(|_|"same-rights native renewal refused")?;
+    let parent=old.parent().ok_or("prior owner policy parent missing")?;
+    if destination.parent()!=Some(parent)||destination.file_name().and_then(|v|v.to_str())!=Some(format!("owner-policy-renewal-{expiry}.json").as_str())
+        ||parent.canonicalize().map_err(|_|"policy parent unavailable")?!=parent{return Err("successor policy must be exact new sibling".into())}
+    let pm=fs::symlink_metadata(parent).map_err(|_|"policy parent unavailable")?;
+    if !pm.is_dir()||pm.uid()!=unsafe{libc::geteuid()}||pm.mode()&0o777!=0o700{return Err("private owner policy parent required".into())}
+    let ipc_parent=policy.ipc.physical.parent().ok_or("prior IPC parent missing")?.to_owned();
+    if ipc_parent!=parent{return Err("prior IPC and policy parents differ".into())}
+    let ipc=ipc_parent.join(format!("ipc-renewal-{expiry}"));
+    if fs::symlink_metadata(destination).is_ok()||fs::symlink_metadata(&ipc).is_ok(){return Err("successor candidate already exists; no overwrite".into())}
+    private_new_dir(&ipc)?;
+    let pin=physical_pin(&ipc)?;
+    if pin.uid!=policy.ipc.uid||pin.dev!=policy.ipc.dev||pin.ino==policy.ipc.ino{return Err("successor IPC identity refused".into())}
+    policy.ipc=pin;
+    let raw=serde_json::to_vec(&policy).map_err(|_|"successor policy encoding failed")?;
+    let digest=wire::hash(&raw);
+    write_new(destination,&raw)?;
+    for p in [ipc.as_path(),parent]{fs::File::open(p).and_then(|f|f.sync_all()).map_err(|_|"staged successor durability failed")?}
+    Adapter::load(destination,&digest,key).map_err(|_|"exact staged native policy refused")?;
+    println!("NATIVE_SAME_RIGHTS_RENEWAL_STAGED");
+    println!("policy_sha256={digest}");println!("policy_path={}",destination.display());println!("ipc_root={}",ipc.display());
+    println!("expires_at={expiry}");println!("Inactive successor only. Prior policy, IPC and journal preserved; exact combined local owner review and activation required.");
+    Ok(())
+}
 fn run()->Result<(),String>{
+    let arguments=std::env::args_os().skip(1).collect::<Vec<_>>();
+    if arguments.first().is_some_and(|a|a=="--stage-renewal"){return stage_renewal(&arguments)}
+
     if !cfg!(target_os="android")||!io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("native Android local TTY required".into())}
     let args=std::env::args_os().skip(1).collect::<Vec<_>>();
     if args.len()!=2{return Err("usage: native_fs_enroll <local owner plan.json> <new private directory>".into())}

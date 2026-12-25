@@ -13,10 +13,10 @@ use crate::production_dispatch::Error;
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Pin{physical:PathBuf,dev:u64,ino:u64,uid:u32}
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct Rule{alias:String,pin:Pin,providers:Vec<Provider>,operations:Vec<Operation>}
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct OwnerPolicy{schema_version:u32,issuer_public_key:String,receipt_public_key:String,route_digest:String,bridge_root_policy_digest:String,expires_at:u64,journal:Pin,ipc:Pin,rules:Vec<Rule>}
 #[derive(Clone)]
@@ -89,6 +89,11 @@ fn publish_atomic_new(pin:&Pin,final_path:&Path,raw:&[u8],ack:bool)->R<()>{
  }
  Ok(())
 }
+fn same_rights_renewal(old:&OwnerPolicy,new:&OwnerPolicy,expiry:u64)->bool{
+ let mut expected=old.clone();expected.expires_at=expiry;
+ expected.ipc=new.ipc.clone();
+ expiry>old.expires_at&&new==&expected&&old.ipc.uid==new.ipc.uid&&old.ipc.dev==new.ipc.dev&&old.ipc.ino!=new.ipc.ino&&old.ipc.physical!=new.ipc.physical&&old.ipc.physical.parent()==new.ipc.physical.parent()&&new.ipc.physical.file_name().and_then(|s|s.to_str())==Some(format!("ipc-renewal-{expiry}").as_str())
+}
 fn selected_action(proof:&BackgroundProof)->R<wire::Action>{
  let relative=proof.target_relative().ok_or(Error::Root)?.to_owned();
  let a=match &proof.request().action{
@@ -128,6 +133,18 @@ impl NativeFsIssuer{
   let grant=Grant{schema_version:1,provider:provider(proof.request().protocol),request_id:proof.request().id.clone(),grant_id:proof.grant_id().into(),request_fingerprint:proof.request().fingerprint.clone(),proof_digest:proof.proof_digest().into(),global_gate_digest:global_digest.into(),route_digest:proof.route_digest().into(),bridge_root_policy_digest:proof.root_policy_digest().into(),native_policy_digest:self.policy_sha.clone(),root_alias:proof.root_alias().into(),issued_at:now,expires_at:expires,action:selected_action(proof)?};
   let grant=SignedGrant::sign_after_gate(grant,&key).ok_or(Error::Held)?;
   Ok(NativeRecord{grant,issuer_public_key:p.issuer_public_key,receipt_public_key:p.receipt_public_key,ipc:p.ipc,registered:None,capability_policy_sha:None})
+ }
+ /// Renewal is an explicit local successor, never an edit to the active policy.
+ pub fn policy_digest(&self)->&str{&self.policy_sha}
+ pub fn renewal_expiry(&self)->R<u64>{Ok(self.policy()?.0.expires_at)}
+ pub fn verify_same_rights_renewal(&self,candidate:&Self,expected_expiry:u64)->R<()>{
+  if self.path==candidate.path||self.path.parent()!=candidate.path.parent()||self.policy_sha==candidate.policy_sha||self.key_path!=candidate.key_path{return Err(Error::Scope)}
+  let(old,_)=self.policy()?;let(new,_)=candidate.policy()?;
+  let now=crate::approved_runner::unix_now().map_err(|_|Error::Expired)?;
+  if expected_expiry<=now||expected_expiry>now.saturating_add(90*24*3600)||!same_rights_renewal(&old,&new,expected_expiry){return Err(Error::Scope)}
+  private_ipc(&old.journal)?;private_ipc(&new.journal)?;
+  if fs::read_dir(&new.ipc.physical).map_err(|_|Error::Scope)?.next().is_some(){return Err(Error::Scope)}
+  Ok(())
  }
  pub(crate) fn enrollment_expiry(&self)->R<u64>{Ok(self.policy()?.0.expires_at)}
  pub(crate) fn verify_enrollment(&self,alias:&str,route:&str,root_policy:&str,native:&crate::installed_recipes::NativeSelector)->R<()>{
@@ -286,5 +303,26 @@ impl NativeRecord{
   assert!(publish_atomic_new(&p,&ack,b"synthetic-ack",true).is_ok());
   assert_eq!(local_read(&ack,1024).unwrap(),b"synthetic-ack");
   assert_eq!(fs::read_dir(&dir).unwrap().count(),2);
+ }
+}
+
+#[cfg(test)]mod native_same_rights_renewal_tests{
+ use super::*;
+ #[test]fn only_expiry_can_advance(){
+  let pin=Pin{physical:"/fixture".into(),dev:17,ino:18,uid:19};
+  let mut old=OwnerPolicy{schema_version:1,issuer_public_key:"a".repeat(64),receipt_public_key:"b".repeat(64),route_digest:"c".repeat(64),bridge_root_policy_digest:"d".repeat(64),expires_at:100,journal:pin.clone(),ipc:Pin{ino:20,..pin.clone()},rules:vec![Rule{alias:"test".into(),pin,providers:vec![Provider::Chatgpt],operations:vec![Operation::NativeRead]}]};
+  let mut new=old.clone();new.expires_at=200;new.ipc.physical="/ipc-renewal-200".into();new.ipc.ino=21;
+  assert!(same_rights_renewal(&old,&new,200));assert!(!same_rights_renewal(&new,&old,100));
+  assert!(!same_rights_renewal(&old,&new,201));
+  let exact=new.clone();
+  new.rules[0].operations.push(Operation::NativeCreateNew);assert!(!same_rights_renewal(&old,&new,200));
+  new=exact.clone();new.rules[0].providers.push(Provider::Gemini);assert!(!same_rights_renewal(&old,&new,200));
+  new=exact.clone();new.rules[0].pin.uid+=1;assert!(!same_rights_renewal(&old,&new,200));
+  new=exact.clone();new.ipc.ino=old.ipc.ino;assert!(!same_rights_renewal(&old,&new,200));
+  new=exact.clone();new.ipc.physical="/other/ipc-renewal-200".into();assert!(!same_rights_renewal(&old,&new,200));
+  new=exact.clone();new.journal.dev+=1;assert!(!same_rights_renewal(&old,&new,200));
+  new=exact.clone();new.receipt_public_key="e".repeat(64);assert!(!same_rights_renewal(&old,&new,200));
+  new=exact.clone();new.issuer_public_key="f".repeat(64);assert!(!same_rights_renewal(&old,&new,200));
+  old.route_digest="e".repeat(64);assert!(!same_rights_renewal(&old,&exact,200));
  }
 }

@@ -82,6 +82,10 @@ fn local_read(path:&Path,limit:usize)->Result<Vec<u8>,Error>{
 }
 fn now()->Result<u64,Error>{SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs()).map_err(|_|Error::Io)}
 fn name(prefix:&str,value:&str)->String{format!("{prefix}-{}.json",wire::hash(value.as_bytes()))}
+fn retained_historical_ack(policy:&OwnerPolicy,current_digest:&str,signed:&SignedAck)->bool{
+    signed.ack.native_policy_digest!=current_digest&&signed.verify(&policy.issuer_public_key)
+        &&signed.ack.route_digest==policy.route_digest&&signed.ack.bridge_root_policy_digest==policy.bridge_root_policy_digest
+}
 fn request_key(provider:Provider,route:&str,id:&str)->String{format!("{provider:?}:{route}:{id}")}
 fn claim_bytes(grant_digest:&str,request_id:&str,grant_id:&str)->Result<Vec<u8>,Error>{
     serde_json::to_vec(&serde_json::json!({"grant_digest":grant_digest,"request_id":request_id,"grant_id":grant_id})).map_err(|_|Error::Journal)
@@ -140,6 +144,16 @@ impl Adapter{
         let journal=policy.journal.open_private()?;
         let ipc=policy.ipc.open_private()?;
         Ok(Self{policy,policy_digest:expected_policy_digest.into(),journal,ipc,receipt_key:key})
+    }
+    /// Read-only owner-local staging material. The caller must separately
+    /// create and review a fresh private IPC generation; old grants/records
+    /// are not copied or re-signed. Calling this never enables execution.
+    pub fn renewal_policy(&self,expiry:u64)->Result<OwnerPolicy,Error>{
+        let t=now()?;
+        if expiry<=self.policy.expires_at||expiry<=t||expiry>t.saturating_add(90*24*3600){return Err(Error::Expired)}
+        self.policy.journal.open_private()?;self.policy.ipc.open_private()?;
+        for rule in &self.policy.rules{rule.pin.open()?;}
+        let mut candidate=self.policy.clone();candidate.expires_at=expiry;Ok(candidate)
     }
     fn existing(&self,g:&Grant,receipt_name:&str)->Result<SignedReceipt,Error>{
         let raw=self.journal.read_text(receipt_name,wire::MAX_RECEIPT).map_err(|_|Error::Held)?;
@@ -282,6 +296,11 @@ impl Adapter{
             if resumed>=MAX_ACK_DRAIN||Instant::now()>=deadline{report.limit_reached=true;break}
             let raw=match self.journal.read_text(entry,MAX_ACK){Ok(v)=>v,Err(_)=>{report.ack_held+=1;continue}};
             let signed:SignedAck=match serde_json::from_slice(&raw){Ok(v)=>v,Err(_)=>{report.ack_held+=1;continue}};
+            // An authenticated ACK belonging to an older exact policy is
+            // retained, never compacted or executed by the successor. The
+            // current journal pin and issuer key remain unchanged. Untrusted
+            // or malformed ACKs still follow the ordinary fail-closed path.
+            if retained_historical_ack(&self.policy,&self.policy_digest,&signed){continue}
             // Unexpired ACKs with IPC ACK absent have already reached the
             // cleanup marker (last IPC removal). Claims must stay in place.
             if now()?<signed.ack.grant_expires_at && self.ipc.internal_record_absent(&format!("ack-{}.json",signed.ack.envelope_sha256)).unwrap_or(false){continue}
@@ -337,4 +356,24 @@ impl Adapter{
         }
         Ok(report)
     }
+}
+
+#[cfg(test)]
+mod same_rights_renewal_tests {
+ use super::*;
+ #[test]fn historical_ack_only_retained_when_authentic_and_bound_to_same_route(){
+  use ring::rand::SystemRandom;
+  let key=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+  let key=Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+  let pin=Pin{physical:"/synthetic".into(),dev:1,ino:2,uid:3};
+  let policy=OwnerPolicy{schema_version:1,issuer_public_key:wire::hex(key.public_key().as_ref()),receipt_public_key:"a".repeat(64),route_digest:"b".repeat(64),bridge_root_policy_digest:"c".repeat(64),expires_at:101,journal:pin.clone(),ipc:pin,rules:vec![]};
+  let a=Ack{schema_version:1,provider:Provider::Chatgpt,request_id:"fixture-request".into(),grant_id:"fixture-grant".into(),grant_digest:"d".repeat(64),envelope_sha256:"e".repeat(64),signed_receipt_sha256:"f".repeat(64),verified_publication_digest:"1".repeat(64),route_digest:policy.route_digest.clone(),bridge_root_policy_digest:policy.bridge_root_policy_digest.clone(),native_policy_digest:"2".repeat(64),grant_expires_at:100,acknowledged_at:101};
+  let signed=SignedAck::sign_after_publication(a.clone(),&key).unwrap();
+  assert!(retained_historical_ack(&policy,&"3".repeat(64),&signed));
+  assert!(!retained_historical_ack(&policy,&"2".repeat(64),&signed));
+  let mut bad=signed.clone();bad.ack.route_digest="4".repeat(64);
+  assert!(!retained_historical_ack(&policy,&"3".repeat(64),&bad));
+  let bad=SignedAck::sign_after_publication(bad.ack,&key).unwrap();
+  assert!(!retained_historical_ack(&policy,&"3".repeat(64),&bad));
+ }
 }

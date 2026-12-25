@@ -1,0 +1,16 @@
+name: Native same-rights renewal focused
+on:
+  push:
+    branches: [experiment/native-same-rights-renewal-20261225]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.96.0 --profile minimal
+      - run: cargo +1.96.0 test --locked --manifest-path rust-experiment/Cargo.toml --lib native_same_rights_renewal_tests
+      - run: cargo +1.96.0 test --locked --manifest-path rust-experiment/native-fs-dispatch/Cargo.toml --lib same_rights_renewal_tests
+      - run: cargo +1.96.0 check --locked --manifest-path rust-experiment/native-fs-dispatch/Cargo.toml --bin native_fs_enroll --bin native_fs_dispatch
