@@ -323,7 +323,7 @@ impl Ingress{
    if !owner.rules.contains(&rule){owner.rules.push(rule)}bindings.push(CapabilityTransportBinding{provider,root_alias,capability_id});
   }
   if bindings.is_empty()||owner.rules.len()>16{return Err(Error::Capacity)}
-  owner.issued_at=now()?;owner.expires_at=owner.expires_at.min(capabilities.expires_at()).min(registry.https_expiry());if owner.expires_at<=owner.issued_at{return Err(Error::Expired)}
+  owner.issued_at=now()?;owner.expires_at=owner.expires_at.min(capabilities.expires_at()).min(registry.https_expiry()).min(issuer.capability_expiry().map_err(|_|Error::Scope)?);if owner.expires_at<=owner.issued_at{return Err(Error::Expired)}
   owner.registered_only.as_mut().ok_or(Error::Scope)?.capability_scope=Some(CapabilityTransportScope{policy_digest:capabilities.digest().into(),bindings});
   let raw=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&raw),"prior_scope_digest":old_digest,"server_public_key":public_key(&self.server_key()?),"candidate_only":true}))
  }
