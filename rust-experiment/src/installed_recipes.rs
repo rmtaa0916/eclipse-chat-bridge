@@ -28,7 +28,7 @@ impl Recipe{
  fn request(&self,id:&str)->Result<ToolRequest>{
   if !valid_id(&self.recipe_id){return Err(Error::InvalidRequest)}
   match (self.schema_version,&self.checkpoint){(1,None)=>{},(2,Some(c))=>{
-   if !digest_ok(&c.manifest_sha256)||!c.manifest_file.is_absolute()||!c.lock_file.is_absolute()||self.tool!="node"||self.cwd!="webapp/coldwatch/spatial"||self.argv!=c.task.literal_argv()||self.timeout_seconds!=c.task.timeout_secs(){return Err(Error::InvalidRequest)}
+   if !digest_ok(&c.manifest_sha256)||!c.manifest_file.is_absolute()||!c.lock_file.is_absolute()||self.tool!=c.task.tool()||self.cwd!=c.task.cwd()||self.argv!=c.task.literal_argv()||self.timeout_seconds!=c.task.timeout_secs(){return Err(Error::InvalidRequest)}
   },_=>return Err(Error::InvalidRequest)}
   let r=ToolRequest{id:id.into(),profile_digest:self.profile_digest.clone(),tool:self.tool.clone(),args:self.argv.clone(),cwd:self.cwd.clone(),timeout_seconds:self.timeout_seconds};
   r.fingerprint()?;Ok(r)
@@ -68,7 +68,7 @@ impl OwnerRecipe{
   let Some(c)=&self.initial.checkpoint else{return Ok(None)};
   let m=crate::checkpoint_guard::CheckpointManifest::read_owner_manifest(&c.manifest_file,&c.manifest_sha256).map_err(|_|Error::Changed)?;
   if &m.task_request(&request.id,&c.task).map_err(|_|Error::GrantMismatch)?!=request{return Err(Error::GrantMismatch)}
-  let guard=m.lock_and_verify(&c.lock_file).map_err(|_|Error::Changed)?;
+  let guard=m.lock_and_verify_task(&c.lock_file,&c.task).map_err(|_|Error::Changed)?;
   guard.verify_pinned_cwd(cwd).map_err(|_|Error::Changed)?;
   Ok(Some(guard))
  }
@@ -188,14 +188,14 @@ pub fn coldwatch_successor_recipe(id:&str)->Option<(&'static str,&'static str,Ve
  let (alias,argv,ttl,task)=match id{
  "coldwatch-capture-head"=>("coldwatch-capture",head,5,None),
  "coldwatch-capture-status"=>("coldwatch-capture",status,10,None),
- "coldwatch-spatial-head"=>("coldwatch-spatial",head,5,None),
- "coldwatch-spatial-status"=>("coldwatch-spatial",status,10,None),
- "coldwatch-spatial-files"=>("coldwatch-spatial",vec!["--no-optional-locks","--no-pager","ls-files","--","webapp/coldwatch/spatial"],5,None),
+ "coldwatch-spatial-head"=>("coldwatch-spatial",vec![],5,Some(FixedTask::GitHead)),
+ "coldwatch-spatial-status"=>("coldwatch-spatial",vec![],10,Some(FixedTask::GitStatus)),
+ "coldwatch-spatial-files"=>("coldwatch-spatial",vec![],5,Some(FixedTask::GitFiles)),
  "coldwatch-spatial-unit-tests"=>("coldwatch-spatial",vec![],30,Some(FixedTask::UnitTests)),
  "coldwatch-spatial-model-tests"=>("coldwatch-spatial",vec![],45,Some(FixedTask::ModelTests)),
  "coldwatch-spatial-vite-bundle"=>("coldwatch-spatial",vec![],55,Some(FixedTask::ViteBundle)),
  _=>return None};
- if let Some(t)=task{Some((alias,"node",t.literal_argv(),"webapp/coldwatch/spatial".into(),t.timeout_secs(),Some(t)))}
+ if let Some(t)=task{Some((alias,t.tool(),t.literal_argv(),t.cwd().into(),t.timeout_secs(),Some(t)))}
  else{Some((alias,"git",argv.into_iter().map(str::to_owned).collect(),".".into(),ttl,None))}
 }
 fn verify_successor_rule(rule:&RegisteredRule,policy:&crate::production_review::RootPolicy)->Result<Option<CheckpointBinding>>{
@@ -460,7 +460,7 @@ mod tests{
  #[test]fn successor_exact_fixed_tools_and_root_aliases(){
  let mut ids=std::collections::BTreeSet::new();for id in COLDWATCH_SUCCESSOR_IDS{assert!(ids.insert(id));let(alias,tool,args,cwd,ttl,task)=coldwatch_successor_recipe(id).unwrap();assert!((1..=60).contains(&ttl));
  if id.starts_with("coldwatch-capture-"){assert_eq!(alias,"coldwatch-capture");assert_eq!(tool,"git");assert!(task.is_none());assert_eq!(cwd,".");}
- else{assert_eq!(alias,"coldwatch-spatial");if let Some(t)=task{assert_eq!(tool,"node");assert_eq!(args,t.literal_argv());assert_eq!(cwd,"webapp/coldwatch/spatial");}else{assert_eq!(tool,"git");assert_eq!(cwd,".");}}
+ else{assert_eq!(alias,"coldwatch-spatial");let t=task.expect("Every spatial task has checkpoint binding");assert_eq!(tool,t.tool());assert_eq!(args,t.literal_argv());assert_eq!(cwd,t.cwd());}
  }
  assert_eq!(ids.len(),8);assert!(coldwatch_successor_recipe("coldwatch-arbitrary-shell").is_none());assert!(coldwatch_successor_recipe("npm-install").is_none());assert!(coldwatch_successor_recipe("coldwatch-restart").is_none());
  }
