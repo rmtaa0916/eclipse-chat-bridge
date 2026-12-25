@@ -1,0 +1,42 @@
+name: Consolidated supplement ARM64 build
+on:
+  push:
+    branches: [experiment/consolidated-artifact-supplement-arm64-build-20261226]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f826b7ee9111fe7e1a2620d2ea04ea9cbe3e1d0a
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Build exact verified source and package stripped executables
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f826b7ee9111fe7e1a2620d2ea04ea9cbe3e1d0a
+          cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin production_bridge_visual --bin production_registered_release_check --bin stage_owner_script_scope_expansion --bin trusted_rust_github_artifact_fetch
+          mkdir -m700 package
+          for binary in production_bridge_visual production_registered_release_check stage_owner_script_scope_expansion trusted_rust_github_artifact_fetch; do
+            install -m700 "rust-experiment/target/debug/$binary" "package/$binary"
+            strip --strip-debug "package/$binary"
+            test "$(stat -c %s "package/$binary")" -lt 67108864
+            file "package/$binary"
+          done
+          install -m600 rust-experiment/src/bin/trusted_rust_github_artifact_fetch.rs package/trusted_rust_github_artifact_fetch.rs
+          printf '%s\n' f826b7ee9111fe7e1a2620d2ea04ea9cbe3e1d0a > package/SOURCE_COMMIT
+          (cd package && sha256sum production_bridge_visual production_registered_release_check stage_owner_script_scope_expansion trusted_rust_github_artifact_fetch trusted_rust_github_artifact_fetch.rs SOURCE_COMMIT > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eclipse-consolidated-supplement-arm64
+          path: package
+          retention-days: 2
