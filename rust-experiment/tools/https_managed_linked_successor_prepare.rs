@@ -8,7 +8,7 @@ unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;fn poll(
 #[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
 const O_CLOEXEC:i32=1<<19;
 const SAFE_OPEN:i32=O_NOFOLLOW|O_CLOEXEC;
-const EXACT:&str="70d72dadd130990d1df467c5ae7df81262f830a4";
+const EXACT:&str="714f47bea6fc602dea856df8a23124d2ac2b4f21";
 const VERIFIED_PREDECESSOR:&str="85a92a4e55318e596747d020dde518c4dbf96690";
 const PRIOR_A:&str="ebb88c0f927d2b6d195eb16362fc5eec6c8d6a0d";
 const PRIOR_B:&str="de47bf529ec2b418d053546c40f63d37fc2eb3ed";
