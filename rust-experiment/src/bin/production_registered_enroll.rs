@@ -41,6 +41,67 @@ fn run()->Result<(),String>{
 
  // Prepare a candidate only; the active root policy, queue and registry remain
  // untouched. A separate reviewed queue-generation migration must activate it.
+ // Nonactive successor draft from the two real tablet checkouts. Existing
+ // enrolled runtime must already contain reviewed Git AND Node; no alias
+ // addition or profile replacement is performed here.
+ fn stage_coldwatch_successor(routes:&LocalReviewRoutes,old_policy:&RootPolicy,root_file:&Path,profile_parent:&Path,stage:&Path,commit:&str,guard_artifact:&Path,guard_hash:&str)->Result<(),String>{
+  use eclipse_bridge_rust_experiment::{checkpoint_guard::{CheckpointManifest,FixedTask},installed_recipes::{COLDWATCH_SUCCESSOR_IDS,coldwatch_successor_recipe,RegisteredRule},tunnel_discovery_state};
+  use serde_json::Value;use std::collections::BTreeSet;
+  let read=|p:&Path|->Result<Value,String>{let raw=tunnel_discovery_state::read_private(p,128*1024).map_err(|_|"Private input unavailable")?;serde_json::from_slice(&raw).map_err(|_|"Private input JSON refused".into())};
+  let mode=fs::symlink_metadata(stage).map_err(|_|"Independent owner-private empty stage required")?;
+  if !stage.is_absolute()||stage.canonicalize().map_err(|_|"Stage unavailable")?!=stage||!mode.is_dir()||mode.uid()!=unsafe{libc::geteuid()}||mode.mode()&0o777!=0o700||stage.starts_with(profile_parent)||profile_parent.starts_with(stage)||fs::read_dir(stage).map_err(|_|"Stage unavailable")?.next().is_some(){return Err("Successor requires independent empty owner-private stage".into())}
+  let pairs=[("coldwatch-capture",Path::new("/root/projects/cw-vendor-action-diagnostics-20261223")),("coldwatch-spatial",Path::new("/root/projects/cw-stocked-spatial-source-20261224"))];
+  for (_,root) in pairs{
+   if stage.starts_with(root)||root.starts_with(stage){return Err("Stage must not overlap checkout".into())}
+   for p in [root.to_path_buf(),root.join(".git")]{
+    let m=fs::symlink_metadata(&p).map_err(|_|"Actual Coldwatch checkout or Git metadata unavailable")?;
+    if !m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o022!=0||p.canonicalize().map_err(|_|"Checkout canonical identity refused")?!=p{return Err("Require ordinary owner canonical checkout; linked worktree/external Git metadata requires separate review".into())}
+   }
+   for p in [root.join(".git/commondir"),root.join(".git/objects/info/alternates")]{match fs::symlink_metadata(p){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err("External Git object storage refused".into())}}
+  }
+  let prior_path=profile_parent.join("registered-recipes.json");
+  let prior=RegisteredRegistry::load(&prior_path,routes,old_policy).map_err(|e|format!("Existing registry refused: {e:?}"))?;
+  let previous=read(&prior_path)?;let mut rules=previous["rules"].as_array().ok_or("Prior rules unavailable")?.clone();
+  let expires=previous["expires_at"].as_u64().ok_or("Prior expiry unavailable")?;
+  let now=eclipse_bridge_rust_experiment::runtime_profile::unix_now().map_err(|_|"Local clock unavailable")?;
+  if expires<=now.saturating_add(600)||rules.len()+COLDWATCH_SUCCESSOR_IDS.len()>16{return Err("Existing authority near expiry or registry capacity insufficient; no scope extension".into())}
+  let runner=ProfileRunner::open_existing(&profile_parent.join("rust-runtime-chatgpt"),routes.doc_for(Protocol::Chatgpt)).map_err(|e|format!("Existing profile refused: {e:?}"))?;
+  runner.verify_reviewed_tool_hash("git").map_err(|e|format!("Reviewed existing Git unavailable: {e:?}"))?;
+  runner.verify_reviewed_tool_hash("node").map_err(|e|format!("Reviewed existing Node unavailable: {e:?}; requires separate explicit owner profile generation, never replace old profile"))?;
+  let digest=runner.profile_digest().to_owned();drop(runner);
+  let manifest=CheckpointManifest::capture(pairs[1].1,commit,&digest,guard_artifact,guard_hash,BTreeSet::from([FixedTask::UnitTests,FixedTask::ModelTests,FixedTask::ViteBundle]))?;
+  let manifest_digest=manifest.digest()?;
+  let manifest_file=stage.join("spatial-checkpoint.json");let lock_file=stage.join("spatial-checkpoint.lock");
+  let mut roots_json=read(root_file)?;let roots=roots_json["roots"].as_array_mut().ok_or("Old roots unavailable")?;
+  for (alias,root) in pairs{if roots.iter().any(|r|r["alias"]==alias||r["path"]==root.to_str().unwrap_or("")){return Err("Candidate root conflicts with retained authority".into())}
+   roots.push(json!({"alias":alias,"path":root,"virtual_root":root,"profile_digests":[digest]}));
+  }
+  for (p,b) in [(&manifest_file,manifest.canonical_bytes()?),(&lock_file,Vec::new())]{let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p).map_err(|_|"Checkpoint private stage refused")?;f.write_all(&b).and_then(|_|f.sync_all()).map_err(|_|"Checkpoint write refused")?;}
+  let root_candidate=stage.join("roots.candidate.json");write(&root_candidate,&roots_json)?;
+  let candidate_policy=RootPolicy::load_private(&root_candidate).map_err(|e|format!("Candidate roots refused: {e:?}"))?;
+  let mut added=Vec::new();
+  for id in COLDWATCH_SUCCESSOR_IDS{
+   if rules.iter().any(|r|r["provider"]=="chatgpt"&&r["recipe_id"]==id){return Err("Existing recipe ID conflict".into())}
+   let (alias,tool,argv,cwd,timeout,task)=coldwatch_successor_recipe(id).ok_or("Unknown fixed recipe")?;
+   let mut recipe=json!({"schema_version":if task.is_some(){2}else{1},"recipe_id":id,"profile_digest":digest,"tool":tool,"argv":argv,"cwd":cwd,"timeout_seconds":timeout});
+   if let Some(t)=task{recipe["checkpoint"]=json!({"manifest_file":manifest_file,"manifest_sha256":manifest_digest,"lock_file":lock_file,"task":t});}
+   let file=stage.join(format!("{id}.json"));write(&file,&recipe)?;
+   let exact=OwnerRecipe::load_private(&file).map_err(|e|format!("Fixed recipe denied: {e:?}"))?;
+   let rule=json!({"provider":"chatgpt","recipe_id":id,"recipe_digest":exact.digest(),"recipe_file":file,"root_alias":alias,"profile_digest":digest,"standing":true});
+   added.push(rule.clone());rules.push(rule);
+  }
+  #[derive(serde::Serialize)]struct Draft<'a>{schema_version:u32,route_digest:&'a str,root_policy_digest:&'a str,issued_at:u64,expires_at:u64,rules:Vec<RegisteredRule>}
+  let registry_file=stage.join("registered-recipes.unapproved-candidate.json");
+  let rules=rules.into_iter().map(serde_json::from_value).collect::<Result<Vec<RegisteredRule>,_>>().map_err(|_|"Candidate rules denied")?;
+  let draft=Draft{schema_version:1,route_digest:routes.route_digest(),root_policy_digest:candidate_policy.digest(),issued_at:now,expires_at:expires,rules};
+  let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&registry_file).map_err(|_|"Candidate registry creation denied")?;f.write_all(&serde_json::to_vec(&draft).map_err(|_|"Candidate registry encoding denied")?).and_then(|_|f.sync_all()).map_err(|_|"Candidate registry sync denied")?;
+  let candidate=RegisteredRegistry::load(&registry_file,routes,&candidate_policy).map_err(|e|format!("Candidate registry denied: {e:?}"))?;
+  prior.verify_coldwatch_successor(&candidate,routes,old_policy,&candidate_policy).map_err(|e|format!("Additive fixed scope denied: {e:?}"))?;
+  let summary=json!({"candidate_only":true,"prior_policy":old_policy.digest(),"candidate_policy":candidate_policy.digest(),"prior_registry":prior.digest(),"candidate_registry":candidate.digest(),"expiry_unchanged":expires,"added":added,"checkpoint":manifest.summary(),"checkpoint_digest":manifest_digest});
+  write(&stage.join("candidate-review.json"),&summary)?;File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Stage sync denied")?;
+  println!("COLDWATCH_SUCCESSOR_STAGED_ONLY\n{}",serde_json::to_string(&summary).map_err(|_|"Candidate report denied")?);
+  Ok(())
+ }
  fn prepare_coldwatch(routes:&LocalReviewRoutes,old_policy:&RootPolicy,root_file:&Path,profile_parent:&Path,stage:&Path,physical:&Path)->Result<(),String>{
   use serde_json::Value;use sha2::{Digest,Sha256};use eclipse_bridge_rust_experiment::tunnel_discovery_state;
   fn read(path:&Path,max:u64)->Result<Value,String>{let raw=tunnel_discovery_state::read_private(path,max).map_err(|_|"Private candidate input unavailable")?;serde_json::from_slice(&raw).map_err(|_|"Private candidate JSON refused".into())}
@@ -170,16 +231,18 @@ fn run()->Result<(),String>{
   println!("{report}");clipboard(&report);Ok(())
  }
  let a:Vec<String>=env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("production_registered_enroll enroll ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_INPUT\nproduction_registered_enroll git-version ROUTES ROOT_POLICY PROFILE_PARENT APPROVED_ROOT_ALIAS\nproduction_registered_enroll preflight ROUTES ROOT_POLICY PROFILE_PARENT\nproduction_registered_enroll prepare-coldwatch ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_EMPTY_STAGE /root/projects/Freezer-Monitor\nproduction_registered_enroll review-coldwatch-candidate ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_STAGE\nproduction_registered_enroll stage-coldwatch-canonical ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_STAGE\nNo existing registry or root policy is modified.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("production_registered_enroll enroll ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_INPUT\nproduction_registered_enroll git-version ROUTES ROOT_POLICY PROFILE_PARENT APPROVED_ROOT_ALIAS\nproduction_registered_enroll preflight ROUTES ROOT_POLICY PROFILE_PARENT\nproduction_registered_enroll prepare-coldwatch ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_EMPTY_STAGE /root/projects/Freezer-Monitor\nproduction_registered_enroll review-coldwatch-candidate ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_STAGE\nproduction_registered_enroll stage-coldwatch-canonical ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_STAGE\nproduction_registered_enroll stage-coldwatch-successor ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_EMPTY_STAGE DECLARED_FULL_COMMIT GUARD_BINARY GUARD_SHA256\nNo existing registry or root policy is modified.");return Ok(())}
+ let successor=a.first().map(String::as_str)==Some("stage-coldwatch-successor");
  let preflight=a.first().map(String::as_str)==Some("preflight");
  let prepare=a.first().map(String::as_str)==Some("prepare-coldwatch");
  let review_candidate=a.first().map(String::as_str)==Some("review-coldwatch-candidate");
  let stage_canonical=a.first().map(String::as_str)==Some("stage-coldwatch-canonical");
- if !((preflight&&a.len()==4)||(prepare&&a.len()==6)||((review_candidate||stage_canonical)&&a.len()==5)||(!preflight&&!prepare&&!review_candidate&&!stage_canonical&&a.len()==5&&matches!(a[0].as_str(),"enroll"|"git-version"))){return Err("Use --help. Explicit local config required.".into())}
+ if !((successor&&a.len()==8)||(preflight&&a.len()==4)||(prepare&&a.len()==6)||((review_candidate||stage_canonical)&&a.len()==5)||(!preflight&&!prepare&&!review_candidate&&!stage_canonical&&a.len()==5&&matches!(a[0].as_str(),"enroll"|"git-version"))){return Err("Use --help. Explicit local config required.".into())}
  let routes=LocalReviewRoutes::load_private(Path::new(&a[1])).map_err(|e|format!("Production routes refused: {e:?}"))?;
  let policy=RootPolicy::load_private(Path::new(&a[2])).map_err(|e|format!("Production roots refused: {e:?}"))?;
  let parent=Path::new(&a[3]);let m=fs::symlink_metadata(parent).map_err(|_|"Private profile parent missing")?;
  if !parent.is_absolute()||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700||parent.canonicalize().map_err(|_|"Private profile path refused")?!=parent{return Err("Private profile parent refused".into())}
+ if successor{return stage_coldwatch_successor(&routes,&policy,Path::new(&a[2]),parent,Path::new(&a[4]),&a[5],Path::new(&a[6]),&a[7])}
  if prepare{return prepare_coldwatch(&routes,&policy,Path::new(&a[2]),parent,Path::new(&a[4]),Path::new(&a[5]))}
  if review_candidate||stage_canonical{return review_coldwatch_candidate(&routes,&policy,Path::new(&a[2]),parent,Path::new(&a[4]),review_candidate)}
  let lanes=[("chatgpt",Protocol::Chatgpt),("gemini",Protocol::Gemini)];
