@@ -1,0 +1,25 @@
+name: Owner capability classes
+on:
+  push:
+    branches: [experiment/owner-capability-classes-20261225]
+    paths: ['.github/workflows/owner-capability-classes.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8183c46089ccd653617f9ec49091714dccdd5f6f
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --lib owner_capabilities::tests
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib real_git_read_only_recipe_exact_scope_and_persisted_single_use
+        working-directory: rust-experiment
+      - run: cargo check --locked --bin owner_capabilities
+        working-directory: rust-experiment
