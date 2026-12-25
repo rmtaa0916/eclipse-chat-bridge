@@ -1,4 +1,4 @@
-name: Registered fixture bootstrap check
+name: Registered bootstrap checks
 on:
   push:
     branches: [experiment/registered-fixture-bootstrap-20261225]
@@ -12,8 +12,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compile and validate exact bootstrap source
+      - name: Compile and validate exact fixture and upgrade sources
         run: |
           rustc --edition=2024 -D warnings -O rust-experiment/tools/registered_fixture_bootstrap.rs -o "$RUNNER_TEMP/registered-fixture-bootstrap"
           printf 'a0733d0ca7e497d16b53f2ff917c0d4a3c408dabeade3a180e2e459324393c88  rust-experiment/tools/registered_fixture_bootstrap.rs\n' | sha256sum -c -
           if "$RUNNER_TEMP/registered-fixture-bootstrap"; then exit 1; fi
+          rustc --edition=2024 -D warnings -O rust-experiment/tools/registered_production_upgrade.rs -o "$RUNNER_TEMP/registered-production-upgrade"
+          printf 'c6c24d80b64d460847b6799ea97aeba75d65e1f49392f08f33f18660e4642f66  rust-experiment/tools/registered_production_upgrade.rs\n' | sha256sum -c -
+          if "$RUNNER_TEMP/registered-production-upgrade"; then exit 1; fi
