@@ -357,6 +357,13 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let new_scope=transport["transport_scope_digest"].as_str().ok_or("Candidate transport scope unavailable")?;
  let server=transport["server_public_key"].as_str().ok_or("Existing server pin unavailable")?;
  if v3_plan["schema_version"]!=1||field("generation_manifest_sha256")?!=manifest_sha||field("new_scope_digest")?!=new_scope||field("server_public_key")?!=server||field("managed_old_launcher_sha256")?!=a[19]{return Err("V3 plan does not bind exact candidate scope and launcher".into())}
+ if renewal_mode{
+  let n=native_input.as_ref().ok_or("Renewal predecessor unavailable")?;let prior_stage=Path::new(&n.current_args[13]).parent().ok_or("Prior activation stage missing")?;
+  let prior_commit=tunnel_discovery_state::read_private(&prior_stage.join("activation-commit.json"),32*1024).map_err(|_|"Prior signed activation commit unavailable")?;
+  let held=v3_plan["retained_delivery_holds"].as_array().ok_or("Exact retained V3 HOLD inventory missing")?;
+  if transport["same_rights_renewal"]!=true||v3_plan["same_rights_renewal"]!=true||field("prior_activation_commit_sha256")?!=hash(&prior_commit)||held.len()>4||v3_plan["retained_hold_count"].as_u64()!=Some(held.len()as u64)||field("retained_hold_witness_sha256")?!=hash(&serde_json::to_vec(held).map_err(|_|"V3 HOLD inventory encoding refused")?){return Err("V3 same-rights renewal does not bind exact prior activation and retained HOLD inventory".into())}
+ }else if v3_plan["same_rights_renewal"]==true{return Err("Renewal V3 witness belongs only to explicit renewal mode".into())}
+
  let commit_path=stage.join("activation-commit.json");
  if Path::new(field("activation_commit_path")?)!=commit_path||!matches!(fs::symlink_metadata(&commit_path),Err(e) if e.kind()==io::ErrorKind::NotFound){return Err("V3 activation commit path invalid or already active".into())}
  for (path_key,sha_key) in [("old_config_path","old_config_sha256"),("old_setup_path","old_setup_sha256"),("old_marker_path","old_marker_sha256"),("new_config_path","new_config_sha256")]{
@@ -387,6 +394,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let native_plan_sha=hash(&native_plan_raw);let native_plan:Value=serde_json::from_slice(&native_plan_raw).map_err(|_|"Native identity plan malformed")?;
  if native_plan["v3_plan_sha256"]!=v3_plan_sha||native_plan["v3_plan_path"]!=v3_plan_path.to_str().ok_or("V3 plan path refused")?||native_plan["approval_path"]!=stage.join("activation-review.approved.json").to_str().ok_or("Approval path refused")?||native_plan["review_path"]!=stage.join("activation-review.unapproved.json").to_str().ok_or("Review path refused")?{return Err("Native and core V3 plans differ".into())}
  for key in ["old_deployment","new_deployment","old_config_path","old_config_sha256","new_config_path","new_config_sha256","candidate_binary_path","candidate_binary_sha256","activation_commit_path","new_setup_path","new_marker_path","native_pending_path","native_receipt_path","old_run_sha256","new_run_sha256","worker_lock_path","native_lock_path","worker_lock_dev","worker_lock_ino","native_helper_sha256","managed_old_launcher_sha256"]{if !v3_plan.get(key).is_some_and(|v|native_plan.get(key)==Some(v)){return Err(format!("Native plan differs at {key}"))}}
+ if renewal_mode{for k in ["same_rights_renewal","prior_activation_commit_sha256","retained_delivery_holds","retained_hold_count","retained_hold_witness_sha256"]{if !v3_plan.get(k).is_some_and(|v|native_plan.get(k)==Some(v)){return Err(format!("Native plan renewal witness differs at {k}"))}}}
  let pending_path=Path::new(field("native_pending_path")?);
  let pending_raw=tunnel_discovery_state::read_private(pending_path,8192).map_err(|_|"Native fail-closed pending marker unavailable")?;
  let pending_expected=format!("schema=1\nold_deployment={}\nnew_deployment={}\nv3_plan_sha256={}\nnative_plan_sha256={}\n",field("old_deployment")?,field("new_deployment")?,v3_plan_sha,native_plan_sha);
@@ -494,6 +502,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let receipt:Value=serde_json::from_slice(&receipt_raw).map_err(|_|"Native staged receipt malformed")?;
  if receipt["schema_version"]!=1||receipt["state"]!="v3-staged"||receipt["native_plan_sha256"]!=native_plan_sha||receipt["native_pending_sha256"]!=hash(&pending_raw)||receipt["v3_plan_path"]!=v3_plan_path.to_str().ok_or("V3 plan path refused")?||receipt["v3_plan_sha256"]!=v3_plan_sha||receipt["approval_path"]!=approval_path.to_str().ok_or("Approval path refused")?||receipt["approval_sha256"]!=hash(&approval_raw){return Err("Native staged receipt does not bind pending exact approval".into())}
  verify_native_receipt_fields(&receipt,&v3_plan)?;
+ if renewal_mode{for k in ["same_rights_renewal","prior_activation_commit_sha256","retained_hold_count","retained_hold_witness_sha256"]{if !v3_plan.get(k).is_some_and(|v|receipt.get(k)==Some(v)){return Err(format!("Native staged receipt renewal witness differs at {k}"))}}}
  let new_setup_raw=tunnel_discovery_state::read_private(Path::new(field("new_setup_path")?),128*1024).map_err(|_|"New V3 setup unavailable")?;
  let new_marker_raw=tunnel_discovery_state::read_private(Path::new(field("new_marker_path")?),32*1024).map_err(|_|"New V3 marker unavailable")?;
  let new_config_raw=tunnel_discovery_state::read_private(Path::new(field("new_config_path")?),32*1024).map_err(|_|"New V3 config unavailable")?;
