@@ -56,7 +56,7 @@ fn run()->Result<(),String>{
    f.write_all(v).and_then(|_|f.sync_all()).map_err(|_|"Private setup write refused")?;
   }
   File::open(state).and_then(|f|f.sync_all()).map_err(|_|"Private state sync refused")?;
-  println!("REGISTERED_ONLY_SETUP=PASS\nPublic setup descriptor: {}\nOriginal registry expiry remains Unix {}. Existing worker and old discovery untouched.",std::str::from_utf8(&public_report).map_err(|_|"Public report refused")?,registry.https_expiry());
+  println!("REGISTERED_ONLY_SETUP=PASS\nPublic setup descriptor: {}\nOriginal registry expiry unchanged (shown during registered enrollment). Existing worker and old discovery untouched.",std::str::from_utf8(&public_report).map_err(|_|"Public report refused")?);
   return Ok(())
  }
 
