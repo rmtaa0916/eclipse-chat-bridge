@@ -40,6 +40,10 @@ impl NativeRunPermit{pub(crate) fn matches(&self,s:&NativeSelection)->bool{self.
 /// and local RUNNING transition. This is not interchangeable with RunPermit.
 pub(crate) struct NativeFsRunPermit{proof_digest:String,global_digest:String}
 impl NativeFsRunPermit{pub(crate) fn matches(&self,proof:&BackgroundProof,global:&str)->bool{self.proof_digest==proof.proof_digest()&&self.global_digest==global}}
+/// Only issued after independently checked local terminal AND authenticated
+/// Docs publication confirmation; status-only direct delivery never qualifies.
+pub(crate) struct NativeFsPublicationPermit{id:String,digest:String,root:String}
+impl NativeFsPublicationPermit{pub(crate) fn matches(&self,v:&VerifiedProductionReceipt)->bool{self.id==v.request().id&&self.digest==v.receipt_digest()&&self.root==v.dispatcher_root_digest()}}
 /// Opaque exact terminal evidence for independently typed receipt publication.
 pub struct VerifiedProductionReceipt{doc:String,route:String,request:ExtendedRequest,receipt:DispatchReceipt,receipt_digest:String,root:String}
 impl VerifiedProductionReceipt{pub fn document_id(&self)->&str{&self.doc}pub fn route_digest(&self)->&str{&self.route}pub fn request(&self)->&ExtendedRequest{&self.request}pub fn receipt(&self)->&DispatchReceipt{&self.receipt}pub fn receipt_digest(&self)->&str{&self.receipt_digest}pub fn dispatcher_root_digest(&self)->&str{&self.root}}
@@ -322,6 +326,19 @@ impl ProductionDispatcher{
  if digest!=*recipe_digest||grant!=grant_id||Some(stored_profile.as_str())!=profile||v.get("recipe_digest").and_then(serde_json::Value::as_str)!=Some(digest.as_str())||v.get("recipe_grant_id").and_then(serde_json::Value::as_str)!=Some(grant.as_str())||v.get("recipe_scope_digest").and_then(serde_json::Value::as_str)!=Some(scope.as_str())||v.get("profile_digest").and_then(serde_json::Value::as_str)!=profile||v.get("id").and_then(serde_json::Value::as_str)!=Some(r.id.as_str())||v.get("request_fingerprint").and_then(serde_json::Value::as_str)!=Some(r.fingerprint.as_str()){return Err(Error::Receipt)}}
  match self.native_fs_record(&r.id)?{Some(record)=>record.check_terminal(r,grant_id,doc,self.routes.route_digest(),global_digest,&receipt)?,None if receipt.result.get("native_filesystem").is_some()=>return Err(Error::Receipt),None=>{}}
  Ok(receipt)}
+ pub(crate) fn acknowledge_native_confirmed(&mut self,verified:&VerifiedProductionReceipt,journal:&crate::production_receipts::ProductionReceiptJournal,issuer:&crate::production_native_fs::NativeFsIssuer)->Result<bool>{
+  let Some(record)=self.native_fs_record(&verified.request().id)?else{return Ok(false)};
+  let root=self.dispatch_root_digest()?;if root!=verified.dispatcher_root_digest()||verified.document_id()!=self.routes.doc_for(verified.request().protocol)||verified.route_digest()!=self.routes.route_digest(){return Err(Error::Receipt)}
+  let row=row(&self.conn,&verified.request().id)?;let receipt=self.verified_terminal_receipt(verified.document_id(),verified.request(),&row.grant,row.profile.as_deref(),&row.global_digest)?;
+  if &receipt!=verified.receipt()||sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Receipt)?)!=verified.receipt_digest(){return Err(Error::Receipt)}
+  if !journal.is_confirmed(verified.document_id(),&verified.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{return Ok(false)}
+  self.conn.execute_batch("CREATE TABLE IF NOT EXISTS native_fs_acknowledged(id TEXT PRIMARY KEY,receipt_digest TEXT NOT NULL);")?;
+  let prior:Option<String>=self.conn.query_row("SELECT receipt_digest FROM native_fs_acknowledged WHERE id=?1",[&verified.request().id],|r|r.get(0)).optional()?;
+  if let Some(prior)=prior{return if prior==verified.receipt_digest(){Ok(true)}else{Err(Error::Receipt)}}
+  let permit=NativeFsPublicationPermit{id:verified.request().id.clone(),digest:verified.receipt_digest().into(),root};
+  record.acknowledge_confirmed(issuer,permit,verified,now()?)?;
+  if self.conn.execute("INSERT INTO native_fs_acknowledged VALUES(?1,?2)",params![verified.request().id,verified.receipt_digest()])?!=1{return Err(Error::Held)}Ok(true)
+ }
  pub fn verified_publication(&self,proof:&BackgroundProof,queue:&mut ApprovalQueue,gate:&ProductionGate)->Result<VerifiedProductionReceipt>{let b=self.binding(proof)?;self.exact_row(proof,&b)?;queue.verify_reserved(proof).map_err(|_|Error::Approval)?;let receipt=self.verified_terminal_receipt(proof.doc_id(),proof.request(),proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|_|Error::Approval)?)?;let digest=sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Receipt)?);let terminal=gate.terminal_digest(proof.doc_id(),proof.request()).map_err(|_|Error::Gate)?.ok_or(Error::Receipt)?;if terminal.receipt_digest!=digest||terminal.state!=receipt.status.to_ascii_uppercase(){return Err(Error::Receipt)}Ok(VerifiedProductionReceipt{doc:proof.doc_id().into(),route:proof.route_digest().into(),request:proof.request().clone(),receipt,receipt_digest:digest,root:self.dispatch_root_digest()?})}
 }
 
