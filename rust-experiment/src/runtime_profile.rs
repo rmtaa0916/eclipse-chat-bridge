@@ -463,7 +463,15 @@ impl ToolRequest{
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub enum Stop{Completed,Timeout,OutputLimit,SpawnError,SupervisionError}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InlineRustCompileProof{
+ pub compiler_sha256:String,pub stop:Stop,pub exit_code:Option<i32>,pub elapsed_ms:u64,
+ pub diagnostic_sha256:String,pub artifact_sha256:Option<String>,pub run_started:bool
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct ToolReceipt{
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub rust_compile:Option<InlineRustCompileProof>,
     pub id:String,pub fingerprint:String,pub profile_digest:String,pub tool:String,pub stop:Stop,
     pub exit_code:Option<i32>,pub signal:Option<i32>,pub elapsed_ms:u64,pub stdout:String,pub stderr:String,
     pub bytes_observed:usize,pub truncated:bool,pub redacted:bool,pub cleanup_incomplete:bool,
@@ -824,7 +832,13 @@ impl ProfileRunner{
         if tx.execute("UPDATE grants SET state='RUNNING' WHERE id=?1 AND state='APPROVED'",[&request.id])?!=1{return Err(Error::Consumed)}
         tx.commit()?;
         // Actual command arguments are loaded from the local stored approval.
-        let mut receipt=supervise_env(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None},checkpoint.is_some_and(|c|c.is_git()),env,script);
+        let mut receipt=match script{
+            Some((input,limits)) if local.tool=="rustc"=>{
+                if !production||native_hash.is_some()||checkpoint.is_some(){return Err(Error::GrantMismatch)}
+                supervise_inline_rust(&self.root,&self.profile,tool,exec,&cwd,&local,&fp,&grant_id,input,limits)?
+            }
+            other=>supervise_env(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None},checkpoint.is_some_and(|c|c.is_git()),env,other)
+        };
         // A changed checkpoint after launch is uncertain, never a successful terminal receipt or replay.
         if let Some(c)=checkpoint{c.verify_after().map_err(|_|Error::Uncertain)?;c.verify_pinned_cwd(&cwd).map_err(|_|Error::Uncertain)?;}
         receipt.native_artifact_sha256=native_hash.map(str::to_owned);
@@ -953,7 +967,7 @@ fn bounded_lossy(data:&[u8],max:usize)->(String,bool){
 fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>,fixed_linked_git:bool)->ToolReceipt{supervise_env(profile,tool,pin,cwd,local,fp,production_grant,fixed_linked_git,None,None)}
 fn supervise_env(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>,fixed_linked_git:bool,env:Option<&std::collections::BTreeMap<String,String>>,script:Option<(File,crate::trusted_workspace_script::Limits)>)->ToolReceipt{
     let start=Instant::now();
-    let mut receipt=ToolReceipt{id:local.id.clone(),fingerprint:fp.into(),profile_digest:local.profile_digest.clone(),
+    let mut receipt=ToolReceipt{rust_compile:None,id:local.id.clone(),fingerprint:fp.into(),profile_digest:local.profile_digest.clone(),
         tool:local.tool.clone(),stop:Stop::SpawnError,exit_code:None,signal:None,elapsed_ms:0,stdout:String::new(),stderr:String::new(),
         bytes_observed:0,truncated:false,redacted:false,cleanup_incomplete:false,native_artifact_sha256:None,recipe_digest:None,recipe_scope_digest:None,recipe_grant_id:None};
     // Pinned fd path prevents swapping the executable between validation and
@@ -970,7 +984,7 @@ fn supervise_env(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,loc
     if fixed_linked_git{cmd.env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_ATTR_NOSYSTEM","1").env("GIT_OPTIONAL_LOCKS","0").env("GIT_NO_LAZY_FETCH","1").env("GIT_ALLOW_PROTOCOL","").env("GIT_TERMINAL_PROMPT","0").env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS").env("GIT_NO_REPLACE_OBJECTS","1").env_remove("GIT_DIR").env_remove("GIT_COMMON_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE").env_remove("GIT_OBJECT_DIRECTORY").env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");}
     if is_script{for name in ["HOME","XDG_CONFIG_HOME","GH_TOKEN","GITHUB_TOKEN","GOOGLE_APPLICATION_CREDENTIALS","BASH_ENV","ENV","PYTHONSTARTUP","NODE_OPTIONS","LD_PRELOAD"]{cmd.env_remove(name);}}
     unsafe{cmd.pre_exec(move||{
-        if let Some(limits)=&script_limits{limits.apply(script_timeout)?;}
+        if let Some(limits)=&script_limits{limits.apply(script_timeout)?;libc::umask(0o077); }
         if libc::fchdir(cwd_fd)!=0{return Err(io::Error::last_os_error())}
         let flags=libc::fcntl(execfd,libc::F_GETFD);
         if flags<0||libc::fcntl(execfd,libc::F_SETFD,flags&!libc::FD_CLOEXEC)<0{return Err(io::Error::last_os_error())}
@@ -1013,6 +1027,69 @@ fn supervise_env(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,loc
     }
     if let Some(n)=notice{n.finished(receipt.stop==Stop::Completed&&receipt.exit_code==Some(0)&&!receipt.cleanup_incomplete);}
     receipt
+}
+
+/// Trusted local-UID Rust source: compiler stdin is sealed data, generated ELF
+/// is an ordinary owner-private file (not an executable memfd), exact digest
+/// and pinned descriptor used at launch. This is not confinement against the
+/// source author's same-UID access or a general untrusted compilation sandbox.
+fn supervise_inline_rust(root:&Path,profile:&RuntimeProfile,compiler:&BoundTool,compiler_pin:&File,cwd:&File,local:&ToolRequest,fp:&str,grant:&str,input:File,limits:crate::trusted_workspace_script::Limits)->Result<ToolReceipt>{
+    let start=Instant::now();
+    private_dir(root)?;
+    if compiler.alias!="rustc"||local.tool!="rustc"||!limits.valid()||!valid_hash(&compiler.sha256){return Err(Error::GrantMismatch)}
+    // A rustup proxy can fail closed here, since ambient HOME/RUSTUP_HOME are
+    // intentionally not passed. Owner must review its actual rustc compiler.
+    let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|Error::Storage)?;
+    let stage=root.join(format!("inline-rust-{}",sha(&nonce)));
+    fs::DirBuilder::new().mode(0o700).create(&stage).map_err(|_|Error::UnsafeState)?;
+    struct Cleanup{path:PathBuf,identity:Identity}
+    impl Drop for Cleanup{fn drop(&mut self){
+      if let Ok(md)=fs::symlink_metadata(&self.path){
+       if md.is_dir()&&md.uid()==owner()&&md.mode()&0o7777==0o700&&(md.dev(),md.ino())==(self.identity.dev,self.identity.ino){
+        // No recursive deletion, no following target links. Unexpected files
+        // remain privately retained for owner review rather than auto-removal.
+        let _=fs::remove_file(self.path.join("program"));
+        let _=fs::remove_dir(&self.path);
+       }
+      }
+    }}
+    let stage_md=fs::symlink_metadata(&stage).map_err(|_|Error::UnsafeState)?;
+    let _cleanup=Cleanup{path:stage.clone(),identity:Identity::from(&stage_md)};
+    if !stage_md.is_dir()||stage_md.uid()!=owner()||stage_md.mode()&0o7777!=0o700||stage.canonicalize().map_err(|_|Error::UnsafeState)?!=stage{return Err(Error::UnsafeState)}
+    let build_cwd=pin_absolute(&stage,true)?;exact_cwd(&build_cwd,&build_cwd)?;
+    let image=stage.join("program");
+    if fs::symlink_metadata(&image).is_ok(){return Err(Error::UnsafeState)}
+    let mut compile=local.clone();
+    compile.cwd=".".into();
+    compile.args=vec!["--crate-name".into(),"eclipse_inline".into(),"--crate-type".into(),"bin".into(),"--edition=2024".into(),"--error-format=short".into(),"--color=never".into(),"--emit=link".into(),"-C".into(),"opt-level=0".into(),"-C".into(),"debuginfo=0".into(),"-o".into(),image.to_str().ok_or(Error::UnsafePath)?.into(),"-".into()];
+    let empty=std::collections::BTreeMap::new();
+    // One shared grant remains RUNNING for both compile and execution.
+    let mut compiled=supervise_env(profile,compiler,compiler_pin,&build_cwd,&compile,fp,None,false,Some(&empty),Some((input,limits.clone())));
+    let mut witness=InlineRustCompileProof{compiler_sha256:compiler.sha256.clone(),stop:compiled.stop.clone(),exit_code:compiled.exit_code,elapsed_ms:compiled.elapsed_ms,diagnostic_sha256:sha(&serde_json::to_vec(&(&compiled.stdout,&compiled.stderr,compiled.bytes_observed,compiled.truncated,compiled.redacted)).map_err(|_|Error::Uncertain)?),artifact_sha256:None,run_started:false};
+    if compiled.cleanup_incomplete||compiled.stop==Stop::SupervisionError{return Err(Error::Uncertain)}
+    if compiled.stop!=Stop::Completed||compiled.exit_code!=Some(0){compiled.rust_compile=Some(witness);return Ok(compiled)}
+    let remaining=Duration::from_secs(local.timeout_seconds).checked_sub(start.elapsed()).unwrap_or_default().as_secs();
+    if remaining==0{compiled.stop=Stop::Timeout;compiled.exit_code=None;compiled.rust_compile=Some(witness);return Ok(compiled)}
+    profile.verify_identities()?;
+    // Re-open exactly the private generated artifact. PRoot does not
+    // guarantee sandboxing; these checks guard ordinary artifact drift.
+    let m=fs::symlink_metadata(&image).map_err(|_|Error::Uncertain)?;
+    if !m.is_file()||m.uid()!=owner()||m.nlink()!=1||m.mode()&0o7022!=0||m.len()==0||m.len()>limits.file_size_mib*1024*1024||image.canonicalize().map_err(|_|Error::Uncertain)?!=image{return Err(Error::Uncertain)}
+    fs::set_permissions(&image,fs::Permissions::from_mode(0o700)).map_err(|_|Error::Uncertain)?;
+    let pin=pin_absolute(&image,false).map_err(|_|Error::Uncertain)?;
+    let identity=Identity::from(&pin.metadata().map_err(|_|Error::Uncertain)?);
+    if identity.uid!=owner()||identity.mode&0o7777!=0o700||identity.nlink!=1{return Err(Error::Uncertain)}
+    let digest=hash_pinned(&pin,&identity,limits.file_size_mib*1024*1024).map_err(|_|Error::Uncertain)?;
+    let mut magic=[0u8;4];if pin.read_at(&mut magic,0).map_err(|_|Error::Uncertain)?!=4||magic!=*b"\x7fELF"{return Err(Error::Uncertain)}
+    check_identity("inline-rust-path",&identity,&Identity::from(&fs::symlink_metadata(&image).map_err(|_|Error::Uncertain)?)).map_err(|_|Error::Uncertain)?;
+    let generated=BoundTool{alias:local.tool.clone(),file:BoundPath{path:image.clone(),canonical:image.clone(),identity},sha256:digest.clone()};
+    witness.artifact_sha256=Some(digest);
+    let mut request=local.clone();request.timeout_seconds=remaining;
+    let null=File::open("/dev/null").map_err(|_|Error::Uncertain)?;
+    let mut ran=supervise_env(profile,&generated,&pin,cwd,&request,fp,Some(grant),false,Some(&empty),Some((null,limits)));
+    ran.elapsed_ms=start.elapsed().as_millis().min(u64::MAX as u128)as u64;
+    witness.run_started=ran.stop!=Stop::SpawnError;ran.rust_compile=Some(witness);
+    Ok(ran)
 }
 
 #[cfg(test)]
