@@ -1,0 +1,29 @@
+name: Native IPC and receipt continuity repair 2
+on:
+  push:
+    branches: [experiment/native-ipc-receipt-continuity-repair2-20261226]
+    paths: ['.github/workflows/native-ipc-repair2.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e95a83f90b89371b2f04a3ddb9e7f2cffc571340
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker --bin generation_artifact_repair2
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib native_ipc_noreplace_publication_exact_collision_and_ack
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib exact_generation_artifact_repair_preserves_original_scope
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib temporarily_held_review_queue_is_deferred_not_fatal
+        working-directory: rust-experiment
+      - run: cargo test --locked --bin generation_artifact_repair2
+        working-directory: rust-experiment
