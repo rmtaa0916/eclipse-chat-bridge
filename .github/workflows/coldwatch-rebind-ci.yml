@@ -1,0 +1,20 @@
+name: Generation rebind focused
+on:
+  push:
+    branches: ["experiment/coldwatch-historical-rebind-20261225"]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f60d3246553cbe5804d9cc82a732d697fa503034
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib registered_selector_tests
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib https_ingress::renewal
