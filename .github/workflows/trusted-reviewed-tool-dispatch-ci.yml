@@ -26,6 +26,7 @@ jobs:
       - name: Mandatory checks and credential policy
         working-directory: rust-experiment
         run: |
+          cargo test --locked --lib trusted_git_index::tests
           cargo test --locked --lib reviewed_tool_execution::tests
           cargo test --locked --lib capability_tool_adapters::tests
           cargo test --locked --lib provider_credential_scope::tests
