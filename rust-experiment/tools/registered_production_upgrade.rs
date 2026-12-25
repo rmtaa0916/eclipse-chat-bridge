@@ -1,7 +1,7 @@
 //! Owner-local, pinned source upgrade for the existing Eclipse Rust worker.
 //! No live state migration beyond the candidate's own guarded runtime; no
 //! legacy restart, permission changes, remote enrollment, or unreviewed code.
-use std::{env,fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal,Seek,SeekFrom},os::fd::AsRawFd,os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt},path::Path,process::{Command,Stdio},time::{Instant,Duration}};
+use std::{env,fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal,Seek,SeekFrom},os::fd::AsRawFd,os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,},path::Path,process::{Command,Stdio},time::{Instant,Duration}};
 unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;}
 const EXACT:&str="dc763a4640694a6a5483fe92f7bde93fec8d2169";
 const PRIOR:&str="07233a6a3ffd36183dafcc31da77360ad7e38147";
@@ -81,7 +81,7 @@ fn write_new(p:&Path,data:&[u8],mode:u32)->Result<(),String>{
  f.write_all(data).and_then(|_|f.sync_all()).map_err(|_|"New private file sync refused".into())
 }
 fn sync_dir(p:&Path)->Result<(),String>{File::open(p).and_then(|f|f.sync_all()).map_err(|_|"Private directory sync refused".into())}
-fn executable_mode(mode:u32)->bool{matches!(mode&0o7777,0o500|0o700)}
+fn executable_mode(mode:u32)->bool{mode&0o7777==0o700}
 fn metadata_difference(a:&fs::Metadata,b:&fs::Metadata)->Vec<&'static str>{
  let mut fields=Vec::new();
  if a.dev()!=b.dev(){fields.push("dev")} if a.ino()!=b.ino(){fields.push("ino")}
@@ -96,20 +96,15 @@ fn exact_exec_identity(path:&fs::Metadata,fd:&fs::Metadata)->Result<(),String>{
  if !path.is_file()||!fd.is_file()||path.uid()!=uid()||fd.uid()!=uid()||path.nlink()!=1||fd.nlink()!=1||!executable_mode(path.mode())||!executable_mode(fd.mode()){
   return Err(format!("Staged executable identity/mode refused: path={:04o}, descriptor={:04o}",path.mode()&0o7777,fd.mode()&0o7777))
  }
- if (path.dev(),path.ino(),path.len())!=(fd.dev(),fd.ino(),fd.len()){return Err("Staged executable path/descriptor dev, inode or length differs".into())}
+ let difference=metadata_difference(path,fd);if !difference.is_empty(){return Err(format!("Staged executable path/descriptor differs: {}",difference.join(",")))}
  Ok(())
 }
 fn verify_exec_stable(before:&fs::Metadata,after:&fs::Metadata,fd:&fs::Metadata,fd_after:&fs::Metadata)->Result<(),String>{
  exact_exec_identity(before,fd)?;exact_exec_identity(after,fd_after)?;
  let changed=metadata_difference(fd,fd_after);
  if !changed.is_empty(){return Err(format!("Staged executable pinned descriptor changed during SHA-256: {}",changed.join(",")))}
- // PRoot can synthesize ctime fields on repeated path stats. These
- // timestamps are not used as evidence of unchanged bytes: SHA-256 reads
- // the pinned descriptor, whose entire identity and timestamps must match.
- // Every other path field remains stable, including dev/ino/length/mode.
  let path_changed=metadata_difference(before,after);
- if path_changed.iter().any(|v|!matches!(*v,"ctime"|"ctime_ns")){return Err(format!("Staged executable path replaced/changed: {}",path_changed.join(",")))}
- if !path_changed.is_empty(){println!("Path-only virtual timestamp unsupported: {}; pinned descriptor unchanged and fully hashed.",path_changed.join(","));}
+ if !path_changed.is_empty(){return Err(format!("Staged executable path replaced/changed: {}",path_changed.join(",")))}
  Ok(())
 }
 fn pinned_digest(file:&mut File,len:u64)->Result<String,String>{
@@ -124,13 +119,12 @@ fn pinned_digest(file:&mut File,len:u64)->Result<String,String>{
  if pos!=len{return Err(format!("Pinned executable byte count mismatch: {pos}/{len}"))}
  Ok(h.into())
 }
-/// PRoot may present an owner-write bit on path metadata while the readable
-/// descriptor reports 0500. Both modes remain owner-only; permissions are
-/// checked independently. Stable full descriptor identity and every byte of
-/// SHA-256 are mandatory. Canonical path is checked before and after.
+/// Owner-private 0700 avoids PRoot fake_id0 temporarily adding owner
+/// read/write permission and restoring it, which changes inode ctime.
+/// No metadata exception: path and descriptor identities must match.
 fn verified_exec_digest(p:&Path)->Result<String,String>{
  let observed=fs::symlink_metadata(p).map_err(|_|"Staged executable unavailable")?;
- if !executable_mode(observed.mode()){return Err(format!("Staged executable mode refused: path={:04o}; expected owner-only 0500/0700",observed.mode()&0o7777))}
+ if !executable_mode(observed.mode()){return Err(format!("Staged executable mode refused: path={:04o}; expected owner-private 0700",observed.mode()&0o7777))}
  let before=private_file(p,256*1024*1024)?;
  let mut file=OpenOptions::new().read(true).custom_flags(0x20000|0x80000).open(p).map_err(|_|"Staged executable descriptor refused")?;
  let fd=file.metadata().map_err(|_|"Staged executable descriptor unavailable")?;
@@ -138,32 +132,42 @@ fn verified_exec_digest(p:&Path)->Result<String,String>{
  let hash=pinned_digest(&mut file,fd.len())?;
  let after=private_file(p,256*1024*1024)?;let fd_after=file.metadata().map_err(|_|"Staged executable descriptor unavailable after hashing")?;
  verify_exec_stable(&before,&after,&fd,&fd_after)?;
- if before.mode()&0o7777!=0o500||fd.mode()&0o7777!=0o500{
-  println!("Owner-private executable verified: path={:04o}, descriptor={:04o}; complete pinned digest checked.",before.mode()&0o7777,fd.mode()&0o7777);
- }
  Ok(hash)
 }
-fn restrict_exec(p:&Path)->Result<String,String>{
- private_file(p,256*1024*1024)?;
- if let Err(e)=fs::set_permissions(p,fs::Permissions::from_mode(0o500)){
-  println!("Owner-only execute/read chmod reported {:?}; independently checking actual mode and digest.",e.kind());
- }
- verified_exec_digest(p)
+fn source_metadata(p:&Path)->Result<fs::Metadata,String>{
+ let m=fs::symlink_metadata(p).map_err(|_|"Candidate source unavailable")?;
+ // Cargo can hardlink its trusted build artifact to target/debug/deps.
+ // It may have read/execute permission for others, never group/world
+ // write or special mode bits; owner read/write/execute already set.
+ if !m.is_file()||m.uid()!=uid()||m.nlink()==0||m.mode()&0o700!=0o700||m.mode()&0o7022!=0||m.len()>256*1024*1024||p.canonicalize().map_err(|_|"Candidate source canonical path refused")?!=p{
+  return Err(format!("Candidate source identity/mode refused: {:04o}",m.mode()&0o7777))
+ }Ok(m)
+}
+fn source_stable(p:&Path,file:&File,baseline:&fs::Metadata)->Result<(),String>{
+ let after=source_metadata(p)?;let fd=file.metadata().map_err(|_|"Candidate source descriptor unavailable")?;
+ for (label,other) in [("path",&after),("descriptor",&fd)]{
+  let changed=metadata_difference(baseline,other);
+  if !changed.is_empty(){return Err(format!("Candidate source {label} changed: {}",changed.join(",")))}
+ }Ok(())
 }
 fn stage_binary(source:&Path,dest:&Path)->Result<(),String>{
- let expected=digest(source)?;
+ let baseline=source_metadata(source)?;
+ let mut input=OpenOptions::new().read(true).custom_flags(0x20000|0x80000).open(source).map_err(|_|"Candidate source descriptor refused")?;
+ source_stable(source,&input,&baseline)?;
+ let expected=pinned_digest(&mut input,baseline.len())?;
+ source_stable(source,&input,&baseline)?;
  if dest.exists(){
-  // Validate unchanged bytes before touching permissions; never overwrite
-  // even a partially prepared or unexpected prior release binary.
   if verified_exec_digest(dest)?!=expected{return Err("Existing staged binary differs; no overwrite".into())}
-  if restrict_exec(dest)?!=expected{return Err("Existing staged binary changed during mode verification".into())}
+  source_stable(source,&input,&baseline)?;
   return Ok(())
  }
- let mut input=File::open(source).map_err(|_|"Candidate binary unavailable")?;
- if input.metadata().map_err(|_|"Candidate metadata")?.len()>256*1024*1024{return Err("Candidate binary bound".into())}
+ input.seek(SeekFrom::Start(0)).map_err(|_|"Candidate source seek refused")?;
  let mut f=OpenOptions::new().create_new(true).write(true).mode(0o700).custom_flags(0x20000|0x80000).open(dest).map_err(|_|"Release binary refused")?;
- io::copy(&mut input,&mut f).and_then(|_|f.sync_all()).map_err(|_|"Release binary copy refused")?;drop(f);
- if restrict_exec(dest)?!=expected{return Err("Candidate binary digest mismatch".into())}Ok(())
+ let copied=io::copy(&mut input,&mut f).map_err(|_|"Release binary copy refused")?;
+ f.sync_all().map_err(|_|"Release binary sync refused")?;drop(f);
+ if copied!=baseline.len(){return Err("Candidate source copy length mismatch".into())}
+ source_stable(source,&input,&baseline)?;
+ if verified_exec_digest(dest)?!=expected{return Err("Candidate binary digest mismatch".into())}Ok(())
 }
 fn release_inventory(release:&Path)->Result<String,String>{
  private_dir(release)?;let mut value=format!("source={EXACT}\n");
@@ -248,7 +252,7 @@ fn go()->Result<(),String>{
  let a:Vec<String>=env::args().skip(1).collect();
  if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!((a.len()==2&&a[0]=="activate")||(a.as_slice()==["rollback"])){return Err("Usage: activate EXACT_ALREADY_ENROLLED_ROOT_ALIAS | rollback (owner terminal only)".into())}
  let cut=Path::new(CUT);private_dir(cut)?;
- let release=cut.join(format!("registered-release-{}",&EXACT[..12]));
+ let release=cut.join(format!("registered-release-{}-owner700",&EXACT[..12]));
  let launcher=cut.join("bridge-launch.sh");let backup=cut.join(format!("bridge-launch.before-registered-{}.sh",&EXACT[..12]));
  let candidate=release.join("production_bridge_visual");
  let new=OLD_LAUNCH.replace(OLD_BIN,candidate.to_str().ok_or("Candidate path")?);
@@ -281,6 +285,7 @@ fn main(){if let Err(e)=go(){let report=format!("REGISTERED_RELEASE_STOPPED\n{e}
 
 #[cfg(test)]mod tests{
  use super::*;
+ use std::os::unix::fs::PermissionsExt;
  fn fixture()->std::path::PathBuf{
   use std::sync::atomic::{AtomicUsize,Ordering};static N:AtomicUsize=AtomicUsize::new(0);
   let p=std::env::temp_dir().canonicalize().unwrap().join(format!("registered-release-helper-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));
@@ -306,5 +311,15 @@ fn main(){if let Err(e)=go(){let report=format!("REGISTERED_RELEASE_STOPPED\n{e}
   assert!(verify_exec_stable(&before,&replaced,&fd,&fd_after).is_err());
   fs::remove_dir_all(dir).unwrap();
  }
- #[test]fn modes_do_not_expand_owner_authority(){for m in [0o500,0o700,0o100500,0o100700]{assert!(executable_mode(m));}for m in [0o400,0o600,0o755,0o505,0o710,0o4500,0o2700,0o1700]{assert!(!executable_mode(m));}}
+ #[test]fn owner700_copy_and_retry_keep_full_identity_stable(){
+  let dir=fixture();let source=dir.join("source");let dest=dir.join("dest");let prior=dir.join("prior-0500");write_new(&source,b"exact bytes",0o755).unwrap();
+  write_new(&prior,b"old staged copy",0o700).unwrap();fs::set_permissions(&prior,fs::Permissions::from_mode(0o500)).unwrap();
+  assert!(stage_binary(&source,&prior).is_err());assert_eq!(fs::metadata(&prior).unwrap().mode()&0o7777,0o500);assert_eq!(fs::read(&prior).unwrap(),b"old staged copy");
+  stage_binary(&source,&dest).unwrap();let before=fs::symlink_metadata(&dest).unwrap();let h=verified_exec_digest(&dest).unwrap();stage_binary(&source,&dest).unwrap();
+  let after=fs::symlink_metadata(&dest).unwrap();assert!(metadata_difference(&before,&after).is_empty());
+  assert_eq!(after.mode()&0o7777,0o700);assert_eq!(h,verified_exec_digest(&dest).unwrap());
+  fs::write(&dest,b"tampered").unwrap();assert!(stage_binary(&source,&dest).is_err());
+  fs::remove_dir_all(dir).unwrap();
+ }
+ #[test]fn modes_do_not_expand_owner_authority(){for m in [0o700,0o100700]{assert!(executable_mode(m));}for m in [0o500,0o100500,0o400,0o600,0o755,0o505,0o710,0o4500,0o2700,0o1700]{assert!(!executable_mode(m));}}
 }

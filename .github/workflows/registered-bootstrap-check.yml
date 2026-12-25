@@ -18,7 +18,7 @@ jobs:
           printf 'a0733d0ca7e497d16b53f2ff917c0d4a3c408dabeade3a180e2e459324393c88  rust-experiment/tools/registered_fixture_bootstrap.rs\n' | sha256sum -c -
           if "$RUNNER_TEMP/registered-fixture-bootstrap"; then exit 1; fi
           rustc --edition=2024 -D warnings -O rust-experiment/tools/registered_production_upgrade.rs -o "$RUNNER_TEMP/registered-production-upgrade"
-          printf '6fc83dcc2a1faf71725a9feb6722e7e0ac92caf383d4c5327d1041bc0ba14dac  rust-experiment/tools/registered_production_upgrade.rs\n' | sha256sum -c -
+          printf 'ae383c82a7723ecdc1ee74ce52de7ad84ebb67c11bdf6c3ac2cc0424efc4f94b  rust-experiment/tools/registered_production_upgrade.rs\n' | sha256sum -c -
           if "$RUNNER_TEMP/registered-production-upgrade"; then exit 1; fi
           rustc --edition=2024 -D warnings --test rust-experiment/tools/registered_production_upgrade.rs -o "$RUNNER_TEMP/registered-production-upgrade-tests"
           "$RUNNER_TEMP/registered-production-upgrade-tests"
