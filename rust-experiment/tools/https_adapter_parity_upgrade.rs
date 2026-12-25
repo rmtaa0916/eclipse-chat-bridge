@@ -378,10 +378,10 @@ fn acquire_transport_idle()->Result<(File,std::net::TcpListener),String>{
  let file=OpenOptions::new().read(true).write(true).custom_flags(SAFE_OPEN).open(&path).map_err(|_|"Discovery lock unavailable")?;
  let fd=file.metadata().map_err(|_|"Discovery lock descriptor unavailable")?;
  if (m.dev(),m.ino())!=(fd.dev(),fd.ino()){return Err("Discovery lock identity changed".into())}
- println!("Stop ONLY the original HTTPS transport session first (Ctrl+C). Waiting up to 120 seconds for its discovery lock and ingress port. Do not revoke or re-enroll any keys.");
- let until=Instant::now()+Duration::from_secs(120);let address="127.0.0.1:8767".parse().map_err(|_|"Ingress lock address refused")?;
+ let until=Instant::now()+Duration::from_secs(120);let address="127.0.0.1:8767".parse().map_err(|_|"Ingress lock address refused")?;let mut told=false;
  loop{
   if let Some(listener)=try_transport_idle(&file,&path,address)?{return Ok((file,listener))}
+  if !told{println!("Stop ONLY the original HTTPS transport session first (Ctrl+C). Waiting up to 120 seconds for its discovery lock and ingress port. Do not revoke or re-enroll any keys.");told=true;}
   if Instant::now()>until{return Err("Prior HTTPS transport still active; launcher unchanged".into())}
   std::thread::sleep(Duration::from_millis(400));
  }
@@ -529,7 +529,16 @@ fn go()->Result<(),String>{
  let a:Vec<_>=env::args().skip(1).collect();
  match a.first().map(String::as_str){Some("prepare")if a.len()==1=>prepare(),Some("upgrade")=>{let request=Enrollment::parse(&a[1..])?;prepare()?;activate(&request)},Some("transport")if a.len()==1=>transport(),_=>Err("prepare | upgrade HOURS PROVIDER CLIENT_PUBLIC_HEX [PROVIDER CLIENT_PUBLIC_HEX] | transport (owner-local; no action taken)".into())}
 }
-fn main(){if let Err(e)=go(){let report=format!("HTTPS_ENCRYPTED_PARITY_STOPPED\n{e}\nNo automatic rollback, Python restart, scope overwrite or unrelated tunnel stop. If original services were stopped before a failed cutover, inspect the exact launcher and use the previous reviewed BRIDGE/transport launcher only if unchanged.\n");eprint!("{report}");clipboard(&report);std::process::exit(2)}}
+fn launcher_recovery()->&'static str{
+ if !pinned_candidate(EXACT){return "Incomplete development helper; no action allowed."}
+ let p=Path::new(CUT).join("bridge-launch.sh");
+ match (read_private(&p,16384),old_launcher(),new_launcher()){
+  (Ok(cur),Ok(old),_)if cur==old.as_bytes()=>"Exact prior repaired Rust launcher unchanged. If original services were stopped, resume BRIDGE (not Python) and the prior reviewed transport helper: proot-distro login debian -- /root/.local/state/eclipse-rust-native-bootstrap-61a00b8/https-adapter-status-upgrade transport",
+  (Ok(cur),_,Ok(new))if cur==new.as_bytes()=>"Exact new launcher is installed. Inspect the reported blocker before resuming BRIDGE; no automatic rollback.",
+  _=>"Launcher state could not be independently confirmed. Do not restart Python or replace the launcher."
+ }
+}
+fn main(){if let Err(e)=go(){let report=format!("HTTPS_ENCRYPTED_PARITY_STOPPED\n{e}\n{}\nNo automatic rollback, Python restart, scope overwrite or unrelated tunnel stop.\n",launcher_recovery());eprint!("{report}");clipboard(&report);std::process::exit(2)}}
 #[cfg(test)]mod tests{
  use super::*;
  #[test]fn unpinned_or_prior_candidate_refused(){assert!(!pinned_candidate("CANDIDATE_PENDING"));assert!(!pinned_candidate(PRIOR));assert!(pinned_candidate(&"a".repeat(40)));}
@@ -561,9 +570,9 @@ fn main(){if let Err(e)=go(){let report=format!("HTTPS_ENCRYPTED_PARITY_STOPPED\
   assert!(try_transport_idle(&new,&path,addr).unwrap().is_none());
   // Port conflict must release the discovery lock, not block the old owner.
   let another=open();assert_eq!(unsafe{flock(another.as_raw_fd(),2|4)},0);drop(another);drop(listener);
-  let guard=try_transport_idle(&new,&path,addr).unwrap().expect("Both resources drained");
+  let guard=try_transport_idle(&new,&path,"127.0.0.1:0".parse().unwrap()).unwrap().expect("Both resources drained");
   let another=open();assert_ne!(unsafe{flock(another.as_raw_fd(),2|4)},0);
-  assert!(std::net::TcpListener::bind(addr).is_err());drop(guard);drop(new);
+  assert!(std::net::TcpListener::bind(guard.local_addr().unwrap()).is_err());drop(guard);drop(new);
   assert_eq!(unsafe{flock(another.as_raw_fd(),2|4)},0);drop(another);fs::remove_dir_all(root).unwrap();
  }
 
