@@ -135,7 +135,7 @@ pub fn cycle_with_registry<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,sco
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  if !matches!(mode,NativeMode::Production{..}){return Err(Error::Scope)}
- cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,load_profile,&mut CycleTiming::default())
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,None,load_profile,&mut CycleTiming::default())
 }
 /// Same production entry point and safety gate, with payload-free local timing.
 pub fn cycle_with_registry_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
@@ -143,7 +143,7 @@ pub fn cycle_with_registry_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRout
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
  let result=if matches!(mode,NativeMode::Production{..}){
-  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,load_profile,&mut timing)
+  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,None,load_profile,&mut timing)
  }else{Err(Error::Scope)};
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
