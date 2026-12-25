@@ -1,7 +1,7 @@
 //! Owner-local, pinned source upgrade for the existing Eclipse Rust worker.
 //! No live state migration beyond the candidate's own guarded runtime; no
 //! legacy restart, permission changes, remote enrollment, or unreviewed code.
-use std::{env,fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal},os::fd::AsRawFd,os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt},path::Path,process::{Command,Stdio},time::{Instant,Duration}};
+use std::{env,fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal,Seek,SeekFrom},os::fd::AsRawFd,os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt},path::Path,process::{Command,Stdio},time::{Instant,Duration}};
 unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;}
 const EXACT:&str="dc763a4640694a6a5483fe92f7bde93fec8d2169";
 const PRIOR:&str="07233a6a3ffd36183dafcc31da77360ad7e38147";
@@ -82,28 +82,64 @@ fn write_new(p:&Path,data:&[u8],mode:u32)->Result<(),String>{
 }
 fn sync_dir(p:&Path)->Result<(),String>{File::open(p).and_then(|f|f.sync_all()).map_err(|_|"Private directory sync refused".into())}
 fn executable_mode(mode:u32)->bool{matches!(mode&0o7777,0o500|0o700)}
-fn exec_stamp(m:&fs::Metadata)->(u64,u64,u64,u32,i64,i64,i64,i64){
- (m.dev(),m.ino(),m.len(),m.mode(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())
+fn metadata_difference(a:&fs::Metadata,b:&fs::Metadata)->Vec<&'static str>{
+ let mut fields=Vec::new();
+ if a.dev()!=b.dev(){fields.push("dev")} if a.ino()!=b.ino(){fields.push("ino")}
+ if a.len()!=b.len(){fields.push("len")} if a.mode()!=b.mode(){fields.push("mode")}
+ if a.uid()!=b.uid(){fields.push("uid")} if a.gid()!=b.gid(){fields.push("gid")}
+ if a.nlink()!=b.nlink(){fields.push("nlink")}
+ if a.mtime()!=b.mtime(){fields.push("mtime")} if a.mtime_nsec()!=b.mtime_nsec(){fields.push("mtime_ns")}
+ if a.ctime()!=b.ctime(){fields.push("ctime")} if a.ctime_nsec()!=b.ctime_nsec(){fields.push("ctime_ns")}
+ fields
 }
-/// PRoot may present the owner-write bit differently on path and descriptor.
-/// Both 0500 and 0700 remain owner-only executable, not sealed or immutable.
-/// Reject all group/world/special bits, require same regular single-link
-/// descriptor identity, stable mode/content metadata and the full SHA.
+fn exact_exec_identity(path:&fs::Metadata,fd:&fs::Metadata)->Result<(),String>{
+ if !path.is_file()||!fd.is_file()||path.uid()!=uid()||fd.uid()!=uid()||path.nlink()!=1||fd.nlink()!=1||!executable_mode(path.mode())||!executable_mode(fd.mode()){
+  return Err(format!("Staged executable identity/mode refused: path={:04o}, descriptor={:04o}",path.mode()&0o7777,fd.mode()&0o7777))
+ }
+ if (path.dev(),path.ino(),path.len())!=(fd.dev(),fd.ino(),fd.len()){return Err("Staged executable path/descriptor dev, inode or length differs".into())}
+ Ok(())
+}
+fn verify_exec_stable(before:&fs::Metadata,after:&fs::Metadata,fd:&fs::Metadata,fd_after:&fs::Metadata)->Result<(),String>{
+ exact_exec_identity(before,fd)?;exact_exec_identity(after,fd_after)?;
+ let changed=metadata_difference(fd,fd_after);
+ if !changed.is_empty(){return Err(format!("Staged executable pinned descriptor changed during SHA-256: {}",changed.join(",")))}
+ // PRoot can synthesize ctime fields on repeated path stats. These
+ // timestamps are not used as evidence of unchanged bytes: SHA-256 reads
+ // the pinned descriptor, whose entire identity and timestamps must match.
+ // Every other path field remains stable, including dev/ino/length/mode.
+ let path_changed=metadata_difference(before,after);
+ if path_changed.iter().any(|v|!matches!(*v,"ctime"|"ctime_ns")){return Err(format!("Staged executable path replaced/changed: {}",path_changed.join(",")))}
+ if !path_changed.is_empty(){println!("Path-only virtual timestamp unsupported: {}; pinned descriptor unchanged and fully hashed.",path_changed.join(","));}
+ Ok(())
+}
+fn pinned_digest(file:&mut File,len:u64)->Result<String,String>{
+ file.seek(SeekFrom::Start(0)).map_err(|_|"Pinned executable seek failed")?;
+ // The cloned descriptor is sent as stdin, not reopened through its path
+ // or /proc/self/fd. Both FDs refer to the same open file description.
+ let clone=file.try_clone().map_err(|_|"Pinned executable duplication refused")?;
+ let value=capture(Command::new("/usr/bin/sha256sum").arg("-").stdin(Stdio::from(clone)),"Pinned executable SHA-256")?;
+ let h=value.split_whitespace().next().ok_or("Invalid pinned digest")?;
+ if h.len()!=64||!h.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err("Invalid pinned digest".into())}
+ let pos=file.stream_position().map_err(|_|"Pinned executable read position unavailable")?;
+ if pos!=len{return Err(format!("Pinned executable byte count mismatch: {pos}/{len}"))}
+ Ok(h.into())
+}
+/// PRoot may present an owner-write bit on path metadata while the readable
+/// descriptor reports 0500. Both modes remain owner-only; permissions are
+/// checked independently. Stable full descriptor identity and every byte of
+/// SHA-256 are mandatory. Canonical path is checked before and after.
 fn verified_exec_digest(p:&Path)->Result<String,String>{
  let observed=fs::symlink_metadata(p).map_err(|_|"Staged executable unavailable")?;
  if !executable_mode(observed.mode()){return Err(format!("Staged executable mode refused: path={:04o}; expected owner-only 0500/0700",observed.mode()&0o7777))}
  let before=private_file(p,256*1024*1024)?;
- let file=OpenOptions::new().read(true).custom_flags(0x20000|0x80000).open(p).map_err(|_|"Staged executable descriptor refused")?;
+ let mut file=OpenOptions::new().read(true).custom_flags(0x20000|0x80000).open(p).map_err(|_|"Staged executable descriptor refused")?;
  let fd=file.metadata().map_err(|_|"Staged executable descriptor unavailable")?;
- if !fd.is_file()||fd.uid()!=uid()||fd.nlink()!=1||!executable_mode(fd.mode()){
-  return Err(format!("Staged executable descriptor mode refused: path={:04o}, descriptor={:04o}",before.mode()&0o7777,fd.mode()&0o7777))
- }
- if (before.dev(),before.ino(),before.len())!=(fd.dev(),fd.ino(),fd.len()){return Err("Staged executable identity changed".into())}
- let hash=digest(p)?;
+ exact_exec_identity(&before,&fd)?;
+ let hash=pinned_digest(&mut file,fd.len())?;
  let after=private_file(p,256*1024*1024)?;let fd_after=file.metadata().map_err(|_|"Staged executable descriptor unavailable after hashing")?;
- if exec_stamp(&before)!=exec_stamp(&after)||exec_stamp(&fd)!=exec_stamp(&fd_after){return Err(format!("Staged executable metadata changed during hashing: path={:04o}/{:04o}, descriptor={:04o}/{:04o}",before.mode()&0o7777,after.mode()&0o7777,fd.mode()&0o7777,fd_after.mode()&0o7777))}
+ verify_exec_stable(&before,&after,&fd,&fd_after)?;
  if before.mode()&0o7777!=0o500||fd.mode()&0o7777!=0o500{
-  println!("Owner-private executable verified: path={:04o}, descriptor={:04o}; complete digest checked.",before.mode()&0o7777,fd.mode()&0o7777);
+  println!("Owner-private executable verified: path={:04o}, descriptor={:04o}; complete pinned digest checked.",before.mode()&0o7777,fd.mode()&0o7777);
  }
  Ok(hash)
 }
@@ -245,5 +281,30 @@ fn main(){if let Err(e)=go(){let report=format!("REGISTERED_RELEASE_STOPPED\n{e}
 
 #[cfg(test)]mod tests{
  use super::*;
+ fn fixture()->std::path::PathBuf{
+  use std::sync::atomic::{AtomicUsize,Ordering};static N:AtomicUsize=AtomicUsize::new(0);
+  let p=std::env::temp_dir().canonicalize().unwrap().join(format!("registered-release-helper-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));
+  fs::DirBuilder::new().mode(0o700).create(&p).unwrap();p
+ }
+ #[test]fn pinned_hash_checks_every_byte_and_rejects_mode_and_symlinks(){
+  let dir=fixture();let p=dir.join("binary");write_new(&p,b"abc",0o700).unwrap();
+  assert_eq!(verified_exec_digest(&p).unwrap(),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  let link=dir.join("link");std::os::unix::fs::symlink(&p,&link).unwrap();assert!(verified_exec_digest(&link).is_err());
+  fs::set_permissions(&p,fs::Permissions::from_mode(0o750)).unwrap();assert!(verified_exec_digest(&p).is_err());
+  fs::remove_dir_all(dir).unwrap();
+ }
+ #[test]fn stable_pinned_descriptor_rejects_mutation_and_path_replacement(){
+  let dir=fixture();let p=dir.join("binary");write_new(&p,b"abc",0o700).unwrap();
+  let before=private_file(&p,1024).unwrap();let mut f=File::open(&p).unwrap();let fd=f.metadata().unwrap();
+  assert_eq!(pinned_digest(&mut f,3).unwrap(),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  fs::write(&p,b"abcd").unwrap();
+  let after=private_file(&p,1024).unwrap();let changed=f.metadata().unwrap();
+  assert!(verify_exec_stable(&before,&after,&fd,&changed).unwrap_err().contains("len"));
+  let before=private_file(&p,1024).unwrap();let fd=f.metadata().unwrap();
+  fs::rename(&p,dir.join("retired")).unwrap();write_new(&p,b"abcd",0o700).unwrap();
+  let replaced=private_file(&p,1024).unwrap();let fd_after=f.metadata().unwrap();
+  assert!(verify_exec_stable(&before,&replaced,&fd,&fd_after).is_err());
+  fs::remove_dir_all(dir).unwrap();
+ }
  #[test]fn modes_do_not_expand_owner_authority(){for m in [0o500,0o700,0o100500,0o100700]{assert!(executable_mode(m));}for m in [0o400,0o600,0o755,0o505,0o710,0o4500,0o2700,0o1700]{assert!(!executable_mode(m));}}
 }
