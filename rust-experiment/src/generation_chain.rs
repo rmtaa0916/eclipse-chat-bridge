@@ -146,6 +146,12 @@ impl RetainedGenerationChain{
  }
  pub fn retired_request_count(&self)->usize{self.ids.request_ids.len()}
  pub fn active_queue(&self)->&Path{&self.active_queue}
+ pub(crate) fn ends_at(&self,manifest:&Path,sha:&str)->bool{self.manifest.links.last().is_some_and(|l|l.manifest_path==manifest&&l.manifest_sha256==sha)}
+ pub(crate) fn retained_proofs(&self,routes:&LocalReviewRoutes)->R<Vec<crate::production_review::BackgroundProof>>{
+  self.checked_retired_identities(routes)?;let mut out=Vec::new();for l in &self.layers{let q=ApprovalReadSnapshot::open(&l.manifest.prior_review_root,routes,&l.policy).map_err(|_|Error::Approval)?;let(_,proofs)=q.retained_generation().map_err(|_|Error::Hold)?;out.extend(proofs);}Ok(out)
+ }
+ pub(crate) fn archived_counts(&self)->(usize,usize){(self.layers.iter().map(|l|l.manifest.preview.verified_terminal).sum(),self.layers.iter().map(|l|l.manifest.preview.verified_abandoned).sum())}
+ pub fn archive_links(&self)->Vec<ArchiveLink>{self.manifest.links.clone()}
  pub fn contains(&self,id:&str)->bool{self.owner.contains_key(id)}
  /// Read-only exact status cross-check against the correct historical
  /// signer/queue; no live old registry, no receipt replay/re-execution.
