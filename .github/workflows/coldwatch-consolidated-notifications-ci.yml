@@ -1,0 +1,37 @@
+name: Consolidated generation and execution notification checks
+on:
+  push:
+    branches: [experiment/coldwatch-consolidated-notifications-20261225]
+permissions:
+  contents: read
+concurrency:
+  group: coldwatch-consolidated-notifications-ci
+  cancel-in-progress: true
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Exact execution lifecycle notification fixtures
+        working-directory: rust-experiment
+        run: cargo test --locked --lib android_notifications::tests -- --test-threads=1
+      - name: Owner activation and pending receipt checks
+        working-directory: rust-experiment
+        run: cargo test --locked --bin production_registered_release_check generation_preview_tests
+      - name: Exact registered execution safety
+        working-directory: rust-experiment
+        run: cargo test --locked --lib encrypted_registered_only_exact_dispatch_and_negative_actions
+      - name: Combined active worker and owner tools
+        working-directory: rust-experiment
+        run: cargo check --locked --bin production_registered_release_check --bin production_registered_enroll --bin production_bridge_visual --bin production_background_worker
