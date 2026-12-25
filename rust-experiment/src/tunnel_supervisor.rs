@@ -153,7 +153,7 @@ pub fn serve(state:&mut PublisherState,publisher:&mut impl Publisher,bin:&Path,s
   // cool down automatically, not an unlimited tight restart loop.
   let Some(latest)=transient(read_remote(state,publisher,server))? else{if last_event.is_none_or(|t|t.elapsed()>=Duration::from_secs(600)){println!("discovery_network_unavailable");last_event=Some(Instant::now());}continue};
   if latest.as_ref().is_some_and(|r|r.record.revoked){return Err(Error::Rollback)}
-  if transient(signed_health(LOCAL_ORIGIN,server))?.is_none(){if last_event.elapsed()>=Duration::from_secs(600){println!("local_ingress_unavailable; no tunnel started");last_event=Instant::now();}continue}
+  if transient(signed_health(LOCAL_ORIGIN,server))?.is_none(){if last_event.is_none_or(|t|t.elapsed()>=Duration::from_secs(600)){println!("local_ingress_unavailable; no tunnel started");last_event=Some(Instant::now());}continue}
   let epoch=tunnel_discovery::random_epoch()?;
   // Invalidate a previous online advertisement before creating a new child.
   // Never republish a prior process's hostname after a restart.
