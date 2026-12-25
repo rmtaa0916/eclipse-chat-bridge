@@ -55,17 +55,22 @@ fn checkpoint_manifest(path:&Path,digest:&str,guard:&str,profile:&str)->R<crate:
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 pub enum ArgumentBound{
+ GitHubRepository,
+ Sha256,
  Literal{choices:Vec<String>},
  Integer{min:i64,max:i64},
  RelativePath{prefixes:Vec<String>,extensions:Vec<String>},
 }
 impl ArgumentBound{
  fn valid(&self)->bool{match self{
+ Self::GitHubRepository|Self::Sha256=>true,
  Self::Literal{choices}=>!choices.is_empty()&&choices.len()<=32&&choices.iter().all(|v|v.len()<=256&&!v.chars().any(char::is_control)),
  Self::Integer{min,max}=>min<=max,
  Self::RelativePath{prefixes,extensions}=>prefixes_valid(prefixes,false)&&!extensions.is_empty()&&extensions.len()<=16&&extensions.iter().all(|v|valid_name(v)),
  }}
  fn accepts(&self,s:&str)->bool{match self{
+ Self::GitHubRepository=>s.split_once('/').is_some_and(|(o,r)|(1..=39).contains(&o.len())&&o.as_bytes()[0].is_ascii_alphanumeric()&&o.as_bytes()[o.len()-1].is_ascii_alphanumeric()&&o.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')&&(1..=100).contains(&r.len())&&r!="."&&r!=".."&&!r.starts_with('-')&&r.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))),
+ Self::Sha256=>hex(s),
  Self::Literal{choices}=>choices.iter().any(|v|v==s),
  Self::Integer{min,max}=>s.parse::<i64>().ok().is_some_and(|n|n>=*min&&n<=*max&&n.to_string()==s),
  Self::RelativePath{prefixes,extensions}=>relative(s,false)&&prefixes.iter().any(|p|prefix_matches(s,p))&&allowed_suffix(s,extensions),
@@ -129,6 +134,38 @@ impl CapabilityRequest{
  pub fn fingerprint(&self)->R<String>{let raw=serde_json::to_vec(self).map_err(|_|Error::Invalid)?;if raw.len()>32768{return Err(Error::Invalid)}
   let mut d=Sha256::new();d.update(b"eclipse-owner-capability-request-v1\0");d.update(raw);Ok(format!("{:x}",d.finalize()))}
 }
+// The supplemental artifact is a narrowly named, fixed helper. Its base
+// profile remains unchanged; the owner capability binds exact ELF/source,
+// private configuration and all six argument bounds.
+fn fixed_github_artifact_inputs(class:&CapabilityClass)->Option<(&str,&str)>{
+ let CapabilityClass::TrustedRustArtifact{artifact,arguments,source_file,..}=class else{return None};
+ if artifact!=crate::runtime_profile::FIXED_GITHUB_ARTIFACT_ALIAS||source_file.file_name().and_then(|p|p.to_str())!=Some("trusted_rust_github_artifact_fetch.rs"){return None}
+ let [ArgumentBound::Literal{choices:conf},ArgumentBound::Literal{choices:digest},ArgumentBound::GitHubRepository,ArgumentBound::Integer{min:1,max},ArgumentBound::Sha256,ArgumentBound::Integer{min:1,max:bytes}]=arguments.as_slice() else{return None};
+ if *max!=i64::MAX||!(1..=64*1024*1024).contains(bytes)||conf.len()!=1||digest.len()!=1||!Path::new(&conf[0]).is_absolute()||!hex(&digest[0]){return None}
+ Some((&conf[0],&digest[0]))
+}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+struct FixedGithubOwnerConfig{schema_version:u32,gh_executable:PathBuf,gh_executable_sha256:String,gh_config_dir:PathBuf,expected_login:String}
+fn validate_fixed_github_artifact(class:&CapabilityClass,runner:&crate::runtime_profile::ProfileRunner)->R<()>{
+ let (path,digest)=fixed_github_artifact_inputs(class).ok_or(Error::Scope)?;
+ let p=Path::new(path);let parent=p.parent().ok_or(Error::Scope)?;let m=fs::symlink_metadata(parent).map_err(|_|Error::Scope)?;
+ if parent.canonicalize().map_err(|_|Error::Scope)?!=parent||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=0o700{return Err(Error::Scope)}
+ let bytes=local_private_bytes(p,8192)?;if sha(&bytes)!=digest{return Err(Error::Scope)}
+ let config:FixedGithubOwnerConfig=serde_json::from_slice(&bytes).map_err(|_|Error::Invalid)?;
+ if config.schema_version!=1||config.gh_executable!=runner.verified_tool_canonical_path("gh").map_err(|_|Error::Scope)?||
+ config.gh_executable_sha256!=runner.verified_tool_sha256("gh").map_err(|_|Error::Scope)?||
+ !(1..=39).contains(&config.expected_login.len())||!config.expected_login.as_bytes()[0].is_ascii_alphanumeric()||
+ !config.expected_login.as_bytes()[config.expected_login.len()-1].is_ascii_alphanumeric()||!config.expected_login.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')||
+ config.gh_config_dir.file_name().and_then(|p|p.to_str())!=Some("gh"){return Err(Error::Scope)}
+ let dir=&config.gh_config_dir;let dm=fs::symlink_metadata(dir).map_err(|_|Error::Scope)?;
+ if !dir.is_absolute()||dir.canonicalize().map_err(|_|Error::Scope)?!=*dir||!dm.is_dir()||dm.uid()!=unsafe{libc::geteuid()}||dm.mode()&0o7777!=0o700{return Err(Error::Scope)}
+ let hosts=dir.join("hosts.yml");let hm=fs::symlink_metadata(&hosts).map_err(|_|Error::Scope)?;
+ // Metadata only: staging and worker preflight NEVER read credential bytes.
+ if hosts.canonicalize().map_err(|_|Error::Scope)?!=hosts||!hm.is_file()||hm.uid()!=unsafe{libc::geteuid()}||hm.mode()&0o7777!=0o600||hm.nlink()!=1||hm.len()==0||hm.len()>1024*1024{return Err(Error::Scope)}
+ let CapabilityClass::TrustedRustArtifact{artifact_path,artifact_sha256,source_file,source_sha256,..}=class else{return Err(Error::Scope)};
+ if reviewed_rust_source_sha(source_file)?!=*source_sha256{return Err(Error::Scope)}
+ runner.verify_fixed_github_artifact(artifact_path,artifact_sha256).map_err(|_|Error::Scope)
+}
 impl CapabilityClass{
  fn validate(&self,profiles:&[String])->bool{
   match self{
@@ -141,7 +178,7 @@ impl CapabilityClass{
    Self::TrustedInlineWorkspaceScript{execution_boundary,trust_acknowledgement,profile_digest,interpreters,cwd_prefixes,arguments,timeout_seconds,max_script_bytes,limits}=>*execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel&&trust_acknowledgement=="trusted_owner_uid_no_filesystem_or_network_sandbox"&&profiles.contains(profile_digest)&&hex(profile_digest)&&!interpreters.is_empty()&&prefixes_valid(cwd_prefixes,true)&&arguments.len()<=12&&arguments.iter().all(ArgumentBound::valid)&&(1..=60).contains(timeout_seconds)&&(1..=16*1024).contains(max_script_bytes)&&limits.valid(),
    Self::ReviewedCheckpointBuild{execution_boundary,profile_digest,checkpoint_file,checkpoint_sha256,lock_file,guard_artifact_sha256,tasks,timeout_seconds}=>*execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel&&profiles.contains(profile_digest)&&hex(profile_digest)&&checkpoint_file.is_absolute()&&lock_file.is_absolute()&&checkpoint_file!=lock_file&&checkpoint_file.parent()==lock_file.parent()&&hex(checkpoint_sha256)&&hex(guard_artifact_sha256)&&!tasks.is_empty()&&(1..=60).contains(timeout_seconds)&&tasks.iter().all(|t|fixed_task(t).timeout_secs()<=*timeout_seconds),
    Self::ReviewedTool{scope,credentials}=>profiles.contains(&scope.profile_digest)&&scope.validate().is_ok()&&credentials.valid_for(scope),
-   Self::TrustedRustArtifact{execution_boundary,profile_digest,artifact,artifact_path,artifact_sha256,source_file,source_sha256,cwd_prefixes,arguments,timeout_seconds}=>*execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel&&profiles.contains(profile_digest)&&hex(profile_digest)&&valid_name(artifact)&&artifact.starts_with("trusted-rust-")&&artifact_path.is_absolute()&&source_file.is_absolute()&&source_file.extension().and_then(|x|x.to_str())==Some("rs")&&hex(artifact_sha256)&&hex(source_sha256)&&prefixes_valid(cwd_prefixes,true)&&arguments.len()<=16&&arguments.iter().all(ArgumentBound::valid)&&(1..=60).contains(timeout_seconds),
+   Self::TrustedRustArtifact{execution_boundary,profile_digest,artifact,artifact_path,artifact_sha256,source_file,source_sha256,cwd_prefixes,arguments,timeout_seconds}=>*execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel&&profiles.contains(profile_digest)&&hex(profile_digest)&&valid_name(artifact)&&artifact.starts_with("trusted-rust-")&&artifact_path.is_absolute()&&source_file.is_absolute()&&source_file.extension().and_then(|x|x.to_str())==Some("rs")&&hex(artifact_sha256)&&hex(source_sha256)&&prefixes_valid(cwd_prefixes,true)&&arguments.len()<=16&&arguments.iter().all(ArgumentBound::valid)&&(1..=60).contains(timeout_seconds)&&(artifact!=crate::runtime_profile::FIXED_GITHUB_ARTIFACT_ALIAS||fixed_github_artifact_inputs(self).is_some()),
   }
  }
  fn accepts(&self,action:&CapabilityAction)->bool{match(self,action){
@@ -162,6 +199,10 @@ impl CapabilityClass{
 /// request fingerprint and local class so later dispatcher can revalidate.
 pub struct CapabilityAdmission{request:CapabilityRequest,fingerprint:String,rule:CapabilityRule,policy_expiry:u64,tool_plan:Option<crate::capability_tool_adapters::ToolPlan>}
 impl CapabilityAdmission{
+ pub(crate) fn verify_fixed_github_artifact(&self,runner:&crate::runtime_profile::ProfileRunner)->R<()>{
+   validate_fixed_github_artifact(&self.rule.class,runner)
+ }
+
  pub fn request(&self)->&CapabilityRequest{&self.request}
  pub fn fingerprint(&self)->&str{&self.fingerprint}
  pub fn rule(&self)->&CapabilityRule{&self.rule}
@@ -233,13 +274,14 @@ impl CapabilityPolicy{
   let mut out=self.policy.clone();out.issued_at=issued;
   let mut ids=out.rules.iter().map(|r|(r.provider.clone(),r.capability_id.clone())).collect::<BTreeSet<_>>();
   for r in additions{
-   let profile=match &r.class{CapabilityClass::TrustedWorkspaceScripts{execution_boundary:ExecutionBoundary::TrustedUserLevel,profile_digest,..}|CapabilityClass::TrustedInlineWorkspaceScript{execution_boundary:ExecutionBoundary::TrustedUserLevel,profile_digest,..}=>profile_digest,_=>return Err(Error::Scope)};
+   let profile=match &r.class{CapabilityClass::TrustedWorkspaceScripts{execution_boundary:ExecutionBoundary::TrustedUserLevel,profile_digest,..}|CapabilityClass::TrustedInlineWorkspaceScript{execution_boundary:ExecutionBoundary::TrustedUserLevel,profile_digest,..}=>profile_digest,CapabilityClass::TrustedRustArtifact{execution_boundary:ExecutionBoundary::TrustedUserLevel,profile_digest,..} if fixed_github_artifact_inputs(&r.class).is_some()=>profile_digest,_=>return Err(Error::Scope)};
    if !ids.insert((r.provider.clone(),r.capability_id.clone()))||!self.policy.rules.iter().any(|old|old.provider==r.provider&&old.root_alias==r.root_alias&&matches!(&old.class,CapabilityClass::ReviewedTool{scope,..} if scope.execution_boundary==ExecutionBoundary::TrustedUserLevel && &scope.profile_digest==profile)){return Err(Error::Scope)}
    let(provider,name)=match r.provider.as_str(){"chatgpt"=>(Protocol::Chatgpt,"chatgpt"),"gemini"=>(Protocol::Gemini,"gemini"),_=>return Err(Error::Scope)};
    let runner=crate::runtime_profile::ProfileRunner::open(&profiles.join(format!("rust-runtime-{name}")),routes.doc_for(provider),profile).map_err(|_|Error::Scope)?;
    match &r.class{
     CapabilityClass::TrustedWorkspaceScripts{scripts,..}=>{for spec in scripts{crate::trusted_workspace_script::Snapshot::from_owner_file(roots,&r.root_alias,&spec.entrypoint,&spec.source_sha256).map_err(|_|Error::Scope)?;runner.verify_reviewed_tool_hash(spec.interpreter.tool()).map_err(|_|Error::Scope)?;}},
     CapabilityClass::TrustedInlineWorkspaceScript{interpreters,..}=>{for interpreter in interpreters{runner.verify_reviewed_tool_hash(interpreter.tool()).map_err(|_|Error::Scope)?;if *interpreter==crate::trusted_workspace_script::Interpreter::Rustc&&runner.verified_tool_canonical_path("rustc").map_err(|_|Error::Scope)?.file_name().and_then(|n|n.to_str())!=Some("rustc"){return Err(Error::Scope)}}},
+    CapabilityClass::TrustedRustArtifact{..} if fixed_github_artifact_inputs(&r.class).is_some()=>validate_fixed_github_artifact(&r.class,&runner)?,
     _=>return Err(Error::Scope)
    }
    out.rules.push(r.clone());
@@ -490,3 +532,5 @@ impl CapabilityPolicy{
   assert!(class.accepts(&valid(vec!["--count","4","inputs/file.txt"])));for a in [vec!["--count","9","inputs/file.txt"],vec!["--count","04","inputs/file.txt"],vec!["--count","4","../file.txt"],vec!["--count","4","inputs/file.sh"],vec!["--count","4","inputs/file.txt",";rm"]]{assert!(!class.accepts(&valid(a)));}
  }
 }
+
+#[cfg(test)]mod github_artifact_argument_tests{use super::*;#[test]fn arbitrary_github_repository_bound_without_urls(){let b=ArgumentBound::GitHubRepository;assert!(b.accepts("owner/repo"));assert!(b.accepts("third-party/.github"));for s in ["https://github.com/a/b","a/b/c","a/..","a/%2f","a/r?x","-a/r"]{assert!(!b.accepts(s));}assert!(ArgumentBound::Sha256.accepts(&"a".repeat(64)));assert!(!ArgumentBound::Sha256.accepts(&"X".repeat(64)));}}
