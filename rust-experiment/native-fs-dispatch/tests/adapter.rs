@@ -148,3 +148,42 @@ fn create(name:&str,text:&str)->Action{Action::NativeCreateNew{relative:name.int
     assert_eq!(f.adapter().dispatch(&raw),Err(Error::Expired));
     assert_eq!(fs::read(f.target.join("expires.txt")).unwrap(),b"fixture");
 }
+
+#[test] fn scoped_capability_dynamic_paths(){
+    let mut f=Fixture::new();
+    fs::create_dir(f.target.join("project")).unwrap();
+    fs::set_permissions(f.target.join("project"),fs::Permissions::from_mode(0o700)).unwrap();
+    let policy_before=fs::read(&f.policy).unwrap();
+    let a=f.adapter();
+    // Exactly one owner policy enrollment for the alias + provider + action
+    // set; arbitrary bounded relative filenames need not be pre-enumerated.
+    // Each action still has its own exact signed request and one-use grant.
+    for (id,path,body) in [("one","project/a.txt","alpha"),("two","project/b.txt","beta")]{
+        let g=f.grant(&format!("create-{id}"),&format!("grant-create-{id}"),create(path,body));
+        assert_eq!(a.dispatch(&f.signed(g)).unwrap().receipt.status,Status::Completed);
+        let read=f.grant(&format!("read-{id}"),&format!("grant-read-{id}"),Action::NativeRead{relative:path.into(),start_line:1,line_count:1});
+        assert_eq!(a.dispatch(&f.signed(read)).unwrap().receipt.result["content"],body);
+    }
+    let list=f.grant("nested-list","grant-list",Action::NativeList{relative:"project".into()});
+    assert_eq!(a.dispatch(&f.signed(list)).unwrap().receipt.result["entries"],serde_json::json!(["a.txt","b.txt"]));
+    assert_eq!(fs::read(&f.policy).unwrap(),policy_before);
+    let hidden=f.grant("hidden","grant-hidden",create("project/.env","fixture"));
+    assert_eq!(a.dispatch(&f.signed(hidden)).unwrap().receipt.code,"UNSAFE_PATH");
+    let sensitive=f.grant("secret-content","grant-secret-content",create("project/notes.txt","refresh_token=fixture"));
+    assert_eq!(a.dispatch(&f.signed(sensitive)).unwrap().receipt.code,"SENSITIVE");
+    let escape=f.grant("escape","grant-escape",create("../escaped.txt","fixture"));
+    assert!(SignedGrant::sign_after_gate(escape,&f.issuer).is_none());
+    assert!(!f.target.join("project/.env").exists());
+    assert!(!f.target.join("project/notes.txt").exists());
+    // Owner revocation/change of capability policy invalidates old grant scope
+    // and prevents create even on an otherwise permitted relative filename.
+    let mut policy:OwnerPolicy=serde_json::from_slice(&policy_before).unwrap();
+    policy.rules[0].operations=vec![Operation::NativeRead];
+    let replacement=serde_json::to_vec(&policy).unwrap();
+    fs::write(&f.policy,&replacement).unwrap();
+    f.policy_digest=wire::hash(&replacement);
+    let read_only=f.adapter();
+    let prohibited=f.grant("prohibited","grant-prohibited",create("project/c.txt","not allowed"));
+    assert_eq!(read_only.dispatch(&f.signed(prohibited)),Err(Error::Scope));
+    assert!(!f.target.join("project/c.txt").exists());
+}
