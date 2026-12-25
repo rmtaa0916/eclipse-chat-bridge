@@ -603,6 +603,22 @@
       "id": "evidence:bridge-adaptive-poll-live-smoke-20261225",
       "type": "evidence",
       "result": "2026-12-25 approximately 09:55–09:56 Manila. Owner reported completed activation of exact 951a1a48c release; installed binary path not independently read back. Two fresh unique owner-enrolled Git --version requests sent over the actual Docs routes, both successful exact registered receipts with exit 0. ChatGPT: ack-to-first-observed-receipt 9.216s (last absent 7.522s), pre-read 1.393s, CAS request write 0.715s, total measured 11.324s, dispatch 186ms; same prior single run upper observation 18.915s, observed reduction 51.3%. Gemini solo: 7.824s (last absent 5.254s), pre-read 0.563s, write 0.879s, total 9.266s, action 7ms. Receipt visibility is polling-bounded, not exact publication timing; only one new run per provider, not a median/SLA. No new approvals or known duplicate execution; no live battery/quota or internal stage journal measurements."
+    },
+    {
+      "id": "component:https-fixture-transport",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/bin/https_fixture_gateway.rs",
+        "rust-experiment/tools/https_fixture_install.rs",
+        ".github/workflows/https-fixture-ci.yml"
+      ]
+    },
+    {
+      "id": "evidence:https-fixture-transport-design",
+      "type": "evidence",
+      "url": "https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/",
+      "result": "Staged isolated fixed Git-version HTTPS fixture, separate port/trial root, owner-local ephemeral public-key enrollment, exact signed receipts, SQLite one-use claim and non-replay, bounded lifespan/requests/IO. Quick Tunnel testing only; public health, no arbitrary execution, no production Bridge integration."
     }
   ],
   "edges": [
@@ -1164,6 +1180,11 @@
     {
       "source": "evidence:bridge-adaptive-poll-live-smoke-20261225",
       "target": "evidence:bridge-adaptive-poll-design",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-fixture-transport-design",
+      "target": "component:https-fixture-transport",
       "type": "supports"
     }
   ]
