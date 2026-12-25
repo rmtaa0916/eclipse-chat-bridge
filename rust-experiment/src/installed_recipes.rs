@@ -194,6 +194,12 @@ impl RegisteredRegistry{
   if !r.id.starts_with("auto-"){return Ok(None)}
   Ok(self.scope(r,routes,policy)?.filter(|v|v.standing))
  }
+ /// Existing owner registry scope for a direct TRANSPORT proposal. This
+ /// does not require standing=true because an exact local-TTY approval may
+ /// authorize an already enrolled non-standing selector. No grant is minted.
+ pub(crate) fn direct_scope(&self,r:&crate::protocol::extended::ExtendedRequest,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<Option<RegisteredRule>>{
+  self.scope(r,routes,policy)
+ }
  /// Direct transport deliberately accepts only the existing harmless Git version rule.
  /// A recipe name alone is not authorization: inspect the installed exact recipe.
  pub(crate) fn https_git_scope(&self,r:&crate::protocol::extended::ExtendedRequest,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<RegisteredRule>{
