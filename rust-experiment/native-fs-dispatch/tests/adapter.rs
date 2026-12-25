@@ -4,14 +4,14 @@ use std::{fs,os::unix::fs::{MetadataExt,PermissionsExt},path::{Path,PathBuf},syn
 static ID:AtomicU64=AtomicU64::new(0);
 fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()}
 fn pin(p:&Path)->Pin{let m=fs::metadata(p).unwrap();Pin{physical:p.to_owned(),dev:m.dev(),ino:m.ino(),uid:m.uid()}}
-struct Fixture{base:PathBuf,target:PathBuf,journal:PathBuf,policy:PathBuf,key:PathBuf,policy_digest:String,issuer:Ed25519KeyPair,receipt_pub:String}
+struct Fixture{base:PathBuf,target:PathBuf,journal:PathBuf,ipc:PathBuf,policy:PathBuf,key:PathBuf,policy_digest:String,issuer:Ed25519KeyPair,receipt_pub:String}
 impl Fixture{
     fn new()->Self{
         let base=std::env::temp_dir().join(format!("native-dispatch-{}-{}",std::process::id(),ID.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&base).unwrap();fs::set_permissions(&base,fs::Permissions::from_mode(0o700)).unwrap();
         let base=base.canonicalize().unwrap();
-        let target=base.join("target");let journal=base.join("journal");
-        for p in [&target,&journal]{fs::create_dir(p).unwrap();fs::set_permissions(p,fs::Permissions::from_mode(0o700)).unwrap()}
+        let target=base.join("target");let journal=base.join("journal");let ipc=base.join("ipc");
+        for p in [&target,&journal,&ipc]{fs::create_dir(p).unwrap();fs::set_permissions(p,fs::Permissions::from_mode(0o700)).unwrap()}
         let rng=SystemRandom::new();
         let issuer=Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
         let receipt_raw=Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -21,9 +21,9 @@ impl Fixture{
         fs::write(&key,receipt_raw.as_ref()).unwrap();fs::set_permissions(&key,fs::Permissions::from_mode(0o600)).unwrap();
         let policy=base.join("owner-policy.json");
         let p=OwnerPolicy{schema_version:1,issuer_public_key:wire::hex(issuer.public_key().as_ref()),receipt_public_key:receipt_pub.clone(),route_digest:"a".repeat(64),bridge_root_policy_digest:"b".repeat(64),expires_at:now()+600,
-            journal:pin(&journal),rules:vec![Rule{alias:"fixture".into(),pin:pin(&target),providers:vec![Provider::Chatgpt],operations:vec![Operation::NativeRead,Operation::NativeList,Operation::NativeCreateNew]}]};
+            journal:pin(&journal),ipc:pin(&ipc),rules:vec![Rule{alias:"fixture".into(),pin:pin(&target),providers:vec![Provider::Chatgpt],operations:vec![Operation::NativeRead,Operation::NativeList,Operation::NativeCreateNew]}]};
         let raw=serde_json::to_vec(&p).unwrap();fs::write(&policy,&raw).unwrap();fs::set_permissions(&policy,fs::Permissions::from_mode(0o600)).unwrap();
-        Self{base,target,journal,policy,key,policy_digest:wire::hash(&raw),issuer,receipt_pub}
+        Self{base,target,journal,ipc,policy,key,policy_digest:wire::hash(&raw),issuer,receipt_pub}
     }
     fn adapter(&self)->Adapter{Adapter::load(&self.policy,&self.policy_digest,&self.key).unwrap()}
     fn grant(&self,id:&str,grant:&str,action:Action)->Grant{let t=now();Grant{schema_version:1,provider:Provider::Chatgpt,request_id:id.into(),grant_id:grant.into(),request_fingerprint:"c".repeat(64),proof_digest:"d".repeat(64),global_gate_digest:"e".repeat(64),route_digest:"a".repeat(64),bridge_root_policy_digest:"b".repeat(64),native_policy_digest:self.policy_digest.clone(),root_alias:"fixture".into(),issued_at:t,expires_at:t+60,action}}
@@ -85,4 +85,25 @@ fn create(name:&str,text:&str)->Action{Action::NativeCreateNew{relative:name.int
     assert_eq!(a.dispatch(&f.signed(g)).unwrap().receipt.status,Status::Failed);
     assert_eq!(fs::read(outside).unwrap(),b"untouched");
     assert!(Adapter::load(&f.policy,&"f".repeat(64),&f.key).is_err());
+}
+
+#[test] fn restricted_spool_returns_exact_receipt_and_restart_does_not_replay(){
+    let f=Fixture::new();
+    let g=f.grant("ipc-create","ipc-grant",create("ipc.txt","fixture"));
+    let raw=f.signed(g.clone());let digest=wire::hash(&raw);
+    fs::write(f.ipc.join(format!("request-{digest}.json")),&raw).unwrap();
+    let first=f.adapter().drain_once().unwrap();
+    assert_eq!(first.published,1);assert_eq!(first.held,0);
+    let response=f.ipc.join(format!("response-{digest}.json"));
+    let bytes=fs::read(&response).unwrap();
+    let receipt:wire::SignedReceipt=serde_json::from_slice(&bytes).unwrap();
+    assert!(receipt.verify_for(&f.receipt_pub,&g));
+    let second=f.adapter().drain_once().unwrap();
+    assert_eq!(second.existing,1);assert_eq!(second.published,0);
+    assert_eq!(fs::read(&response).unwrap(),bytes);
+    // A file with the wrong digest is never handed to the action dispatcher.
+    let forged=f.grant("ipc-bad","ipc-bad-grant",create("forbidden.txt","no"));
+    fs::write(f.ipc.join(format!("request-{}.json","0".repeat(64))),f.signed(forged)).unwrap();
+    let x=f.adapter().drain_once().unwrap();assert_eq!(x.refused,1);
+    assert!(!f.target.join("forbidden.txt").exists());
 }
