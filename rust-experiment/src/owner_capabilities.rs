@@ -95,8 +95,8 @@ impl CapabilityRequest{
 impl CapabilityClass{
  fn validate(&self,profiles:&[String])->bool{
   match self{
-   Self::NativeRead{native_policy_sha256,prefixes,max_lines,max_output_bytes}=>hex(native_policy_sha256)&&prefixes_valid(prefixes,true)&&(1..=2000).contains(max_lines)&&(1..=2048).contains(max_output_bytes),
-   Self::NativeList{native_policy_sha256,prefixes,max_output_bytes}=>hex(native_policy_sha256)&&prefixes_valid(prefixes,true)&&(1..=2048).contains(max_output_bytes),
+   Self::NativeRead{native_policy_sha256,prefixes,max_lines,max_output_bytes}=>hex(native_policy_sha256)&&prefixes_valid(prefixes,true)&&(1..=2000).contains(max_lines)&&*max_output_bytes==2048,
+   Self::NativeList{native_policy_sha256,prefixes,max_output_bytes}=>hex(native_policy_sha256)&&prefixes_valid(prefixes,true)&&*max_output_bytes==2048,
    Self::NativeCreateNew{native_policy_sha256,prefixes,extensions,max_text_bytes}=>hex(native_policy_sha256)&&prefixes_valid(prefixes,false)&&!extensions.is_empty()&&extensions.len()<=8&&extensions.iter().all(|v|matches!(v.as_str(),"txt"|"json"|"md"|"csv"|"yaml"|"yml"))&&(1..=8192).contains(max_text_bytes),
    Self::ReviewedBuild{profile_digest,checkpoint_file,checkpoint_sha256,guard_artifact_sha256,tasks,timeout_seconds,max_output_bytes}=>profiles.contains(profile_digest)&&hex(profile_digest)&&checkpoint_file.is_absolute()&&hex(checkpoint_sha256)&&hex(guard_artifact_sha256)&&!tasks.is_empty()&&(1..=60).contains(timeout_seconds)&&(1..=24000).contains(max_output_bytes),
    Self::TrustedArtifact{profile_digest,artifact,artifact_sha256,cwd_prefixes,arguments,timeout_seconds,max_output_bytes}=>profiles.contains(profile_digest)&&hex(profile_digest)&&valid_name(artifact)&&hex(artifact_sha256)&&prefixes_valid(cwd_prefixes,true)&&arguments.len()<=16&&arguments.iter().all(ArgumentBound::valid)&&(1..=60).contains(timeout_seconds)&&(1..=24000).contains(max_output_bytes),
@@ -162,7 +162,8 @@ impl CapabilityPolicy{
  }
  /// Independent authenticated provider is supplied by the existing encrypted
  /// transport/Docs review. No request string can select its own identity.
- pub fn authorize(&self,authenticated_provider:Protocol,r:&CapabilityRequest,routes:&LocalReviewRoutes,roots:&RootPolicy,n:u64)->R<CapabilityAdmission>{
+ pub fn authorize(&self,authenticated_provider:Protocol,r:&CapabilityRequest,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<CapabilityAdmission>{self.authorize_at(authenticated_provider,r,routes,roots,now()?)}
+ fn authorize_at(&self,authenticated_provider:Protocol,r:&CapabilityRequest,routes:&LocalReviewRoutes,roots:&RootPolicy,n:u64)->R<CapabilityAdmission>{
   self.check_revoked()?;
   if sha(&local_private_bytes(&self.path,MAX_POLICY).map_err(|_|Error::Revoked)?)!=self.digest{return Err(Error::Revoked)}
   Self::validate(&self.policy,routes,roots,n)?;
@@ -199,9 +200,9 @@ impl CapabilityPolicy{
   let file=base.join("capabilities.json");let raw=serde_json::to_vec(&p).unwrap();write(&file,&raw);let digest=sha(&raw);
   let loaded=CapabilityPolicy::load(&file,&digest,&routes,&policy).unwrap();
   let r=CapabilityRequest{schema_version:1,id:"capability-job-one".into(),provider:"chatgpt".into(),root_alias:"project-a".into(),policy_sha256:digest.clone(),capability_id:"project-read".into(),issued_at:n,expires_at:n+60,action:CapabilityAction::NativeRead{relative:"docs/one.txt".into(),start_line:1,line_count:5}};
-  let first=loaded.authorize(Protocol::Chatgpt,&r,&routes,&policy,n).unwrap();let mut next=r.clone();next.id="capability-job-two".into();next.action=CapabilityAction::NativeRead{relative:"docs/two.txt".into(),start_line:1,line_count:5};assert_ne!(first.fingerprint(),loaded.authorize(Protocol::Chatgpt,&next,&routes,&policy,n).unwrap().fingerprint());
-  let mut wrong=r.clone();wrong.root_alias="project-b".into();assert!(loaded.authorize(Protocol::Chatgpt,&wrong,&routes,&policy,n).is_err());assert!(loaded.authorize(Protocol::Gemini,&r,&routes,&policy,n).is_err());assert!(loaded.authorize(Protocol::Chatgpt,&r,&routes,&policy,n+61).is_err());
-  write(&base.join(format!("capability-revoked-{digest}")),b"revoked");assert!(matches!(loaded.authorize(Protocol::Chatgpt,&r,&routes,&policy,n),Err(Error::Revoked)));
+  let first=loaded.authorize_at(Protocol::Chatgpt,&r,&routes,&policy,n).unwrap();let mut next=r.clone();next.id="capability-job-two".into();next.action=CapabilityAction::NativeRead{relative:"docs/two.txt".into(),start_line:1,line_count:5};assert_ne!(first.fingerprint(),loaded.authorize_at(Protocol::Chatgpt,&next,&routes,&policy,n).unwrap().fingerprint());
+  let mut wrong=r.clone();wrong.root_alias="project-b".into();assert!(loaded.authorize_at(Protocol::Chatgpt,&wrong,&routes,&policy,n).is_err());assert!(loaded.authorize_at(Protocol::Gemini,&r,&routes,&policy,n).is_err());assert!(loaded.authorize_at(Protocol::Chatgpt,&r,&routes,&policy,n+61).is_err());
+  write(&base.join(format!("capability-revoked-{digest}")),b"revoked");assert!(matches!(loaded.authorize_at(Protocol::Chatgpt,&r,&routes,&policy,n),Err(Error::Revoked)));
  }
  #[test]fn reviewed_artifact_argument_classes_are_bounded_not_shell(){
   let class=CapabilityClass::TrustedArtifact{profile_digest:"a".repeat(64),artifact:"reviewed-tool".into(),artifact_sha256:"b".repeat(64),cwd_prefixes:vec!["stage".into()],arguments:vec![ArgumentBound::Literal{choices:vec!["--count".into()]},ArgumentBound::Integer{min:1,max:8},ArgumentBound::RelativePath{prefixes:vec!["inputs".into()],extensions:vec!["txt".into()]}],timeout_seconds:30,max_output_bytes:1024};
