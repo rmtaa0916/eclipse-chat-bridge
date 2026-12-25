@@ -25,4 +25,4 @@ jobs:
         run: cargo test --locked --lib
       - name: Check worker binary
         working-directory: rust-experiment
-        run: cargo check --locked --bin production_bridge_visual
+        run: cargo check --locked --bin production_bridge_visual --bin production_registered_release_check
