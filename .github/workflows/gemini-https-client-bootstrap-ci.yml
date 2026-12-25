@@ -1,0 +1,31 @@
+name: Gemini HTTPS client bootstrap (focused)
+on:
+  push:
+    branches: [experiment/gemini-https-client-onboarding-20261225]
+    paths:
+      - rust-experiment/src/bin/gemini_https_client_setup.rs
+      - .github/workflows/gemini-https-client-bootstrap-ci.yml
+permissions:
+  contents: read
+concurrency:
+  group: gemini-https-client-bootstrap-ci
+  cancel-in-progress: true
+jobs:
+  client:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Independent provider keys, no overwrite and rejected ChatGPT pin alias
+        working-directory: rust-experiment
+        run: cargo test --locked --bin gemini_https_client_setup -- --nocapture
