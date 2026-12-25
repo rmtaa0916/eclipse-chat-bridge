@@ -85,6 +85,12 @@ impl ProductionReceiptJournal{
   if count>=MAX_ROWS||bytes.saturating_add(request.len()+receipt.len())>MAX_BYTES{return Err(Error::Capacity)}
   tx.execute("INSERT INTO receipts(doc,provider,id,fingerprint,request,receipt,digest,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'PENDING')",params![route.id(),code(r.protocol),r.id,r.fingerprint,request,receipt,hash]).map_err(db)?;tx.commit().map_err(db)
  }
+ /// Confirm the exact request has no publication evidence of any kind.
+ pub(crate) fn verify_absent_for_reconciliation(&self,id:&str)->Result<()>{
+  self.check()?;
+  let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM receipts WHERE id=?1 UNION ALL SELECT 1 FROM intents WHERE id=?1)",[id],|r|r.get(0)).map_err(db)?;
+  if exists{return Err(Error::Proof)}Ok(())
+ }
  pub fn is_confirmed(&self,doc:&str,id:&str,sha:&str)->Result<bool>{self.check()?;let row:Option<(String,String)>=self.conn.query_row("SELECT digest,state FROM receipts WHERE doc=?1 AND id=?2",params![doc,id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?;match row{None=>Ok(false),Some((h,s)) if h==sha=>Ok(State::parse(&s)?!=State::Pending),_=>Err(Error::Proof)}}
  pub fn pending_count(&self,p:Protocol)->Result<usize>{self.check()?;let n:usize=self.conn.query_row("SELECT count(*) FROM receipts WHERE doc=?1 AND provider=?2 AND state='PENDING'",params![self.routes.doc_for(p),code(p)],|r|r.get(0)).map_err(db)?;if n>MAX_ROWS{return Err(Error::Capacity)}Ok(n)}
  fn rows(&self,r:&Route,p:Protocol)->Result<Vec<Row>>{

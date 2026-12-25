@@ -676,6 +676,15 @@ impl ProfileRunner{
         if state!="APPROVED"||stored!=grant||actual!=fp||local!=*request||expiry!=expires||unix_now()?>=expiry{return Err(Error::GrantMismatch)}
         self.checked_profile()?;Ok(())
     }
+    /// Read back exact expired, unused runtime grant. No approval or execution.
+    pub(crate) fn verify_scoped_recipe_unused(&self,doc:&str,grant:&str,request:&ToolRequest,digest:&str,scope:&str,expires:u64)->Result<()>{
+        if doc!=self.doc||request.profile_digest!=self.digest||unix_now()?<expires{return Err(Error::GrantMismatch)}
+        let fp=bound_fingerprint(request,None,Some(digest),Some(scope))?;
+        let row:(String,String,String,u64,String,Option<String>)=self.conn.query_row("SELECT grant_id,fingerprint,request,expires,state,receipt FROM grants WHERE id=?1",[&request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+        let local:ToolRequest=serde_json::from_str(&row.2).map_err(|_|Error::Storage)?;
+        if row.0!=grant||row.1!=fp||local!=*request||row.3!=expires||row.4!="APPROVED"||row.5.is_some(){return Err(Error::GrantMismatch)}
+        self.checked_profile()?;Ok(())
+    }
     pub(crate) fn execute_scoped_recipe(&mut self,doc:&str,grant:&str,request:&ToolRequest,digest:&str,scope:&str)->Result<ToolReceipt>{
         let expected:String=self.conn.query_row("SELECT grant_id FROM grants WHERE id=?1",[&request.id],|r|r.get(0)).optional()?.ok_or(Error::MissingApproval)?;
         if expected!=grant{return Err(Error::GrantMismatch)}

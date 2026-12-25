@@ -66,10 +66,10 @@ impl<'a> Session<'a>{
   Self::Production{reader,guard,..}=>{guard.assert_production_intact().map_err(|_|Error::Scope)?;reader.observe_reviewed(proof).map_err(|_|Error::Remote)}
  }}
  fn dispatch(&mut self,dispatcher:&mut ProductionDispatcher,queue:&mut ApprovalQueue,proof:&BackgroundProof,
- gate:&mut ProductionGate,lease:&crate::global_admission::ExecutionLease,observation:&ProductionReviewedObservation,pre:PreparedAction)->Result<DispatchReceipt>{
+ gate:&mut ProductionGate,lease:&crate::global_admission::ExecutionLease,observation:&ProductionReviewedObservation,pre:PreparedAction)->crate::production_dispatch::Result<DispatchReceipt>{
   match self{
-   Self::Fixture(_)=>dispatcher.dispatch_private_test(queue,proof,gate,lease,observation,pre).map_err(|_|Error::Hold),
-   Self::Production{guard,reviewed_route_digest,..}=>dispatcher.dispatch_production(guard,reviewed_route_digest,queue,proof,gate,lease,observation,pre).map_err(|_|Error::Hold)
+   Self::Fixture(_)=>dispatcher.dispatch_private_test(queue,proof,gate,lease,observation,pre),
+   Self::Production{guard,reviewed_route_digest,..}=>dispatcher.dispatch_production(guard,reviewed_route_digest,queue,proof,gate,lease,observation,pre)
   }
  }
  fn deliver(&mut self,j:&mut ProductionReceiptJournal,proof:&VerifiedProductionReceipt)->Result<()>{
@@ -168,7 +168,13 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   let pre=match registered{Some(p)=>p,None=>d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?};
   let observation=match session.observe(&proof){Ok(o)=>o,Err(Error::Remote)=>return Ok(Cycle::Deferred),Err(e)=>return Err(e)};
   let Claim::Granted(lease)=g.claim_background(&proof,"native-background-worker",now()?,120).map_err(|_|Error::Lease)? else{continue};
-  let rec=match session.dispatch(&mut d,&mut q,&proof,&mut g,&lease,&observation,pre){Ok(v)=>v,Err(_)=>{let _=g.finish_uncertain(&lease,now()?);return Ok(Cycle::UncertainHold)}};
+  let rec=match session.dispatch(&mut d,&mut q,&proof,&mut g,&lease,&observation,pre){Ok(v)=>v,Err(e)=>{
+   eprintln!("Dispatch refused: {e:?}; checking exact durable one-use permit.");
+   if matches!(e,crate::production_dispatch::Error::PreparedExpired|crate::production_dispatch::Error::ObservationExpired|crate::production_dispatch::Error::Expired)&&g.finish_prepermit_refused(&lease,&proof,&d,now()?).map_err(|_|Error::Receipt)?{
+    eprintln!("Dispatch pre-permit refusal verified; job not executed or replayed. Other requests may continue.");return Ok(Cycle::Deferred)
+   }
+   let _=g.finish_uncertain(&lease,now()?);return Ok(Cycle::UncertainHold)
+  }};
   if !g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{return Ok(Cycle::UncertainHold)}
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
   session.deliver(&mut j,&verified)?;return Ok(Cycle::Delivered)
@@ -221,6 +227,24 @@ pub fn cycle_registered_fixture<T:RefreshTransport>(paths:&WorkerPaths,routes:&L
   session.deliver(&mut j,&verified)?;return Ok(Cycle::Delivered)
  }
  Ok(Cycle::Idle)
+}
+
+/// Explicit owner-approved reconciliation for the single measured incident.
+pub const REGISTERED_PREPERMIT_INCIDENT:&str="auto-registered-solo-20261225-0900-gemini-1";
+pub fn reconcile_registered_prepermit_incident(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,guard:&Interlock,profile_parent:&Path)->Result<()>{
+ guard.assert_production_intact().map_err(|_|Error::Scope)?;
+ let mut q=ApprovalQueue::open(&paths.review,routes,policy).map_err(|_|Error::Approval)?;
+ let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ let proof=q.lookup_expired_for_reconciliation(Protocol::Gemini,routes.doc_for(Protocol::Gemini),REGISTERED_PREPERMIT_INCIDENT).map_err(|_|Error::Approval)?;
+ let registry=crate::installed_recipes::RegisteredRegistry::load(&profile_parent.join("registered-recipes.json"),routes,policy).map_err(|_|Error::Profile)?;
+ let runner=crate::runtime_profile::ProfileRunner::open(&profile_parent.join("rust-runtime-gemini"),proof.doc_id(),proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)?;
+ d.verify_registered_unused(&proof,policy,&registry,&runner).map_err(|_|Error::Receipt)?;
+ j.verify_absent_for_reconciliation(REGISTERED_PREPERMIT_INCIDENT).map_err(|_|Error::Receipt)?;
+ guard.assert_production_intact().map_err(|_|Error::Scope)?;
+ if !g.mark_reviewed_prior_prepermit(&proof,&d,now()?).map_err(|_|Error::Receipt)?{return Err(Error::Hold)}
+ Ok(())
 }
 
 /// Local release check, with the independent legacy launch lock held by the

@@ -1,0 +1,38 @@
+name: Isolated Rust versus legacy Python benchmark
+on:
+  push:
+    branches: [experiment/rust-python-benchmark-20261225]
+    paths: ['rust-experiment/src/bin/compare_python.rs', '.github/workflows/rust-python-benchmark.yml']
+permissions:
+  contents: read
+concurrency:
+  group: rust-python-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 9
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: bridge-benchmark-${{ runner.arch }}-${{ hashFiles('rust-experiment/Cargo.lock') }}
+      - name: Verify local tool versions
+        run: |
+          rustc --version
+          python3 --version
+          git --version
+          uname -m
+      - name: Build benchmark in same profile as deployed Rust
+        run: cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin compare_python
+      - name: Run matched actual component benchmark
+        run: rust-experiment/target/debug/compare_python

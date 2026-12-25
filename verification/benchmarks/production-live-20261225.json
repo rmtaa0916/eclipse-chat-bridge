@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "observations": [
+    {
+      "scenario": "paired",
+      "provider": "chatgpt",
+      "round": 1,
+      "ack_to_last_absent_ms": 29858,
+      "ack_to_receipt_ms": 32333,
+      "status": "completed",
+      "receipt_display_ms": 215
+    },
+    {
+      "scenario": "paired",
+      "provider": "gemini",
+      "round": 1,
+      "ack_to_last_absent_ms": 17268,
+      "ack_to_receipt_ms": 19676,
+      "status": "completed",
+      "receipt_display_ms": 18
+    },
+    {
+      "scenario": "paired",
+      "provider": "gemini",
+      "round": 2,
+      "ack_to_last_absent_ms": 8363,
+      "ack_to_receipt_ms": 10714,
+      "status": "completed",
+      "receipt_display_ms": 10
+    },
+    {
+      "scenario": "paired",
+      "provider": "chatgpt",
+      "round": 2,
+      "ack_to_last_absent_ms": 18104,
+      "ack_to_receipt_ms": 20422,
+      "status": "completed",
+      "receipt_display_ms": 160
+    },
+    {
+      "scenario": "paired",
+      "provider": "chatgpt",
+      "round": 3,
+      "ack_to_last_absent_ms": 19835,
+      "ack_to_receipt_ms": 22210,
+      "status": "completed",
+      "receipt_display_ms": 195
+    },
+    {
+      "scenario": "paired",
+      "provider": "gemini",
+      "round": 3,
+      "ack_to_last_absent_ms": 8442,
+      "ack_to_receipt_ms": 10787,
+      "status": "completed",
+      "receipt_display_ms": 11
+    },
+    {
+      "scenario": "paired",
+      "provider": "gemini",
+      "round": 4,
+      "ack_to_last_absent_ms": 7883,
+      "ack_to_receipt_ms": 10331,
+      "status": "completed",
+      "receipt_display_ms": 20
+    },
+    {
+      "scenario": "paired",
+      "provider": "chatgpt",
+      "round": 4,
+      "ack_to_last_absent_ms": 25919,
+      "ack_to_receipt_ms": 28258,
+      "status": "completed",
+      "receipt_display_ms": 439
+    },
+    {
+      "scenario": "paired",
+      "provider": "chatgpt",
+      "round": 5,
+      "ack_to_last_absent_ms": 22253,
+      "ack_to_receipt_ms": 24566,
+      "status": "completed",
+      "receipt_display_ms": 263
+    },
+    {
+      "scenario": "paired",
+      "provider": "gemini",
+      "round": 5,
+      "ack_to_last_absent_ms": 10704,
+      "ack_to_receipt_ms": 13097,
+      "status": "completed",
+      "receipt_display_ms": 14
+    },
+    {
+      "scenario": "single",
+      "provider": "chatgpt",
+      "round": 1,
+      "ack_to_last_absent_ms": 16061,
+      "ack_to_receipt_ms": 18346,
+      "observed_until_ms": null,
+      "status": "completed",
+      "receipt_display_ms": 264
+    },
+    {
+      "scenario": "single",
+      "provider": "gemini",
+      "round": 1,
+      "ack_to_last_absent_ms": 45836,
+      "ack_to_receipt_ms": null,
+      "observed_until_ms": 45836,
+      "status": "pre_permit_hold",
+      "receipt_display_ms": null
+    }
+  ]
+}
