@@ -7,12 +7,17 @@ use sha2::{Digest,Sha256};
 use ring::digest::{Context,SHA1_FOR_LEGACY_USE_ONLY};
 use std::{fs::{self,File,OpenOptions,Metadata},io::{self,Read,Seek,SeekFrom},os::unix::{fs::{DirBuilderExt,MetadataExt,OpenOptionsExt},io::AsRawFd,process::CommandExt},path::{Path,PathBuf},process::{Command,Stdio,Child},sync::atomic::{AtomicBool,Ordering},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 const CHECKPOINT:&str="efbe8e2d4b526d1572309ca7e2f8317f518f46d9";
-const APP_FILES:[(&str,&str);6]=[
+const APP_FILES:[(&str,&str);11]=[
  ("cloud/ha_shadow_worker.py","ef92ededb52159be23e2a48b14029f3f4aabec58"),
  ("cloud/ha_hls_reuse.py","67203c48af98e1f07c86e5d1e2606327602ee748"),
  ("cloud/ha_capture_trace.py","a0c4a127735e14b2ca4c5a86401ddd361ed4f915"),
  ("cloud/ha_vendor_action_metadata.py","529c3a5f37cc720f65e22157614fcd4b441d300d"),
  ("cloud/ha_event_notify.py","f1da2b34d0909cf9ab09672b844bb78ba7c2be70"),
+ ("cloud/reflection_shadow.py","28a1ba2bdf2ceeccfdb141e9e19fda04c16a0727"),
+ ("cloud/capture_metadata.py","8d22c99909d0443b18f1faaf71c1868c07b31d8d"),
+ ("cloud/digit_candidate.py","d3ea492cbdef80b3c4258d12becf41127fd3dfba"),
+ ("cloud/segment_reflected.py","18e54339698de8ba3fdf628abcc33651b5369ea5"),
+ ("cloud/segment_reader.py","681747946590d0f0045ff393ec1ec632d9eab1eb"),
  ("cloud/requirements.txt","03f68aa10c33326b0a2b7a7430604339132b7fc8")
 ];
 const RELEASE_CAP:u64=128*1024*1024;
