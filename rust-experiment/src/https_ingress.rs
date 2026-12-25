@@ -326,6 +326,13 @@ impl Ingress{
  }
  /// Called ONLY by the owner-local guarded release checker AFTER exact
  /// combined approval. Distinct create-new generation, no old DB mutation.
+
+ pub fn validate_registered_generation_preview(&self,candidate_policy:&RootPolicy,prior_registry:&RegisteredRegistry,candidate_registry:&RegisteredRegistry,profile_parent:&Path,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,preview:&serde_json::Value)->R<()>{
+  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+  let duration=preview["duration_hours"].as_u64().ok_or(Error::Malformed)?;
+  if self.generation_preview_at(candidate_policy,prior_registry,candidate_registry,profile_parent,routes_path,candidate_roots_path,manifest_sha,duration,owner.issued_at)?!=*preview{return Err(Error::Conflict)}
+  Ok(())
+ }
  pub fn materialize_registered_generation(&self,new_root:&Path,candidate_policy:&RootPolicy,prior_registry:&RegisteredRegistry,candidate_registry:&RegisteredRegistry,profile_parent:&Path,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,preview:&serde_json::Value)->R<serde_json::Value>{
   if new_root==self.root||new_root.exists(){return Err(Error::Conflict)}
   let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
@@ -828,6 +835,76 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
   if let Some(cert)=next.get("transport_renewal"){renewal::bind_client(next,cert,now()?)?;}
   Ok(())
  }
+
+const GENERATION_REVIEW_DOMAIN:&str="ECLIPSE_GENERATION_OWNER_REVIEW_V1";
+const GENERATION_COMMIT_DOMAIN:&str="ECLIPSE_GENERATION_ACTIVATION_COMMIT_V1";
+const REVIEW_FIELDS:&[&str]=&["schema_version","review_sha256","generation_manifest_sha256","prior_scope_digest","new_scope_digest","server_public_key","v3_plan_sha256","launcher_sha256","candidate_binary_sha256","candidate_source_sha","approved_at","expires_at"];
+const COMMIT_FIELDS:&[&str]=&["approval_sha256","generation_setup_sha256","ingress_setup_sha256","v3_config_sha256","v3_marker_sha256","committed_at"];
+fn generation_schema(body:&serde_json::Value,commit:bool)->R<(u64,u64)>{
+ let map=body.as_object().ok_or(Error::Malformed)?;
+ if map.len()!=REVIEW_FIELDS.len()+if commit{COMMIT_FIELDS.len()}else{0}||REVIEW_FIELDS.iter().any(|k|!map.contains_key(*k))||
+  (commit&&COMMIT_FIELDS.iter().any(|k|!map.contains_key(*k)))||body["schema_version"].as_u64()!=Some(1){return Err(Error::Malformed)}
+ for &k in REVIEW_FIELDS.iter().chain(if commit{COMMIT_FIELDS.iter()}else{COMMIT_FIELDS[..0].iter()}){
+  match k{
+   "schema_version"|"approved_at"|"expires_at"|"committed_at"=>{body[k].as_u64().ok_or(Error::Malformed)?;},
+   "candidate_source_sha"=>{decode::<20>(body[k].as_str().ok_or(Error::Malformed)?)?;},
+   _=>{decode::<32>(body[k].as_str().ok_or(Error::Malformed)?)?;}
+  }
+ }
+ let approved=body["approved_at"].as_u64().ok_or(Error::Malformed)?;let expiry=body["expires_at"].as_u64().ok_or(Error::Malformed)?;
+ if approved==0||expiry<=approved||expiry-approved>300||body["prior_scope_digest"]==body["new_scope_digest"]{return Err(Error::Scope)}
+ if commit{let t=body["committed_at"].as_u64().ok_or(Error::Malformed)?;if t<approved||t>expiry{return Err(Error::Expired)}}
+ Ok((approved,expiry))
+}
+fn generation_signature_message(domain:&str,body:&serde_json::Value)->R<String>{
+ let raw=serde_json::to_string(body).map_err(|_|Error::Malformed)?;
+ if raw.len()>8192{return Err(Error::Capacity)}
+ Ok(format!("{domain}\n{raw}\n"))
+}
+fn verify_generation_signed(signed:&serde_json::Value,pin:&str,domain:&str,commit:bool)->R<(u64,u64)>{
+ let map=signed.as_object().ok_or(Error::Malformed)?;
+ if map.len()!=2||signed["body"]["server_public_key"].as_str()!=Some(pin){return Err(Error::Scope)}
+ let times=generation_schema(&signed["body"],commit)?;
+ UnparsedPublicKey::new(&ED25519,decode::<32>(pin)?).verify(generation_signature_message(domain,&signed["body"])?.as_bytes(),&decode::<64>(signed["signature"].as_str().ok_or(Error::Malformed)?)?).map_err(|_|Error::Authentication)?;
+ Ok(times)
+}
+/// Verify a signed exact local review. Historic verification is only for a
+/// later committed transaction; freshness is required before new writes.
+pub fn verify_generation_owner_review(signed:&serde_json::Value,prior_pin:&str,n:u64,require_fresh:bool)->R<()>{
+ let(approved,expiry)=verify_generation_signed(signed,prior_pin,GENERATION_REVIEW_DOMAIN,false)?;
+ if approved>n||(require_fresh&&expiry<n){return Err(Error::Expired)}Ok(())
+}
+/// Verify that the final commit was signed during the *same* reviewed
+/// transaction. Old approval TTL does not invalidate a durable commit.
+pub fn verify_generation_activation_commit(signed:&serde_json::Value,approval:&serde_json::Value,prior_pin:&str)->R<()>{
+ let n=now()?;verify_generation_owner_review(approval,prior_pin,n,false)?;
+ verify_generation_signed(signed,prior_pin,GENERATION_COMMIT_DOMAIN,true)?;
+ let body=&signed["body"];
+ if REVIEW_FIELDS.iter().any(|k|body[*k]!=approval["body"][*k])||
+    body["approval_sha256"].as_str()!=Some(sha(&serde_json::to_vec(approval).map_err(|_|Error::Malformed)?).as_str())||
+    body["committed_at"].as_u64().ok_or(Error::Malformed)?>n{return Err(Error::Scope)}
+ Ok(())
+}
+impl Ingress{
+ /// Used only by the guarded owner-local release checker after explicit
+ /// exact TTY consent. Not exposed by any transport endpoint or generic signer.
+ pub fn sign_generation_owner_review(&self,body:&serde_json::Value)->R<serde_json::Value>{
+  let key=self.server_key()?;let pin=public_key(&key);let (_,scope)=self.parity_owner()?;
+  if body["prior_scope_digest"].as_str()!=Some(scope.as_str())||body["server_public_key"].as_str()!=Some(pin.as_str()){return Err(Error::Scope)}
+  generation_schema(body,false)?;
+  let signed=serde_json::json!({"body":body,"signature":hex(key.sign(generation_signature_message(GENERATION_REVIEW_DOMAIN,body)?.as_bytes()).as_ref())});
+  verify_generation_owner_review(&signed,&pin,now()?,true)?;Ok(signed)
+ }
+ /// Final owner-reviewed transaction commit only; exact approval and its
+ /// short deadline must still be valid. No command authority is implied.
+ pub fn sign_generation_activation_commit(&self,body:&serde_json::Value,approval:&serde_json::Value)->R<serde_json::Value>{
+  let key=self.server_key()?;let pin=public_key(&key);let (_,scope)=self.parity_anchor()?;
+  if body["prior_scope_digest"].as_str()!=Some(scope.as_str())||body["server_public_key"].as_str()!=Some(pin.as_str()){return Err(Error::Scope)}
+  verify_generation_owner_review(approval,&pin,now()?,true)?;generation_schema(body,true)?;
+  let signed=serde_json::json!({"body":body,"signature":hex(key.sign(generation_signature_message(GENERATION_COMMIT_DOMAIN,body)?.as_bytes()).as_ref())});
+  verify_generation_activation_commit(&signed,approval,&pin)?;Ok(signed)
+ }
+}
 pub fn bind_transport_renewal(setup:&serde_json::Value,certificate:&serde_json::Value)->R<serde_json::Value>{renewal::bind_client(setup,certificate,now()?)}
 /// Caller must supply a freshly verified exact Docs state. The planner cannot
 /// query Docs or send anything, and never treats a timeout as nonexecution.
@@ -923,5 +1000,29 @@ mod registered_selector_tests{
   assert!(sign_parity(&setup,&key,"gemini","coldwatch-root",Some(&prof),Some(&registry),&r,Operation::Submit).is_err());
   assert!(sign_parity(&setup,&key,"chatgpt","fixture-root",Some(&prof),Some(&registry),&r,Operation::Submit).is_err());
   assert!(sign_parity(&setup,&key,"chatgpt","coldwatch-root",Some(&prof),Some(&"0".repeat(64)),&r,Operation::Submit).is_err());
+ }
+}
+
+#[cfg(test)]
+mod generation_activation_certificate_tests{
+ use super::*;
+ #[test] fn exact_owner_review_and_commit_bind_all_fields_and_time(){
+  let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+  let key=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();let pin=public_key(&key);let n=now().unwrap();
+  let body=serde_json::json!({"schema_version":1,"review_sha256":"a".repeat(64),"generation_manifest_sha256":"b".repeat(64),"prior_scope_digest":"c".repeat(64),"new_scope_digest":"d".repeat(64),"server_public_key":pin,"v3_plan_sha256":"e".repeat(64),"launcher_sha256":"f".repeat(64),"candidate_binary_sha256":"1".repeat(64),"candidate_source_sha":"2".repeat(40),"approved_at":n-20,"expires_at":n+100});
+  let sign=|domain:&str,body:&serde_json::Value|serde_json::json!({"body":body,"signature":hex(key.sign(generation_signature_message(domain,body).unwrap().as_bytes()).as_ref())});
+  let approval=sign(GENERATION_REVIEW_DOMAIN,&body);
+  assert!(verify_generation_owner_review(&approval,&pin,n,true).is_ok());
+  assert!(verify_generation_owner_review(&approval,&pin,n+101,true).is_err());
+  assert!(verify_generation_owner_review(&approval,&pin,n+101,false).is_ok());
+  let mut commit=body.clone();for k in ["generation_setup_sha256","ingress_setup_sha256","v3_config_sha256","v3_marker_sha256"]{commit[k]="3".repeat(64).into();}
+  commit["approval_sha256"]=sha(&serde_json::to_vec(&approval).unwrap()).into();commit["committed_at"]=n.into();
+  let signed=sign(GENERATION_COMMIT_DOMAIN,&commit);assert!(verify_generation_activation_commit(&signed,&approval,&pin).is_ok());
+  let mut wrong=commit.clone();wrong["candidate_binary_sha256"]="4".repeat(64).into();assert!(verify_generation_activation_commit(&sign(GENERATION_COMMIT_DOMAIN,&wrong),&approval,&pin).is_err());
+  wrong=commit.clone();wrong["committed_at"]=(n+101).into();assert!(verify_generation_activation_commit(&sign(GENERATION_COMMIT_DOMAIN,&wrong),&approval,&pin).is_err());
+  wrong=commit.clone();wrong["approval_sha256"]="0".repeat(64).into();assert!(verify_generation_activation_commit(&sign(GENERATION_COMMIT_DOMAIN,&wrong),&approval,&pin).is_err());
+  wrong=commit.clone();wrong["extra"]="unreviewed".into();assert!(verify_generation_activation_commit(&sign(GENERATION_COMMIT_DOMAIN,&wrong),&approval,&pin).is_err());
+  assert!(verify_generation_activation_commit(&signed,&approval,&"0".repeat(64)).is_err());
+  assert!(verify_generation_activation_commit(&sign(GENERATION_REVIEW_DOMAIN,&commit),&approval,&pin).is_err());
  }
 }
