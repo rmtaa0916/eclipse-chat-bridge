@@ -81,22 +81,59 @@ fn write_new(p:&Path,data:&[u8],mode:u32)->Result<(),String>{
  f.write_all(data).and_then(|_|f.sync_all()).map_err(|_|"New private file sync refused".into())
 }
 fn sync_dir(p:&Path)->Result<(),String>{File::open(p).and_then(|f|f.sync_all()).map_err(|_|"Private directory sync refused".into())}
+fn executable_mode(mode:u32)->bool{matches!(mode&0o7777,0o500|0o700)}
+fn exec_stamp(m:&fs::Metadata)->(u64,u64,u64,u32,i64,i64,i64,i64){
+ (m.dev(),m.ino(),m.len(),m.mode(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())
+}
+/// PRoot may present the owner-write bit differently on path and descriptor.
+/// Both 0500 and 0700 remain owner-only executable, not sealed or immutable.
+/// Reject all group/world/special bits, require same regular single-link
+/// descriptor identity, stable mode/content metadata and the full SHA.
+fn verified_exec_digest(p:&Path)->Result<String,String>{
+ let observed=fs::symlink_metadata(p).map_err(|_|"Staged executable unavailable")?;
+ if !executable_mode(observed.mode()){return Err(format!("Staged executable mode refused: path={:04o}; expected owner-only 0500/0700",observed.mode()&0o7777))}
+ let before=private_file(p,256*1024*1024)?;
+ let file=OpenOptions::new().read(true).custom_flags(0x20000|0x80000).open(p).map_err(|_|"Staged executable descriptor refused")?;
+ let fd=file.metadata().map_err(|_|"Staged executable descriptor unavailable")?;
+ if !fd.is_file()||fd.uid()!=uid()||fd.nlink()!=1||!executable_mode(fd.mode()){
+  return Err(format!("Staged executable descriptor mode refused: path={:04o}, descriptor={:04o}",before.mode()&0o7777,fd.mode()&0o7777))
+ }
+ if (before.dev(),before.ino(),before.len())!=(fd.dev(),fd.ino(),fd.len()){return Err("Staged executable identity changed".into())}
+ let hash=digest(p)?;
+ let after=private_file(p,256*1024*1024)?;let fd_after=file.metadata().map_err(|_|"Staged executable descriptor unavailable after hashing")?;
+ if exec_stamp(&before)!=exec_stamp(&after)||exec_stamp(&fd)!=exec_stamp(&fd_after){return Err(format!("Staged executable metadata changed during hashing: path={:04o}/{:04o}, descriptor={:04o}/{:04o}",before.mode()&0o7777,after.mode()&0o7777,fd.mode()&0o7777,fd_after.mode()&0o7777))}
+ if before.mode()&0o7777!=0o500||fd.mode()&0o7777!=0o500{
+  println!("Owner-private executable verified: path={:04o}, descriptor={:04o}; complete digest checked.",before.mode()&0o7777,fd.mode()&0o7777);
+ }
+ Ok(hash)
+}
+fn restrict_exec(p:&Path)->Result<String,String>{
+ private_file(p,256*1024*1024)?;
+ if let Err(e)=fs::set_permissions(p,fs::Permissions::from_mode(0o500)){
+  println!("Owner-only execute/read chmod reported {:?}; independently checking actual mode and digest.",e.kind());
+ }
+ verified_exec_digest(p)
+}
 fn stage_binary(source:&Path,dest:&Path)->Result<(),String>{
  let expected=digest(source)?;
- if dest.exists(){private_file(dest,256*1024*1024)?;if digest(dest)?!=expected{return Err("Existing staged binary differs; no overwrite".into())}return Ok(())}
+ if dest.exists(){
+  // Validate unchanged bytes before touching permissions; never overwrite
+  // even a partially prepared or unexpected prior release binary.
+  if verified_exec_digest(dest)?!=expected{return Err("Existing staged binary differs; no overwrite".into())}
+  if restrict_exec(dest)?!=expected{return Err("Existing staged binary changed during mode verification".into())}
+  return Ok(())
+ }
  let mut input=File::open(source).map_err(|_|"Candidate binary unavailable")?;
  if input.metadata().map_err(|_|"Candidate metadata")?.len()>256*1024*1024{return Err("Candidate binary bound".into())}
  let mut f=OpenOptions::new().create_new(true).write(true).mode(0o700).custom_flags(0x20000|0x80000).open(dest).map_err(|_|"Release binary refused")?;
- io::copy(&mut input,&mut f).and_then(|_|f.sync_all()).map_err(|_|"Release binary copy refused")?;
- fs::set_permissions(dest,fs::Permissions::from_mode(0o500)).map_err(|_|"Release binary permission refused")?;
- if digest(dest)?!=expected{return Err("Candidate binary digest mismatch".into())}Ok(())
+ io::copy(&mut input,&mut f).and_then(|_|f.sync_all()).map_err(|_|"Release binary copy refused")?;drop(f);
+ if restrict_exec(dest)?!=expected{return Err("Candidate binary digest mismatch".into())}Ok(())
 }
 fn release_inventory(release:&Path)->Result<String,String>{
  private_dir(release)?;let mut value=format!("source={EXACT}\n");
  for name in ["production_bridge_visual","production_registered_enroll","production_registered_release_check"]{
-  let p=release.join(name);let m=private_file(&p,256*1024*1024)?;
-  if m.mode()&0o777!=0o500{return Err("Staged executable mode refused".into())}
-  value.push_str(&format!("{name}={}\n",digest(&p)?));
+  let p=release.join(name);
+  value.push_str(&format!("{name}={}\n",verified_exec_digest(&p)?));
  }
  Ok(value)
 }
@@ -205,3 +242,8 @@ fn go()->Result<(),String>{
  run(Command::new("/bin/bash").arg(&launcher),"Live candidate launcher")
 }
 fn main(){if let Err(e)=go(){let report=format!("REGISTERED_RELEASE_STOPPED\n{e}\nNo automatic rollback or Python restart. Prior binary and durable history retained.\n");eprint!("{report}");clipboard(&report);std::process::exit(2)}}
+
+#[cfg(test)]mod tests{
+ use super::*;
+ #[test]fn modes_do_not_expand_owner_authority(){for m in [0o500,0o700,0o100500,0o100700]{assert!(executable_mode(m));}for m in [0o400,0o600,0o755,0o505,0o710,0o4500,0o2700,0o1700]{assert!(!executable_mode(m));}}
+}
