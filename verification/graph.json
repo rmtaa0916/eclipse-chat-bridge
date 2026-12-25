@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "ee4561ea20b929785aff03b278dc8c7bab836f89",
-    "incremental_method": "Add verified focused generation startup gate, scoped owner-local supervisor and fresh monitoring recovery evidence. Distinguish active end-to-end capture from unverified exact owner lineage and no boot auto-start."
+    "incremental_from": "e8156ea4469afbeb4479ad08a34b4c891ba888ee",
+    "incremental_method": "Add actual native filesystem fixture and unexercised hardlink branch, staged signed adapter/issuer, successor-focused gates and actual preflight blocker, update existing restored capture evidence. Separate actual evidence from staged tests; no private carrier details."
   },
   "nodes": [
     {
@@ -1394,7 +1394,7 @@
     {
       "id": "evidence:coldwatch-actual-supervised-capture-restored",
       "type": "evidence",
-      "result": "Actual owner-reviewed dedicated service created and running, capture and logging services running; worker/application startup and upload markers verified. Fresh monitoring record independently confirmed end-to-end in authoritative destination. Existing PRoot classifier reported zero exact and one other-watch candidate, so exact process ownership is not verified; no duplicate or restart attempted. Current service left running. Boot auto-start intentionally disabled and unexpected exit requests stop rather than uncontrolled restart."
+      "result": "Actual owner-reviewed dedicated service created and running, capture and logging services running; worker/application startup and upload markers verified. Fresh monitoring record independently confirmed end-to-end in authoritative destination. Existing PRoot classifier reported zero exact and one other-watch candidate, so exact process ownership is not verified; no duplicate or restart attempted. Current service left running. Boot auto-start intentionally disabled and unexpected exit requests stop rather than uncontrolled restart. Subsequent live destination checks confirmed three distinct fresh accepted captures since restoration and separately observed OCR-rejected attempts; successful capture does not guarantee every reading passes OCR. Service remains undisturbed; no broader recovery or uptime claim."
     },
     {
       "id": "component:coldwatch-native-readonly-lineage",
@@ -1410,6 +1410,42 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51763800307",
       "result": "Exact staged fb6b43ea02c15cf6e1ed5dd60a945cf04fb65398: two tests per ARM64/x86 and optimized warnings-denied compile. Not run on active tablet; exact owner lineage remains unverified."
+    },
+    {
+      "id": "evidence:android-native-filesystem-actual-fixture",
+      "type": "evidence",
+      "result": "Exact native Android fixture b055bc8d33c70c95af25828e479c08bc765e4d26: actual tablet 9/9 checks passed, separately from PRoot. Hardlink denial by operating system means no actual conflicting hardlink could be created; the helper's subsequent hardlink rejection branch was not exercised on that device. No broad filesystem authority or kernel confinement claim."
+    },
+    {
+      "id": "component:android-native-signed-spool-enrollment",
+      "type": "component",
+      "risk": "critical",
+      "result": "Staged typed owner-reviewed native filesystem adapter with signed spool and enrollment, exact permitted alias/identity checks and durable external receipt linkage. Native path operations distinct from PRoot execution. No active enrollment or remote filesystem scope yet."
+    },
+    {
+      "id": "evidence:android-native-signed-spool-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51765551158",
+      "result": "Native ARM64 adapter signed spool/enrollment 5/5 focused tests passed. This is staging CI, not actual tablet adapter execution or authorization."
+    },
+    {
+      "id": "component:android-native-shared-issuer",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/production_controller.rs"
+      ],
+      "result": "Staged shared grant issuer f78cb8495c7b892cd615e3099c1366c9eee208da integrates exact native allowance with controller. Focused tests pending at this checkpoint. Existing gate, receipts and no replay boundary remain required."
+    },
+    {
+      "id": "evidence:registered-successor-notifications-combined-ci",
+      "type": "evidence",
+      "result": "Exact combined successor+notifications candidate 85a92a4e55318e596747d020dde518c4dbf96690. Focused notification and exact fixed tools/root alias tests plus six binary checks passed, https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51764638048; standalone guarded preparation helper tests also passed, https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51764957789. No activation."
+    },
+    {
+      "id": "evidence:registered-successor-tablet-preflight-blocked",
+      "type": "evidence",
+      "result": "Actual tablet successor preparation advanced through core and native preflight but stopped at ordinary-checkout requirement. Candidate source/checkout identity cannot be assumed; existing active owner scope remains unchanged. No successful activation or new task capability claimed."
     }
   ],
   "edges": [
@@ -2921,6 +2957,46 @@
     {
       "source": "component:coldwatch-native-readonly-lineage",
       "target": "evidence:coldwatch-actual-supervised-capture-restored",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:android-native-filesystem-actual-fixture",
+      "target": "evidence:android-native-posix",
+      "type": "supports"
+    },
+    {
+      "source": "component:android-native-signed-spool-enrollment",
+      "target": "evidence:android-native-filesystem-actual-fixture",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:android-native-signed-spool-ci",
+      "target": "component:android-native-signed-spool-enrollment",
+      "type": "supports"
+    },
+    {
+      "source": "component:android-native-shared-issuer",
+      "target": "component:android-native-signed-spool-enrollment",
+      "type": "requires"
+    },
+    {
+      "source": "component:android-native-shared-issuer",
+      "target": "component:registered-generation-worker-routing",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:registered-successor-notifications-combined-ci",
+      "target": "component:registered-generation-signed-activation-commit",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-successor-notifications-combined-ci",
+      "target": "component:registered-execution-lifecycle-notifications",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-successor-tablet-preflight-blocked",
+      "target": "evidence:registered-successor-notifications-combined-ci",
       "type": "requires"
     }
   ]
