@@ -3,7 +3,12 @@
   "kind": "verification dependency and evidence map",
   "provenance": {
     "base_commit": "db74b26e92c8ab7692275b8309784e47e0e24aae",
-    "source": "Reviewed repository paths and production admission APIs; static Graphify-compatible input, not a generated Graphify scan."
+    "source": "Reviewed repository paths and production admission APIs; static Graphify-compatible input, not a generated Graphify scan.",
+    "consolidated_from": [
+      "6ff2ce8d8cc0c9a34f3d8b098d982e98928b2e70",
+      "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
+    ],
+    "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan."
   },
   "nodes": [
     {
@@ -1014,6 +1019,52 @@
       "id": "decision:proot-registered-only-supported-baseline",
       "type": "decision",
       "result": "Preserve known exact enrolled harmless registered selector and existing registry/root/profile/digest/expiry. Separately staged encrypted/renewable restricted route requires on-device positive and negative scope verification; no broader capability. Kernel-native Linux host requires explicit separate authorization and validation; no root or UID bypass."
+    },
+    {
+      "id": "component:https-registered-only",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/https_ingress.rs",
+        "rust-experiment/src/production_dispatch.rs",
+        "rust-experiment/src/bin/https_ingress_server.rs",
+        "rust-experiment/src/bin/https_owner_setup.rs"
+      ],
+      "result": "Distinct encrypted-only ingress; exact existing registered Git-version recipes, current original registry digest/expiry/root/profile/client pin; no plaintext V1, read_file, list_files, arbitrary run or run_rust. Original one-use permit and receipts; no action authorization extension. Android PRoot broad path/sealed execution prerequisites failed; registered-only does not claim broad parity."
+    },
+    {
+      "id": "component:https-transport-renewal",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/https_transport_renewal.rs",
+        "rust-experiment/src/bin/https_ingress_client.rs"
+      ],
+      "result": "Owner-local, explicit revocable transport-only opt-in, <=90-day standing authority, <=7-day rolling signed leases, immutable exact anchor/route/roots/profile/provider/client/server scope. Authenticated lease row, clock rollback, expiry and revocation fail closed; no replay or extension of action registry/standing permission. Public signed renewal certificate only."
+    },
+    {
+      "id": "evidence:registered-only-full-gate",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51723156608",
+      "result": "Exact staged core 7b287c71411b8acb3d058217b294d711a1944ac5 six verification lanes and final aggregate PASS. Native all binaries and integration checks, Kani bounded abstract model, Verus pure specification, Miri, property/concurrency checks, 5,897,643 bounded sanitizer parser executions with no failure; fuzz RSS 525 MB, 297.15s including build. These are scoped tested and bounded proofs, not universal exactly-once external execution."
+    },
+    {
+      "id": "evidence:registered-only-native",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51723156626",
+      "result": "Both x86-64 and ARM64: 435 library passes, 4 ignored, 0 failed; actual encrypted loopback valid broad negative requests denied, exact Git command dispatched through existing one-use gate, signed receipt and duplicate same-ID behavior; independent transport renewal and expired original registry denial. Synthetic private fixture, not live Android proof."
+    },
+    {
+      "id": "evidence:registered-only-installer",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51723172086",
+      "result": "Exact standalone helper 6799adcd56f4b3fcf616dc0b9eb635fe6d81c74d source SHA256 216eb36264b1c7ae6f5c5a9c8d640e4681377fff9e1762fe8ed075c795315adb. 6 tests on each native architecture, optimized helper build and owner setup/server/tunnel compile. Mandatory actual tablet lifecycle and restricted wire positive/negative checks before stop; private prior launcher/registry witness and exact new discovery identity, setup and signed public renewal cert. Original worker/history/receipt/other supervisor preserved; no live activation confirmed."
+    },
+    {
+      "id": "evidence:registered-only-client-artifact",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51723808777",
+      "result": "Exact core 7b287c7 x86-64 release client, 8/8 renewal tests and 1/1 restricted encrypted integration test. Artifact ID 17824407186; ZIP SHA256 0bc88cb89c514fa45ec9be050c18e71faad8161a955bd64b251ba36bc2ce208f; binary SHA256 5946b22ec01b8432675bf5d58149f9cbb3e4112d8a9fb002bbc996e18976590f. Public binary/manifest only, no private key or setup secrets. Dot independently materialized the ZIP, verified ZIP and executable hashes and exact source manifest, and observed bind-renewal in local executable help. No live request performed yet."
     }
   ],
   "edges": [
@@ -1961,6 +2012,81 @@
       "source": "decision:proot-registered-only-supported-baseline",
       "target": "component:android-proot-capability",
       "type": "addresses"
+    },
+    {
+      "source": "component:https-registered-only",
+      "target": "component:shared-https-adapter",
+      "type": "affects"
+    },
+    {
+      "source": "component:https-registered-only",
+      "target": "component:authorization",
+      "type": "requires"
+    },
+    {
+      "source": "component:https-registered-only",
+      "target": "component:dispatch",
+      "type": "requires"
+    },
+    {
+      "source": "component:https-transport-renewal",
+      "target": "component:https-registered-only",
+      "type": "affects"
+    },
+    {
+      "source": "component:https-transport-renewal",
+      "target": "component:https-offline-client",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:registered-only-full-gate",
+      "target": "component:https-registered-only",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-only-full-gate",
+      "target": "component:https-transport-renewal",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-only-native",
+      "target": "component:https-registered-only",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-only-installer",
+      "target": "component:https-registered-only",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-only-client-artifact",
+      "target": "component:https-transport-renewal",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-only-client-artifact",
+      "target": "component:https-offline-client",
+      "type": "supports"
+    },
+    {
+      "source": "decision:proot-registered-only-supported-baseline",
+      "target": "component:https-registered-only",
+      "type": "constrains"
+    },
+    {
+      "source": "component:https-registered-only",
+      "target": "component:https-encrypted-v2",
+      "type": "depends_on"
+    },
+    {
+      "source": "component:https-transport-renewal",
+      "target": "component:https-parity-client",
+      "type": "affects"
+    },
+    {
+      "source": "component:https-transport-renewal",
+      "target": "component:continuous-discovery-lifecycle",
+      "type": "affects"
     }
   ]
 }
