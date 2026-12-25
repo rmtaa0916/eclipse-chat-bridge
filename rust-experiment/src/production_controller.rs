@@ -368,11 +368,15 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   if g.state(&r.id).map_err(|_|Error::History)?.as_deref().is_some_and(|s|s!="APPROVED"&&s!="QUEUED"){continue}
   let (profile,registered)=if matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){
    let (Some(registry),Some(parent),NativeMode::Production{guard,reviewed_route_digest})=(registry,profile_parent,mode)else{continue};
-   if registry.recipe_for_proof(&proof,routes,policy).is_err(){continue}
+   let recipe=match registry.recipe_for_proof(&proof,routes,policy){Ok(v)=>v,Err(_)=>continue};
    if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
    let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
    let runner=crate::runtime_profile::ProfileRunner::open(&path,proof.doc_id(),proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)?;
-   let prepared=d.prepare_registered_production(guard,reviewed_route_digest,&mut q,&proof,scope,policy,registry,runner).map_err(|e|{eprintln!("Registered preparation: {e:?}");Error::Approval})?;
+   let selected=recipe.selector(&proof.request().id).map_err(|_|Error::Approval)?;
+   let prepared=if recipe.native_selector(&selected).map_err(|_|Error::Approval)?.is_some(){
+    let issuer=native_fs.ok_or(Error::Scope)?;
+    d.prepare_registered_native_fs(guard,reviewed_route_digest,&mut q,&proof,scope,policy,registry,runner,issuer)
+   }else{d.prepare_registered_production(guard,reviewed_route_digest,&mut q,&proof,scope,policy,registry,runner)}.map_err(|e|{eprintln!("Registered preparation: {e:?}");Error::Approval})?;
    (None,Some(prepared))
   }else{
    let profile=load_profile(&proof)?;
