@@ -7,7 +7,7 @@ unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;fn kill(
 #[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
 const O_CLOEXEC:i32=1<<19;
 const SAFE_OPEN:i32=O_NOFOLLOW|O_CLOEXEC;
-const EXACT:&str="CANDIDATE_PENDING";
+const EXACT:&str="f963f3c5950b487620091a8d82bfd397af4555ea";
 const PRIOR:&str="42d70fd64c5770659b13f7da6e4746f4f7cb9be9";
 const PROBE_PATH:&str="rust-experiment/tools/continuous_lifecycle_preflight.rs";
 const PROBE_SHA:&str="0a6342f78541276df32be51333934839e63db9c379169467057cc41e22fec1c3";
@@ -461,7 +461,7 @@ fn activate(request:&Enrollment)->Result<(),String>{
  let old=old_launcher()?;let new=new_launcher()?;let launcher=cut.join("bridge-launch.sh");
  let existing=read_private(&launcher,16384)?;
  let candidate=release();verify_staged(&candidate)?;
- if existing==new.as_bytes(){println!("Exact encrypted parity launcher already installed. Run BRIDGE to resume; no changes made.");return Ok(())}
+ if existing==new.as_bytes(){enrollment_witness(Some(request))?;println!("Exact encrypted parity launcher and requested enrollment already installed. Run BRIDGE to resume; no changes made.");return Ok(())}
  if existing!=old.as_bytes(){return Err("Existing launcher differs from exact reviewed prior version; no change".into())}
  verify_prior(&prior())?;let registry=registry_bytes()?;
  if enrollment_presence()?{enrollment_witness(Some(request))?;}
@@ -478,10 +478,12 @@ fn activate(request:&Enrollment)->Result<(),String>{
  verify_staged(&candidate)?;
  let backup=cut.join(format!("bridge-launch.before-parity-{}.sh",&EXACT[..12]));
  if backup.exists(){if read_private(&backup,16384)?!=old.as_bytes(){return Err("Prior launcher backup differs".into())}}else{write_new(&backup,old.as_bytes(),0o700)?;sync_dir(cut)?;}
- replace_launch(cut,&launcher,old.as_bytes(),new.as_bytes())?;drop(fence);drop(transport_guard);
- let report="HTTPS_ENCRYPTED_PARITY_INSTALLED\nExact launcher installed; existing receipts, registry, v1 scope, keys, discovery state and Docs fallback retained. v2 encrypted transport enrollment only; no new action approvals. Starting animated BRIDGE. Start continuous transport in separate Termux session after dashboard is ready.\n";
+ if registry_bytes()?!=registry{return Err("Existing registry, routes or v1 enrollment changed before launcher switch".into())}
+ enrollment_witness(Some(request))?;
  let public=read_private(&enrollment_output(),32*1024)?;
  let public=std::str::from_utf8(&public).map_err(|_|"v2 public transport descriptor refused")?;
+ replace_launch(cut,&launcher,old.as_bytes(),new.as_bytes())?;drop(fence);drop(transport_guard);
+ let report="HTTPS_ENCRYPTED_PARITY_INSTALLED\nExact launcher installed; existing receipts, registry, v1 scope, keys, discovery state and Docs fallback retained. v2 encrypted transport enrollment only; no new action approvals. Starting animated BRIDGE. Start continuous transport in separate Termux session after dashboard is ready.\n";
  let report=format!("{report}Public encrypted transport descriptor: {public}\n");
  print!("{report}");clipboard(&report);
  run(Command::new("/bin/bash").arg(&launcher),"Live HTTPS-capable worker launcher")
