@@ -709,7 +709,7 @@ impl ProfileRunner{
     pub(crate) fn reviewed_tool_preflight(&self,cwd:&File,kind:crate::reviewed_tool_execution::PreflightKind,env:&std::collections::BTreeMap<String,String>)->Result<String>{
       self.checked_profile()?;let (alias,args)=kind.command();let (tool,pin)=self.profile.tool_pin(alias)?;
       let request=ToolRequest{id:"local-reviewed-preflight".into(),profile_digest:self.digest.clone(),tool:alias.into(),args,cwd:".".into(),timeout_seconds:15};
-      let fp=request.fingerprint()?;let receipt=supervise_env(&self.profile,tool,&pin,cwd,&request,&fp,Some(env));
+      let fp=request.fingerprint()?;let receipt=supervise_env(&self.profile,tool,&pin,cwd,&request,&fp,None,Some(env));
       if receipt.stop!=Stop::Completed||receipt.exit_code!=Some(0)||receipt.truncated||receipt.redacted||receipt.cleanup_incomplete{return Err(Error::Changed)}Ok(receipt.stdout.trim().to_owned())
     }
     pub(crate) fn execute_production_reviewed_tool(&mut self,permit:crate::production_dispatch::ReviewedToolRunPermit,doc:&str,grant:&str,request:&ToolRequest,binding:&str,scope:&str,cwd:File,env:&std::collections::BTreeMap<String,String>)->Result<ToolReceipt>{
@@ -748,7 +748,7 @@ impl ProfileRunner{
         if tx.execute("UPDATE grants SET state='RUNNING' WHERE id=?1 AND state='APPROVED'",[&request.id])?!=1{return Err(Error::Consumed)}
         tx.commit()?;
         // Actual command arguments are loaded from the local stored approval.
-        let mut receipt=supervise(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None});
+        let mut receipt=supervise_env(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None},env);
         receipt.native_artifact_sha256=native_hash.map(str::to_owned);
         receipt.recipe_digest=recipe_digest.map(str::to_owned);
         receipt.recipe_scope_digest=scope.map(str::to_owned);
@@ -872,7 +872,8 @@ fn bounded_lossy(data:&[u8],max:usize)->(String,bool){
     if truncated{let mut n=max;while !s.is_char_boundary(n){n-=1}s.truncate(n)}
     (s,truncated)
 }
-fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>)->ToolReceipt{
+fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>)->ToolReceipt{supervise_env(profile,tool,pin,cwd,local,fp,production_grant,None)}
+fn supervise_env(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&ToolRequest,fp:&str,production_grant:Option<&str>,env:Option<&std::collections::BTreeMap<String,String>>)->ToolReceipt{
     let start=Instant::now();
     let mut receipt=ToolReceipt{id:local.id.clone(),fingerprint:fp.into(),profile_digest:local.profile_digest.clone(),
         tool:local.tool.clone(),stop:Stop::SpawnError,exit_code:None,signal:None,elapsed_ms:0,stdout:String::new(),stderr:String::new(),
