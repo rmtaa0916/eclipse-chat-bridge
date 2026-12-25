@@ -1,0 +1,21 @@
+name: Coldwatch metadata candidate focused checks
+on:
+  push:
+    branches: [experiment/coldwatch-registered-candidate]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --bin production_registered_enroll candidate_tests
+      - run: cargo build --locked --bin production_registered_enroll
