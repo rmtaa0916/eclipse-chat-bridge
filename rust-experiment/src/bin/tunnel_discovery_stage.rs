@@ -1,4 +1,4 @@
-//! Owner-local trial entrypoint. No production deployment or automatic
+//! Owner-local continuous best-effort staging entrypoint. No production deployment or automatic
 //! enrollment. Only exact dedicated discovery document and ingress keys.
 #[cfg(target_os="linux")]
 fn run()->std::result::Result<(),String>{
@@ -46,7 +46,7 @@ fn run()->std::result::Result<(),String>{
  static STOP:AtomicBool=AtomicBool::new(false);
  extern "C" fn stop(_:libc::c_int){STOP.store(true,Ordering::Relaxed)}
  unsafe{libc::signal(libc::SIGTERM,stop as *const () as libc::sighandler_t);libc::signal(libc::SIGINT,stop as *const () as libc::sighandler_t);}
- println!("Starting bounded staging Quick Tunnel (at most 30 minutes). Public key pin: {pin}");
+ println!("Starting best-effort renewable Quick Tunnel; press Ctrl+C to stop. No uptime guarantee. Public key pin: {pin}");
  tunnel_supervisor::serve(&mut state,&mut doc,&cfg.cloudflared,&cfg.cloudflared_sha256,&cfg.state_dir,&cfg.server_public_key,&STOP).map_err(report)
 }
 #[cfg(not(target_os="linux"))]

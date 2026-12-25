@@ -63,14 +63,37 @@ impl Publisher for DocsPublisher{
   let token=self.auth.access_token().map_err(|_|Error::Network)?.to_owned();
   let url=format!("https://docs.googleapis.com/v1/documents/{}:batchUpdate",self.id);
   let response=self.agent.post(&url).set("Authorization",&format!("Bearer {token}")).set("Content-Type","application/json").send_string(&body);
-  // An uncertain post is never immediately repeated; exact signed readback
-  // is the only success evidence. Concurrent change is never overwritten.
-  if let Ok(response)=response{let mut sink=Vec::new();response.into_reader().take(8193).read_to_end(&mut sink).map_err(|_|Error::Network)?;if sink.len()>8192{return Err(Error::Network)}}
-  match self.read()?{Some(ref actual) if actual==record=>Ok(()),_=>Err(Error::Conflict)}
+  // Retry the exact same signed generation only when networking failed
+  // and authenticated readback is still exactly the prior value. A definite
+  // rejected revision, unknown competing value or changed marker never
+  // authorizes a fresh write. Exact target readback is always success.
+  let transient=match response{
+   Ok(response)=>{let mut sink=Vec::new();let read=response.into_reader().take(8193).read_to_end(&mut sink);read.is_err()||sink.len()>8192},
+   Err(ureq::Error::Status(401,_))=>{self.auth.invalidate();true},
+   Err(ureq::Error::Status(429|500..=599,_))|Err(ureq::Error::Transport(_))=>true,
+   Err(_)=>false
+  };
+  publication_outcome(old.previous.as_ref(),record,self.read()?.as_ref(),transient)
+
  }
+}
+fn publication_outcome(old:Option<&SignedRecord>,wanted:&SignedRecord,observed:Option<&SignedRecord>,transient:bool)->Result<()>{
+ if observed==Some(wanted){return Ok(())}
+ if transient&&observed==old{return Err(Error::Network)}
+ Err(Error::Conflict)
 }
 #[cfg(test)]mod tests{
  use super::*;use crate::docs_sync::TextRun;
  fn doc(text:&str)->Snapshot{Snapshot{id:"fixture".into(),title:"isolated".into(),revision:"r1".into(),runs:vec![TextRun{start:1,end:1+text.encode_utf16().count(),text:text.into()}]}}
+ #[test]fn retry_only_exact_prior_on_transient_network(){
+  use crate::tunnel_discovery::Record;use ring::signature::Ed25519KeyPair;
+  let key=Ed25519KeyPair::from_seed_unchecked(&[9;32]).unwrap();let server=crate::tunnel_discovery::public_key(&key);
+  let record=|g|SignedRecord::sign(Record::unavailable(g,"11".repeat(16),100,server.clone()).unwrap(),&key).unwrap();
+  let old=record(1);let new=record(2);let other=record(3);
+  assert_eq!(publication_outcome(Some(&old),&new,Some(&new),true),Ok(()));
+  assert_eq!(publication_outcome(Some(&old),&new,Some(&old),true),Err(Error::Network));
+  assert_eq!(publication_outcome(Some(&old),&new,Some(&old),false),Err(Error::Conflict));
+  assert_eq!(publication_outcome(Some(&old),&new,Some(&other),true),Err(Error::Conflict));
+ }
  #[test]fn only_dedicated_full_doc_scope_and_revision(){let text=format!("{MARKER}\n{START}\nUNPUBLISHED\n{END}\n");let d=doc(&text);let l=layout(&d,"fixture").unwrap();assert_eq!(&text[l.start-1..l.end-1],"UNPUBLISHED");assert!(layout(&d,"wrong").is_err());assert!(layout(&doc(&(text.clone()+"user text\n")),"fixture").is_err());assert!(layout(&doc(&text.replace("UNPUBLISHED","UNPUBLISHED\nUNPUBLISHED")),"fixture").is_err());}
 }

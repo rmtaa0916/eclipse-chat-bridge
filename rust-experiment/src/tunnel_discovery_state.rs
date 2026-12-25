@@ -1,7 +1,7 @@
 //! Private owner-local journal; no remote state is treated as a trust root.
-use crate::tunnel_discovery::{Error,Result,HighWater,SignedRecord};
+use crate::tunnel_discovery::{Error,Result,HighWater,SignedRecord,Record};
 use ring::signature::Ed25519KeyPair;
-use rusqlite::{params,Connection,OpenFlags,TransactionBehavior};
+use rusqlite::{params,Connection,OpenFlags,TransactionBehavior,OptionalExtension};
 use std::{fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},os::{fd::AsRawFd,unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt}},path::Path};
 fn uid()->u32{unsafe{libc::geteuid()}}
 pub fn private_dir(path:&Path)->Result<()>{
@@ -43,14 +43,15 @@ impl PublisherState{
   let pkcs=Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map_err(|_|Error::Storage)?;
   new_private(&dir.join("discovery-key.pk8"),pkcs.as_ref())?;let key=Ed25519KeyPair::from_pkcs8(pkcs.as_ref()).map_err(|_|Error::Storage)?;
   let pin=crate::tunnel_discovery::public_key(&key);new_private(&dir.join("lock"),b"")?;let db=dir.join("publisher.sqlite");new_private(&db,b"")?;let c=open_db(&db)?;
-  c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),owner TEXT NOT NULL,server TEXT NOT NULL,doc TEXT NOT NULL,generation INTEGER NOT NULL,clock INTEGER NOT NULL,revoked INTEGER NOT NULL,published INTEGER NOT NULL,published_digest TEXT NOT NULL);").map_err(|_|Error::Storage)?;
+  c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),owner TEXT NOT NULL,server TEXT NOT NULL,doc TEXT NOT NULL,generation INTEGER NOT NULL,clock INTEGER NOT NULL,revoked INTEGER NOT NULL,published INTEGER NOT NULL,published_digest TEXT NOT NULL); CREATE TABLE pending_record(singleton INTEGER PRIMARY KEY CHECK(singleton=1),record TEXT NOT NULL);").map_err(|_|Error::Storage)?;
   c.execute("INSERT INTO state VALUES(1,?1,?2,?3,0,0,0,0,'')",params![pin,server,doc]).map_err(|_|Error::Storage)?;drop(c);sync_dir(dir)?;Ok(pin)
  }
  pub fn open(dir:&Path,doc:&str,server:&str)->Result<Self>{
   let lock=state_lock(dir)?;let key=Ed25519KeyPair::from_pkcs8(&read_private(&dir.join("discovery-key.pk8"),4096)?).map_err(|_|Error::Storage)?;
   let c=open_db(&dir.join("publisher.sqlite"))?;
   let(owner,stored_server,stored_doc):(String,String,String)=c.query_row("SELECT owner,server,doc FROM state WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_|Error::Storage)?;
-  if owner!=crate::tunnel_discovery::public_key(&key)||stored_server!=server||stored_doc!=doc{return Err(Error::Storage)}Ok(Self{key,conn:c,_lock:lock})
+  if owner!=crate::tunnel_discovery::public_key(&key)||stored_server!=server||stored_doc!=doc{return Err(Error::Storage)}
+  c.execute_batch("CREATE TABLE IF NOT EXISTS pending_record(singleton INTEGER PRIMARY KEY CHECK(singleton=1),record TEXT NOT NULL);").map_err(|_|Error::Storage)?;Ok(Self{key,conn:c,_lock:lock})
  }
  pub fn generation(&self)->Result<u64>{self.conn.query_row("SELECT generation FROM state WHERE singleton=1",[],|r|r.get(0)).map_err(|_|Error::Storage)}
  pub fn revoked(&self)->Result<bool>{self.conn.query_row("SELECT revoked FROM state WHERE singleton=1",[],|r|r.get(0)).map_err(|_|Error::Storage)}
@@ -62,9 +63,30 @@ impl PublisherState{
   let(g,p,d):(u64,u64,String)=t.query_row("SELECT generation,published,published_digest FROM state WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_|Error::Storage)?;
   if let Some(record)=record{let n=record.record.generation;let h=record.digest()?;
    if n>g||n<p||(n==p&&h!=d){return Err(Error::Rollback)}
+   let pending:Option<String>=t.query_row("SELECT record FROM pending_record WHERE singleton=1",[],|r|r.get(0)).optional().map_err(|_|Error::Storage)?;
+   if let Some(raw)=pending{let expected=SignedRecord::parse(&raw)?;if expected.record.generation==n{if expected!=*record{return Err(Error::Rollback)}t.execute("DELETE FROM pending_record WHERE singleton=1",[]).map_err(|_|Error::Storage)?;}}
    t.execute("UPDATE state SET published=?1,published_digest=?2 WHERE singleton=1",params![n,h]).map_err(|_|Error::Storage)?;
   }else if p>0{return Err(Error::Rollback)}
   t.commit().map_err(|_|Error::Storage)?;Ok(())
+ }
+ /// Transactionally persist the exact signed intent with generation and
+ /// sticky revocation. No process crash can lose a committed revocation.
+ pub fn prepare_record(&mut self,now:u64,epoch:&str,server:&str,origin:Option<&str>,revoke:bool)->Result<SignedRecord>{
+  let t=self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_|Error::Storage)?;
+  let(g,clock,revoked,stored_server):(u64,u64,bool,String)=t.query_row("SELECT generation,clock,revoked,server FROM state WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|_|Error::Storage)?;
+  if revoked||now<clock||server!=stored_server{return Err(Error::Rollback)}let n=g.checked_add(1).filter(|n|*n<=i64::MAX as u64).ok_or(Error::Storage)?;
+  let record=match(origin,revoke){(_,true)=>Record::revoked(n,epoch.into(),now,server.into())?,(Some(url),false)=>Record::available(n,epoch.into(),now,url.into(),server.into())?,(None,false)=>Record::unavailable(n,epoch.into(),now,server.into())?};
+  let signed=SignedRecord::sign(record,&self.key)?;let raw=serde_json::to_string(&signed).map_err(|_|Error::Invalid)?;
+  t.execute("UPDATE state SET generation=?1,clock=?2,revoked=?3 WHERE singleton=1",params![n,now,revoke]).map_err(|_|Error::Storage)?;
+  t.execute("INSERT INTO pending_record VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET record=excluded.record",[raw]).map_err(|_|Error::Storage)?;
+  t.commit().map_err(|_|Error::Storage)?;Ok(signed)
+ }
+ pub fn pending(&self)->Result<Option<SignedRecord>>{
+  let raw:Option<String>=self.conn.query_row("SELECT record FROM pending_record WHERE singleton=1",[],|r|r.get(0)).optional().map_err(|_|Error::Storage)?;
+  let Some(raw)=raw else{return Ok(None)};let record=SignedRecord::parse(&raw)?;
+  let server:String=self.conn.query_row("SELECT server FROM state WHERE singleton=1",[],|r|r.get(0)).map_err(|_|Error::Storage)?;
+  record.verify_signature(&crate::tunnel_discovery::public_key(&self.key),&server)?;
+  if record.record.generation!=self.generation()?||record.record.revoked!=self.revoked()?{return Err(Error::Storage)}Ok(Some(record))
  }
  pub fn next(&mut self,now:u64,revoke:bool)->Result<u64>{
   let t=self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_|Error::Storage)?;
@@ -96,6 +118,17 @@ impl VerifierState{
 }
 #[cfg(test)]mod tests{
  use super::*;use crate::tunnel_discovery::{Record,SignedRecord,public_key};
+ #[test]fn sticky_revocation_and_pending_intent_survive_restart(){
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("eclipse-tunnel-pending-{}",std::process::id()));DirBuilder::new().mode(0o700).create(&root).unwrap();
+  let server=public_key(&Ed25519KeyPair::from_seed_unchecked(&[7;32]).unwrap());let dir=root.join("publish");
+  PublisherState::initialize(&dir,"fixture",&server).unwrap();let mut p=PublisherState::open(&dir,"fixture",&server).unwrap();
+  let a=p.prepare_record(100,&"11".repeat(16),&server,Some("https://good-test.trycloudflare.com"),false).unwrap();assert_eq!(p.pending().unwrap(),Some(a.clone()));
+  p.observe_remote(Some(&a)).unwrap();assert!(p.pending().unwrap().is_none());
+  let revoked=p.prepare_record(101,&"22".repeat(16),&server,None,true).unwrap();drop(p);
+  let mut p=PublisherState::open(&dir,"fixture",&server).unwrap();assert!(p.revoked().unwrap());assert_eq!(p.pending().unwrap(),Some(revoked.clone()));
+  assert!(p.prepare_record(102,&"33".repeat(16),&server,Some("https://another-test.trycloudflare.com"),false).is_err());
+  p.observe_remote(Some(&revoked)).unwrap();assert!(p.pending().unwrap().is_none());assert!(p.revoked().unwrap());drop(p);fs::remove_dir_all(root).unwrap();
+ }
  #[test]fn durable_generation_and_verifier_reject_replay_across_restart(){
   let root=std::env::temp_dir().canonicalize().unwrap().join(format!("eclipse-tunnel-journal-{}",std::process::id()));DirBuilder::new().mode(0o700).create(&root).unwrap();
   let server=public_key(&Ed25519KeyPair::from_seed_unchecked(&[8;32]).unwrap());let publisher=root.join("publish");let verifier=root.join("verify");
