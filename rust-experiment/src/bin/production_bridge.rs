@@ -11,7 +11,7 @@ fn run()->Result<(),String>{
  use sha2::{Digest,Sha256};
  let a:Vec<_>=env::args().skip(1).collect();
  use eclipse_bridge_rust_experiment::managed_transport::{self,ManagedChild,TransportState};
- if a.first().is_some_and(|v|v=="managed-transport"){return managed_transport::child(&a)}
+ if a.first().is_some_and(|v|matches!(v.as_str(),"managed-transport"|"managed-transport-generation")){return managed_transport::child(&a)}
  if a.first().is_some_and(|v|matches!(v.as_str(),"transport-autostart-enable"|"transport-autostart-disable"|"transport-autostart-status")){if a.len()!=4{return Err("transport-autostart-enable|disable|status INGRESS_ROOT ROUTES ROOT_POLICY".into())}return managed_transport::owner_command(&a[0],Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]))}
  let generation_mode=matches!(a.first().map(String::as_str),Some("resume-generation"|"status-watch-generation"|"review-generation"));
  let resume_mode=matches!(a.first().map(String::as_str),Some("resume"|"resume-generation"));
