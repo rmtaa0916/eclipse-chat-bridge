@@ -194,7 +194,7 @@ impl CapabilityPolicy{
   let root=base.join("project-fixture");fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
   let write=|p:&Path,raw:&[u8]|OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).unwrap().write_all(raw).unwrap();
   let profile="a".repeat(64);let rp=base.join("roots.json");write(&rp,&serde_json::to_vec(&serde_json::json!({"schema_version":1,"roots":[{"alias":"project-fixture","path":root,"virtual_root":"/root/projects/project","profile_digests":[profile.clone()]}]})).unwrap());
-  let roots=RootPolicy::load_private(&rp).unwrap();let routes=LocalReviewRoutes::new("synthetic-tool-chat","synthetic-tool-gemini").unwrap();let n=now().unwrap();
+  let roots=RootPolicy::load_private(&rp).unwrap();let routes=LocalReviewRoutes::new("synthetic-tool-chat-doc","synthetic-tool-gemini-doc").unwrap();let n=now().unwrap();
   let scope=ToolScope{root_alias:"project-fixture".into(),profile_digest:profile,categories:[ToolCategory::GitHistory].into_iter().collect(),git_destination:None,clasp_destination:None,build_tasks:BTreeSet::new()};
   let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+300,rules:vec![CapabilityRule{capability_id:"reviewed-tool".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),class:CapabilityClass::ReviewedTool{scope}}]};
   let file=base.join("capabilities.json");let raw=serde_json::to_vec(&p).unwrap();write(&file,&raw);let digest=sha(&raw);let policy=CapabilityPolicy::load(&file,&digest,&routes,&roots).unwrap();
