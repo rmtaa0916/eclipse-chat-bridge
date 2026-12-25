@@ -178,6 +178,40 @@ impl RegisteredRule{
   Ok(r)
  }
 }
+/// Exact fixed metadata and checkpoint-bound tasks for the two real tablet
+/// checkouts. No tool name, cwd, argv or physical root from transport input.
+pub const COLDWATCH_SUCCESSOR_IDS:[&str;8]=["coldwatch-capture-head","coldwatch-capture-status","coldwatch-spatial-head","coldwatch-spatial-status","coldwatch-spatial-files","coldwatch-spatial-unit-tests","coldwatch-spatial-model-tests","coldwatch-spatial-vite-bundle"];
+pub fn coldwatch_successor_recipe(id:&str)->Option<(&'static str,&'static str,Vec<String>,String,u64,Option<crate::checkpoint_guard::FixedTask>)>{
+ use crate::checkpoint_guard::FixedTask;
+ let head=vec!["--no-optional-locks","--no-pager","rev-parse","--verify","HEAD"];
+ let status=vec!["--no-optional-locks","--no-pager","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","status","--porcelain=v1","--untracked-files=no","--ignore-submodules=all"];
+ let (alias,argv,ttl,task)=match id{
+ "coldwatch-capture-head"=>("coldwatch-capture",head,5,None),
+ "coldwatch-capture-status"=>("coldwatch-capture",status,10,None),
+ "coldwatch-spatial-head"=>("coldwatch-spatial",head,5,None),
+ "coldwatch-spatial-status"=>("coldwatch-spatial",status,10,None),
+ "coldwatch-spatial-files"=>("coldwatch-spatial",vec!["--no-optional-locks","--no-pager","ls-files","--","webapp/coldwatch/spatial"],5,None),
+ "coldwatch-spatial-unit-tests"=>("coldwatch-spatial",vec![],30,Some(FixedTask::UnitTests)),
+ "coldwatch-spatial-model-tests"=>("coldwatch-spatial",vec![],45,Some(FixedTask::ModelTests)),
+ "coldwatch-spatial-vite-bundle"=>("coldwatch-spatial",vec![],55,Some(FixedTask::ViteBundle)),
+ _=>return None};
+ if let Some(t)=task{Some((alias,"node",t.literal_argv(),"webapp/coldwatch/spatial".into(),t.timeout_secs(),Some(t)))}
+ else{Some((alias,"git",argv.into_iter().map(str::to_owned).collect(),".".into(),ttl,None))}
+}
+fn verify_successor_rule(rule:&RegisteredRule,policy:&crate::production_review::RootPolicy)->Result<Option<CheckpointBinding>>{
+ let (alias,tool,args,cwd,ttl,task)=coldwatch_successor_recipe(&rule.recipe_id).ok_or(Error::GrantMismatch)?;
+ if rule.provider!="chatgpt"||rule.root_alias!=alias||!rule.standing{return Err(Error::GrantMismatch)}
+ let recipe=rule.load_recipe()?;
+ if recipe.initial.tool!=tool||recipe.initial.argv!=args||recipe.initial.cwd!=cwd||recipe.initial.timeout_seconds!=ttl{return Err(Error::GrantMismatch)}
+ match (task,&recipe.initial.checkpoint){
+ (None,None)=>Ok(None),
+ (Some(t),Some(c)) if c.task==t=>{
+  let m=crate::checkpoint_guard::CheckpointManifest::read_owner_manifest(&c.manifest_file,&c.manifest_sha256).map_err(|_|Error::Changed)?;
+  if m.profile_digest()!=rule.profile_digest||m.task_request("successor-checkpoint",&t).map_err(|_|Error::GrantMismatch)?!=recipe.initial.request("successor-checkpoint")?{return Err(Error::GrantMismatch)}
+  policy.recipe_workspace_binding(alias,m.workspace(),&rule.profile_digest).map_err(|_|Error::GrantMismatch)?;
+  Ok(Some(c.clone()))
+ },_=>Err(Error::GrantMismatch)}
+}
 impl RegisteredRegistry{
  fn validate(file:&RegistryFile,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<()>{
   let now=runtime_profile::unix_now()?;
@@ -201,6 +235,42 @@ impl RegisteredRegistry{
  pub fn digest(&self)->&str{&self.digest}
  /// Preflight only: immutable existing scope, exact new three read-only
  /// Coldwatch selectors and no implicit extension of existing grant expiry.
+ pub fn verify_coldwatch_successor(&self,candidate:&Self,routes:&crate::production_review::LocalReviewRoutes,
+ old_policy:&crate::production_review::RootPolicy,new_policy:&crate::production_review::RootPolicy)->Result<(String,String)>{
+ self.exact_live(routes,old_policy)?;candidate.exact_live(routes,new_policy)?;
+ if candidate.file.expires_at>self.file.expires_at||candidate.file.rules.len()!=self.file.rules.len()+COLDWATCH_SUCCESSOR_IDS.len()||candidate.digest==self.digest{return Err(Error::GrantMismatch)}
+ for old in &self.file.rules{old.load_recipe()?;if !candidate.file.rules.contains(old){return Err(Error::GrantMismatch)}}
+ let existing=self.file.rules.iter().find(|r|r.provider=="chatgpt"&&r.recipe_id=="registered-git-version").ok_or(Error::GrantMismatch)?;
+ let profile=&existing.profile_digest;
+ let root_digest=old_policy.verify_coldwatch_successor_roots(new_policy,profile).map_err(|_|Error::GrantMismatch)?;
+ let added=candidate.file.rules.iter().filter(|r|!self.file.rules.contains(r)).collect::<Vec<_>>();
+ let mut checkpoint:Option<(PathBuf,String,PathBuf)>=None;
+ for id in COLDWATCH_SUCCESSOR_IDS{
+  let rule=added.iter().find(|r|r.recipe_id==id).ok_or(Error::GrantMismatch)?;
+  if &rule.profile_digest!=profile{return Err(Error::GrantMismatch)}
+  if let Some(c)=verify_successor_rule(rule,new_policy)?{
+   let binding=(c.manifest_file,c.manifest_sha256,c.lock_file);
+   if checkpoint.as_ref().is_some_and(|old|old!=&binding){return Err(Error::GrantMismatch)}
+   checkpoint=Some(binding);
+  }
+ }
+ checkpoint.ok_or(Error::GrantMismatch)?;
+ // This structural generation witness must remain usable for historical
+ // receipt recovery even when a later execution detects changed source.
+ // Full byte verification is required in owner-local staging and execution.
+ Ok((profile.clone(),root_digest))
+ }
+ /// Select only either previously supported metadata migration or the exact
+ /// two-root successor; this is structural validation, never authorization.
+ pub(crate) fn generation_delta(&self,candidate:&Self,routes:&crate::production_review::LocalReviewRoutes,old_policy:&crate::production_review::RootPolicy,new_policy:&crate::production_review::RootPolicy)->Result<(String,Vec<&'static str>)>{
+ if candidate.file.rules.len()==self.file.rules.len()+COLDWATCH_SUCCESSOR_IDS.len(){
+  let(_,root)=self.verify_coldwatch_successor(candidate,routes,old_policy,new_policy)?;
+  return Ok((root,COLDWATCH_SUCCESSOR_IDS.to_vec()))
+ }
+ let profile=self.verify_additive_coldwatch(candidate,routes,old_policy,new_policy)?;
+ let root=old_policy.verify_single_additive_root(new_policy,"coldwatch",Path::new("/root/projects/Freezer-Monitor"),"/root/projects/Freezer-Monitor",&profile).map_err(|_|Error::GrantMismatch)?;
+ Ok((root,vec!["coldwatch-git-head","coldwatch-git-status","coldwatch-spatial-tracked-files"]))
+ }
  pub(crate) fn verify_additive_coldwatch(&self,candidate:&Self,routes:&crate::production_review::LocalReviewRoutes,
   old_policy:&crate::production_review::RootPolicy,new_policy:&crate::production_review::RootPolicy)->Result<String>{
   self.exact_live(routes,old_policy)?;candidate.exact_live(routes,new_policy)?;
@@ -275,6 +345,16 @@ impl RegisteredRegistry{
  /// The caller must independently verify additive candidate registry scope.
  pub(crate) fn https_generation_enrollment(&self,p:crate::protocol::Protocol,recipe_id:&str,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,profile_parent:&Path)->Result<RegisteredRule>{
   self.exact_live(routes,policy)?;
+  if COLDWATCH_SUCCESSOR_IDS.contains(&recipe_id){
+   if p!=crate::protocol::Protocol::Chatgpt{return Err(Error::GrantMismatch)}
+   let rule=self.file.rules.iter().find(|r|r.protocol().ok()==Some(p)&&r.recipe_id==recipe_id).ok_or(Error::GrantMismatch)?;
+   verify_successor_rule(rule,policy)?;
+   let recipe=rule.load_recipe()?;
+   let runner=ProfileRunner::open(&profile_parent.join("rust-runtime-chatgpt"),routes.doc_for(p),&rule.profile_digest)?;
+   runner.production_recipe_scope(policy,&rule.root_alias,&recipe.initial.request("successor-enrollment-check")?)?;
+   runner.verify_reviewed_tool_hash(&recipe.initial.tool)?;
+   return Ok(rule.clone())
+  }
   if !matches!(recipe_id,"registered-git-version"|"coldwatch-git-head"|"coldwatch-git-status"|"coldwatch-spatial-tracked-files"){return Err(Error::GrantMismatch)}
   if recipe_id=="registered-git-version"{return self.https_git_enrollment(p,routes,policy,profile_parent)}
   if p!=crate::protocol::Protocol::Chatgpt{return Err(Error::GrantMismatch)}
