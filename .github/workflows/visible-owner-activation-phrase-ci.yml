@@ -1,0 +1,21 @@
+name: Owner-local exact confirmation display
+on:
+  push:
+    branches: [experiment/visible-owner-activation-phrase-20261225]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: |
+          cargo test --locked --bin production_registered_release_check owner_confirmation_prompt_tests
+          cargo check --locked --bin production_registered_release_check

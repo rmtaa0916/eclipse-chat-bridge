@@ -28,7 +28,7 @@ fn run()->Result<(),String>{
    let id=&a[10];let fp=&a[11];
    let(review,already)=production_controller::review_abandoned_registered(&paths,&routes,&scope,&history,&policy,&guard,Path::new(&a[9]),id,fp,None).map_err(|e|format!("Exact abandoned incident review refused: {e:?}"))?;
    if already{println!("ABANDONED_HOLD already independently verified for exact ID. Consumed permit and original records retained; no replay.");return Ok(())}
-   println!("Review exact expired registered Git job {id}. Independently verified consumed permit, exact original reserved proof, no dispatcher/runtime start or receipt, no publication. Classify ABANDONED_HOLD only; not completed and never replay. Type ABANDON {id} {review} or Enter cancels.");
+   println!("Review exact expired registered Git job {id}. Independently verified consumed permit, exact original reserved proof, no dispatcher/runtime start or receipt, no publication. Classify ABANDONED_HOLD only; not completed and never replay.");
    if !owner_confirm(&format!("ABANDON {id} {review}"))?{return Err("Cancelled; no classification".into())}
    drain.assert_fence_intact().map_err(|e|e.code())?;
    let(_,done)=production_controller::review_abandoned_registered(&paths,&routes,&scope,&history,&policy,&guard,Path::new(&a[9]),id,fp,Some(&review)).map_err(|e|format!("Exact abandoned incident classification refused: {e:?}"))?;
@@ -513,6 +513,11 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
 
 }
 #[cfg(target_os="linux")]
+fn owner_confirmation_prompt(expected:&str)->Result<String,String>{
+ if expected.is_empty()||expected.len()>=191||expected.bytes().any(|b|!(b.is_ascii_graphic()||b==b' ')){return Err("Invalid owner confirmation phrase".into())}
+ Ok(format!("\nType this exact confirmation (Enter cancels; 120-second timeout):\n{expected}\n> "))
+}
+#[cfg(target_os="linux")]
 fn owner_confirm(expected:&str)->Result<bool,String>{
  use std::{fs::OpenOptions,io::{self,Read,Write,IsTerminal},os::{fd::AsRawFd,unix::fs::OpenOptionsExt}};
  let mut tty=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open("/dev/tty").map_err(|_|"Owner terminal unavailable")?;
@@ -520,7 +525,8 @@ fn owner_confirm(expected:&str)->Result<bool,String>{
  let tty_fd=tty.as_raw_fd();let pending=|ms|{let mut p=libc::pollfd{fd:tty_fd,events:libc::POLLIN,revents:0};let n=unsafe{libc::poll(&mut p,1,ms)};if n<0{Err("Owner terminal unavailable")}else{Ok(n>0)}};
  // The digest is newly displayed. No buffered pre-approval or extra lines.
  if pending(0)?{if unsafe{libc::tcflush(tty.as_raw_fd(),libc::TCIFLUSH)}!=0{return Err("Cannot clear queued owner input".into())}}
- write!(tty,"> ").and_then(|_|tty.flush()).map_err(|_|"Owner terminal unavailable")?;
+ let prompt=owner_confirmation_prompt(expected)?;
+ tty.write_all(prompt.as_bytes()).and_then(|_|tty.flush()).map_err(|_|"Owner terminal unavailable")?;
  if !pending(120_000)?{return Ok(false)}
  let mut raw=Vec::new();let mut b=[0u8;192];
  while raw.len()<192{let n=tty.read(&mut b[..192-raw.len()]).map_err(|_|"Owner terminal unavailable")?;if n==0{break}raw.extend_from_slice(&b[..n]);if raw.contains(&b'\n')||raw.contains(&b'\r'){break}}
@@ -532,6 +538,16 @@ fn owner_confirm(expected:&str)->Result<bool,String>{
   let Some(v)=line.strip_prefix(b"\x1b[200~").and_then(|x|x.strip_suffix(b"\x1b[201~"))else{return Ok(false)};let(a,b)=trim(v);line=&v[a..b];
  }
  Ok(line==expected.as_bytes())
+}
+#[cfg(all(target_os="linux",test))]
+mod owner_confirmation_prompt_tests{
+ use super::owner_confirmation_prompt;
+ #[test]fn exact_phrase_is_visible_before_prompt(){
+  let digest="a".repeat(64);let phrase=format!("ACTIVATE COLDWATCH GENERATION {digest}");
+  let prompt=owner_confirmation_prompt(&phrase).unwrap();assert!(prompt.ends_with(&format!("\n{phrase}\n> ")));assert_eq!(prompt.matches(phrase.as_str()).count(),1);
+  let abandon=format!("ABANDON synthetic-request {digest}");assert!(owner_confirmation_prompt(&abandon).unwrap().ends_with(&format!("\n{abandon}\n> ")));
+  assert!(owner_confirmation_prompt("x\npreapproval").is_err());assert!(owner_confirmation_prompt("").is_err());assert!(owner_confirmation_prompt(&"x".repeat(191)).is_err());
+ }
 }
 #[cfg(not(target_os="linux"))]fn run()->Result<(),String>{Err("Linux only".into())}
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
