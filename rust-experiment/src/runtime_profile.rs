@@ -548,6 +548,7 @@ impl ProfileRunner{
         Ok(())
     }
     /// Local-only canonical location of an independently reverified tool.
+    pub(crate) fn verify_trusted_rust_artifact(&self,alias:&str,expected_path:&Path,expected_sha:&str)->Result<()>{self.checked_profile()?;let(tool,pin)=self.profile.tool_pin(alias)?;if !alias.starts_with("trusted-rust-")||tool.file.canonical!=expected_path||tool.sha256!=expected_sha||tool.file.identity.uid!=unsafe{libc::geteuid()}||tool.file.identity.nlink!=1||tool.file.identity.mode&0o7022!=0||tool.file.identity.mode&0o100==0{return Err(Error::GrantMismatch)}let mut magic=[0u8;4];if std::os::unix::fs::FileExt::read_at(&pin,&mut magic,0).map_err(|_|Error::Changed)?!=4||magic!=*b"\x7fELF"{return Err(Error::InvalidProfile)}Ok(())}
     pub(crate) fn verified_tool_canonical_path(&self,alias:&str)->Result<PathBuf>{self.checked_profile()?;let(tool,_pin)=self.profile.tool_pin(alias)?;Ok(tool.file.canonical.clone())}
     pub(crate) fn verified_tool_canonical_path(&self,alias:&str)->Result<PathBuf>{self.checked_profile()?;let(tool,_pin)=self.profile.tool_pin(alias)?;Ok(tool.file.canonical.clone())}
     fn checked_profile(&self)->Result<()>{
