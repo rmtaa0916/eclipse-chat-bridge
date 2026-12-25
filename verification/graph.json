@@ -745,6 +745,48 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51712254459",
       "result": "Corrected exact client CI d193727e7b0e1d0606d71cf37c44b61484e49e5f: actual OpenSSL v1 DER client key, Rust generated exact signed request, OpenSSL independently verified, client fallback test pass. X86 Linux artifact ID 17819354131; ZIP SHA256 a9397e6e9ac14c1a6d9e03fedc8c1df5cdcd6beada640431293a722a0b0e33c8; binary SHA256 db8589cd7443b720eda285577a3d811ae18ed79ba57062b2fb041a81e7ee93fc. Relative private inputs correctly refused; test corrected to absolute paths. No network or secret-bearing artifact."
+    },
+    {
+      "id": "component:https-read-only-status",
+      "type": "component",
+      "risk": "high",
+      "paths": [
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/production_gate.rs",
+        "rust-experiment/src/global_admission.rs",
+        "rust-experiment/src/production_dispatch.rs",
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/https_ingress.rs"
+      ],
+      "result": "Authenticated status uses separate SQLite read-only snapshots; no exclusive worker flock, clock mutation, admission, permit, execution, publication, or receipt reconciliation. Terminal uses exact route, proof, global binding, history exclusion, permit, dispatch and digest. Only genuine SQLite BUSY/LOCKED is retryable; scope/integrity failures refused. Distinct VerifiedStatusReceipt is not publication authority."
+    },
+    {
+      "id": "evidence:https-integrated-owner-execution",
+      "type": "evidence",
+      "result": "Owner activated integrated trial and separate transport; independent signed discovery generation 1 and 3 verified. One harmless registered command accepted and durable local state showed RESERVED→COMPLETED with one consumed permit and terminal receipt in about one second local event time. Direct status initially accepted then signed HTTP503 busy twice because status required exclusive worker review flock. No replay or substitute ID. Signed terminal API result subsequently recovered from the exact same request using the separately verified status repair; see live repair evidence."
+    },
+    {
+      "id": "evidence:https-readonly-status-native",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51713435515",
+      "result": "Exact core 42d70fd64c5770659b13f7da6e4746f4f7cb9be9: both x86-64 and ARM64 full library 405 pass/4 ignored and integrations/builds. Actual TCP approved/queued/running/completed while execution locks held; repeated signed terminal byte identity; separate genuine SQLite exclusive locks each signed busy; rollback restores same receipt; DB files unchanged. Direct-only release predicate accepts verified terminal, but observed Docs fallback still requires publication."
+    },
+    {
+      "id": "evidence:https-status-repair-helper",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51713483247",
+      "result": "Guarded owner helper 8c33327ee979847d93cb91efdc8d22cda41dac00 SHA256 d6de9157da5a257f1fb0250cd528fbfe8ad299b07b4333ce69b68346cb0f8af8 pinned exact core, both native 4/4 and optimized compile. Existing keys/discovery/registry/history retained, no re-enrollment or restart until explicit local consent, exact idle drain/transport and worker guards, only launcher binary path updated. Helper tested off-device."
+    },
+    {
+      "id": "evidence:https-status-repair-full-gate",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51713435446",
+      "result": "Exact 42d70fd64c5770659b13f7da6e4746f4f7cb9be9 production verification: all six lanes and final gate passed, including 405 native library passes/4 ignored, property/Loom, bounded Kani, Miri, Verus, and 4,719,034 sanitizer fuzz executions with no failure; fuzz peak 531 MB, 310.25s including build. Not a universal exactly-once proof."
+    },
+    {
+      "id": "evidence:https-status-repair-live",
+      "type": "evidence",
+      "result": "2026-12-25 approximately 11:28 PHT: owner activated repaired release, independent signed discovery advanced from prior generation 3 to fresh generation 30 and changed origin (expired generation 29 observed and not used). Status-only recovered original exact signed terminal receipt over renewed origin: HTTP200 5.297008s TLS4.245253s, Git 2.47.3 exit0 tool160ms, exact request/fingerprint/binding and 64-hex receipt digest independently verified, no replay. A fresh authorized Git fixture returned signed accepted HTTP200 8.257827s TLS7.771752s; same-connection status HTTP200 0.433537s TLS0 accepted; subsequent signed terminal HTTP200 2.472505s TLS1.911208s, Git exit0 tool169ms, exact new binding and receipt digest verified. Individual network measurements, not a total end-to-end benchmark. Existing Docs fallback and limited standing scope unchanged; no broader permission or indefinite tunnel availability proven."
     }
   ],
   "edges": [
@@ -1416,6 +1458,51 @@
     {
       "source": "evidence:https-offline-client-artifact",
       "target": "component:https-offline-client",
+      "type": "supports"
+    },
+    {
+      "source": "component:https-read-only-status",
+      "target": "component:shared-https-adapter",
+      "type": "affects"
+    },
+    {
+      "source": "component:https-read-only-status",
+      "target": "check:rust-shared-https",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:https-integrated-owner-execution",
+      "target": "component:shared-https-adapter",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-integrated-owner-execution",
+      "target": "component:https-read-only-status",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-readonly-status-native",
+      "target": "component:https-read-only-status",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-status-repair-helper",
+      "target": "component:https-read-only-status",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-status-repair-full-gate",
+      "target": "component:https-read-only-status",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-status-repair-live",
+      "target": "component:https-read-only-status",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-status-repair-live",
+      "target": "component:shared-https-adapter",
       "type": "supports"
     }
   ]
