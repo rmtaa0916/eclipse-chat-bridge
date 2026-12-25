@@ -267,3 +267,24 @@ impl NativeRecord{
   assert_eq!(fs::read_dir(&dir).unwrap().count(),2);
  }
 }
+
+#[cfg(test)]mod cross_runtime_publication_fixture{
+ use super::*;
+ // Native owner creates an empty private directory, invokes this test from
+ // Debian, then lstat/hash-checks both retained synthetic files in Bionic.
+ #[test]fn retain_two_synthetic_records_for_native_lstat(){
+  let dir=PathBuf::from(std::env::var_os("ECLIPSE_NATIVE_IPC_CROSS_RUNTIME_FIXTURE").expect("explicit native empty fixture path required"));
+  assert_eq!(dir.canonicalize().unwrap(),dir);
+  assert!(dir.file_name().unwrap().to_string_lossy().starts_with("eclipse-ipc-crossabi-"));
+  let m=fs::symlink_metadata(&dir).unwrap();assert!(m.is_dir());assert_eq!(m.mode()&0o7777,0o700);
+  assert_eq!(fs::read_dir(&dir).unwrap().count(),0);
+  let p=Pin{physical:dir.clone(),dev:m.dev(),ino:m.ino(),uid:m.uid()};
+  let req=dir.join(format!("request-{}.json","a".repeat(64)));let ack=dir.join(format!("ack-{}.json","b".repeat(64)));
+  assert!(publish_atomic_new(&p,&req,b"first-synthetic",false).is_ok(),"native no-replace publication must work");
+  assert!(publish_atomic_new(&p,&req,b"collision",false).is_err());
+  assert_eq!(local_read(&req,1024).unwrap(),b"first-synthetic");
+  assert!(publish_atomic_new(&p,&ack,b"synthetic-ack",true).is_ok());
+  assert_eq!(local_read(&ack,1024).unwrap(),b"synthetic-ack");
+  assert_eq!(fs::read_dir(&dir).unwrap().count(),2);
+ }
+}
