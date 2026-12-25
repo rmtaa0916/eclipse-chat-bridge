@@ -335,7 +335,10 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
    if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{
    if let Some(issuer)=native_fs{let _=d.acknowledge_native_confirmed(&verified,&j,issuer);}
    continue
-  }if j.direct_only(&proof).map_err(|_|Error::Receipt)?{continue}
+  }if j.direct_only(&proof).map_err(|_|Error::Receipt)?{
+   if let (Some(issuer),Some(ingress))=(native_fs,https){if let Ok(Some(ack))=ingress.verified_direct_delivery(&verified){let _=d.acknowledge_native_delivery(&verified,&j,issuer,Some(&ack));}}
+   continue
+  }
    let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.direct_admission=Some("retained_receipt_recovery");timing.prepare_ms=Some(elapsed_ms(prepare_started));
    let t=std::time::Instant::now();session.deliver(&mut j,&verified)?;timing.publish_ms=Some(elapsed_ms(t));return Ok(Cycle::Recovered)
   }
