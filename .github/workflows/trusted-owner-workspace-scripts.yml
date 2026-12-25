@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 3ceb55a5c815099b850cc34594c9ee4985667534
+          ref: f2552beb911483fa344c99e867bbb22ae43604f8
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker --bin owner_capabilities
       - run: cargo test --locked --lib trusted_workspace_script::tests
