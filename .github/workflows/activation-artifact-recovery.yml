@@ -1,0 +1,27 @@
+name: Exact activation artifact recovery
+on:
+  push:
+    branches: [experiment/activation-review-artifact-recovery-20261225]
+    paths: ['.github/workflows/activation-artifact-recovery.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4bf89b9ed5bfaf019ff2af76ff5b9838d7d14ee2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib activation_review_exact_64k_bound_and_repair_launcher_only
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib exact_generation_artifact_repair_preserves_original_scope
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib generation_activation_startup_pinned_artifacts_and_body_fields
+        working-directory: rust-experiment
