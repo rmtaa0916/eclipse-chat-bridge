@@ -369,7 +369,7 @@ impl ApprovedRunner {
             params![now,selection.grant_id])?;
         if changed!=1{return Err(Error::Consumed)}
         tx.commit()?;
-        let receipt=supervise(selection,&script,&cwd,prepared.as_ref());
+        let receipt=supervise(selection,&script,&cwd,prepared.as_ref(),false);
         let raw=serde_json::to_string(&receipt).map_err(|_|Error::Storage)?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed=tx.execute("UPDATE approvals SET status='TERMINAL',receipt=?1 WHERE grant_id=?2 AND status='RUNNING'",
@@ -432,7 +432,7 @@ fn bounded_lossy(data:&[u8],limit:usize)->(String,bool){
     }
     (value,truncated)
 }
-fn supervise(selection:&ExecutionRequest,script:&str,cwd:&File,prepared:Option<&PreparedProfile>)->Receipt{
+fn supervise(selection:&ExecutionRequest,script:&str,cwd:&File,prepared:Option<&PreparedProfile>,production:bool)->Receipt{
     let started=Instant::now();
     let mut receipt=Receipt{grant_id:selection.grant_id.clone(),request_id:selection.request_id.clone(),
         request_fingerprint:selection.request_fingerprint.clone(),script_sha256:selection.script_sha256.clone(),
@@ -448,11 +448,12 @@ fn supervise(selection:&ExecutionRequest,script:&str,cwd:&File,prepared:Option<&
     // pinned, but the approved shell can still access other host files.
     unsafe{cmd.pre_exec(move||{if libc::fchdir(fd)==0{Ok(())}else{Err(io::Error::last_os_error())}});}
     let mut child=match cmd.spawn(){Ok(v)=>v,Err(_)=>return receipt};
+    let notice=if production{crate::android_notifications::ExecutionLifecycle::started(&selection.grant_id,&selection.request_fingerprint)}else{None};
     let mut stdout=child.stdout.take().expect("configured stdout");
     let mut stderr=child.stderr.take().expect("configured stderr");
     if nonblocking(&stdout).is_err()||nonblocking(&stderr).is_err(){
         let (code,signal,_)=terminate(&mut child);receipt.exit_code=code;receipt.signal=signal;
-        receipt.reason=Reason::SupervisionError;return receipt
+        receipt.reason=Reason::SupervisionError;if let Some(n)=notice{n.finished(false);}return receipt
     }
     let mut out=Vec::new();let mut err=Vec::new();let mut count=0;let mut o_eof=false;let mut e_eof=false;
     let reason=loop{
@@ -493,6 +494,7 @@ fn supervise(selection:&ExecutionRequest,script:&str,cwd:&File,prepared:Option<&
         receipt.stdout=stdout;receipt.stderr=stderr;
         receipt.output_truncated|=truncated_out||truncated_err;
     }
+    if let Some(n)=notice{n.finished(receipt.reason==Reason::Completed&&receipt.exit_code==Some(0)&&!receipt.pipe_cleanup_incomplete);}
     receipt
 }
 
@@ -501,7 +503,7 @@ fn supervise(selection:&ExecutionRequest,script:&str,cwd:&File,prepared:Option<&
 pub(crate) struct PreparedProductionRun{selection:ExecutionRequest,script:String,cwd:File,profile:PreparedProfile}
 impl PreparedProductionRun{pub(crate) fn verify_ready(&self,selection:&ExecutionRequest,digest:&str,cwd:&File)->Result<()>{if self.selection!=*selection||self.profile.digest!=digest||self.profile.verified_at.elapsed()>PREPARED_MAX_AGE||script_digest(&self.script)!=selection.script_sha256{return Err(Error::GrantMismatch)}let a=self.cwd.metadata().map_err(|_|Error::UnsafeCwd)?;let b=cwd.metadata().map_err(|_|Error::UnsafeCwd)?;if !a.is_dir()||a.dev()!=b.dev()||a.ino()!=b.ino()||a.uid()!=owner()||a.mode()&0o022!=0{return Err(Error::UnsafeCwd)}self.profile.profile.verify_identities().map_err(|_|Error::GrantMismatch)?;Ok(())}}
 pub(crate) fn prepare_production_run(doc:&str,selection:ExecutionRequest,script:&str,cwd:File,profile:&RuntimeProfile,digest:&str)->Result<PreparedProductionRun>{if !valid_doc(doc)||!valid_digest(digest)||!protocol::valid_id(&selection.grant_id)||!protocol::valid_id(&selection.request_id)||!valid_digest(&selection.request_fingerprint)||!script_ok(script)||script_digest(script)!=selection.script_sha256||!(1..=60).contains(&selection.timeout_seconds)||profile.digest().map_err(|_|Error::GrantMismatch)?!=digest{return Err(Error::InvalidRequest)}let m=cwd.metadata().map_err(|_|Error::UnsafeCwd)?;if !m.is_dir()||m.uid()!=owner()||m.mode()&0o022!=0{return Err(Error::UnsafeCwd)}let verification=profile.verify_script_tools().map_err(|_|Error::GrantMismatch)?;let prepared=PreparedProfile{doc_id:doc.into(),selection:selection.clone(),digest:digest.into(),profile:profile.clone(),verification,verified_at:Instant::now()};Ok(PreparedProductionRun{selection,script:script.into(),cwd,profile:prepared})}
-pub(crate) fn execute_production_run(permit:crate::production_dispatch::RunPermit,prepared:PreparedProductionRun)->Result<Receipt>{if !permit.matches(&prepared.selection,&prepared.profile.digest)||prepared.profile.verified_at.elapsed()>PREPARED_MAX_AGE||script_digest(&prepared.script)!=prepared.selection.script_sha256{return Err(Error::GrantMismatch)}prepared.profile.profile.verify_identities().map_err(|_|Error::GrantMismatch)?;Ok(supervise(&prepared.selection,&prepared.script,&prepared.cwd,Some(&prepared.profile)))}
+pub(crate) fn execute_production_run(permit:crate::production_dispatch::RunPermit,prepared:PreparedProductionRun)->Result<Receipt>{if !permit.matches(&prepared.selection,&prepared.profile.digest)||prepared.profile.verified_at.elapsed()>PREPARED_MAX_AGE||script_digest(&prepared.script)!=prepared.selection.script_sha256{return Err(Error::GrantMismatch)}prepared.profile.profile.verify_identities().map_err(|_|Error::GrantMismatch)?;Ok(supervise(&prepared.selection,&prepared.script,&prepared.cwd,Some(&prepared.profile),true))}
 
 #[cfg(test)]
 mod tests{
