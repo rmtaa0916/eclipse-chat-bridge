@@ -23,7 +23,7 @@ struct OwnerPolicy{schema_version:u32,issuer_public_key:String,receipt_public_ke
 pub struct NativeFsIssuer{path:PathBuf,policy_sha:String,key_path:PathBuf}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeRecord{grant:SignedGrant,issuer_public_key:String,receipt_public_key:String,ipc:Pin,#[serde(default,skip_serializing_if="Option::is_none")] registered:Option<RegisteredNativeEvidence>}
+pub(crate) struct NativeRecord{grant:SignedGrant,issuer_public_key:String,receipt_public_key:String,ipc:Pin,#[serde(default,skip_serializing_if="Option::is_none")] registered:Option<RegisteredNativeEvidence>,#[serde(default,skip_serializing_if="Option::is_none")] capability_policy_sha:Option<String>}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegisteredNativeEvidence{pub recipe_digest:String,pub profile_digest:String,pub scope_digest:String}
@@ -80,12 +80,22 @@ impl NativeFsIssuer{
   let expires=proof.expires_at().min(p.expires_at).min(now.saturating_add(300));
   let grant=Grant{schema_version:1,provider:provider(proof.request().protocol),request_id:proof.request().id.clone(),grant_id:proof.grant_id().into(),request_fingerprint:proof.request().fingerprint.clone(),proof_digest:proof.proof_digest().into(),global_gate_digest:global_digest.into(),route_digest:proof.route_digest().into(),bridge_root_policy_digest:proof.root_policy_digest().into(),native_policy_digest:self.policy_sha.clone(),root_alias:proof.root_alias().into(),issued_at:now,expires_at:expires,action:selected_action(proof)?};
   let grant=SignedGrant::sign_after_gate(grant,&key).ok_or(Error::Held)?;
-  Ok(NativeRecord{grant,issuer_public_key:p.issuer_public_key,receipt_public_key:p.receipt_public_key,ipc:p.ipc,registered:None})
+  Ok(NativeRecord{grant,issuer_public_key:p.issuer_public_key,receipt_public_key:p.receipt_public_key,ipc:p.ipc,registered:None,capability_policy_sha:None})
  }
  pub(crate) fn verify_enrollment(&self,alias:&str,route:&str,root_policy:&str,native:&crate::installed_recipes::NativeSelector)->R<()>{
   let(p,_)=self.policy()?;
   if native.native_policy_sha256!=self.policy_sha||p.route_digest!=route||p.bridge_root_policy_digest!=root_policy||!native.action.valid()||!p.rules.iter().any(|r|r.alias==alias&&r.providers.contains(&Provider::Chatgpt)&&r.operations.contains(&native.action.operation())){return Err(Error::Scope)}
   Ok(())
+ }
+ pub(crate) fn validate_capability(&self,proof:&BackgroundProof,admission:&crate::owner_capabilities::CapabilityAdmission,now:u64)->R<wire::Action>{
+  let(sha,action)=admission.native_action().ok_or(Error::Unsupported)?;let(p,_)=self.policy()?;
+  if sha!=self.policy_sha||admission.fingerprint()!=proof.request().fingerprint||admission.request().id!=proof.request().id||admission.request().root_alias!=proof.root_alias()||proof.profile_digest().is_some()||p.route_digest!=proof.route_digest()||p.bridge_root_policy_digest!=proof.root_policy_digest()||p.expires_at<=now||proof.expires_at()<=now||proof.expires_at()>admission.request().expires_at||!p.rules.iter().any(|r|r.alias==proof.root_alias()&&r.providers.contains(&provider(proof.request().protocol))&&r.operations.contains(&action.operation())){return Err(Error::Scope)}
+  Ok(action)
+ }
+ pub(crate) fn issue_capability_after_gate(&self,permit:crate::production_dispatch::NativeFsRunPermit,proof:&BackgroundProof,global_digest:&str,admission:&crate::owner_capabilities::CapabilityAdmission,now:u64)->R<NativeRecord>{
+  if !permit.matches(proof,global_digest){return Err(Error::Held)}let action=self.validate_capability(proof,admission,now)?;let(p,key)=self.policy()?;
+  let grant=Grant{schema_version:1,provider:provider(proof.request().protocol),request_id:proof.request().id.clone(),grant_id:proof.grant_id().into(),request_fingerprint:proof.request().fingerprint.clone(),proof_digest:proof.proof_digest().into(),global_gate_digest:global_digest.into(),route_digest:proof.route_digest().into(),bridge_root_policy_digest:proof.root_policy_digest().into(),native_policy_digest:self.policy_sha.clone(),root_alias:proof.root_alias().into(),issued_at:now,expires_at:proof.expires_at().min(p.expires_at).min(admission.policy_expires_at()).min(now+300),action};
+  let grant=SignedGrant::sign_after_gate(grant,&key).ok_or(Error::Held)?;Ok(NativeRecord{grant,issuer_public_key:p.issuer_public_key,receipt_public_key:p.receipt_public_key,ipc:p.ipc,registered:None,capability_policy_sha:Some(admission.request().policy_sha256.clone())})
  }
  pub(crate) fn validate_registered(&self,proof:&BackgroundProof,native:&crate::installed_recipes::NativeSelector,now:u64)->R<String>{
   let(p,_)=self.policy()?;let ExtendedAction::RunRegistered{recipe_id,recipe_digest}=&proof.request().action else{return Err(Error::Scope)};
@@ -99,7 +109,7 @@ impl NativeFsIssuer{
   let grant=Grant{schema_version:1,provider:provider(proof.request().protocol),request_id:proof.request().id.clone(),grant_id:proof.grant_id().into(),request_fingerprint:proof.request().fingerprint.clone(),proof_digest:proof.proof_digest().into(),global_gate_digest:global_digest.into(),route_digest:proof.route_digest().into(),bridge_root_policy_digest:proof.root_policy_digest().into(),native_policy_digest:self.policy_sha.clone(),root_alias:proof.root_alias().into(),issued_at:now,expires_at:proof.expires_at().min(p.expires_at).min(now+300),action:native.action.clone()};
   let grant=SignedGrant::sign_after_gate(grant,&key).ok_or(Error::Held)?;
   let evidence=RegisteredNativeEvidence{recipe_digest:recipe_digest.clone(),profile_digest:proof.profile_digest().ok_or(Error::Profile)?.into(),scope_digest:scope_digest.into()};
-  Ok(NativeRecord{grant,issuer_public_key:p.issuer_public_key,receipt_public_key:p.receipt_public_key,ipc:p.ipc,registered:Some(evidence)})
+  Ok(NativeRecord{grant,issuer_public_key:p.issuer_public_key,receipt_public_key:p.receipt_public_key,ipc:p.ipc,registered:Some(evidence),capability_policy_sha:None})
  }
 
 }
@@ -110,7 +120,12 @@ impl NativeRecord{
   match (&self.registered,&proof.request().action){(Some(reg),ExtendedAction::RunRegistered{recipe_id,recipe_digest})=>{
    let reconstructed=crate::installed_recipes::NativeSelector{native_policy_sha256:g.native_policy_digest.clone(),action:g.action.clone()};
    if reg.recipe_digest!=*recipe_digest||proof.profile_digest()!=Some(reg.profile_digest.as_str())||crate::installed_recipes::native_selector_digest(recipe_id,&reg.profile_digest,reconstructed).map_err(|_|Error::Receipt)?!=*recipe_digest{return Err(Error::Receipt)}
-  },(None,ExtendedAction::Existing(_)) if g.action==selected_action(proof)?=>{},_=>return Err(Error::Receipt)}Ok(())
+  },(None,ExtendedAction::Existing(_)) if self.capability_policy_sha.is_none()&&g.action==selected_action(proof)?=>{},
+  (None,ExtendedAction::RunCapability{capability_json})=>{
+   let request=crate::owner_capabilities::CapabilityRequest::parse(capability_json.as_bytes()).map_err(|_|Error::Receipt)?;
+   if self.capability_policy_sha.as_deref()!=Some(request.policy_sha256.as_str())||request.fingerprint().map_err(|_|Error::Receipt)?!=g.request_fingerprint||request.root_alias!=g.root_alias{return Err(Error::Receipt)}
+   use crate::owner_capabilities::CapabilityAction;let action=match request.action{CapabilityAction::NativeRead{relative,start_line,line_count}=>wire::Action::NativeRead{relative,start_line,line_count},CapabilityAction::NativeList{relative}=>wire::Action::NativeList{relative},CapabilityAction::NativeCreateNew{relative,text,content_sha256}=>wire::Action::NativeCreateNew{relative,text,content_sha256},_=>return Err(Error::Receipt)};if action!=g.action{return Err(Error::Receipt)}
+  },_=>return Err(Error::Receipt)}Ok(())
  }
  fn raw(&self)->R<Vec<u8>>{let b=serde_json::to_vec(&self.grant).map_err(|_|Error::Receipt)?;if b.len()>wire::MAX_ENVELOPE{return Err(Error::Capacity)}Ok(b)}
  fn path(&self,prefix:&str)->R<PathBuf>{Ok(self.ipc.physical.join(format!("{prefix}-{}.json",wire::hash(&self.raw()?))))}
