@@ -41,7 +41,11 @@ fn ready(admission:&CapabilityAdmission,runner:&ProfileRunner,policy:&RootPolicy
  let (scope,cwd)=runner.production_recipe_scope(policy,&p.root_alias,&req).map_err(|_|Error::Profile)?;
  let mut env=if p.tool=="git"{git_env()}else{BTreeMap::new()};let mut credentials=None;
  if let Some(reference)=admission.credential_ref(){let c=OwnerCredentialScope::load(&reference.path,&reference.sha256).map_err(|_|Error::Approval)?;let inv=c.prepare_admission(admission,runner).map_err(|_|Error::Approval)?;req.args=inv.args().to_vec();req.fingerprint().map_err(|_|Error::Profile)?;env.extend(inv.env().clone());credentials=Some((c,inv))}
- let config_sha=verify_checks(admission,p,runner,&cwd,&env,credentials.as_ref(),true)?;
+ let mut config_sha=verify_checks(admission,p,runner,&cwd,&env,credentials.as_ref(),true)?;
+ // One bounded recheck for legitimate provider token file refresh during
+ // read-only preflight. Same owner policy, parent, account/destination and
+ // exact invocation digest; no credential content read or scope expansion.
+ if let Some((c,inv))=credentials.as_mut(){if c.recheck_admission(admission,inv).is_err(){let next=c.prepare_admission(admission,runner).map_err(|_|Error::Approval)?;if next.binding_digest()!=inv.binding_digest(){return Err(Error::Conflict)}*inv=next;config_sha=verify_checks(admission,p,runner,&cwd,&env,credentials.as_ref(),true)?;let(c,inv)=credentials.as_ref().ok_or(Error::Approval)?;c.recheck_admission(admission,inv).map_err(|_|Error::Approval)?;}}
  let cred=credentials.as_ref().map(|(_,v)|v.binding_digest()).unwrap_or("-");
  let binding=sha(&serde_json::to_vec(&("eclipse-trusted-tool-runtime-v1",admission.fingerprint(),&plan_digest,cred,&scope,&req,&env,&config_sha)).map_err(|_|Error::Approval)?);
  let post_commit=match &admission.request().action{CapabilityAction::ReviewedTool{operation:ToolOperation::GitCommit{expected_head,expected_index_tree,..}}=>Some((expected_head.clone(),expected_index_tree.clone())),_=>None};let post_staging_push=if let CapabilityAction::ReviewedTool{operation:ToolOperation::GitStagingPush{source_commit,..}}=&admission.request().action{let (repository,branch)=git_destination(p)?;let(_,inv)=credentials.as_ref().ok_or(Error::Approval)?;Some((repository,branch,source_commit.clone(),credential_prefix(inv)?))}else{None};let post_clasp_version=if let CapabilityAction::ReviewedTool{operation:ToolOperation::ClaspVersion{source_sha256,..}}=&admission.request().action{let(script_id,_)=clasp_destination(p)?;let(_,inv)=credentials.as_ref().ok_or(Error::Approval)?;Some((script_id,source_sha256.clone(),clasp_prefix(inv)?))}else{None};Ok(LocalReady{request:req,plan_digest,binding,scope,cwd,env,config_sha,credentials,post_commit,post_staging_push,post_clasp_version,prepared_at:Instant::now()})
@@ -78,7 +82,7 @@ fn verify_checks(admission:&CapabilityAdmission,plan:&ToolPlan,runner:&ProfileRu
  RequiredCheck::ClaspRemoteContent{sha256} if plan.category==crate::capability_tool_adapters::ToolCategory::ClaspVersion=>{if initial{let(script_id,dialect)=clasp_destination(plan)?;if dialect!=crate::capability_tool_adapters::ClaspDialect::V3{return Err(Error::Unsupported)}let(_,inv)=credentials.ok_or(Error::Approval)?;if clasp_remote_content(runner,&script_id,&clasp_prefix(inv)?,env,None)?!=*sha256{return Err(Error::Conflict)}}},
  _=>return Err(Error::Unsupported)
  }}
- if let Some((c,inv))=credentials{c.recheck_admission(admission,inv).map_err(|_|Error::Approval)?}if config.is_empty(){return Err(Error::Unsupported)}Ok(config)
+ if !initial{if let Some((c,inv))=credentials{c.recheck_admission(admission,inv).map_err(|_|Error::Approval)?}}if config.is_empty(){return Err(Error::Unsupported)}Ok(config)
 }
 /// Read-only preflight before standing queue enrollment. Never starts a
 /// mutating git/clasp command or creates a grant.
