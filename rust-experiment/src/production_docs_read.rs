@@ -289,26 +289,32 @@ mod tests{
 // Owner-local production observation: exact approved selector only. No execution.
 use crate::production_review::BackgroundProof;
 use std::time::Instant;
+enum ObservedTransport{Docs(compat::ReviewedObservation),Https(crate::https_ingress::HttpsObservation)}
 pub struct ProductionReviewedObservation{
-    route_digest:String,approval_digest:String,inner:compat::ReviewedObservation,
+    route_digest:String,approval_digest:String,inner:ObservedTransport,
     observed:Instant,native:bool,fixture:bool,
 }
 impl fmt::Debug for ProductionReviewedObservation{
     fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
-        f.debug_struct("ProductionReviewedObservation").field("provider",&self.provider()).field("native",&self.native).finish_non_exhaustive()
+        f.debug_struct("ProductionReviewedObservation").field("provider",&self.provider()).field("native",&self.native).field("https",&self.is_https()).finish_non_exhaustive()
     }
 }
 impl ProductionReviewedObservation{
-    pub fn document_id(&self)->&str{self.inner.document_id()}
-    pub fn provider(&self)->Protocol{self.inner.provider()}
+    pub(crate) fn from_https(o:crate::https_ingress::HttpsObservation)->Self{
+        Self{route_digest:o.route().into(),approval_digest:o.approval().into(),inner:ObservedTransport::Https(o),observed:Instant::now(),native:true,fixture:false}
+    }
+    pub fn document_id(&self)->&str{match &self.inner{ObservedTransport::Docs(v)=>v.document_id(),ObservedTransport::Https(v)=>v.doc()}}
+    pub fn provider(&self)->Protocol{match &self.inner{ObservedTransport::Docs(v)=>v.provider(),ObservedTransport::Https(v)=>v.request().protocol}}
     pub fn route_digest(&self)->&str{&self.route_digest}
-    pub fn request_id(&self)->&str{self.inner.request_id()}
-    pub fn fingerprint(&self)->&str{self.inner.fingerprint()}
-    pub fn revision(&self)->&str{self.inner.revision()}
-    pub fn snapshot_sha256(&self)->&str{self.inner.snapshot_sha256()}
-    pub fn reviewed_request(&self)->&crate::protocol::extended::ExtendedRequest{self.inner.reviewed_request()}
+    pub fn request_id(&self)->&str{match &self.inner{ObservedTransport::Docs(v)=>v.request_id(),ObservedTransport::Https(v)=>&v.request().id}}
+    pub fn fingerprint(&self)->&str{match &self.inner{ObservedTransport::Docs(v)=>v.fingerprint(),ObservedTransport::Https(v)=>&v.request().fingerprint}}
+    pub fn revision(&self)->&str{match &self.inner{ObservedTransport::Docs(v)=>v.revision(),ObservedTransport::Https(v)=>v.revision()}}
+    // HTTPS uses the signed proposal hash, never claims a Google Docs snapshot.
+    pub fn snapshot_sha256(&self)->&str{match &self.inner{ObservedTransport::Docs(v)=>v.snapshot_sha256(),ObservedTransport::Https(v)=>v.revision()}}
+    pub fn reviewed_request(&self)->&crate::protocol::extended::ExtendedRequest{match &self.inner{ObservedTransport::Docs(v)=>v.reviewed_request(),ObservedTransport::Https(v)=>v.request()}}
     pub fn approval_digest(&self)->&str{&self.approval_digest}
     pub fn is_native(&self)->bool{self.native}
+    pub fn is_https(&self)->bool{matches!(&self.inner,ObservedTransport::Https(_))}
     pub(crate) fn is_private_fixture(&self)->bool{self.fixture}
     fn matches_approval(&self,approved:&BackgroundProof)->bool{
         self.route_digest()==approved.route_digest()&&self.document_id()==approved.doc_id()&&
@@ -316,7 +322,8 @@ impl ProductionReviewedObservation{
     }
     pub fn is_fresh(&self,approved:&BackgroundProof)->bool{
         self.matches_approval(approved)&&self.observed.elapsed()<=Duration::from_secs(5)&&
-        crate::approved_runner::unix_now().is_ok_and(|now|now<approved.expires_at())
+        crate::approved_runner::unix_now().is_ok_and(|now|now<approved.expires_at())&&
+        match &self.inner{ObservedTransport::Docs(_)=>true,ObservedTransport::Https(v)=>v.fresh(approved)}
     }
 }
 pub(crate) fn reviewed_from_snapshot(route:&Route,route_digest:&str,doc:&Snapshot,approved:&BackgroundProof,native:bool,fixture:bool)->Result<ProductionReviewedObservation>{
@@ -324,7 +331,7 @@ pub(crate) fn reviewed_from_snapshot(route:&Route,route_digest:&str,doc:&Snapsho
        crate::approved_runner::unix_now().map_err(|_|ReadError::Authorization)? >=approved.expires_at(){return Err(ReadError::Route);}
     let origin=if native{compat::ObservationOrigin::NativeRead}else{compat::ObservationOrigin::OfflineSnapshot};
     let inner=compat::observe_reviewed(route,doc,approved.request(),origin).map_err(|_|ReadError::UnsafeLayout)?;
-    Ok(ProductionReviewedObservation{route_digest:route_digest.into(),approval_digest:approved.proof_digest().into(),inner,observed:Instant::now(),native,fixture})
+    Ok(ProductionReviewedObservation{route_digest:route_digest.into(),approval_digest:approved.proof_digest().into(),inner:ObservedTransport::Docs(inner),observed:Instant::now(),native,fixture})
 }
 impl ProductionReadSession{
     /// Full exact GET; local route digest is independently bound by BackgroundProof.
@@ -338,7 +345,7 @@ impl ProductionReadSession{
     /// is fresh, but still not an execution permit. Recheck immediately before
     /// dispatch and consume the local approval through the independent gate.
     pub fn revalidate_observation(&mut self,prior:&ProductionReviewedObservation,approved:&BackgroundProof)->Result<ProductionReviewedObservation>{
-        if !prior.is_native()||!prior.matches_approval(approved){return Err(ReadError::Route);}
+        if prior.is_https()||!prior.is_native()||!prior.matches_approval(approved){return Err(ReadError::Route);}
         let current=self.observe_reviewed(approved)?;
         if current.route_digest()!=prior.route_digest()||current.provider()!=prior.provider()||
            current.revision()!=prior.revision()||current.snapshot_sha256()!=prior.snapshot_sha256(){return Err(ReadError::UnsafeLayout);}

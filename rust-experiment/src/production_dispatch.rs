@@ -126,6 +126,7 @@ impl ProductionDispatcher{
  pub fn dispatch_production(&mut self,interlock:&crate::production_interlock::Interlock,reviewed_route_digest:&str,queue:&mut ApprovalQueue,proof:&BackgroundProof,gate:&mut ProductionGate,lease:&ExecutionLease,observation:&ProductionReviewedObservation,prepared:PreparedAction)->Result<DispatchReceipt>{
   if matches!(proof.request().action,ExtendedAction::RunRegistered{..})&&prepared.registered.as_ref().and_then(|p|p.registry.as_ref()).is_none(){return Err(Error::Unsupported)}
   interlock.assert_production_intact().map_err(|_|Error::Scope)?;
+  if observation.is_https()&&!matches!(proof.request().action,ExtendedAction::RunRegistered{..}){return Err(Error::Observation)}
   if reviewed_route_digest!=proof.route_digest()||!observation.is_native()||observation.is_private_fixture(){return Err(Error::Observation)}
   self.dispatch_checked(queue,proof,gate,lease,observation,prepared)
  }
@@ -134,6 +135,10 @@ impl ProductionDispatcher{
   self.dispatch_checked(queue,proof,gate,lease,observation,prepared)
  }
  #[cfg(test)]pub(crate) fn dispatch_fixture(&mut self,queue:&mut ApprovalQueue,proof:&BackgroundProof,gate:&mut ProductionGate,lease:&ExecutionLease,observation:&ProductionReviewedObservation,prepared:PreparedAction)->Result<DispatchReceipt>{if observation.is_native(){return Err(Error::Observation)}self.dispatch_checked(queue,proof,gate,lease,observation,prepared)}
+ #[cfg(test)]pub(crate) fn dispatch_https_fixture(&mut self,queue:&mut ApprovalQueue,proof:&BackgroundProof,gate:&mut ProductionGate,lease:&ExecutionLease,observation:&ProductionReviewedObservation,prepared:PreparedAction)->Result<DispatchReceipt>{
+  if !observation.is_https()||!observation.is_native()||prepared.registered.as_ref().and_then(|p|p.registry.as_ref()).is_none(){return Err(Error::Observation)}
+  self.dispatch_checked(queue,proof,gate,lease,observation,prepared)
+ }
  fn dispatch_checked(&mut self,queue:&mut ApprovalQueue,proof:&BackgroundProof,gate:&mut ProductionGate,lease:&ExecutionLease,observation:&ProductionReviewedObservation,mut prepared:PreparedAction)->Result<DispatchReceipt>{let r=proof.request();let b=self.binding(proof)?;self.verify_prepared_binding(proof,&b)?;let root_digest=self.dispatch_root_digest()?;
   if prepared.proof_digest!=proof.proof_digest()||prepared.global_digest!=b.digest().map_err(|_|Error::Approval)?||prepared.dispatcher_root!=root_digest||prepared.relative!=proof.target_relative().ok_or(Error::Root)?{return Err(Error::Conflict)}
   if prepared.registered.is_none()&&prepared.prepared_at.elapsed()>AGE{return Err(Error::PreparedExpired)}
@@ -329,6 +334,59 @@ impl ProductionDispatcher{
    assert!(d.release_drained().unwrap());assert!(g.release_drained(now().unwrap()).unwrap());
    assert!(d.registered_records_present().unwrap());assert!(q.registered_records_present().unwrap());assert!(g.registered_records_present().unwrap());
   }
+ }
+ #[test]fn https_and_docs_share_exact_registered_approval_permit_and_receipt(){
+  use crate::https_ingress::{self,Operation};
+  let(t,routes,scope,_old_policy,_old_q,mut d,mut g,_old_profile)=prepare();
+  let p=Protocol::Chatgpt;let project=t.0.join("project");
+  let review=|p:&Path|ReviewedPath{path:p.to_owned(),canonical:p.canonicalize().unwrap()};
+  let profile=RuntimeProfile::review_local("https-registered-git",&[review(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:review(Path::new("/usr/bin/git"))}]).unwrap();
+  let digest=profile.digest().unwrap();
+  let roots=t.0.join("https-roots.json");write(&roots,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":[digest]}]}));
+  let policy=RootPolicy::load_private(&roots).unwrap();let profiles=t.0.join("https-profiles");fs::DirBuilder::new().mode(0o700).create(&profiles).unwrap();
+  let runner_root=profiles.join("rust-runtime-chatgpt");let runner=ProfileRunner::create(&runner_root,routes.doc_for(p),profile).unwrap();
+  let recipe_file=t.0.join("https-owner-recipe.json");write(&recipe_file,&json!({"schema_version":1,"recipe_id":"registered-git-version","profile_digest":digest,"tool":"git","argv":["--version"],"cwd":".","timeout_seconds":5}));
+  let recipe=OwnerRecipe::load_private(&recipe_file).unwrap();let recipe_digest=recipe.digest().to_owned();let registry_file=profiles.join("registered-recipes.json");let n=now().unwrap();
+  write(&registry_file,&json!({"schema_version":1,"route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"issued_at":n,"expires_at":n+600,"rules":[{"provider":"chatgpt","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"recipe_file":recipe_file,"root_alias":"fixture-root","profile_digest":digest,"standing":true}]}));
+  let registry=RegisteredRegistry::load(&registry_file,&routes,&policy).unwrap();
+  let (ingress,key)=https_ingress::test_enroll(&t.0.join("rust-https-ingress-fixture"),&routes,&policy,&registry,&profiles,p);
+  let id="auto-https-mixed-transport";
+  let signed=https_ingress::test_sign(&ingress,&registry,&key,Operation::Submit,id);
+  assert!(ingress.authenticate(&registry,Operation::Status,&signed).is_err()); // domain separated
+  let mut wrong=signed.clone();wrong.signature="00".repeat(64);assert!(ingress.submit(&registry,&wrong).is_err());
+  let authorized=ingress.submit(&registry,&signed).unwrap();let request=authorized.request().clone();
+  assert_eq!(ingress.submit(&registry,&signed).unwrap().request(),&request);
+  assert_eq!(ingress.generation().unwrap(),1);
+  let mut q=ApprovalQueue::create(&t.0.join("rust-prod-review-https-shared"),&routes,&policy).unwrap();
+  assert!(ingress.admit_one(&registry,&mut q).unwrap());assert!(!ingress.admit_one(&registry,&mut q).unwrap());
+  assert!(!q.approve_registered_standing(&registry,&request).unwrap()); // Docs fallback same exact request
+  let proof=q.lookup(p,routes.doc_for(p),id).unwrap();
+  let prep=d.prepare_registered_production_inner(&mut q,&proof,&scope,&policy,&registry,runner).unwrap();
+  assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);
+  assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
+  let obs=ProductionReviewedObservation::from_https(ingress.observe(&registry,&proof).unwrap().unwrap());
+  assert!(obs.is_https()&&obs.is_fresh(&proof));
+  let journal_root=t.0.join("rust-prod-receipts-https-shared");fs::DirBuilder::new().mode(0o700).create(&journal_root).unwrap();
+  let mut j=crate::production_receipts::ProductionReceiptJournal::create(&journal_root,&routes).unwrap();
+  j.mark_https_origin(&proof,&obs).unwrap();assert!(j.direct_only(&proof).unwrap());
+  let Claim::Granted(lease)=g.claim_background(&proof,"https-shared-test",now().unwrap(),120).unwrap()else{panic!("claim")};
+  let receipt=d.dispatch_https_fixture(&mut q,&proof,&mut g,&lease,&obs,prep).unwrap();
+  assert_eq!(receipt.status,"completed");assert!(receipt.result["stdout"].as_str().unwrap().starts_with("git version"));
+  assert!(!g.consume_production_dispatch_permit(&lease,&proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));
+  let rd=sha(&serde_json::to_vec(&receipt).unwrap());assert!(g.finish_uncertain(&lease,now().unwrap()).unwrap());
+  // Interrupted terminal acknowledgement can recover only the stored exact receipt.
+  assert!(g.reconcile_production_receipt(&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
+  let verified=d.verified_publication(&proof,&mut q,&g).unwrap();assert_eq!(verified.receipt(),&receipt);
+  assert_eq!(j.pending_count(p).unwrap(),0);drop(j);
+  let mut j=crate::production_receipts::ProductionReceiptJournal::reopen(&journal_root,&routes).unwrap();
+  assert!(j.direct_only(&proof).unwrap()); // restart without rerunning the request
+  assert!(!q.approve_registered_standing(&registry,&request).unwrap());
+  // An exact Docs fallback creates only the existing receipt publication.
+  let mut conflict=request.clone();conflict.fingerprint="f".repeat(64);assert!(j.mark_docs_candidate(&conflict).is_err());assert!(j.direct_only(&proof).unwrap());
+  j.mark_docs_candidate(&request).unwrap();assert!(!j.direct_only(&proof).unwrap());
+  j.record_verified(&verified).unwrap();j.record_verified(&verified).unwrap();assert_eq!(j.pending_count(p).unwrap(),1);
+  let status=https_ingress::test_sign(&ingress,&registry,&key,Operation::Status,id);assert_eq!(ingress.authenticate(&registry,Operation::Status,&status).unwrap().request(),&request);
+  fs::remove_file(t.0.join("rust-https-ingress-fixture/owner.json")).unwrap();assert!(ingress.authenticate(&registry,Operation::Status,&status).is_err()); // owner revocation
  }
  #[test]fn prior_prepermit_hold_requires_absent_permit_and_expired_grant(){
   let(t,routes,scope,_policy,mut q,mut d,mut g,_profile)=prepare();

@@ -10,8 +10,8 @@ fn run()->Result<(),String>{
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
  use sha2::{Digest,Sha256};
  let a:Vec<_>=env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.");return Ok(())}
- if !((matches!(a.first().map(String::as_str),Some("init"|"init-after-review"|"status-watch"))&&a.len()==7)||(matches!(a.first().map(String::as_str),Some("fixture"|"serve"))&&(a.len()==10||a.len()==11))||(a.first().map(String::as_str)==Some("resume")&&(a.len()==11||a.len()==12))){return Err("Use --help. Explicit private local paths are required.".into())}
+ if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY [HTTPS_INGRESS_ROOT]]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.");return Ok(())}
+ if !((matches!(a.first().map(String::as_str),Some("init"|"init-after-review"|"status-watch"))&&a.len()==7)||(matches!(a.first().map(String::as_str),Some("fixture"|"serve"))&&(a.len()==10||a.len()==11))||(a.first().map(String::as_str)==Some("resume")&&(a.len()==11||a.len()==12||a.len()==13))){return Err("Use --help. Explicit private local paths are required.".into())}
  let root=Path::new(&a[1]);let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Private routes refused")?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Working root policy refused")?;
  let history=HistoryBinding::new(Path::new(&a[4]),&a[5]).map_err(|_|"Historical index unavailable")?;
@@ -90,8 +90,13 @@ fn run()->Result<(),String>{
  // Same fixed local route and provider; retain each HTTP connection pool.
  let mut readers:[Option<ProductionReadSession>;2]=[None,None];
  let profile_parent=a.get(10).map(|p|Path::new(p));
+ // Direct transport is opt-in only by an explicit owner-local launch argument.
+ // Existing launcher arguments and Docs-only behavior remain unchanged.
+ let ingress=match a.get(12){Some(root)=>Some(eclipse_bridge_rust_experiment::https_ingress::Ingress::open(Path::new(root),&routes,&policy).map_err(|_|"Direct ingress root refused")?),None=>None};
+ if ingress.is_some(){println!("Owner-enrolled HTTPS ingress enabled; same registered worker and queue.");}
  let registry_path=profile_parent.map(|p|p.join("registered-recipes.json"));
  while !STOP.load(Ordering::Acquire){
+  let ingress_stamp=ingress.as_ref().and_then(|v|v.wake_stamp().ok());
   drain.assert_fence_intact().map_err(|e|e.code())?;
   interlock.assert_production_intact().map_err(|_|"Production interlock lost")?;
   let registry=registry_path.as_ref().and_then(|p|eclipse_bridge_rust_experiment::installed_recipes::RegisteredRegistry::load(p,&routes,&policy).ok());
@@ -120,6 +125,9 @@ fn run()->Result<(),String>{
       metadata_reads+=1;let revision=reader.metadata_revision().map_err(|_|"Standing revision unavailable")?;
       if seen[i].as_ref()==Some(&revision){continue}
       body_reads+=1;let pending=reader.standing_candidates().map_err(|_|"Standing request read refused")?;
+      // Exact observed fallback may publish an already verified direct receipt;
+      // it does not issue a new grant or alter the global execution ledger.
+      production_controller::note_docs_candidates(&paths,&routes,&pending).map_err(|_|"Docs fallback inventory unavailable")?;
       let mut queue=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(q)=>q,Err(e)=>{eprintln!("Standing queue retry: {e:?}");continue}};
       let mut granted=false;for request in pending{
        let allowed=if matches!(request.action,eclipse_bridge_rust_experiment::protocol::extended::ExtendedAction::RunRegistered{..}){
@@ -140,15 +148,15 @@ fn run()->Result<(),String>{
    }
   }
   let cycle_started=std::time::Instant::now();
-  let (cycle_result,cycle_timing)=production_controller::cycle_with_registry_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,|proof|{
+  let (cycle_result,cycle_timing)=production_controller::cycle_with_https_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),|proof|{
    match proof.profile_digest(){None=>Ok(None),Some(d)=>{let parent=a.get(10).ok_or(Error::Profile)?;
     let p=Path::new(parent).join(if proof.request().protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
     ProfileRunner::open(&p,proof.doc_id(),d).and_then(|v|v.reviewed_profile()).map(Some).map_err(|_|Error::Profile)}}
   });
-  let confirmed=matches!(cycle_result,Ok(Cycle::Delivered|Cycle::Recovered));
+  let confirmed=matches!(cycle_result,Ok(Cycle::Delivered|Cycle::Recovered|Cycle::DirectReady));
   if confirmed{cadence.delivered(origin.elapsed());}
   if intake_granted||intake_failed||!matches!(cycle_result,Ok(Cycle::Idle)){
-   let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Err(_)=>"error"};
+   let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(_)=>"error"};
    if let Some(log)=&mut timing_log{
     if let Ok(now)=unix_now(){if log.record(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing).is_err(){timing_log=None;}}
    }
@@ -157,6 +165,7 @@ fn run()->Result<(),String>{
    Ok(c)=>{
     failures=0;
     match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;println!("Verified result delivered. Completed: {delivered}.");if let Some(n)=&notifier{let _=n.submit(Event::Completed);}},
+     Cycle::DirectReady=>{println!("Verified direct result ready.");if let Some(n)=&notifier{let _=n.submit(Event::Completed);}},
      Cycle::UncertainHold=>{if let Some(n)=&notifier{let _=n.submit(Event::Failed);}return Err("A job requires receipt recovery. No new work started; legacy hold retained.".into())},
      _ if prior!=Some(c)=>println!("Waiting for approved requests."),_=>()}
     prior=Some(c);
@@ -171,7 +180,7 @@ fn run()->Result<(),String>{
   }
   let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some(),confirmed,failures,cycle_started.elapsed());
   let deadline=std::time::Instant::now()+wait;
-  while !STOP.load(Ordering::Acquire){let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
+  while !STOP.load(Ordering::Acquire){if ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
  }
  if let Some(n)=notifier{let _=n.shutdown();}

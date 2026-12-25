@@ -14,7 +14,7 @@ use sha2::{Digest,Sha256};
 use std::{fs,os::unix::fs::{DirBuilderExt,MetadataExt},path::{Path,PathBuf}};
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Storage,Approval,History,Profile,Remote,Lease,Receipt,Hold}
 type Result<T>=std::result::Result<T,Error>;
-#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Cycle{Idle,Deferred,HistoricalHold,UncertainHold,Delivered,Recovered}
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Cycle{Idle,Deferred,HistoricalHold,UncertainHold,Delivered,Recovered,DirectReady}
 #[derive(Debug,Default,serde::Serialize)]
 pub struct CycleTiming{
  pub prepare_ms:Option<u64>,pub observe_ms:Option<u64>,pub dispatch_ms:Option<u64>,
@@ -119,7 +119,7 @@ pub fn resume_witness(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,
 pub fn cycle<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
- cycle_inner(paths,routes,scope,history,policy,mode,auth,None,None,load_profile,&mut CycleTiming::default())
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,None,None,None,load_profile,&mut CycleTiming::default())
 }
 /// Optional owner-enrolled registry for genuine live operation only. Ordinary
 /// V1 work and reserved receipt recovery continue when no registry exists.
@@ -127,7 +127,7 @@ pub fn cycle_with_registry<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,sco
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  if !matches!(mode,NativeMode::Production{..}){return Err(Error::Scope)}
- cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,load_profile,&mut CycleTiming::default())
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,load_profile,&mut CycleTiming::default())
 }
 /// Same production entry point and safety gate, with payload-free local timing.
 pub fn cycle_with_registry_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
@@ -135,12 +135,66 @@ pub fn cycle_with_registry_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRout
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
  let result=if matches!(mode,NativeMode::Production{..}){
-  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,load_profile,&mut timing)
+  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,load_profile,&mut timing)
  }else{Err(Error::Scope)};
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
+/// Same worker, gate and dispatcher; optional direct signed proposal observation.
+pub fn cycle_with_https_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,load_profile:F)->(Result<Cycle>,CycleTiming)
+where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
+ let started=std::time::Instant::now();let mut timing=CycleTiming::default();
+ let result=if matches!(mode,NativeMode::Production{..}){
+  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,load_profile,&mut timing)
+ }else{Err(Error::Scope)};
+ timing.total_ms=elapsed_ms(started);(result,timing)
+}
+/// Called only after the ordinary worker's authenticated Docs candidate read.
+/// An exact late fallback requests delivery of the existing receipt, never
+/// resets approval or dispatch state.
+pub fn note_docs_candidates(paths:&WorkerPaths,routes:&LocalReviewRoutes,requests:&[crate::protocol::extended::ExtendedRequest])->Result<()>{
+ if !requests.iter().any(|r|matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..})){return Ok(())}
+ let mut j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ for r in requests{if matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){
+  // A conflicting candidate cannot turn a direct receipt into a Docs receipt.
+  if let Err(e)=j.mark_docs_candidate(r){if e!=crate::production_receipts::Error::Proof{return Err(Error::Receipt)}}
+ }}Ok(())
+}
+/// Status-only view of the SAME durable gate/dispatcher/approval proof. This
+/// API never claims, reconciles, approves, executes, or writes Docs.
+pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ ingress:&crate::https_ingress::Ingress,validated:&crate::https_ingress::ValidatedRequest)->Result<serde_json::Value>{
+ let r=validated.request();let doc=routes.doc_for(r.protocol);
+ let Some(mut q)=open_cycle_queue(paths,routes,policy)? else{return Ok(serde_json::json!({"status":"busy","id":r.id,"fingerprint":r.fingerprint}))};
+ let g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let state=g.state(&r.id).map_err(|_|Error::History)?;
+ let proof=q.lookup_reserved(r.protocol,doc,&r.id).or_else(|_|q.lookup(r.protocol,doc,&r.id)).ok();
+ if proof.as_ref().is_some_and(|p|p.request()!=r){return Err(Error::Scope)}
+ if g.terminal_digest(doc,r).map_err(|_|Error::Receipt)?.is_some(){
+  let p=proof.as_ref().ok_or(Error::Receipt)?;
+  let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+  let verified=d.verified_publication(p,&mut q,&g).map_err(|_|Error::Receipt)?;
+  let rec=verified.receipt();
+  if rec.action!="run_registered"||rec.request_id!=r.id||rec.fingerprint!=r.fingerprint{return Err(Error::Receipt)}
+  // Only harmless Git version is enrolled. Never expose raw dispatcher
+  // result (which may include local paths or other private metadata).
+  let stdout=if rec.status=="completed"{
+   let v=rec.result["stdout"].as_str().ok_or(Error::Receipt)?;
+   if v.len()>128||!v.starts_with("git version ")||v.trim().lines().count()!=1{return Err(Error::Receipt)}v
+  }else{""};
+  return Ok(serde_json::json!({"status":rec.status,"id":r.id,"fingerprint":r.fingerprint,"recipe_id":"registered-git-version","receipt_digest":verified.receipt_digest(),"exit_code":rec.result["exit_code"].as_i64(),"stdout":stdout,"elapsed_ms":rec.elapsed_ms}))
+ }
+ let exists=ingress.contains(r).map_err(|_|Error::Scope)?;
+ let status=match(state.as_deref(),proof.is_some()){
+  (Some("RUNNING"),true)=>"running",(Some("UNCERTAIN_HOLD"|"NOT_EXECUTED_HOLD"),true)=>"hold",
+  (Some("APPROVED"|"QUEUED"),true)=>"queued",(None,true)=>"approved",
+  (None,false) if exists=>"accepted",(None,false)=>"unknown",
+  _=>"review_required"
+ };
+ Ok(serde_json::json!({"status":status,"id":r.id,"fingerprint":r.fingerprint}))
+}
 fn cycle_inner<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
- mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let prepare_started=std::time::Instant::now();
  let Some(mut q)=open_cycle_queue(paths,routes,policy)? else{return Ok(Cycle::Deferred)};
@@ -158,8 +212,13 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
    if !g.reconcile_production_receipt(&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{continue}
   }
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
-  if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{continue}
+  if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?||j.direct_only(&proof).map_err(|_|Error::Receipt)?{continue}
   let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.prepare_ms=Some(elapsed_ms(prepare_started));let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Recovered)
+ }
+ if let (Some(ingress),Some(registry),NativeMode::Production{..})=(https,registry,mode){
+  // Only one owner-enrolled standing grant, and only when Docs has not
+  // already placed an approved grant in this same queue.
+  if ingress.admit_one(registry,&mut q).is_err(){eprintln!("Direct intake unavailable; existing Docs path remains available.");}
  }
  for proof in q.list_approved().map_err(|e|{eprintln!("Available approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){continue}
@@ -181,14 +240,32 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   if !matches!(g.admit_background(&proof,now()?).map_err(|e|{eprintln!("Global admission: {e:?}");Error::Approval})?,Decision::Queued|Decision::Duplicate){continue}
   // Never begin a new execution when prior delivery for this lane is pending.
   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
-  let mut session=Session::open(routes,r.protocol,mode,auth)?;
   let pre=match registered{Some(p)=>p,None=>d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?};
   timing.prepare_ms=Some(elapsed_ms(prepare_started));let observed_at=std::time::Instant::now();
-  let observation_result=session.observe(&proof);timing.observe_ms=Some(elapsed_ms(observed_at));
-  let observation=match observation_result{Ok(o)=>o,Err(Error::Remote)=>return Ok(Cycle::Deferred),Err(e)=>return Err(e)};
+  let direct=match(https,registry,mode){
+   (Some(ingress),Some(registry),NativeMode::Production{..})=>match ingress.observe(registry,&proof){Ok(v)=>v,Err(_)=>None},
+   _=>None
+  };
+  let mut session=None;
+  let observation=if let Some(v)=direct{
+   let o=ProductionReviewedObservation::from_https(v);
+   j.mark_https_origin(&proof,&o).map_err(|_|Error::Receipt)?;o
+  }else{
+   let mut docs=Session::open(routes,r.protocol,mode,auth)?;
+   let o=match docs.observe(&proof){Ok(v)=>v,Err(Error::Remote)=>return Ok(Cycle::Deferred),Err(e)=>return Err(e)};
+   j.mark_docs_candidate(r).map_err(|_|Error::Receipt)?;session=Some(docs);o
+  };
+  timing.observe_ms=Some(elapsed_ms(observed_at));
   let dispatch_started=std::time::Instant::now();
   let Claim::Granted(lease)=g.claim_background(&proof,"native-background-worker",now()?,120).map_err(|_|Error::Lease)? else{continue};
-  let rec=match session.dispatch(&mut d,&mut q,&proof,&mut g,&lease,&observation,pre){Ok(v)=>v,Err(e)=>{
+  let dispatched=match &mut session{
+   Some(s)=>s.dispatch(&mut d,&mut q,&proof,&mut g,&lease,&observation,pre),
+   None=>match mode{
+    NativeMode::Production{guard,reviewed_route_digest}=>d.dispatch_production(guard,reviewed_route_digest,&mut q,&proof,&mut g,&lease,&observation,pre),
+    _=>return Err(Error::Scope)
+   }
+  };
+  let rec=match dispatched{Ok(v)=>v,Err(e)=>{
    eprintln!("Dispatch refused: {e:?}; checking exact durable one-use permit.");
    if matches!(e,crate::production_dispatch::Error::PreparedExpired|crate::production_dispatch::Error::ObservationExpired|crate::production_dispatch::Error::Expired)&&g.finish_prepermit_refused(&lease,&proof,&d,now()?).map_err(|_|Error::Receipt)?{
     eprintln!("Dispatch pre-permit refusal verified; job not executed or replayed. Other requests may continue.");return Ok(Cycle::Deferred)
@@ -199,6 +276,8 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   if !g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{return Ok(Cycle::UncertainHold)}
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
   timing.dispatch_ms=Some(elapsed_ms(dispatch_started));
+  if j.direct_only(&proof).map_err(|_|Error::Receipt)?{return Ok(Cycle::DirectReady)}
+  let mut session=match session{Some(v)=>v,None=>Session::open(routes,r.protocol,mode,auth)?};
   let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Delivered)
  }
  Ok(Cycle::Idle)
@@ -305,7 +384,9 @@ pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Sc
  for proof in q.list_reserved().map_err(|e|{eprintln!("Reserved approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();let lane=&mut lanes[usize::from(r.protocol==Protocol::Gemini)];
   if let Some(t)=g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?{
-   if j.is_confirmed(proof.doc_id(),&r.id,&t.receipt_digest).map_err(|_|Error::Receipt)?{
+   if j.direct_only(&proof).map_err(|_|Error::Receipt)?{
+     if t.state=="COMPLETED"{lane.completed+=1;lane.last_event=ui::LastEvent::Completed}else{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}
+   }else if j.is_confirmed(proof.doc_id(),&r.id,&t.receipt_digest).map_err(|_|Error::Receipt)?{
      if t.state=="COMPLETED"{lane.completed+=1;lane.last_event=ui::LastEvent::ReceiptConfirmed}else{lane.needs_attention+=1;lane.last_event=ui::LastEvent::NeedsAttention}
    }else{lane.waiting+=1;lane.last_event=ui::LastEvent::Completed}
   }else if g.state(&r.id).map_err(|_|Error::History)?.as_deref()==Some("RUNNING"){

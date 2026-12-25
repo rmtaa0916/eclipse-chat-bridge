@@ -44,7 +44,7 @@ impl ProductionReceiptJournal{
    BEGIN IMMEDIATE;CREATE TABLE identity(route_digest TEXT NOT NULL,dispatcher_root_digest TEXT);
    CREATE TABLE receipts(seq INTEGER PRIMARY KEY AUTOINCREMENT,doc TEXT NOT NULL,provider TEXT NOT NULL,id TEXT UNIQUE NOT NULL,fingerprint TEXT NOT NULL,request TEXT NOT NULL,receipt TEXT NOT NULL,digest TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('PENDING','LATEST','PRESERVED')));
    CREATE TABLE intents(seq INTEGER PRIMARY KEY AUTOINCREMENT,doc TEXT NOT NULL,provider TEXT NOT NULL,id TEXT NOT NULL,operation TEXT NOT NULL CHECK(operation IN ('LATEST','PRESERVE')),key TEXT UNIQUE NOT NULL,revision TEXT NOT NULL,after_sha TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('INFLIGHT','CONFIRMED','REJECTED')));
-   CREATE UNIQUE INDEX one_pending ON intents(doc) WHERE state='INFLIGHT'; COMMIT;").map_err(db)?;
+   CREATE UNIQUE INDEX one_pending ON intents(doc) WHERE state='INFLIGHT'; CREATE TABLE IF NOT EXISTS https_transport(id TEXT PRIMARY KEY,doc TEXT NOT NULL,provider TEXT NOT NULL,fingerprint TEXT NOT NULL,proof_digest TEXT NOT NULL,docs_seen INTEGER NOT NULL CHECK(docs_seen IN (0,1))); COMMIT;").map_err(db)?;
   conn.pragma_update(None,"application_id",APP).map_err(db)?;conn.pragma_update(None,"user_version",1).map_err(db)?;
   conn.execute("INSERT INTO identity(route_digest) VALUES(?1)",[routes.route_digest()]).map_err(db)?;Ok(Self{conn,routes:routes.clone(),root,lock})
  }
@@ -57,12 +57,44 @@ impl ProductionReceiptJournal{
   let lock=lock_root(root,false)?;check_db(root)?;let conn=Connection::open_with_flags(root.join(DB),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(db)?;
   if conn.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0)).map_err(db)?!=APP||conn.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).map_err(db)?!=1{return Err(Error::Scope)}
   conn.busy_timeout(Duration::from_secs(3)).map_err(db)?;conn.execute_batch("PRAGMA synchronous=FULL;").map_err(db)?;
-  let j=Self{conn,routes:routes.clone(),root:Some(root.into()),lock:Some(lock)};j.check()?;Ok(j)
+  let j=Self{conn,routes:routes.clone(),root:Some(root.into()),lock:Some(lock)};j.check()?;
+  // Add transport provenance only, never modify existing receipt/intent rows.
+  // Old receipt readers do not understand direct-only origin; rollback after
+  // direct use requires explicit reconciliation, not automatic restart.
+  j.conn.execute_batch("CREATE TABLE IF NOT EXISTS https_transport(id TEXT PRIMARY KEY,doc TEXT NOT NULL,provider TEXT NOT NULL,fingerprint TEXT NOT NULL,proof_digest TEXT NOT NULL,docs_seen INTEGER NOT NULL CHECK(docs_seen IN (0,1)));").map_err(db)?;Ok(j)
  }
  fn check(&self)->Result<()>{
   if let Some(root)=&self.root{private_root(root)?;check_db(root)?;let a=self.lock.as_ref().ok_or(Error::Scope)?.metadata().map_err(|_|Error::Storage)?;let b=private_file(&root.join("writer.lock"))?;if a.dev()!=b.dev()||a.ino()!=b.ino(){return Err(Error::Scope)}}
   let n:i64=self.conn.query_row("SELECT count(*) FROM identity WHERE route_digest=?1",[self.routes.route_digest()],|r|r.get(0)).map_err(db)?;
   let all:i64=self.conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0)).map_err(db)?;if n!=1||all!=1{return Err(Error::Scope)}Ok(())
+ }
+ /// Record exact direct observation provenance before claim/permit, never an
+ /// execution result. A later Docs fallback may publish only the same proof.
+ pub(crate) fn mark_https_origin(&mut self,proof:&crate::production_review::BackgroundProof,obs:&crate::production_docs_read::ProductionReviewedObservation)->Result<()>{
+  self.check()?;
+  if !obs.is_https()||!obs.is_fresh(proof)||proof.doc_id()!=self.routes.doc_for(proof.request().protocol)||proof.route_digest()!=self.routes.route_digest(){return Err(Error::Proof)}
+  let r=proof.request();let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+  let row:Option<(String,String,String,String)>=tx.query_row("SELECT doc,provider,fingerprint,proof_digest FROM https_transport WHERE id=?1",[&r.id],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?,x.get(3)?))).optional().map_err(db)?;
+  let expected=(proof.doc_id().to_owned(),code(r.protocol).to_owned(),r.fingerprint.clone(),proof.proof_digest().to_owned());
+  if let Some(row)=row{if row!=expected{return Err(Error::Proof)}}else{
+   let count:usize=tx.query_row("SELECT count(*) FROM https_transport",[],|r|r.get(0)).map_err(db)?;
+   if count>=MAX_ROWS{return Err(Error::Capacity)}
+   tx.execute("INSERT INTO https_transport(id,doc,provider,fingerprint,proof_digest,docs_seen) VALUES(?1,?2,?3,?4,?5,0)",params![r.id,expected.0,expected.1,expected.2,expected.3]).map_err(db)?;
+  }tx.commit().map_err(db)
+ }
+ /// Only a matching actual Docs candidate can mark publication requested.
+ /// Does not authorize execution or create a receipt/intent.
+ pub(crate) fn mark_docs_candidate(&mut self,r:&ExtendedRequest)->Result<()>{
+  self.check()?;let row:Option<(String,String,String)>=self.conn.query_row("SELECT doc,provider,fingerprint FROM https_transport WHERE id=?1",[&r.id],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?))).optional().map_err(db)?;
+  if let Some(row)=row{
+   if row!=(self.routes.doc_for(r.protocol).into(),code(r.protocol).into(),r.fingerprint.clone()){return Err(Error::Proof)}
+   self.conn.execute("UPDATE https_transport SET docs_seen=1 WHERE id=?1",[&r.id]).map_err(db)?;
+  }Ok(())
+ }
+ pub(crate) fn direct_only(&self,proof:&crate::production_review::BackgroundProof)->Result<bool>{
+  self.check()?;let r=proof.request();
+  let row:Option<(String,String,String,String,i64)>=self.conn.query_row("SELECT doc,provider,fingerprint,proof_digest,docs_seen FROM https_transport WHERE id=?1",[&r.id],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?,x.get(3)?,x.get(4)?))).optional().map_err(db)?;
+  match row{None=>Ok(false),Some((doc,p,fp,d,seen)) if doc==proof.doc_id()&&p==code(r.protocol)&&fp==r.fingerprint&&d==proof.proof_digest()&&(seen==0||seen==1)=>Ok(seen==0),_=>Err(Error::Proof)}
  }
  pub fn record_verified(&mut self,proof:&VerifiedProductionReceipt)->Result<()>{
   if self.root.is_none()||proof.route_digest()!=self.routes.route_digest()||proof.document_id()!=self.routes.doc_for(proof.request().protocol)||digest(proof.receipt())?!=proof.receipt_digest(){return Err(Error::Proof)}

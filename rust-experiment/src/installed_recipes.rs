@@ -194,6 +194,27 @@ impl RegisteredRegistry{
   if !r.id.starts_with("auto-"){return Ok(None)}
   Ok(self.scope(r,routes,policy)?.filter(|v|v.standing))
  }
+ /// Direct transport deliberately accepts only the existing harmless Git version rule.
+ /// A recipe name alone is not authorization: inspect the installed exact recipe.
+ pub(crate) fn https_git_scope(&self,r:&crate::protocol::extended::ExtendedRequest,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<RegisteredRule>{
+  let rule=self.standing_scope(r,routes,policy)?.ok_or(Error::GrantMismatch)?;
+  let recipe=rule.load_recipe()?;
+  if rule.recipe_id!="registered-git-version"||recipe.initial.tool!="git"||recipe.initial.argv!=vec!["--version".to_owned()]||recipe.initial.cwd!="."||recipe.initial.timeout_seconds!=5{return Err(Error::GrantMismatch)}
+  Ok(rule)
+ }
+ pub(crate) fn https_git_enrollment(&self,p:crate::protocol::Protocol,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,profile_parent:&Path)->Result<RegisteredRule>{
+  self.exact_live(routes,policy)?;
+  let rule=self.file.rules.iter().find(|r|r.protocol().ok()==Some(p)&&r.recipe_id=="registered-git-version").ok_or(Error::GrantMismatch)?;
+  let name=if p==crate::protocol::Protocol::Chatgpt{"chatgpt"}else{"gemini"};
+  let req=crate::protocol::extended::parse_review_transport_request(p,&serde_json::json!({"id":"auto-https-enrollment-check","action":"run_registered","recipe_id":rule.recipe_id,"recipe_digest":rule.recipe_digest,"device_requirement":"background"}).to_string()).map_err(|_|Error::InvalidRequest)?;
+  let checked=self.https_git_scope(&req,routes,policy)?;
+  let recipe=checked.load_recipe()?;
+  let runner=ProfileRunner::open(&profile_parent.join(format!("rust-runtime-{name}")),routes.doc_for(p),&checked.profile_digest)?;
+  runner.production_recipe_scope(policy,&checked.root_alias,&recipe.initial.request("https-enrollment-check")?)?;
+  runner.verify_reviewed_tool_hash("git")?;
+  Ok(checked)
+ }
+ pub(crate) fn https_expiry(&self)->u64{self.file.expires_at}
  pub(crate) fn recipe_for_proof(&self,proof:&crate::production_review::BackgroundProof,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<OwnerRecipe>{
   let r=proof.request();
   let rule=self.scope(r,routes,policy)?.ok_or(Error::GrantMismatch)?;
