@@ -127,7 +127,7 @@ pub fn resume_witness(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,
 pub fn cycle<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
- cycle_inner(paths,routes,scope,history,policy,mode,auth,None,None,None,None,None,load_profile,&mut CycleTiming::default())
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,None,None,None,None,None,None,load_profile,&mut CycleTiming::default())
 }
 /// Optional owner-enrolled registry for genuine live operation only. Ordinary
 /// V1 work and reserved receipt recovery continue when no registry exists.
@@ -153,7 +153,7 @@ pub fn cycle_with_https_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
  let result=if matches!(mode,NativeMode::Production{..}){
-  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,standing,None,load_profile,&mut timing)
+  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,standing,None,None,load_profile,&mut timing)
  }else{Err(Error::Scope)};
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
@@ -165,7 +165,7 @@ pub fn cycle_with_generation_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRo
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>>{
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
  let result=if matches!(mode,NativeMode::Production{..})&&registry.is_some_and(|r|r.digest()==generation.candidate_registry.digest()){
-  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,None,Some(generation),load_profile,&mut timing)
+  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,None,Some(generation),None,load_profile,&mut timing)
  }else{Err(Error::Scope)};
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
@@ -297,8 +297,17 @@ pub(crate) fn verified_restricted_hold_inventory(g:&ProductionGate,d:&Production
 pub(crate) fn held_mode_candidate_allowed(proof:&BackgroundProof,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:Option<&crate::installed_recipes::RegisteredRegistry>)->bool{
  registry.is_some_and(|r|r.https_git_scope(proof.request(),routes,policy).is_ok()&&r.recipe_for_proof(proof,routes,policy).is_ok())
 }
+/// Explicit opt-in native filesystem cycle for an already owner-enrolled
+/// local issuer. Only Docs approvals are used here; registered-only HTTPS/V3
+/// authority is not silently expanded. Existing ordinary cycle unchanged.
+pub fn cycle_with_native_fs<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,issuer:&crate::production_native_fs::NativeFsIssuer,load_profile:F)->Result<Cycle>
+where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>>{
+ if !matches!(mode,NativeMode::Production{..}){return Err(Error::Scope)}
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,Some(issuer),load_profile,&mut CycleTiming::default())
+}
 fn cycle_inner<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
- mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,standing:Option<&StandingAuthorization>,generation:Option<&GenerationReviewSelection>,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,standing:Option<&StandingAuthorization>,generation:Option<&GenerationReviewSelection>,native_fs:Option<&crate::production_native_fs::NativeFsIssuer>,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let prepare_started=std::time::Instant::now();
  if https.is_some(){timing.registered_scope_available=Some(registry.is_some());}
@@ -329,6 +338,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   let r=proof.request();let b=proof.global_binding(scope).map_err(|_|Error::Approval)?;
   if g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?.is_none(){
    if g.state(&r.id).map_err(|_|Error::History)?.as_deref()!=Some("UNCERTAIN_HOLD"){continue}
+   if let NativeMode::Production{guard,..}=mode{let _=d.recover_native_fs_terminal(guard,&mut q,&proof,&g);}
    let rec=match d.verified_terminal_receipt(proof.doc_id(),r,proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|_|Error::Approval)?){Ok(v)=>v,Err(_)=>continue};
    if !g.reconcile_production_receipt(&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{continue}
   }
@@ -369,7 +379,10 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   if !matches!(g.admit_background(&proof,now()?).map_err(|e|{eprintln!("Global admission: {e:?}");Error::Approval})?,Decision::Queued|Decision::Duplicate){continue}
   // Never begin a new execution when prior delivery for this lane is pending.
   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
-  let pre=match registered{Some(p)=>p,None=>d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?};
+  let pre=match registered{Some(p)=>p,None=>{
+   if let Some(issuer)=native_fs.filter(|i|i.matches_operation(&proof)){d.preflight_native_fs(&mut q,&proof,issuer).map_err(|_|Error::Approval)?}
+   else{d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?}
+  }};
   timing.prepare_ms=Some(elapsed_ms(prepare_started));let observed_at=std::time::Instant::now();
   let direct=match(https,registry,mode){
    (Some(ingress),_,NativeMode::Production{..})=>match ingress.observe_any(registry,&proof){Ok(v)=>v,Err(_)=>None},
