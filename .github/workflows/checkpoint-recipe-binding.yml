@@ -1,0 +1,25 @@
+name: Checkpoint recipe binding
+on:
+  push:
+    branches: [experiment/checkpoint-recipe-binding-20261225]
+    paths: ['.github/workflows/checkpoint-recipe-binding.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0ce9742702458da8d551c6fe0ba79ad45448b47
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --lib checkpoint_recipe_v1_bytes_unchanged_and_v2_exact_selector
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib checkpoint_guard::tests
+        working-directory: rust-experiment
+      - run: cargo check --locked --bin production_bridge_visual --bin coldwatch_checkpoint_guard
+        working-directory: rust-experiment
