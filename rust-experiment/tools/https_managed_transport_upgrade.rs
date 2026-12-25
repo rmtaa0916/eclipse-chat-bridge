@@ -7,7 +7,7 @@ unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;}
 #[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
 const O_CLOEXEC:i32=1<<19;
 const SAFE_OPEN:i32=O_NOFOLLOW|O_CLOEXEC;
-const EXACT:&str="2cdee9a411bec3b6bdfb3cddcddf23b681fcbd14";
+const EXACT:&str="1f0db436282b6962131897e796e65b96cc8b1a18";
 const PRIOR:&str="7b287c71411b8acb3d058217b294d711a1944ac5";
 const PROBE_PATH:&str="rust-experiment/tools/continuous_lifecycle_preflight.rs";
 const PROBE_SHA:&str="0a6342f78541276df32be51333934839e63db9c379169467057cc41e22fec1c3";
