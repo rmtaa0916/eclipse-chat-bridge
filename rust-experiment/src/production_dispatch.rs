@@ -433,6 +433,7 @@ impl ProductionDispatcherStatusReader{
   let(old,client,_)=https_ingress::test_registered_only_setup(&t.0.join("rust-https-ingress-native-prior"),&routes,&policy,&prior,&profiles,Protocol::Chatgpt);
   let(ingress,setup)=https_ingress::test_native_selector_scope(&t.0.join("rust-https-ingress-native-next"),&old,&routes,&policy,&prior,&candidate,&profiles,&issuer);
   let qroot=t.0.join("rust-prod-review-native-selector");let mut q=ApprovalQueue::create(&qroot,&routes,&policy).unwrap();
+  let jr=t.0.join("rust-prod-receipts-native-direct-ack");fs::DirBuilder::new().mode(0o700).create(&jr).unwrap();let journal=crate::production_receipts::ProductionReceiptJournal::create(&jr,&routes).unwrap();
   for (index,(id,expected)) in actions.iter().enumerate(){
    let req=json!({"id":format!("auto-native-selector-{index}"),"action":"run_registered","recipe_id":id,"recipe_digest":rules[index+1]["recipe_digest"],"device_requirement":"background"});
    let sign=|r:&serde_json::Value|https_ingress::sign_parity(&setup,&client,"chatgpt","fixture-root",Some(&pd),Some(candidate.digest()),r,Operation::Submit);
@@ -460,7 +461,15 @@ impl ProductionDispatcherStatusReader{
     let receipt=d.dispatch_https_fixture(&mut q,&proof,&mut g,&lease,&o,prep).unwrap();receiver.join().unwrap();
     let rd=sha(&serde_json::to_vec(&receipt).unwrap());
     assert!(g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
-    assert_eq!(d.verified_publication(&proof,&mut q,&g).unwrap().receipt(),&receipt);
+    let verified=d.verified_publication(&proof,&mut q,&g).unwrap();assert_eq!(verified.receipt(),&receipt);
+    assert!(!d.acknowledge_native_delivery(&verified,&journal,&issuer,None).unwrap());assert!(ingress.verified_direct_delivery(&verified).unwrap().is_none());
+    let state=json!({"status":receipt.status,"id":proof.request().id,"fingerprint":proof.request().fingerprint,"receipt_digest":rd,"receipt":receipt,"scope_binding":validated.binding()});
+    let signed=https_ingress::signed_parity_result(&ingress.server_key().unwrap(),&state).unwrap();let response=serde_json::to_vec(&signed).unwrap();
+    let ack=https_ingress::sign_verified_delivery_ack(&setup,&client,&env,&response).unwrap();let status=ingress.authenticate_parity(Some(&candidate),Operation::Status,&ack.envelope).unwrap();let client_pin=wire::hex(client.public_key().as_ref());
+    let mut wrong=ack.clone();wrong.delivery_ack.body.receipt_digest="0".repeat(64);assert!(ingress.record_client_delivery(&status,&wrong,&state,&client_pin).is_err());
+    let mut early=state.clone();early["status"]="hold".into();assert!(ingress.record_client_delivery(&status,&ack,&early,&client_pin).is_err());
+    assert!(ingress.verified_direct_delivery(&verified).unwrap().is_none());ingress.record_client_delivery(&status,&ack,&state,&client_pin).unwrap();ingress.record_client_delivery(&status,&ack,&state,&client_pin).unwrap();
+    let delivery=ingress.verified_direct_delivery(&verified).unwrap().unwrap();assert!(d.acknowledge_native_delivery(&verified,&journal,&issuer,Some(&delivery)).unwrap());
     assert!(!g.consume_production_dispatch_permit(&lease,&proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));
    })
   }
