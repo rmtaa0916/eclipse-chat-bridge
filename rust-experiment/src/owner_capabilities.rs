@@ -1,0 +1,211 @@
+//! Reusable owner-reviewed capability classes. No remote approval, shell,
+//! execution or filesystem authority. A successful evaluation is only a
+//! bounded proposal eligible for the existing exact local/global gate.
+//! Every action still requires the typed native or reviewed-tool executor,
+//! durable one-use dispatch permit and receipt verification.
+use crate::{protocol::Protocol,production_review::{LocalReviewRoutes,RootPolicy}};
+use serde::{Serialize,Deserialize};use sha2::{Sha256,Digest};use std::{collections::BTreeSet,fs::{self,OpenOptions,File},io::{Read,Write,IsTerminal},os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf}};
+const MAX_POLICY:usize=128*1024;
+const MAX_RULES:usize=32;
+const MAX_TTL:u64=300;
+const MAX_SCOPE:u64=7*86400;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Error{Scope,Expired,Revoked,Invalid,Storage,Approval}
+type R<T>=Result<T,Error>;
+fn sha(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
+fn hex(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn provider(p:Protocol)->&'static str{match p{Protocol::Chatgpt=>"chatgpt",Protocol::Gemini=>"gemini"}}
+fn now()->R<u64>{crate::approved_runner::unix_now().map_err(|_|Error::Expired)}
+fn valid_name(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.as_bytes()[0].is_ascii_alphanumeric()&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
+fn relative(p:&str,empty:bool)->bool{
+ if p.is_empty(){return empty}
+ if p.len()>1024||p.starts_with('/')||p.starts_with('~')||p.starts_with('-')||p.contains('\\')||p.chars().any(char::is_control)||p.trim()!=p{return false}
+ p.split('/').all(|x|{let s=x.to_ascii_lowercase();!x.is_empty()&&x!="."&&x!=".."&&!x.starts_with('-')&&!s.starts_with(".env")&&!matches!(s.as_str(),".git"|".ssh"|".gnupg"|".aws"|".kube"|"credentials.json"|"token.json"|".clasprc.json"|"id_rsa"|"id_ed25519")})
+}
+fn prefix_matches(path:&str,prefix:&str)->bool{prefix.is_empty()||path==prefix||path.strip_prefix(prefix).is_some_and(|tail|tail.starts_with('/'))}
+fn prefixes_valid(v:&[String],allow_empty:bool)->bool{!v.is_empty()&&v.len()<=16&&v.iter().all(|p|relative(p,allow_empty))&&v.iter().collect::<BTreeSet<_>>().len()==v.len()}
+fn allowed_suffix(path:&str,exts:&[String])->bool{Path::new(path).extension().and_then(|s|s.to_str()).is_some_and(|s|exts.iter().any(|e|e==s))}
+fn local_private_bytes(path:&Path,limit:usize)->R<Vec<u8>>{
+ let a=fs::symlink_metadata(path).map_err(|_|Error::Storage)?;
+ if !path.is_absolute()||path.canonicalize().map_err(|_|Error::Scope)?!=path||!a.is_file()||a.mode()&0o777!=0o600||a.uid()!=unsafe{libc::geteuid()}||a.nlink()!=1||a.len()>limit as u64{return Err(Error::Scope)}
+ let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(path).map_err(|_|Error::Storage)?;
+ let same=|b:&fs::Metadata|(a.dev(),a.ino(),a.len(),a.mode(),a.nlink(),a.mtime(),a.mtime_nsec(),a.ctime(),a.ctime_nsec())==(b.dev(),b.ino(),b.len(),b.mode(),b.nlink(),b.mtime(),b.mtime_nsec(),b.ctime(),b.ctime_nsec());
+ if !same(&f.metadata().map_err(|_|Error::Storage)?){return Err(Error::Scope)}let mut raw=Vec::new();(&f).take(limit as u64+1).read_to_end(&mut raw).map_err(|_|Error::Storage)?;
+ if raw.len() as u64!=a.len()||!same(&f.metadata().map_err(|_|Error::Storage)?)||!same(&fs::symlink_metadata(path).map_err(|_|Error::Storage)?){return Err(Error::Scope)}Ok(raw)
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
+#[serde(rename_all="snake_case")]
+pub enum ReviewedTask{UnitTests,ModelTests,ViteBundle}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub enum ArgumentBound{
+ Literal{choices:Vec<String>},
+ Integer{min:i64,max:i64},
+ RelativePath{prefixes:Vec<String>,extensions:Vec<String>},
+}
+impl ArgumentBound{
+ fn valid(&self)->bool{match self{
+ Self::Literal{choices}=>!choices.is_empty()&&choices.len()<=32&&choices.iter().all(|v|v.len()<=256&&!v.chars().any(char::is_control)),
+ Self::Integer{min,max}=>min<=max,
+ Self::RelativePath{prefixes,extensions}=>prefixes_valid(prefixes,false)&&!extensions.is_empty()&&extensions.len()<=16&&extensions.iter().all(|v|valid_name(v)),
+ }}
+ fn accepts(&self,s:&str)->bool{match self{
+ Self::Literal{choices}=>choices.iter().any(|v|v==s),
+ Self::Integer{min,max}=>s.parse::<i64>().ok().is_some_and(|n|n>=*min&&n<=*max&&n.to_string()==s),
+ Self::RelativePath{prefixes,extensions}=>relative(s,false)&&prefixes.iter().any(|p|prefix_matches(s,p))&&allowed_suffix(s,extensions),
+ }}
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(tag="class",rename_all="snake_case",deny_unknown_fields)]
+pub enum CapabilityClass{
+ NativeRead{native_policy_sha256:String,prefixes:Vec<String>,max_lines:u64,max_output_bytes:u64},
+ NativeList{native_policy_sha256:String,prefixes:Vec<String>,max_output_bytes:u64},
+ NativeCreateNew{native_policy_sha256:String,prefixes:Vec<String>,extensions:Vec<String>,max_text_bytes:u64},
+ ReviewedBuild{profile_digest:String,checkpoint_file:PathBuf,checkpoint_sha256:String,guard_artifact_sha256:String,tasks:BTreeSet<ReviewedTask>,timeout_seconds:u64,max_output_bytes:u64},
+ TrustedArtifact{profile_digest:String,artifact:String,artifact_sha256:String,cwd_prefixes:Vec<String>,arguments:Vec<ArgumentBound>,timeout_seconds:u64,max_output_bytes:u64},
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityRule{pub capability_id:String,pub provider:String,pub root_alias:String,pub class:CapabilityClass}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Policy{schema_version:u32,route_digest:String,root_policy_digest:String,issued_at:u64,expires_at:u64,rules:Vec<CapabilityRule>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerPlan{schema_version:u32,duration_hours:u64,rules:Vec<CapabilityRule>}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+pub enum CapabilityAction{
+ NativeRead{relative:String,start_line:u64,line_count:u64},
+ NativeList{relative:String},
+ NativeCreateNew{relative:String,text:String,content_sha256:String},
+ ReviewedBuild{task:ReviewedTask,timeout_seconds:u64},
+ TrustedArtifact{relative_cwd:String,argv:Vec<String>,timeout_seconds:u64},
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityRequest{
+ pub schema_version:u32,pub id:String,pub provider:String,pub root_alias:String,pub policy_sha256:String,pub capability_id:String,pub issued_at:u64,pub expires_at:u64,pub action:CapabilityAction,
+}
+impl CapabilityRequest{
+ pub fn parse(raw:&[u8])->R<Self>{if raw.len()>32768{return Err(Error::Invalid)}let r:Self=serde_json::from_slice(raw).map_err(|_|Error::Invalid)?;
+  if serde_json::to_vec(&r).map_err(|_|Error::Invalid)?!=raw{return Err(Error::Invalid)}Ok(r)}
+ pub fn fingerprint(&self)->R<String>{let raw=serde_json::to_vec(self).map_err(|_|Error::Invalid)?;if raw.len()>32768{return Err(Error::Invalid)}
+  let mut d=Sha256::new();d.update(b"eclipse-owner-capability-request-v1\0");d.update(raw);Ok(format!("{:x}",d.finalize()))}
+}
+impl CapabilityClass{
+ fn validate(&self,profiles:&[String])->bool{
+  match self{
+   Self::NativeRead{native_policy_sha256,prefixes,max_lines,max_output_bytes}=>hex(native_policy_sha256)&&prefixes_valid(prefixes,true)&&(1..=2000).contains(max_lines)&&(1..=2048).contains(max_output_bytes),
+   Self::NativeList{native_policy_sha256,prefixes,max_output_bytes}=>hex(native_policy_sha256)&&prefixes_valid(prefixes,true)&&(1..=2048).contains(max_output_bytes),
+   Self::NativeCreateNew{native_policy_sha256,prefixes,extensions,max_text_bytes}=>hex(native_policy_sha256)&&prefixes_valid(prefixes,false)&&!extensions.is_empty()&&extensions.len()<=8&&extensions.iter().all(|v|matches!(v.as_str(),"txt"|"json"|"md"|"csv"|"yaml"|"yml"))&&(1..=8192).contains(max_text_bytes),
+   Self::ReviewedBuild{profile_digest,checkpoint_file,checkpoint_sha256,guard_artifact_sha256,tasks,timeout_seconds,max_output_bytes}=>profiles.contains(profile_digest)&&hex(profile_digest)&&checkpoint_file.is_absolute()&&hex(checkpoint_sha256)&&hex(guard_artifact_sha256)&&!tasks.is_empty()&&(1..=60).contains(timeout_seconds)&&(1..=24000).contains(max_output_bytes),
+   Self::TrustedArtifact{profile_digest,artifact,artifact_sha256,cwd_prefixes,arguments,timeout_seconds,max_output_bytes}=>profiles.contains(profile_digest)&&hex(profile_digest)&&valid_name(artifact)&&hex(artifact_sha256)&&prefixes_valid(cwd_prefixes,true)&&arguments.len()<=16&&arguments.iter().all(ArgumentBound::valid)&&(1..=60).contains(timeout_seconds)&&(1..=24000).contains(max_output_bytes),
+  }
+ }
+ fn accepts(&self,action:&CapabilityAction)->bool{match(self,action){
+  (Self::NativeRead{prefixes,max_lines,..},CapabilityAction::NativeRead{relative:p,start_line,line_count})=>relative(p,false)&&prefixes.iter().any(|x|prefix_matches(p,x))&&(1..=2_000_000).contains(start_line)&&(1..=*max_lines).contains(line_count),
+  (Self::NativeList{prefixes,..},CapabilityAction::NativeList{relative:p})=>relative(p,true)&&prefixes.iter().any(|x|prefix_matches(p,x)),
+  (Self::NativeCreateNew{prefixes,extensions,max_text_bytes,..},CapabilityAction::NativeCreateNew{relative:p,text,content_sha256})=>relative(p,false)&&prefixes.iter().any(|x|prefix_matches(p,x))&&allowed_suffix(p,extensions)&&text.len() as u64<=*max_text_bytes&&sha(text.as_bytes())==*content_sha256,
+  (Self::ReviewedBuild{tasks,timeout_seconds,..},CapabilityAction::ReviewedBuild{task,timeout_seconds:t})=>tasks.contains(task)&&(1..=*timeout_seconds).contains(t),
+  (Self::TrustedArtifact{cwd_prefixes,arguments,timeout_seconds,..},CapabilityAction::TrustedArtifact{relative_cwd,argv,timeout_seconds:t})=>relative(relative_cwd,true)&&cwd_prefixes.iter().any(|x|prefix_matches(relative_cwd,x))&&(1..=*timeout_seconds).contains(t)&&argv.len()==arguments.len()&&argv.iter().zip(arguments).all(|(arg,b)|arg.len()<=1024&&b.accepts(arg)),
+  _=>false
+ }}
+}
+/// Opaque authorization match, not an execution permit. Keep exact original
+/// request fingerprint and local class so later dispatcher can revalidate.
+pub struct CapabilityAdmission{request:CapabilityRequest,fingerprint:String,rule:CapabilityRule,policy_expiry:u64}
+impl CapabilityAdmission{
+ pub fn request(&self)->&CapabilityRequest{&self.request}
+ pub fn fingerprint(&self)->&str{&self.fingerprint}
+ pub fn rule(&self)->&CapabilityRule{&self.rule}
+ pub fn policy_expires_at(&self)->u64{self.policy_expiry}
+}
+pub struct CapabilityPolicy{path:PathBuf,digest:String,policy:Policy}
+impl CapabilityPolicy{
+ fn validate(p:&Policy,routes:&LocalReviewRoutes,roots:&RootPolicy,n:u64)->R<()>{
+  if p.schema_version!=1||p.route_digest!=routes.route_digest()||p.root_policy_digest!=roots.digest()||p.issued_at>n||p.expires_at<=n||p.expires_at-p.issued_at>MAX_SCOPE||p.rules.is_empty()||p.rules.len()>MAX_RULES{return Err(Error::Scope)}
+  let enrolled=roots.direct_transport_roots().map_err(|_|Error::Scope)?;let mut seen=BTreeSet::new();
+  for r in &p.rules{
+   if !valid_name(&r.capability_id)||!matches!(r.provider.as_str(),"chatgpt"|"gemini")||!seen.insert((r.provider.clone(),r.capability_id.clone())){return Err(Error::Scope)}
+   let(_,profiles)=enrolled.iter().find(|(alias,_)|alias==&r.root_alias).ok_or(Error::Scope)?;
+   if !r.class.validate(profiles){return Err(Error::Scope)}
+  }Ok(())
+ }
+ /// Explicit owner approval of reusable classes, not per-request commands.
+ /// Existing registry and other grants are never changed by this operation.
+ pub fn enroll_local(plan:&Path,destination:&Path,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<String>{
+  if !std::io::stdin().is_terminal()||!std::io::stdout().is_terminal(){return Err(Error::Approval)}
+  let raw=local_private_bytes(plan,MAX_POLICY)?;let plan:OwnerPlan=serde_json::from_slice(&raw).map_err(|_|Error::Invalid)?;
+  if plan.schema_version!=1||!(1..=168).contains(&plan.duration_hours){return Err(Error::Invalid)}
+  let n=now()?;let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+plan.duration_hours*3600,rules:plan.rules};
+  Self::validate(&p,routes,roots,n)?;let raw=serde_json::to_vec(&p).map_err(|_|Error::Invalid)?;let digest=sha(&raw);if raw.len()>MAX_POLICY{return Err(Error::Invalid)}
+  let parent=destination.parent().ok_or(Error::Scope)?;let m=fs::symlink_metadata(parent).map_err(|_|Error::Scope)?;
+  if !destination.is_absolute()||!parent.is_dir()||parent.canonicalize().map_err(|_|Error::Scope)?!=parent||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700{return Err(Error::Scope)}
+  println!("Review reusable owner capability classes. Matching requests need no repeated local command enrollment; every request retains exact fingerprint, bounded scope, expiry and single-use dispatch. No shell authority.\n{}\nType ENABLE CAPABILITY {digest} or Enter cancels.",serde_json::to_string_pretty(&p).map_err(|_|Error::Invalid)?);
+  std::io::stdout().flush().map_err(|_|Error::Storage)?;let mut answer=String::new();std::io::stdin().read_line(&mut answer).map_err(|_|Error::Approval)?;
+  if answer.trim_end_matches(['\r','\n'])!=format!("ENABLE CAPABILITY {digest}"){return Err(Error::Approval)}
+  Self::validate(&p,routes,roots,now()?)?;
+  let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(destination).map_err(|_|Error::Storage)?;
+  file.write_all(&raw).and_then(|_|file.sync_all()).map_err(|_|Error::Storage)?;File::open(parent).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  Ok(digest)
+ }
+ pub fn load(path:&Path,expected_sha:&str,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<Self>{
+  let raw=local_private_bytes(path,MAX_POLICY)?;if !hex(expected_sha)||sha(&raw)!=expected_sha{return Err(Error::Revoked)}
+  let p:Policy=serde_json::from_slice(&raw).map_err(|_|Error::Invalid)?;
+  if serde_json::to_vec(&p).map_err(|_|Error::Invalid)?!=raw{return Err(Error::Invalid)}
+  Self::validate(&p,routes,roots,now()?)?;
+  let this=Self{path:path.into(),digest:expected_sha.into(),policy:p};this.check_revoked()?;Ok(this)
+ }
+ fn check_revoked(&self)->R<()>{
+  let path=self.path.parent().ok_or(Error::Scope)?.join(format!("capability-revoked-{}",self.digest));
+  match fs::symlink_metadata(path){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),_=>Err(Error::Revoked)}
+ }
+ /// Independent authenticated provider is supplied by the existing encrypted
+ /// transport/Docs review. No request string can select its own identity.
+ pub fn authorize(&self,authenticated_provider:Protocol,r:&CapabilityRequest,routes:&LocalReviewRoutes,roots:&RootPolicy,n:u64)->R<CapabilityAdmission>{
+  self.check_revoked()?;
+  if sha(&local_private_bytes(&self.path,MAX_POLICY).map_err(|_|Error::Revoked)?)!=self.digest{return Err(Error::Revoked)}
+  Self::validate(&self.policy,routes,roots,n)?;
+  if r.schema_version!=1||!crate::protocol::valid_id(&r.id)||r.provider!=provider(authenticated_provider)||r.policy_sha256!=self.digest||r.issued_at>n||r.expires_at<=n||r.expires_at<=r.issued_at||r.expires_at-r.issued_at>MAX_TTL||r.expires_at>self.policy.expires_at{return Err(Error::Scope)}
+  let rule=self.policy.rules.iter().find(|rule|rule.provider==r.provider&&rule.capability_id==r.capability_id&&rule.root_alias==r.root_alias).ok_or(Error::Scope)?;
+  if !rule.class.accepts(&r.action){return Err(Error::Scope)}
+  // A build references exact reviewed bytes; existing checkpoint guard must
+  // independently validate the full source/dependencies before actual run.
+  if let CapabilityClass::ReviewedBuild{checkpoint_file,checkpoint_sha256,..}=&rule.class{if sha(&local_private_bytes(checkpoint_file,8*1024*1024)?)!=*checkpoint_sha256{return Err(Error::Scope)}}
+  Ok(CapabilityAdmission{request:r.clone(),fingerprint:r.fingerprint()?,rule:rule.clone(),policy_expiry:self.policy.expires_at})
+ }
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ #[test]fn bounded_class_reuses_actions_but_rejects_cross_class_or_escape(){
+  let read=CapabilityClass::NativeRead{native_policy_sha256:"a".repeat(64),prefixes:vec!["approved/data".into()],max_lines:20,max_output_bytes:2048};assert!(read.validate(&[]));
+  for name in ["approved/data/one.txt","approved/data/two.txt"]{assert!(read.accepts(&CapabilityAction::NativeRead{relative:name.into(),start_line:1,line_count:20}));}
+  for bad in ["approved/data-other/file.txt","approved/data/../secret","approved/data/.env","/approved/data/x","approved/data/.git/token"]{assert!(!read.accepts(&CapabilityAction::NativeRead{relative:bad.into(),start_line:1,line_count:1}));}
+  assert!(!read.accepts(&CapabilityAction::NativeList{relative:"approved/data".into()}));assert!(!read.accepts(&CapabilityAction::NativeRead{relative:"approved/data/a".into(),start_line:1,line_count:21}));
+  let create=CapabilityClass::NativeCreateNew{native_policy_sha256:"b".repeat(64),prefixes:vec!["scratch".into()],extensions:vec!["txt".into()],max_text_bytes:4};
+  assert!(create.accepts(&CapabilityAction::NativeCreateNew{relative:"scratch/a.txt".into(),text:"text".into(),content_sha256:sha(b"text")}));
+  assert!(!create.accepts(&CapabilityAction::NativeCreateNew{relative:"scratch/a.sh".into(),text:"text".into(),content_sha256:sha(b"text")}));
+  assert!(!create.accepts(&CapabilityAction::NativeCreateNew{relative:"scratch/a.txt".into(),text:"text".into(),content_sha256:"0".repeat(64)}));
+ }
+ #[test]fn capability_provider_root_expiry_revocation_and_request_fingerprint(){
+  use std::os::unix::fs::DirBuilderExt;
+  let mut nonce=[0;8];getrandom::getrandom(&mut nonce).unwrap();let base=std::env::temp_dir().canonicalize().unwrap().join(format!("capability-classes-{}",sha(&nonce)));fs::DirBuilder::new().mode(0o700).create(&base).unwrap();struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _c=Cleanup(base.clone());
+  let a=base.join("a");let b=base.join("b");for p in [&a,&b]{fs::DirBuilder::new().mode(0o700).create(p).unwrap();}
+  let write=|path:&Path,raw:&[u8]|{OpenOptions::new().create_new(true).write(true).mode(0o600).open(path).unwrap().write_all(raw).unwrap()};
+  let roots=base.join("roots.json");write(&roots,&serde_json::to_vec(&serde_json::json!({"schema_version":1,"roots":[{"alias":"project-a","path":a,"virtual_root":"/root/projects/project-a","profile_digests":[]},{"alias":"project-b","path":b,"virtual_root":"/root/projects/project-b","profile_digests":[]}]})).unwrap());
+  let policy=RootPolicy::load_private(&roots).unwrap();let routes=LocalReviewRoutes::new("synthetic-capability-chat","synthetic-capability-gemini").unwrap();let n=now().unwrap();
+  let class=CapabilityClass::NativeRead{native_policy_sha256:"a".repeat(64),prefixes:vec!["docs".into()],max_lines:10,max_output_bytes:2048};
+  let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:policy.digest().into(),issued_at:n,expires_at:n+300,rules:vec![CapabilityRule{capability_id:"project-read".into(),provider:"chatgpt".into(),root_alias:"project-a".into(),class}]};
+  let file=base.join("capabilities.json");let raw=serde_json::to_vec(&p).unwrap();write(&file,&raw);let digest=sha(&raw);
+  let loaded=CapabilityPolicy::load(&file,&digest,&routes,&policy).unwrap();
+  let r=CapabilityRequest{schema_version:1,id:"capability-job-one".into(),provider:"chatgpt".into(),root_alias:"project-a".into(),policy_sha256:digest.clone(),capability_id:"project-read".into(),issued_at:n,expires_at:n+60,action:CapabilityAction::NativeRead{relative:"docs/one.txt".into(),start_line:1,line_count:5}};
+  let first=loaded.authorize(Protocol::Chatgpt,&r,&routes,&policy,n).unwrap();let mut next=r.clone();next.id="capability-job-two".into();next.action=CapabilityAction::NativeRead{relative:"docs/two.txt".into(),start_line:1,line_count:5};assert_ne!(first.fingerprint(),loaded.authorize(Protocol::Chatgpt,&next,&routes,&policy,n).unwrap().fingerprint());
+  let mut wrong=r.clone();wrong.root_alias="project-b".into();assert!(loaded.authorize(Protocol::Chatgpt,&wrong,&routes,&policy,n).is_err());assert!(loaded.authorize(Protocol::Gemini,&r,&routes,&policy,n).is_err());assert!(loaded.authorize(Protocol::Chatgpt,&r,&routes,&policy,n+61).is_err());
+  write(&base.join(format!("capability-revoked-{digest}")),b"revoked");assert!(matches!(loaded.authorize(Protocol::Chatgpt,&r,&routes,&policy,n),Err(Error::Revoked)));
+ }
+ #[test]fn reviewed_artifact_argument_classes_are_bounded_not_shell(){
+  let class=CapabilityClass::TrustedArtifact{profile_digest:"a".repeat(64),artifact:"reviewed-tool".into(),artifact_sha256:"b".repeat(64),cwd_prefixes:vec!["stage".into()],arguments:vec![ArgumentBound::Literal{choices:vec!["--count".into()]},ArgumentBound::Integer{min:1,max:8},ArgumentBound::RelativePath{prefixes:vec!["inputs".into()],extensions:vec!["txt".into()]}],timeout_seconds:30,max_output_bytes:1024};
+  assert!(class.validate(&["a".repeat(64)]));let valid=|argv:Vec<&str>|CapabilityAction::TrustedArtifact{relative_cwd:"stage/run".into(),argv:argv.into_iter().map(str::to_owned).collect(),timeout_seconds:15};
+  assert!(class.accepts(&valid(vec!["--count","4","inputs/file.txt"])));for a in [vec!["--count","9","inputs/file.txt"],vec!["--count","04","inputs/file.txt"],vec!["--count","4","../file.txt"],vec!["--count","4","inputs/file.sh"],vec!["--count","4","inputs/file.txt",";rm"]]{assert!(!class.accepts(&valid(a)));}
+ }
+}
