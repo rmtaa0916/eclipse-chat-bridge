@@ -10,6 +10,7 @@ pub const MAX_RECEIPT:usize=24_000;
 pub const MAX_TEXT:usize=8_192;
 const GRANT_DOMAIN:&[u8]=b"ECLIPSE-NATIVE-FS-GRANT-V1\0";
 const RECEIPT_DOMAIN:&[u8]=b"ECLIPSE-NATIVE-FS-RECEIPT-V1\0";
+const ACK_DOMAIN:&[u8]=b"ECLIPSE-NATIVE-FS-PUBLICATION-ACK-V1\0";
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -119,4 +120,47 @@ impl SignedReceipt{
         self.receipt.matches(g)&&verify(RECEIPT_DOMAIN,&self.receipt,&self.signature,key)
             &&serde_json::to_vec(self).is_ok_and(|b|b.len()<=MAX_RECEIPT)
     }
+}
+
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ack{
+    pub schema_version:u32,pub provider:Provider,pub request_id:String,pub grant_id:String,
+    pub grant_digest:String,pub envelope_sha256:String,pub signed_receipt_sha256:String,
+    pub verified_publication_digest:String,pub route_digest:String,pub bridge_root_policy_digest:String,
+    pub native_policy_digest:String,pub grant_expires_at:u64,pub acknowledged_at:u64,
+}
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAck{pub ack:Ack,pub signature:String}
+impl Ack{
+    pub fn valid(&self)->bool{
+        self.schema_version==1&&valid_id(&self.request_id,128)&&valid_id(&self.grant_id,128)&&
+        [&self.grant_digest,&self.envelope_sha256,&self.signed_receipt_sha256,&self.verified_publication_digest,
+         &self.route_digest,&self.bridge_root_policy_digest,&self.native_policy_digest].iter().all(|s|hex_valid(s,32))
+    }
+    /// Only call from existing durable-terminal AND authenticated-publication
+    /// confirmation path. A status poll, accepted request, or uncertain
+    /// transport response is not permission to compact native records.
+    pub fn for_verified_publication(g:&Grant,envelope:&[u8],signed_receipt:&[u8],receipt_key:&str,verified_publication_digest:&str,now:u64)->Option<Self>{
+        let original:SignedGrant=serde_json::from_slice(envelope).ok()?;
+        let r:SignedReceipt=serde_json::from_slice(signed_receipt).ok()?;
+        if original.grant!=*g||!r.verify_for(receipt_key,g)||r.receipt.status==Status::Uncertain||now<g.issued_at{return None}
+        let ack=Self{schema_version:1,provider:g.provider,request_id:g.request_id.clone(),grant_id:g.grant_id.clone(),
+            grant_digest:g.digest()?,envelope_sha256:hash(envelope),signed_receipt_sha256:hash(signed_receipt),
+            verified_publication_digest:verified_publication_digest.into(),route_digest:g.route_digest.clone(),
+            bridge_root_policy_digest:g.bridge_root_policy_digest.clone(),native_policy_digest:g.native_policy_digest.clone(),
+            grant_expires_at:g.expires_at,acknowledged_at:now};
+        if !ack.valid(){return None}Some(ack)
+    }
+    pub fn matches(&self,g:&Grant,envelope:&[u8],receipt:&[u8],receipt_key:&str)->bool{
+        Self::for_verified_publication(g,envelope,receipt,receipt_key,&self.verified_publication_digest,self.acknowledged_at).as_ref()==Some(self)
+    }
+}
+impl SignedAck{
+    pub fn sign_after_publication(ack:Ack,key:&Ed25519KeyPair)->Option<Self>{
+        if !ack.valid(){return None}
+        let signature=hex(key.sign(&bytes(ACK_DOMAIN,&ack)?).as_ref());Some(Self{ack,signature})
+    }
+    pub fn verify(&self,issuer_key:&str)->bool{self.ack.valid()&&verify(ACK_DOMAIN,&self.ack,&self.signature,issuer_key)}
 }
