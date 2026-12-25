@@ -8,6 +8,7 @@ pub enum ExtendedAction {
     Existing(Action),
     Run { script: String, cwd: String, timeout_seconds: u64 },
     RunRegistered { recipe_id: String, recipe_digest: String },
+    RunCapability { capability_json:String },
     RunRust { artifact: String, artifact_sha256: String, argv_json: String, cwd: String, timeout_seconds: u64 },
     ContextSnapshot { project: String, goal: String },
     ContextOverview { root: String, query: Option<String>, max_chars: Option<u64>, max_results: Option<u64> },
@@ -50,6 +51,14 @@ pub fn parse_extended_request(p: Protocol, raw: &str) -> Result<ExtendedRequest,
             data.remove("device_requirement");
             let validated=parse_request(p,&Value::Object(data).to_string())?;
             ExtendedAction::Existing(validated.action)
+        }
+        "run_capability"=>{
+            allow_fields(&m,&["capability_json","device_requirement"],p)?;
+            let raw=string(&m,"capability_json")?;if raw.len()>16384{return Err(Error::RequestTooLarge)}
+            let StrictTree(inner)=serde_json::from_str::<StrictTree>(raw).map_err(|_|Error::InvalidField)?;
+            let inner=object(&inner)?;let provider=match p{Protocol::Chatgpt=>"chatgpt",Protocol::Gemini=>"gemini"};
+            if inner["id"].as_str()!=Some(id.as_str())||inner["provider"].as_str()!=Some(provider)||inner["schema_version"].as_u64()!=Some(1){return Err(Error::InvalidField)}
+            ExtendedAction::RunCapability{capability_json:raw.into()}
         }
         "run"=>{
             allow_fields(&m,&["script","cwd","timeout_seconds","device_requirement"],p)?;
@@ -110,7 +119,9 @@ pub fn parse_extended_request(p: Protocol, raw: &str) -> Result<ExtendedRequest,
         }
         _=>return Err(Error::UnsupportedAction),
     };
-    let fingerprint=if op=="run_rust"{
+    let fingerprint=if op=="run_capability"{
+        let raw=string(&m,"capability_json")?;let mut digest=Sha256::new();digest.update(b"eclipse-owner-capability-request-v1\0");digest.update(raw.as_bytes());format!("{:x}",digest.finalize())
+    }else if op=="run_rust"{
         // Explicit domain separation; do not alter any historical V1 identity.
         let canonical=python_fingerprint(&m)?;
         let mut digest=Sha256::new();
