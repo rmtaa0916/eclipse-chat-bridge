@@ -801,6 +801,11 @@ fn pinned_release_file(path:&Path,cap:u64,keep:bool)->Result<(String,Vec<u8>)>{
  if total!=pinned.len()||stamp(&after_fd)!=stamp(&pinned)||stamp(&after_path)!=stamp(&pinned)||path.canonicalize().map_err(|_|Error::Scope)?!=path{return Err(Error::Scope)}
  Ok((format!("{:x}",hash.finalize()),bytes))
 }
+/// Only the exact locally reviewed V3 retirement broker can be invoked.
+pub fn v3_retirement_callback_sha(path:&Path)->Result<String>{
+ if path.file_name().and_then(|n|n.to_str())!=Some("github_production_v3"){return Err(Error::Scope)}
+ let (digest,_)=pinned_release_file(path,128*1024*1024,false)?;Ok(digest)
+}
 fn launcher_binary(launcher:&[u8])->Result<PathBuf>{
  let script=std::str::from_utf8(launcher).map_err(|_|Error::Scope)?;
  let mut names=script.lines().filter_map(|line|line.strip_prefix("B="));
@@ -983,6 +988,31 @@ pub fn verify_generation_artifact_repair_v2_preflight(paths:&WorkerPaths,routes:
 impl GenerationReviewSelection{
  fn base_review_root(&self)->&Path{self.chain.as_ref().map(|c|c.base_queue()).unwrap_or(&self.manifest.prior_review_root)}
  pub fn is_chained(&self)->bool{self.chain.is_some()}
+
+ /// Exact read-only generation inventory after a successful global drain.
+ /// A digest of this snapshot is a drain witness, not proof of the opaque
+ /// carrier request's plaintext, nonexecution, or external outcome.
+ pub fn v3_outer_retirement_inventory(&self,paths:&WorkerPaths,scope:&Scope,history:&HistoryBinding,active:&crate::https_ingress::Ingress)->Result<String>{
+  verify_generation_drained_release(paths,&self.routes,scope,history,self)?;
+  if active.pending_hint().map_err(|_|Error::Receipt)?.is_some(){return Err(Error::Hold)}
+  let retired=self.retired_identities()?;
+  let q=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.active_review_root,&self.routes,&self.new_policy).map_err(|_|Error::Approval)?;
+  let(retention,ids)=q.retained_identity_set().map_err(|_|Error::Hold)?;
+  let(inbox_digest,inbox_ids)=active.retained_generation_inventory().map_err(|_|Error::Receipt)?;
+  let gate=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),&self.routes).map_err(|_|Error::History)?;
+  let mut states=std::collections::BTreeMap::new();
+  for id in gate.generation_receipt_ids().map_err(|_|Error::History)?{
+   let state=gate.state(&id).map_err(|_|Error::History)?.ok_or(Error::History)?;
+   if !matches!(state.as_str(),"COMPLETED"|"FAILED"|"ABANDONED_HOLD"){return Err(Error::Hold)}
+   states.insert(id,state);
+  }
+  let snapshot=serde_json::json!({"schema_version":1,"manifest_sha256":generation_manifest_digest(&self.manifest)?,
+   "history_sha256":history.sha256,"route_digest":self.routes.route_digest(),"root_policy_digest":self.new_policy.digest(),
+   "active_review":retention,"active_requests":ids.request_ids,"active_grants":ids.grant_ids,
+   "retired_requests":retired.request_ids,"retired_grants":retired.grant_ids,"active_inbox_sha256":inbox_digest,
+   "active_inbox_ids":inbox_ids,"terminal_or_abandoned_states":states});
+  Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(&snapshot).map_err(|_|Error::Receipt)?)))
+ }
  pub fn capability_generation_authorized(&self,digest:&str)->bool{self.activated_capability_digest.as_deref()==Some(digest)}
  /// The caller supplies the exact trusted local manifest byte SHA-256;
  /// a remote manifest string or unauthenticated scope cannot select a queue.
