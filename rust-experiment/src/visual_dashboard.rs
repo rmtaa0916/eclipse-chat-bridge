@@ -78,13 +78,114 @@ fn lane_lines(name:&str,l:Lane,w:usize)->Vec<String>{
   if l.abandoned>0{out.push(paint(&fit(&format!("Abandoned {} (no replay)",l.abandoned),w),"38;5;252"));}
  }out
 }
+// GitHub V3 state is observational only: no authentication, request data,
+// remote calls, worker ownership or service mutation in the dashboard.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum GithubService { Running, Stopped, Unverified }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct GithubCounts { queued:u8,active:u8,receipts:u8,pending:u8,review:u8 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct GithubLocal {service:GithubService,age:Option<u64>,counts:Option<GithubCounts>}
+const GITHUB_JOURNAL:&str="/root/.local/state/eclipse-rust-v3/v3-journal.sqlite";
+const GITHUB_SERVICE:&str="/data/data/com.termux/files/home/.eclipse-services/eclipse-execution";
+fn bounded_file(path:&std::path::Path,cap:u64)->Option<Vec<u8>> {
+ use std::io::Read;
+ let m=std::fs::symlink_metadata(path).ok()?;
+ if !m.is_file()||m.len()>cap{return None}
+ let mut bytes=Vec::new();
+ std::fs::File::open(path).ok()?.take(cap+1).read_to_end(&mut bytes).ok()?;
+ if bytes.len()as u64>cap{return None}Some(bytes)
+}
+fn valid_native_entry(raw:&[u8])->bool {
+ let Ok(s)=std::str::from_utf8(raw)else{return false};
+ let prefix="#!/data/data/com.termux/files/usr/bin/sh\nexec 2>&1\nexec /data/data/com.termux/files/home/.eclipse-execution-pilot/rust-v3-release/github_v3_release run-worker ";
+ s.strip_prefix(prefix).and_then(|r|r.strip_suffix('\n')).is_some_and(|token|token.len()==64&&token.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RunitState {Down,Up(u32),Unknown}
+fn runit_state(raw:&[u8])->RunitState {
+ // runsv's fixed 20-byte supervise/status format, PID little endian.
+ if raw.len()!=20{return RunitState::Unknown}
+ let pid=u32::from_le_bytes(raw[12..16].try_into().unwrap());
+ match (raw[19],pid) { (0,0)=>RunitState::Down,(1,p) if p>0=>RunitState::Up(p),_=>RunitState::Unknown }
+}
+fn local_service(root:&std::path::Path)->GithubService {
+ if !bounded_file(&root.join("run"),8192).is_some_and(|b|valid_native_entry(&b)){return GithubService::Unverified}
+ let p=root.join("supervise/status");
+ let Some(raw)=bounded_file(&p,20)else{return GithubService::Unverified};
+ match runit_state(&raw){
+  RunitState::Down=>GithubService::Stopped,
+  RunitState::Up(pid)=>{
+   // No command line text is retained or exposed. A reused PID or an
+   // older worker must not appear as a confirmed V3 service.
+   let proc_path=std::path::PathBuf::from(format!("/proc/{pid}/cmdline"));
+   let Some(args)=bounded_file(&proc_path,8192)else{return GithubService::Unverified};
+   let mut exact=false;let mut serve=false;
+   for arg in args.split(|b|*b==0){if arg.starts_with(b"/root/.local/state/eclipse-rust-v3/release-")&&arg.ends_with(b"/github_production_v3"){exact=true}if arg==b"serve"{serve=true}}
+   if exact&&serve&&bounded_file(&p,20).as_deref()==Some(raw.as_slice()){GithubService::Running}else{GithubService::Unverified}
+  }
+  RunitState::Unknown=>GithubService::Unverified
+ }
+}
+fn read_local_counts(c:&rusqlite::Connection,now:u64)->Option<(Option<u64>,GithubCounts)>{
+ let floor:i64=c.query_row("SELECT floor FROM v3_control WHERE singleton=1",[],|r|r.get(0)).ok()?;
+ let age=u64::try_from(floor).ok().and_then(|f|if f>0{now.checked_sub(f)}else{None});
+ let mut counts=GithubCounts{queued:0,active:0,receipts:0,pending:0,review:0};
+ let mut stmt=c.prepare("SELECT s.slot,s.request_id IS NULL,r.state,p.published FROM slots s LEFT JOIN requests r ON r.id=s.request_id AND r.slot=s.slot AND r.generation=s.generation LEFT JOIN v3_payloads p ON p.id=r.id ORDER BY s.slot LIMIT 5").ok()?;
+ let mut rows=stmt.query([]).ok()?;let mut n=0;
+ while let Some(r)=rows.next().ok()?{n+=1;
+  let i:i64=r.get(0).ok()?;let empty:bool=r.get(1).ok()?;let state:Option<String>=r.get(2).ok()?;let published:Option<i64>=r.get(3).ok()?;
+  if i!=n||n>4{return None}
+  match(empty,state.as_deref(),published){
+   (true,None,None)=>(),(false,Some("queued"),Some(0))=>counts.queued+=1,(false,Some("running"),Some(0))=>counts.active+=1,
+   (false,Some("complete"),Some(1))=>counts.receipts+=1,(false,Some("complete"),Some(0))=>counts.pending+=1,
+   (false,Some("uncertain"),Some(0))=>counts.review+=1,_=>return None
+  }
+ }
+ if n!=4{return None}Some((age,counts))
+}
+fn github_sample()->Option<GithubLocal>{
+ use std::{path::Path,time::{SystemTime,UNIX_EPOCH}};
+ use rusqlite::{Connection,OpenFlags};
+ let path=Path::new(GITHUB_JOURNAL);
+ if !path.exists(){return None}
+ let service=local_service(Path::new(GITHUB_SERVICE));
+ let unavailable=GithubLocal{service,age:None,counts:None};
+ let Ok(m)=std::fs::symlink_metadata(path)else{return Some(unavailable)};
+ if !m.is_file()||path.canonicalize().ok().as_deref()!=Some(path){return Some(unavailable)}
+ // Require existing WAL companions for live observation. Never create a DB,
+ // run schema migrations, issue checkpoint commands or use a stale immutable DB.
+ if !Path::new(&format!("{GITHUB_JOURNAL}-wal")).is_file()||!Path::new(&format!("{GITHUB_JOURNAL}-shm")).is_file(){return Some(unavailable)}
+ let Ok(c)=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX)else{return Some(unavailable)};
+ if c.busy_timeout(Duration::from_millis(35)).is_err(){return Some(unavailable)}
+ if c.execute_batch("PRAGMA query_only=ON;").is_err(){return Some(unavailable)}
+ let Ok(now)=SystemTime::now().duration_since(UNIX_EPOCH)else{return Some(unavailable)};
+ match read_local_counts(&c,now.as_secs()){Some((age,counts))=>Some(GithubLocal{service,age,counts:Some(counts)}),None=>Some(unavailable)}
+}
+fn github_line(g:GithubLocal,w:usize)->String{
+ let (label,color)=match(g.service,g.age) {
+  (GithubService::Stopped,_)=>("stopped","38;5;220"),
+  (GithubService::Running,Some(age))if age<=45=>("active","38;5;120"),
+  (GithubService::Running,_)=>("check activity","38;5;220"),
+  (GithubService::Unverified,Some(age))if age<=45=>("recent activity","38;5;250"),
+  _=>("unverified","38;5;220")
+ };
+ let detail=match g.counts {
+  Some(c)if w>=64=>format!(" | Queue {} Active {} Receipts {} Pending {} Review {}",c.queued,c.active,c.receipts,c.pending,c.review),
+  Some(c)if c.review>0=>format!(" H{} Q{} A{} R{} P{}",c.review,c.queued,c.active,c.receipts,c.pending),
+  Some(c)=>format!(" Q{} A{} R{} P{}",c.queued,c.active,c.receipts,c.pending),None=>String::new()
+ };
+ paint(&fit(&format!("GitHub {label}{detail}"),w),color)
+}
+
 pub fn frame_lines(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,standing:Option<bool>,role:ViewRole,notice:Notice)->Vec<String>{frame_lines_transport(d,cols,rows,frame,standing,role,notice,None)}
-fn frame_lines_transport(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,standing:Option<bool>,role:ViewRole,notice:Notice,transport:Option<TransportState>)->Vec<String>{
+fn frame_lines_transport(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,standing:Option<bool>,role:ViewRole,notice:Notice,transport:Option<TransportState>)->Vec<String>{frame_lines_github(d,cols,rows,frame,standing,role,notice,transport,None)}
+fn frame_lines_github(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,standing:Option<bool>,role:ViewRole,notice:Notice,transport:Option<TransportState>,github:Option<GithubLocal>)->Vec<String>{
  let w=cols.clamp(1,100); if w<24||rows<14{return vec![paint(&fit("ECLIPSE BRIDGE",w),"1;36"),fit("Expand terminal for live view",w)]}
  let mut out=vec![paint(&center("E C L I P S E",w),"1;38;5;51"),paint(&center("RUST  |  LIVE BRIDGE",w),"1;38;5;255")];
  let work=d.is_some_and(|x|x.status==Status::Working)||notice==Notice::Authorized;
  let extra=d.map_or(0,|x|usize::from(x.chatgpt.abandoned>0)+usize::from(x.gemini.abandoned>0));
- let h=rows.saturating_sub((if w<40{13}else{11})+usize::from(transport.is_some())+extra).clamp(2,10);
+ let h=rows.saturating_sub((if w<40{13}else{11})+usize::from(transport.is_some())+usize::from(github.is_some())+extra).clamp(2,10);
  let aw=w.min(86);let mut scene=Scene::new(aw,h,frame);scene.build(frame,work);
  for line in scene.lines(){out.push(format!("{}{}"," ".repeat((w-aw)/2),line))}
  out.push(paint(&center("GOOGLE DOCS  <->  TERMUX",w),"38;5;117"));
@@ -93,6 +194,7 @@ fn frame_lines_transport(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,sta
  else{out.push(paint("Loading worker status...","38;5;220"));}
  let policy=match standing{Some(true)=>"Saved command scope active",Some(false)=>"Local review mode",None=>"Live status view"};
  let event=match notice{Notice::Ready=>"Ready for work",Notice::Authorized=>"Next request authorized",Notice::Confirmed=>"Result confirmed",Notice::Waiting=>"Waiting for requests",Notice::Attention=>"Check connection or review"};
+ if let Some(g)=github{out.push(github_line(g,w));}
  out.push(paint(&fit(&format!("{policy} | {event}"),w),"38;5;120"));
  if let Some(t)=transport{out.push(paint(&fit(t.label(),w),if t==TransportState::Online{"38;5;120"}else{"38;5;220"}));}
  out.push(paint(&fit(match role{ViewRole::Worker if transport.is_some()=>"Ctrl+C: stop Bridge safely",ViewRole::Worker=>"Ctrl+C: stop worker safely",ViewRole::Viewer=>"Ctrl+C: close view only"},w),"38;5;250"));
@@ -111,9 +213,11 @@ impl LiveView{
    struct Restore;impl Drop for Restore{fn drop(&mut self){let _=write!(io::stdout(),"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");let _=io::stdout().flush();}}
    let _restore=Restore;let _=write!(io::stdout(),"\x1b[?1049h\x1b[?25l\x1b[?7l");let _=io::stdout().flush();
    let mut frame=0u64;let mut prior:Vec<String>=Vec::new();let mut last_size=(0usize,0usize);
+   let mut github=github_sample();let mut github_checked=std::time::Instant::now();
    while !halt.load(Ordering::Acquire){
     let (w,h)=dimensions();let state=match s.lock(){Ok(v)=>*v,Err(_)=>break};
-    let lines=frame_lines_transport(state.dashboard,w,h,frame,state.standing,role,state.notice,state.transport);
+    if github_checked.elapsed()>=Duration::from_secs(5){github=github_sample();github_checked=std::time::Instant::now();}
+    let lines=frame_lines_github(state.dashboard,w,h,frame,state.standing,role,state.notice,state.transport,github);
     let mut delta=String::new();if last_size!=(w,h){delta.push_str("\x1b[2J");prior.clear();last_size=(w,h)}
     for (i,line) in lines.iter().enumerate(){if prior.get(i)!=Some(line){delta.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K",i+1,line));}}
     for i in lines.len()..prior.len(){delta.push_str(&format!("\x1b[{};1H\x1b[K",i+1));}
@@ -140,5 +244,9 @@ mod tests{
  #[test]fn projected_bridge_animated_and_visible(){let a=frame_lines(Some(shape()),60,24,0,Some(true),ViewRole::Worker,Notice::Ready);let b=frame_lines(Some(shape()),60,24,17,Some(true),ViewRole::Worker,Notice::Ready);assert_ne!(a,b);assert!(a.join("").chars().any(|c|('⠀'..='⣿').contains(&c)));assert!(a.join("").contains("ChatGPT"));assert!(a.join("").contains("Gemini"));}
  #[test]fn abandoned_review_is_separate_from_completed(){let mut d=shape();d.chatgpt.abandoned=1;for w in [24,36,80]{let lines=frame_lines_transport(Some(d),w,24,7,Some(true),ViewRole::Worker,Notice::Waiting,Some(TransportState::Online));assert!(lines.join("").contains("Abandoned 1"));assert!(lines.iter().all(|x|strip(x).chars().count()<=w));}}
  #[test]fn managed_transport_status_visible_compact(){for w in [24,30,36,60,80]{let lines=frame_lines_transport(Some(shape()),w,24,7,Some(true),ViewRole::Worker,Notice::Waiting,Some(TransportState::Online));assert!(lines.join("").contains("HTTPS online"));assert!(lines.iter().all(|v|strip(v).chars().count()<=w));}}
+ #[test]fn github_runit_state_fails_closed(){let mut raw=[0u8;20];assert_eq!(runit_state(&raw),RunitState::Down);raw[12..16].copy_from_slice(&123u32.to_le_bytes());raw[19]=1;assert_eq!(runit_state(&raw),RunitState::Up(123));raw[19]=2;assert_eq!(runit_state(&raw),RunitState::Unknown);assert_eq!(runit_state(&raw[..19]),RunitState::Unknown);}
+ #[test]fn github_status_counts_slots_only_and_fails_on_bad_state(){let c=rusqlite::Connection::open_in_memory().unwrap();c.execute_batch("CREATE TABLE v3_control(singleton INTEGER,floor INTEGER);INSERT INTO v3_control VALUES(1,100);CREATE TABLE slots(slot INTEGER,request_id TEXT,generation INTEGER);CREATE TABLE requests(id TEXT,slot INTEGER,generation INTEGER,state TEXT);CREATE TABLE v3_payloads(id TEXT,published INTEGER);INSERT INTO slots VALUES(1,'a',1),(2,'b',1),(3,'c',1),(4,NULL,0);INSERT INTO requests VALUES('a',1,1,'queued'),('b',2,1,'complete'),('c',3,1,'uncertain'),('history',4,3,'complete');INSERT INTO v3_payloads VALUES('a',0),('b',1),('c',0),('history',1);").unwrap();let(age,k)=read_local_counts(&c,110).unwrap();assert_eq!(age,Some(10));assert_eq!(k,GithubCounts{queued:1,active:0,receipts:1,pending:0,review:1});assert_eq!(read_local_counts(&c,90).unwrap().0,None);c.execute("UPDATE requests SET state='bad' WHERE id='a'",[]).unwrap();assert!(read_local_counts(&c,110).is_none());}
+ #[test]fn github_status_never_implies_service_up_without_evidence(){let counts=GithubCounts{queued:1,active:0,receipts:0,pending:0,review:0};let local=GithubLocal{service:GithubService::Unverified,age:Some(5),counts:Some(counts)};assert!(strip(&github_line(local,80)).contains("recent activity"));assert!(!strip(&github_line(local,80)).contains("GitHub active"));let stale=GithubLocal{service:GithubService::Running,age:Some(200),counts:None};assert!(strip(&github_line(stale,80)).contains("check activity"));}
+ #[test]fn github_status_integrated_compact_and_redacted(){let g=GithubLocal{service:GithubService::Running,age:Some(3),counts:Some(GithubCounts{queued:1,active:2,receipts:1,pending:0,review:0})};for w in [24,30,36,60,80]{let lines=frame_lines_github(Some(shape()),w,24,7,Some(true),ViewRole::Worker,Notice::Waiting,Some(TransportState::Online),Some(g));assert!(lines.join("").contains("GitHub active"));assert!(lines.join("").contains("HTTPS online"));assert!(lines.len()<24);assert!(lines.iter().all(|v|strip(v).chars().count()<=w));let text=lines.join("\n");assert!(!text.contains("/root/")&&!text.contains("token")&&!text.contains("fingerprint"));}}
  #[test]fn mobile_and_wide_frames_fit_without_secrets(){for w in [24,30,36,40,60,80,120]{for h in [14,16,20,24,40]{let lines=frame_lines(Some(shape()),w,h,7,Some(true),ViewRole::Viewer,Notice::Confirmed);assert!(lines.len()<h);for line in &lines{assert!(strip(line).chars().count()<=w);}let s=lines.join("\n");assert!(!s.contains("/root/")&&!s.contains("token")&&!s.contains("fingerprint"));}}}
 }
