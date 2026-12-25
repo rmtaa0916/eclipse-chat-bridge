@@ -277,12 +277,15 @@ fn build(state:&Path)->Result<PathBuf,String>{
  lifecycle_probe(&repo,state,&bin.join("rustc"))?;
  println!("Running exact synthetic encrypted registered-only parity, existing owner authority, receipt, OAuth recovery and continuous tunnel checks on this tablet.");
  for (filter,min,label) in [
-  ("worker_poll::tests",1,"Active worker intake cadence and bounded backoff"),
+  ("worker_poll::tests",5,"Active worker intake cadence and bounded backoff"),
   ("timing_tests",1,"Worker timing and expiry checks"),
   ("encrypted_registered_only_exact_dispatch_and_negative_actions",1,"Restricted encrypted Git dispatch, negative broad requests and exact one-use receipts"),
   ("direct_registered_manual_and_standing_selectors_use_existing_exact_registry",1,"Existing exact registered owner authority"),
   ("https_and_docs_share_exact_registered_approval_permit_and_receipt",1,"Existing direct/Docs one-permit receipt and drain invariants"),
   ("status_reader_proves_exact_state_while_exclusive_worker_lock_is_held",1,"Existing lock-free exact status"),
+  ("prepermit",1,"No execution or replay after pre-permit refusal"),
+  ("production_receipts::",1,"Existing verified receipt publication and recovery"),
+  ("production_gate::",1,"Existing exact one-use execution gate"),
   ("auth::tests",11,"Shared OAuth rotation and recovery with synthetic credentials"),
  ]{run_gate(cargo().args(["test","--locked","--offline","--lib",filter]).args(["--","--test-threads=1"]),label,min)?;}
  let mut build=cargo();build.args(["build","--locked","--offline"]);for name in STAGED{build.arg("--bin").arg(name);}
