@@ -95,7 +95,7 @@ pub fn owner_command(mode:&str,root:&Path,routes_path:&Path,policy_path:&Path)->
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum TransportState{Off,Starting,Online,Reconnecting,Unavailable}
 impl TransportState{
- pub fn label(self)->&'static str{match self{Self::Off=>"HTTPS off | Docs ready",Self::Starting=>"HTTPS starting | Docs ready",Self::Online=>"HTTPS online | Docs ready",Self::Reconnecting=>"HTTPS reconnecting | Docs ready",Self::Unavailable=>"HTTPS unavailable | Docs ready"}}
+ pub fn label(self)->&'static str{match self{Self::Off=>"HTTPS off | Docs fallback",Self::Starting=>"HTTPS starting | Docs fallback",Self::Online=>"HTTPS online | Docs fallback",Self::Reconnecting=>"HTTPS reconnecting | Docs fallback",Self::Unavailable=>"HTTPS unavailable | Docs fallback"}}
  fn from(v:u8)->Self{match v{1=>Self::Starting,2=>Self::Online,3=>Self::Reconnecting,4=>Self::Unavailable,_=>Self::Off}}
 }
 fn classify(line:&[u8])->Option<TransportState>{
@@ -140,9 +140,9 @@ impl ManagedChild{
  fn stop(&mut self,grace:Duration){
   if matches!(self.child.try_wait(),Ok(None)){unsafe{libc::kill(self.child.id() as i32,libc::SIGTERM)};let until=Instant::now()+grace;
    while Instant::now()<until&&matches!(self.child.try_wait(),Ok(None)){thread::sleep(Duration::from_millis(50))}
-   if matches!(self.child.try_wait(),Ok(None)){let _=self.child.kill();}
+   if matches!(self.child.try_wait(),Ok(None)){let _=self.child.kill();let until=Instant::now()+Duration::from_secs(2);while Instant::now()<until&&matches!(self.child.try_wait(),Ok(None)){thread::sleep(Duration::from_millis(50))}}
   }
-  let _=self.child.wait();if let Some(r)=self.reader.take(){let _=r.join();}
+  if matches!(self.child.try_wait(),Ok(Some(_))){if let Some(r)=self.reader.take(){let _=r.join();}}else{eprintln!("Managed HTTPS child cleanup not confirmed; parent-death guard remains. Do not restart blindly.");self.reader.take();}
  }
 }
 impl Drop for ManagedChild{fn drop(&mut self){self.stop(Duration::from_secs(25));}}
@@ -190,5 +190,30 @@ pub fn child(args:&[String])->Result<(),String>{
  #[test]fn signed_binding_scope_and_expiry(){let k=key();let b=binding(&k);let s=sign(b.clone(),&k).unwrap();verify(&s,&b).unwrap();let mut c=b.clone();c.config_sha256="ef".repeat(32);assert!(verify(&s,&c).is_err());let mut c=b.clone();c.standing_expires_at=1;assert!(verify(&sign(c.clone(),&k).unwrap(),&c).is_err());let mut t=s;t.signature="00".repeat(64);assert!(verify(&t,&b).is_err());}
  #[test]fn disabled_by_missing_marker_and_revocation(){let p=std::env::temp_dir().canonicalize().unwrap().join(format!("eclipse-managed-marker-{}",std::process::id()));{use std::os::unix::fs::DirBuilderExt;std::fs::DirBuilder::new().mode(0o700).create(&p).unwrap();}let k=key();let b=binding(&k);assert!(!enabled(&p,&b).unwrap());let s=sign(b.clone(),&k).unwrap();private_new(&p.join(MARKER),&serde_json::to_vec(&s).unwrap()).unwrap();assert!(enabled(&p,&b).unwrap());assert!(private_new(&p.join(MARKER),b"new").is_err());private_new(&p.join(REVOKED),b"revoked\n").unwrap();assert!(!enabled(&p,&b).unwrap());std::fs::remove_dir_all(p).unwrap();}
  #[test]fn own_child_stop_and_no_unrelated_process(){let mut a=Command::new("/bin/sleep");a.arg("60");let mut child=ManagedChild::start(&mut a).unwrap();let mut other=Command::new("/bin/sleep").arg("60").spawn().unwrap();child.stop(Duration::from_millis(150));assert!(child.child.try_wait().unwrap().is_some());assert!(other.try_wait().unwrap().is_none());other.kill().unwrap();other.wait().unwrap();}
+ #[test]fn managed_death_fixture(){
+  if std::env::var_os("ECLIPSE_MANAGED_DEATH_FIXTURE").is_none(){return}
+  let mut cmd=Command::new("/bin/sleep");cmd.arg("60");let child=ManagedChild::start(&mut cmd).unwrap();
+  println!("MANAGED_FIXTURE_PID={}",child.child.id());io::stdout().flush().unwrap();
+  thread::sleep(Duration::from_secs(30));drop(child);
+ }
+ #[test]fn parent_death_cleans_only_owned_child(){
+  let exe=std::env::current_exe().unwrap();
+  let mut helper=Command::new(exe).args(["--exact","managed_transport::tests::managed_death_fixture","--nocapture"]).env("ECLIPSE_MANAGED_DEATH_FIXTURE","1").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+  let output=helper.stdout.take().unwrap();let(tx,rx)=std::sync::mpsc::sync_channel(1);
+  let r=thread::spawn(move||{for line in io::BufReader::new(output).lines().map_while(Result::ok){if let Some(v)=line.strip_prefix("MANAGED_FIXTURE_PID="){if let Ok(pid)=v.parse::<u32>(){let _=tx.send(pid);break}}}});
+  let pid=match rx.recv_timeout(Duration::from_secs(5)){Ok(v)=>v,Err(e)=>{let _=helper.kill();let _=helper.wait();let _=r.join();panic!("Managed child fixture unavailable: {e}")}};
+  helper.kill().unwrap();helper.wait().unwrap();let _=r.join();
+  let until=Instant::now()+Duration::from_secs(3);loop{
+   let alive=std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s|s.rsplit_once(") ").map(|(_,tail)|!tail.starts_with('Z')&&!tail.starts_with('X'))).unwrap_or(false);
+   if !alive{break}if Instant::now()>=until{panic!("Managed child survived parent-death signal")}thread::sleep(Duration::from_millis(50));
+  }
+ }
+ #[test]fn duplicate_discovery_owner_lock_refused(){
+  let p=std::env::temp_dir().canonicalize().unwrap().join(format!("eclipse-managed-lock-{}",std::process::id()));
+  {use std::os::unix::fs::DirBuilderExt;std::fs::DirBuilder::new().mode(0o700).create(&p).unwrap();}
+  let state=p.join("state");let server="ab".repeat(32);PublisherState::initialize(&state,"synthetic-discovery-doc",&server).unwrap();
+  let one=PublisherState::open(&state,"synthetic-discovery-doc",&server).unwrap();assert!(PublisherState::open(&state,"synthetic-discovery-doc",&server).is_err());drop(one);
+  drop(PublisherState::open(&state,"synthetic-discovery-doc",&server).unwrap());std::fs::remove_dir_all(p).unwrap();
+ }
  #[test]fn bounded_status_labels(){assert!(classify(b"signed_tunnel_available; generation=4")==Some(TransportState::Online));assert!(classify(b"owned_tunnel_closed; bounded reconnect")==Some(TransportState::Reconnecting));assert!(classify(b"https://other.invalid")==None);assert!(classify(b"MANAGED_TRANSPORT=STOPPED")==Some(TransportState::Off));}
 }
