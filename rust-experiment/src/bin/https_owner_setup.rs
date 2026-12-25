@@ -40,7 +40,15 @@ fn run()->Result<(),String>{
  let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&config).map_err(|_|"Private discovery config refused")?;
  f.write_all(&bytes).and_then(|_|f.sync_all()).map_err(|_|"Private discovery config write refused")?;
  File::open(state).and_then(|f|f.sync_all()).map_err(|_|"Private state sync refused")?;
- let report=format!("HTTPS_ADAPTER_PREPARED\nServer public key: {public}\nDiscovery owner public key: {pin}\nNo tunnel or worker activation performed.\n");
+ // The owner policy contains only registered scope digests/alias and public
+ // client keys; it is generated locally above, not an arbitrary secret file.
+ let scope_bytes=tunnel_discovery_state::read_private(&ingress_root.join("owner.json"),8192).map_err(|_|"Public scope descriptor refused")?;
+ let scope:serde_json::Value=serde_json::from_slice(&scope_bytes).map_err(|_|"Public scope encoding refused")?;
+ let public_report=serde_json::to_vec(&serde_json::json!({"server_public_key":public,"discovery_owner_public_key":pin,"scope":scope})).map_err(|_|"Public report encoding refused")?;
+ let mut output=OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(state.join("public-setup.json")).map_err(|_|"Public setup report refused")?;
+ output.write_all(&public_report).and_then(|_|output.sync_all()).map_err(|_|"Public setup report write refused")?;
+ File::open(state).and_then(|f|f.sync_all()).map_err(|_|"Private state sync refused")?;
+ let report=format!("HTTPS_ADAPTER_PREPARED\nPublic setup descriptor: {}\nNo tunnel or worker activation performed.\n",std::str::from_utf8(&public_report).map_err(|_|"Public report refused")?);
  print!("{report}");
  let helper=PathBuf::from("/data/data/com.termux/files/usr/bin/termux-clipboard-set");
  if helper.is_file(){use std::process::{Command,Stdio};use std::time::{Instant,Duration};if let Ok(mut c)=Command::new(helper).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(){
