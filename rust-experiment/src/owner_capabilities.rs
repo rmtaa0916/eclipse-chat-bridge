@@ -132,8 +132,6 @@ impl CapabilityAdmission{
   }
  }
  pub fn policy_expires_at(&self)->u64{self.policy_expiry}
- /// Only authenticated reusable tool admissions carry this deterministic plan.
- /// It is not an execution permit; all mandatory checks remain outstanding.
  pub fn tool_plan(&self)->Option<&crate::capability_tool_adapters::ToolPlan>{self.tool_plan.as_ref()}
  pub(crate) fn credential_ref(&self)->Option<&crate::provider_credential_scope::CredentialRef>{let plan=self.tool_plan.as_ref()?;match &self.rule.class{CapabilityClass::ReviewedTool{credentials,..}=>credentials.selected(plan.category),_=>None}}
 }
@@ -157,7 +155,7 @@ impl CapabilityPolicy{
   if plan.schema_version!=1||!(1..=168).contains(&plan.duration_hours){return Err(Error::Invalid)}
   let n=now()?;let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+plan.duration_hours*3600,rules:plan.rules};
   Self::validate(&p,routes,roots,n)?;
-  for r in &p.rules{if let CapabilityClass::ReviewedTool{scope,credentials}=&r.class{for label in credentials.review_for(scope,n).map_err(|_|Error::Scope)?{println!("Reviewed provider: {label}");}}}
+  for r in &p.rules{if let CapabilityClass::ReviewedTool{scope,credentials}=&r.class{if scope.execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel{println!("Trusted project/tool execution runs with the device user's access; it is not a filesystem sandbox.");}for label in credentials.review_for(scope,n).map_err(|_|Error::Scope)?{println!("Reviewed provider: {label}");}}}
   let raw=serde_json::to_vec(&p).map_err(|_|Error::Invalid)?;let digest=sha(&raw);if raw.len()>MAX_POLICY{return Err(Error::Invalid)}
   let parent=destination.parent().ok_or(Error::Scope)?;let m=fs::symlink_metadata(parent).map_err(|_|Error::Scope)?;
   if !destination.is_absolute()||!parent.is_dir()||parent.canonicalize().map_err(|_|Error::Scope)?!=parent||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700{return Err(Error::Scope)}
@@ -190,11 +188,19 @@ impl CapabilityPolicy{
   Self::validate(&self.policy,routes,roots,now()?)?;
   Ok(self.policy.rules.iter().filter(|r|matches!(r.class,CapabilityClass::NativeRead{..}|CapabilityClass::NativeList{..}|CapabilityClass::NativeCreateNew{..})).map(|r|(r.provider.clone(),r.root_alias.clone(),r.capability_id.clone())).collect())
  }
+ pub(crate) fn reviewed_tool_bindings(&self,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<Vec<(String,String,String)>>{
+  self.check_revoked()?;if sha(&local_private_bytes(&self.path,MAX_POLICY).map_err(|_|Error::Revoked)?)!=self.digest{return Err(Error::Revoked)}Self::validate(&self.policy,routes,roots,now()?)?;
+  Ok(self.policy.rules.iter().filter(|r|matches!(&r.class,CapabilityClass::ReviewedTool{scope,..}if scope.execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel)).map(|r|(r.provider.clone(),r.root_alias.clone(),r.capability_id.clone())).collect())
+ }
  pub(crate) fn authorize_native_extended(&self,r:&crate::protocol::extended::ExtendedRequest,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<CapabilityAdmission>{
   let crate::protocol::extended::ExtendedAction::RunCapability{capability_json}=&r.action else{return Err(Error::Scope)};
   let request=CapabilityRequest::parse(capability_json.as_bytes())?;
   let approved=self.authorize(r.protocol,&request,routes,roots)?;
   if approved.fingerprint()!=r.fingerprint||request.id!=r.id||approved.native_action().is_none(){return Err(Error::Scope)}Ok(approved)
+ }
+ pub(crate) fn authorize_tool_extended(&self,r:&crate::protocol::extended::ExtendedRequest,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<CapabilityAdmission>{
+  let crate::protocol::extended::ExtendedAction::RunCapability{capability_json}=&r.action else{return Err(Error::Scope)};
+  let request=CapabilityRequest::parse(capability_json.as_bytes())?;let approved=self.authorize(r.protocol,&request,routes,roots)?;if approved.fingerprint()!=r.fingerprint||request.id!=r.id||approved.tool_plan().is_none(){return Err(Error::Scope)}Ok(approved)
  }
  fn check_revoked(&self)->R<()>{
   let path=self.path.parent().ok_or(Error::Scope)?.join(format!("capability-revoked-{}",self.digest));
@@ -231,7 +237,7 @@ impl CapabilityPolicy{
   let write=|p:&Path,raw:&[u8]|OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).unwrap().write_all(raw).unwrap();
   let profile="a".repeat(64);let rp=base.join("roots.json");write(&rp,&serde_json::to_vec(&serde_json::json!({"schema_version":1,"roots":[{"alias":"project-fixture","path":root,"virtual_root":"/root/projects/project","profile_digests":[profile.clone()]}]})).unwrap());
   let roots=RootPolicy::load_private(&rp).unwrap();let routes=LocalReviewRoutes::new("synthetic-tool-chat-doc","synthetic-tool-gemini-doc").unwrap();let n=now().unwrap();
-  let scope=ToolScope{root_alias:"project-fixture".into(),profile_digest:profile,categories:[ToolCategory::GitHistory].into_iter().collect(),git_destination:None,clasp_destination:None,build_tasks:BTreeSet::new()};
+  let scope=ToolScope{execution_boundary:crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel,build_checkpoints:BTreeSet::new(),root_alias:"project-fixture".into(),profile_digest:profile,categories:[ToolCategory::GitHistory].into_iter().collect(),git_destination:None,clasp_destination:None,build_tasks:BTreeSet::new()};
   let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+300,rules:vec![CapabilityRule{capability_id:"reviewed-tool".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),class:CapabilityClass::ReviewedTool{scope,credentials:Default::default()}}]};
   let file=base.join("capabilities.json");let raw=serde_json::to_vec(&p).unwrap();write(&file,&raw);let digest=sha(&raw);let policy=CapabilityPolicy::load(&file,&digest,&routes,&roots).unwrap();
   let mut req=CapabilityRequest{schema_version:1,id:"auto-tool-first".into(),provider:"chatgpt".into(),root_alias:"project-fixture".into(),policy_sha256:digest,capability_id:"reviewed-tool".into(),issued_at:n,expires_at:n+60,action:CapabilityAction::ReviewedTool{operation:ToolOperation::GitHead{}}};
