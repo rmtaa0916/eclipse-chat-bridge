@@ -28,6 +28,11 @@ impl Pin{
     fn open(&self)->Result<NativeRoot,Error>{
         NativeRoot::open(&self.physical,RootIdentity{device:self.dev,inode:self.ino,uid:self.uid}).map_err(|_|Error::Scope)
     }
+    fn open_private(&self)->Result<NativeRoot,Error>{
+        let m=fs::symlink_metadata(&self.physical).map_err(|_|Error::Policy)?;
+        if !m.is_dir()||m.mode()&0o777!=0o700||(m.dev(),m.ino(),m.uid())!=(self.dev,self.ino,self.uid){return Err(Error::Policy)}
+        self.open()
+    }
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,8 +124,8 @@ impl Adapter{
         // Both private IPC and journal directories are native identity-pinned.
         // They may not contain the signing key or policy.
         if [policy_path,key_path].iter().any(|p|p.starts_with(&policy.journal.physical)||p.starts_with(&policy.ipc.physical)){return Err(Error::Policy)}
-        let journal=policy.journal.open()?;
-        let ipc=policy.ipc.open()?;
+        let journal=policy.journal.open_private()?;
+        let ipc=policy.ipc.open_private()?;
         Ok(Self{policy,policy_digest:expected_policy_digest.into(),journal,ipc,receipt_key:key})
     }
     fn existing(&self,g:&Grant,receipt_name:&str)->Result<SignedReceipt,Error>{
@@ -179,10 +184,10 @@ impl Adapter{
     pub fn drain_once(&self)->Result<DrainReport,Error>{
         let (entries,truncated)=self.ipc.list("").map_err(|_|Error::Scope)?;
         let mut report=DrainReport{limit_reached:truncated,..Default::default()};
+        let mut work=0;
         for entry in entries{
             let Some(digest)=entry.strip_prefix("request-").and_then(|s|s.strip_suffix(".json"))else{continue};
             if !wire::hex_valid(digest,32){continue}
-            if report.scanned>=MAX_DRAIN{report.limit_reached=true;break}
             report.scanned+=1;
             let raw=match self.ipc.read_text(&entry,wire::MAX_ENVELOPE){Ok(v)=>v,Err(_)=>{report.refused+=1;continue}};
             if wire::hash(&raw)!=digest{report.refused+=1;continue}
@@ -194,6 +199,8 @@ impl Adapter{
                 else{report.held+=1}
                 continue
             }
+            if work>=MAX_DRAIN{report.limit_reached=true;break}
+            work+=1;
             match self.dispatch(&raw){
                 Ok(receipt)=>{
                     let bytes=serde_json::to_vec(&receipt).map_err(|_|Error::Held)?;
