@@ -314,6 +314,10 @@ impl Ingress{
  /// existing registered selector bindings and client identities; add only
  /// already owner-enrolled native capability IDs/root pairs and exact policy SHA.
  pub fn preview_capability_scope(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{self.preview_capability_scope_at(registry,capabilities,issuer,now()?)}
+ pub fn validate_capability_scope_preview(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,preview:&serde_json::Value)->R<()>{
+ let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+ if self.preview_capability_scope_at(registry,capabilities,issuer,owner.issued_at)?!=*preview{return Err(Error::Conflict)}Ok(())
+ }
  fn preview_capability_scope_at(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,n:u64)->R<serde_json::Value>{
   if n>now()?||now()?.saturating_sub(n)>600{return Err(Error::Expired)}
   capabilities.verify_native_transport(issuer,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
