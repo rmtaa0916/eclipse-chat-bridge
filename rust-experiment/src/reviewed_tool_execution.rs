@@ -32,21 +32,29 @@ impl PreflightKind{pub(crate) fn command(self)->(&'static str,Vec<String>){let a
 /// distinct unavailable route here. Additional write/build/deploy witnesses
 /// require implementation before their categories can be admitted.
 pub(crate) fn supports(admission:&CapabilityAdmission)->bool{let Some(p)=admission.tool_plan()else{return false};if !p.checks.contains(&RequiredCheck::TrustedUserLevelBoundary)||p.checks.contains(&RequiredCheck::ExecutionIsolation){return false}
- let CapabilityAction::ReviewedTool{operation}=&admission.request().action else{return matches!(admission.request().action,CapabilityAction::TrustedRustArtifact{..})&&p.category==crate::capability_tool_adapters::ToolCategory::TrustedRustArtifact};
+ let CapabilityAction::ReviewedTool{operation}=&admission.request().action else{return matches!(admission.request().action,CapabilityAction::TrustedRustArtifact{..})&&p.category==crate::capability_tool_adapters::ToolCategory::TrustedRustArtifact||matches!(admission.request().action,CapabilityAction::ReviewedCheckpointBuild{..})&&p.category==crate::capability_tool_adapters::ToolCategory::ReviewedCheckpointBuild};
  matches!(operation,ToolOperation::GitHead{}|ToolOperation::GitStatus{}|ToolOperation::GitLog{..}|ToolOperation::GitDiffStat{..}|ToolOperation::GitStage{..}|ToolOperation::GitCommit{..}|ToolOperation::GitFetch{}|ToolOperation::ClaspStatus{}|ToolOperation::ClaspDeployments{})}
-struct LocalReady{request:ToolRequest,plan_digest:String,binding:String,scope:String,cwd:File,env:BTreeMap<String,String>,config_sha:String,credentials:Option<(OwnerCredentialScope,CredentialInvocation)>,post_commit:Option<(String,String)>,prepared_at:Instant}
+struct LocalReady{request:ToolRequest,plan_digest:String,binding:String,scope:String,cwd:File,env:BTreeMap<String,String>,config_sha:String,credentials:Option<(OwnerCredentialScope,CredentialInvocation)>,post_commit:Option<(String,String)>,checkpoint:Option<crate::checkpoint_guard::CheckedCheckpoint>,checkpoint_receipt:Option<serde_json::Value>,prepared_at:Instant}
 fn ready(admission:&CapabilityAdmission,runner:&ProfileRunner,policy:&RootPolicy)->R<LocalReady>{
  if !supports(admission){return Err(Error::Unsupported)}let p=admission.tool_plan().ok_or(Error::Unsupported)?;let plan_digest=p.fingerprint().map_err(|_|Error::Approval)?;let mut req=p.profile_request().map_err(|_|Error::Approval)?;
  runner.verify_reviewed_tool_hash(&p.tool).map_err(|_|Error::Profile)?;
  let (scope,cwd)=runner.production_recipe_scope(policy,&p.root_alias,&req).map_err(|_|Error::Profile)?;
  let mut env=if p.tool=="git"{git_env()}else{BTreeMap::new()};let mut credentials=None;
  if let Some(reference)=admission.credential_ref(){let c=OwnerCredentialScope::load(&reference.path,&reference.sha256).map_err(|_|Error::Approval)?;let inv=c.prepare_admission(admission,runner).map_err(|_|Error::Approval)?;req.args=inv.args().to_vec();req.fingerprint().map_err(|_|Error::Profile)?;env.extend(inv.env().clone());credentials=Some((c,inv))}
- let config_sha=verify_checks(admission,p,runner,&cwd,&env,credentials.as_ref(),true)?;
+ let mut checkpoint=None;let mut checkpoint_receipt=None;
+ for check in &p.checks{if let RequiredCheck::ReviewedCheckpointBuild{manifest_file,manifest_sha256,lock_file,guard_artifact_sha256,task}=check{
+  let cp=crate::checkpoint_guard::CheckpointManifest::read_owner_manifest(manifest_file,manifest_sha256).map_err(|_|Error::Root)?;
+  if cp.profile_digest()!=runner.profile_digest()||cp.task_request(&p.id,task).map_err(|_|Error::Root)?!=req{return Err(Error::Conflict)}
+  let raw=cp.canonical_bytes().map_err(|_|Error::Root)?;let value:serde_json::Value=serde_json::from_slice(&raw).map_err(|_|Error::Root)?;if value["reviewed_guard_artifact_sha256"]!=*guard_artifact_sha256{return Err(Error::Conflict)}
+  checkpoint_receipt=Some(serde_json::json!({"verified_checkpoint_sha256":manifest_sha256,"declared_source_commit":value["declared_source_commit"],"declared_source_commit_independently_verified":false,"task":task}));
+  checkpoint=Some(cp.lock_and_verify_task(lock_file,task).map_err(|_|Error::Root)?);
+ }}
+ let config_sha=verify_checks(admission,p,runner,&cwd,&env,credentials.as_ref(),checkpoint.as_ref(),true)?;
  let cred=credentials.as_ref().map(|(_,v)|v.binding_digest()).unwrap_or("-");
  let binding=sha(&serde_json::to_vec(&("eclipse-trusted-tool-runtime-v1",admission.fingerprint(),&plan_digest,cred,&scope,&req,&env,&config_sha)).map_err(|_|Error::Approval)?);
- let post_commit=match &admission.request().action{CapabilityAction::ReviewedTool{operation:ToolOperation::GitCommit{expected_head,expected_index_tree,..}}=>Some((expected_head.clone(),expected_index_tree.clone())),_=>None};Ok(LocalReady{request:req,plan_digest,binding,scope,cwd,env,config_sha,credentials,post_commit,prepared_at:Instant::now()})
+ let post_commit=match &admission.request().action{CapabilityAction::ReviewedTool{operation:ToolOperation::GitCommit{expected_head,expected_index_tree,..}}=>Some((expected_head.clone(),expected_index_tree.clone())),_=>None};Ok(LocalReady{request:req,plan_digest,binding,scope,cwd,env,config_sha,credentials,post_commit,checkpoint,checkpoint_receipt,prepared_at:Instant::now()})
 }
-fn verify_checks(admission:&CapabilityAdmission,plan:&ToolPlan,runner:&ProfileRunner,cwd:&File,env:&BTreeMap<String,String>,credentials:Option<&(OwnerCredentialScope,CredentialInvocation)>,initial:bool)->R<String>{
+fn verify_checks(admission:&CapabilityAdmission,plan:&ToolPlan,runner:&ProfileRunner,cwd:&File,env:&BTreeMap<String,String>,credentials:Option<&(OwnerCredentialScope,CredentialInvocation)>,checkpoint:Option<&crate::checkpoint_guard::CheckedCheckpoint>,initial:bool)->R<String>{
  let mut config=if plan.tool=="git"{ordinary_git(cwd)?}else{String::new()};for check in &plan.checks{match check{
  RequiredCheck::ProfileToolIdentity=>runner.verify_reviewed_tool_hash(&plan.tool).map_err(|_|Error::Profile)?,
  RequiredCheck::RootIdentity|RequiredCheck::OwnerGrantAndExpiry|RequiredCheck::TrustedUserLevelBoundary=>{},
@@ -56,6 +64,7 @@ fn verify_checks(admission:&CapabilityAdmission,plan:&ToolPlan,runner:&ProfileRu
  RequiredCheck::SafeGitStagePaths{paths}=>safe_stage(cwd,paths)?,
  RequiredCheck::ExactIndexTree{oid:want}=>{let g=open_child(cwd,".git",true)?;let index=read_file(&g,"index",16*1024*1024)?;if crate::trusted_git_index::exact_index_tree(&index).map_err(|_|Error::Root)?!=*want{return Err(Error::Conflict)}},
  RequiredCheck::ApprovedGitHttpsDestination{..}=>{let(_,inv)=credentials.ok_or(Error::Approval)?;let account=inv.account_check().ok_or(Error::Approval)?;if initial{let who=runner.reviewed_tool_preflight(cwd,PreflightKind::GitHubAccount,env).map_err(|_|Error::Profile)?;if !account.matches_login(&who){return Err(Error::Approval)}}},
+ RequiredCheck::ReviewedCheckpointBuild{manifest_sha256,..}=>{let checked=checkpoint.ok_or(Error::Approval)?;checked.verify_pinned_cwd(cwd).map_err(|_|Error::Root)?;config=manifest_sha256.clone();},
  RequiredCheck::TrustedRustArtifactIdentity{artifact_path,artifact_sha256,source_sha256}=>{runner.verify_trusted_rust_artifact(&plan.tool,artifact_path,artifact_sha256).map_err(|_|Error::Profile)?;config=sha(format!("{artifact_sha256}\n{source_sha256}").as_bytes());},
  RequiredCheck::SafeArtifactPaths{paths}=>safe_stage(cwd,paths)?,
  RequiredCheck::ClaspLocalScriptBinding{script_id,dialect}=>{if credentials.is_none(){return Err(Error::Approval)}config=clasp_binding(cwd,script_id)?;if initial{let v=runner.reviewed_tool_preflight(cwd,PreflightKind::ClaspVersion,&BTreeMap::new()).map_err(|_|Error::Profile)?;let major=v.trim_start_matches('v').split('.').next().unwrap_or("");if major!=match dialect{crate::capability_tool_adapters::ClaspDialect::V2=>"2",crate::capability_tool_adapters::ClaspDialect::V3=>"3"}{return Err(Error::Profile)}}},
@@ -65,7 +74,7 @@ fn verify_checks(admission:&CapabilityAdmission,plan:&ToolPlan,runner:&ProfileRu
 }
 /// Read-only preflight before standing queue enrollment. Never starts a
 /// mutating git/clasp command or creates a grant.
-pub(crate) fn candidate(admission:&CapabilityAdmission,runner:&ProfileRunner,policy:&RootPolicy)->R<()>{ready(admission,runner,policy).map(|_|())}
+pub(crate) fn candidate(admission:&CapabilityAdmission,runner:&ProfileRunner,policy:&RootPolicy)->R<()>{if !supports(admission){return Err(Error::Unsupported)}let p=admission.tool_plan().ok_or(Error::Unsupported)?;if p.category==crate::capability_tool_adapters::ToolCategory::ReviewedCheckpointBuild{runner.verify_reviewed_tool_hash(&p.tool).map_err(|_|Error::Profile)?;let request=p.profile_request().map_err(|_|Error::Approval)?;runner.production_recipe_scope(policy,&p.root_alias,&request).map_err(|_|Error::Profile)?;return Ok(())}ready(admission,runner,policy).map(|_|())}
 pub(crate) struct PreparedReviewedTool{runner:ProfileRunner,local:LocalReady,policy:RootPolicy,capabilities:CapabilityPolicy,grant:String,expires:u64,doc:String}
 impl PreparedReviewedTool{
  pub(crate) fn prepare(proof:&BackgroundProof,routes:&LocalReviewRoutes,policy:&RootPolicy,capabilities:&CapabilityPolicy,mut runner:ProfileRunner)->R<Self>{
@@ -76,20 +85,20 @@ impl PreparedReviewedTool{
   if runner.approve_production_recipe(&grant,&local.request,expires,&local.binding,&local.scope,cwd).is_err(){runner.verify_scoped_recipe_approved(&doc,&grant,&local.request,&local.binding,&local.scope,expires).map_err(|_|Error::Approval)?}
   Ok(Self{runner,local,policy:policy.clone(),capabilities:capabilities.clone(),grant,expires,doc})
  }
- pub(crate) fn binding(&self)->&str{&self.local.binding}pub(crate) fn scope(&self)->&str{&self.local.scope}pub(crate) fn plan_digest(&self)->&str{&self.local.plan_digest}pub(crate) fn profile_digest(&self)->&str{&self.local.request.profile_digest}
+ pub(crate) fn binding(&self)->&str{&self.local.binding}pub(crate) fn scope(&self)->&str{&self.local.scope}pub(crate) fn plan_digest(&self)->&str{&self.local.plan_digest}pub(crate) fn profile_digest(&self)->&str{&self.local.request.profile_digest}pub(crate) fn checkpoint_receipt(&self)->Option<&serde_json::Value>{self.local.checkpoint_receipt.as_ref()}
  pub(crate) fn recheck(&self,proof:&BackgroundProof,routes:&LocalReviewRoutes)->R<()>{
   if self.local.prepared_at.elapsed().as_secs()>30||proof.grant_id()!=self.grant||proof.expires_at()!=self.expires||proof.doc_id()!=self.doc{return Err(Error::PreparedExpired)}
   let a=self.capabilities.authorize_tool_extended(proof.request(),routes,&self.policy).map_err(|_|Error::Approval)?;let p=a.tool_plan().ok_or(Error::Approval)?;
   if p.fingerprint().map_err(|_|Error::Approval)?!=self.local.plan_digest{return Err(Error::Conflict)}
   let (s,cwd)=self.runner.production_recipe_scope(&self.policy,proof.root_alias(),&self.local.request).map_err(|_|Error::Profile)?;if s!=self.local.scope{return Err(Error::Conflict)}
   let before=self.local.cwd.metadata().map_err(|_|Error::Root)?;let after=cwd.metadata().map_err(|_|Error::Root)?;if (before.dev(),before.ino())!=(after.dev(),after.ino()){return Err(Error::Root)}
-  if verify_checks(&a,p,&self.runner,&cwd,&self.local.env,self.local.credentials.as_ref(),false)?!=self.local.config_sha{return Err(Error::Conflict)}
+  if verify_checks(&a,p,&self.runner,&cwd,&self.local.env,self.local.credentials.as_ref(),self.local.checkpoint.as_ref(),false)?!=self.local.config_sha{return Err(Error::Conflict)}
   self.runner.verify_scoped_recipe_approved(&self.doc,&self.grant,&self.local.request,&self.local.binding,&self.local.scope,self.expires).map_err(|_|Error::Approval)
  }
  pub(crate) fn execute(mut self,permit:crate::production_dispatch::ReviewedToolRunPermit)->R<ToolReceipt>{
   let post_cwd=self.local.cwd.try_clone().map_err(|_|Error::Root)?;let x=self.runner.execute_production_reviewed_tool(permit,&self.doc,&self.grant,&self.local.request,&self.local.binding,&self.local.scope,self.local.cwd,&self.local.env).map_err(|_|Error::Held)?;
   let terminal=self.runner.verify_scoped_recipe_terminal(&self.doc,&self.grant,&self.local.request,&self.local.binding,&self.local.scope).map_err(|_|Error::Held)?;
-  if x!=terminal||x.cleanup_incomplete||x.stop==Stop::SupervisionError{return Err(Error::Held)}if let Some((head,tree))=self.local.post_commit{if x.stop!=Stop::Completed{return Err(Error::Held)}if x.exit_code==Some(0){let parent=self.runner.reviewed_tool_preflight(&post_cwd,PreflightKind::GitHeadParent,&self.local.env).map_err(|_|Error::Held)?;let actual_tree=self.runner.reviewed_tool_preflight(&post_cwd,PreflightKind::GitHeadTree,&self.local.env).map_err(|_|Error::Held)?;if parent!=head||actual_tree!=tree{return Err(Error::Held)}}}Ok(x)
+  if x!=terminal||x.cleanup_incomplete||x.stop==Stop::SupervisionError{return Err(Error::Held)}if let Some(checked)=&self.local.checkpoint{checked.verify_after().map_err(|_|Error::Held)?;}if let Some((head,tree))=self.local.post_commit{if x.stop!=Stop::Completed{return Err(Error::Held)}if x.exit_code==Some(0){let parent=self.runner.reviewed_tool_preflight(&post_cwd,PreflightKind::GitHeadParent,&self.local.env).map_err(|_|Error::Held)?;let actual_tree=self.runner.reviewed_tool_preflight(&post_cwd,PreflightKind::GitHeadTree,&self.local.env).map_err(|_|Error::Held)?;if parent!=head||actual_tree!=tree{return Err(Error::Held)}}}Ok(x)
  }
 }
 #[cfg(test)]mod tests{use super::*;
