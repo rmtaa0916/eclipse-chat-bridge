@@ -45,7 +45,10 @@ pub fn exchange(setup_path:&Path,key_path:&Path,signed_input_path:&Path,operatio
  let server_public=field(&setup,"server_public_key")?.to_owned();
  let owner_public=field(&setup,"discovery_owner_public_key")?;
  let raw=read(signed_input_path,MAX_REQUEST_PLAINTEXT)?;
- let envelope:Envelope=serde_json::from_slice(&raw).map_err(|_|"Signed request envelope refused")?;
+ let envelope:Envelope=match serde_json::from_slice(&raw){Ok(v)=>v,Err(_)=>{
+  if operation!=SecureOperation::Status{return Err("Delivery acknowledgment is status-only".into())}
+  let a:crate::https_ingress::DeliveryAckEnvelope=serde_json::from_slice(&raw).map_err(|_|"Signed request envelope refused")?;a.envelope
+ }};
  let payload:Value=serde_json::from_str(&envelope.payload_json).map_err(|_|"Signed request payload refused")?;
  let provider=field(&payload,"provider")?;
  if !matches!(provider,"chatgpt"|"gemini"){return Err("Unknown provider".into())}
