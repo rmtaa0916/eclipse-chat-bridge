@@ -276,11 +276,38 @@ impl RegisteredRegistry{
  // Full byte verification is required in owner-local staging and execution.
  Ok((profile.clone(),root_digest))
  }
+ /// A fresh profile generation may preserve recipe semantics, never old
+ /// executable grants. Each provider retains its own exact prior selector.
+ /// Historical files remain untouched; owner separately verifies new binaries.
+ pub fn verify_coldwatch_successor_profile_refresh(&self,candidate:&Self,routes:&crate::production_review::LocalReviewRoutes,
+ old_policy:&crate::production_review::RootPolicy,new_policy:&crate::production_review::RootPolicy)->Result<(String,String)>{
+  self.exact_live(routes,old_policy)?;candidate.exact_live(routes,new_policy)?;
+  if candidate.file.expires_at>self.file.expires_at||self.file.rules.len()!=2||candidate.file.rules.len()!=self.file.rules.len()+COLDWATCH_SUCCESSOR_IDS.len()||candidate.digest==self.digest{return Err(Error::GrantMismatch)}
+  let mut map=std::collections::BTreeMap::new();let mut providers=std::collections::BTreeSet::new();let mut chat=None;
+  for old in &self.file.rules{
+   if old.recipe_id!="registered-git-version"||!providers.insert(old.provider.clone()){return Err(Error::GrantMismatch)}
+   let next=candidate.file.rules.iter().find(|r|r.provider==old.provider&&r.recipe_id==old.recipe_id).ok_or(Error::GrantMismatch)?;
+   if next.root_alias!=old.root_alias||next.standing!=old.standing||map.insert(old.profile_digest.clone(),next.profile_digest.clone()).is_some(){return Err(Error::GrantMismatch)}
+   if next.profile_digest==old.profile_digest {if next!=old{return Err(Error::GrantMismatch)}}else if next.recipe_file==old.recipe_file||next.recipe_digest==old.recipe_digest{return Err(Error::GrantMismatch)}
+   let mut prior_recipe=old.load_recipe()?.initial;let next_recipe=next.load_recipe()?.initial;
+   prior_recipe.profile_digest=next.profile_digest.clone();if prior_recipe!=next_recipe{return Err(Error::GrantMismatch)}
+   if old.provider=="chatgpt"{chat=Some(next.profile_digest.clone())}
+  }
+  if !map.iter().any(|(a,b)|a!=b)||providers!=["chatgpt".to_owned(),"gemini".to_owned()].into_iter().collect(){return Err(Error::GrantMismatch)}
+  let profile=chat.ok_or(Error::GrantMismatch)?;let root_digest=old_policy.verify_coldwatch_profile_refresh_roots(new_policy,&map,&profile).map_err(|_|Error::GrantMismatch)?;
+  let mut checkpoint:Option<(PathBuf,String,PathBuf)>=None;
+  for id in COLDWATCH_SUCCESSOR_IDS{
+   let rule=candidate.file.rules.iter().find(|r|r.recipe_id==id).ok_or(Error::GrantMismatch)?;
+   if rule.profile_digest!=profile{return Err(Error::GrantMismatch)}
+   if let Some(c)=verify_successor_rule(rule,new_policy)?{let b=(c.manifest_file,c.manifest_sha256,c.lock_file);if checkpoint.as_ref().is_some_and(|old|old!=&b){return Err(Error::GrantMismatch)}checkpoint=Some(b);}
+  }
+  checkpoint.ok_or(Error::GrantMismatch)?;Ok((profile,root_digest))
+ }
  /// Select only either previously supported metadata migration or the exact
  /// two-root successor; this is structural validation, never authorization.
  pub(crate) fn generation_delta(&self,candidate:&Self,routes:&crate::production_review::LocalReviewRoutes,old_policy:&crate::production_review::RootPolicy,new_policy:&crate::production_review::RootPolicy)->Result<(String,Vec<&'static str>)>{
  if candidate.file.rules.len()==self.file.rules.len()+COLDWATCH_SUCCESSOR_IDS.len(){
-  let(_,root)=self.verify_coldwatch_successor(candidate,routes,old_policy,new_policy)?;
+  let(_,root)=if self.file.rules.iter().all(|r|candidate.file.rules.contains(r)){self.verify_coldwatch_successor(candidate,routes,old_policy,new_policy)?}else{self.verify_coldwatch_successor_profile_refresh(candidate,routes,old_policy,new_policy)?};
   return Ok((root,COLDWATCH_SUCCESSOR_IDS.to_vec()))
  }
  let profile=self.verify_additive_coldwatch(candidate,routes,old_policy,new_policy)?;

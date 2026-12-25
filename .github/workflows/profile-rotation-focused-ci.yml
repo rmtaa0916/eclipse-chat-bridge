@@ -1,0 +1,23 @@
+name: Scoped profile generation rotation checks
+on:
+  push:
+    branches: [experiment/profile-refresh-generation-20261225]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: |
+          cargo test --locked --lib profile_refresh
+          cargo test --locked --lib registered_selector_tests
+          cargo test --locked --lib generation
+          cargo check --locked --bins

@@ -83,6 +83,22 @@ impl RootPolicy{
   }
   Ok(sha(format!("coldwatch-successor-root-pair-v1\n{}\n{}",hashes[0],hashes[1]).as_bytes()))
  }
+ /// Structural profile rotation only: same pre-existing physical roots,
+ /// same provider-derived mapping, and exact two already reviewed additions.
+ /// Caller separately verifies executable identities and signed owner review.
+ pub(crate) fn verify_coldwatch_profile_refresh_roots(&self,candidate:&Self,mapping:&std::collections::BTreeMap<String,String>,chat:&str)->Result<String>{
+  let pairs=[("coldwatch-capture","/root/projects/cw-vendor-action-diagnostics-20261223"),("coldwatch-spatial","/root/projects/cw-stocked-spatial-source-20261224")];
+  if mapping.is_empty()||mapping.iter().any(|(a,b)|!digest_ok(a)||!digest_ok(b))||mapping.values().collect::<std::collections::BTreeSet<_>>().len()!=mapping.len()||self.roots.len().checked_add(2)!=Some(candidate.roots.len())||self.digest==candidate.digest{return Err(Error::Root)}
+  for previous in &self.roots{
+   previous.verify()?;let mut expected=previous.clone();
+   expected.profile_digests=previous.profile_digests.iter().map(|d|mapping.get(d).cloned().ok_or(Error::Root)).collect::<Result<Vec<_>>>()?;expected.profile_digests.sort();
+   let next=candidate.root(&previous.alias)?;next.verify()?;if &expected!=next{return Err(Error::Root)}
+  }
+  let mut hashes=Vec::new();
+  for(alias,path)in pairs{if self.roots.iter().any(|r|r.alias==alias){return Err(Error::Root)}let added=candidate.root(alias)?;
+   if added.path!=Path::new(path)||added.virtual_root!=path||added.profile_digests!=[chat.to_owned()]{return Err(Error::Root)}added.verify()?;hashes.push(added.digest()?);}
+  Ok(sha(serde_json::to_vec(&("coldwatch-profile-refresh-v1",mapping,hashes)).map_err(|_|Error::Root)?.as_slice()))
+ }
  /// Enumerate the existing owner-approved root aliases and profile digests
  /// for a local proposal-transport enrollment. No physical filesystem path
  /// or additional authorization is returned.

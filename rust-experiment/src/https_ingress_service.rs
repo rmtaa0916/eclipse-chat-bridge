@@ -49,6 +49,8 @@ impl IngressService{
    let registry=RegisteredRegistry::load(&self.registry_path,&self.routes,&self.policy).ok();
    let v=match self.ingress.authenticate_parity(registry.as_ref(),op,&e){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
    let state_value=|name:&str|serde_json::json!({"status":name,"id":v.request().id,"fingerprint":v.request().fingerprint});
+   let historical_profile=match v.historical_profile_status(&self.ingress){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
+   if historical_profile&&(op!=Operation::Status||delivery.is_some()){return denied(403,"authorization_refused")}
    let mut forced=None;
    if op==Operation::Submit{
     if let Some(generation)=self.generation.as_ref(){
@@ -66,7 +68,7 @@ impl IngressService{
    }
    let (mut code,mut state)=if let Some(f)=forced{f}else{
     let retired=if op==Operation::Status{self.generation.as_ref().map(|g|g.retained_status(&self.paths,&self.scope,&self.history,&self.ingress,&v)).transpose()}else{Ok(None)};
-    let value=match retired{Ok(Some(Some(state)))=>state,Err(_)=>state_value("review_required"),_=>production_controller::https_status(&self.paths,&self.routes,&self.scope,&self.history,&self.policy,&self.ingress,&v).unwrap_or_else(|_|state_value("review_required"))};
+    let value=match retired{Ok(Some(Some(state)))=>state,Err(_)=>state_value("review_required"),_ if historical_profile=>state_value("review_required"),_=>production_controller::https_status(&self.paths,&self.routes,&self.scope,&self.history,&self.policy,&self.ingress,&v).unwrap_or_else(|_|state_value("review_required"))};
     let code=match value["status"].as_str(){Some("busy")=>503,Some("review_required")=>409,_=>200};(code,value)
    };
    if let Some(ack)=delivery{
