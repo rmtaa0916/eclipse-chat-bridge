@@ -113,7 +113,7 @@ fn run()->Result<(),String>{
       let mut queue=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(q)=>q,Err(e)=>{eprintln!("Standing queue retry: {e:?}");continue}};
       let mut granted=false;for request in pending{
        let allowed=if matches!(request.action,eclipse_bridge_rust_experiment::protocol::extended::ExtendedAction::RunRegistered{..}){
-        match registry.as_ref(){Some(r)=>queue.approve_registered_standing(r,&request).map_err(|e|format!("Registered standing review refused: {e:?}"))?,None=>false}
+        match registry.as_ref(){Some(r)=>match queue.approve_registered_standing(r,&request){Ok(v)=>v,Err(e)=>{eprintln!("Registered standing review refused: {e:?}");false}},None=>false}
        }else{match standing.as_ref(){Some(authz)=>queue.approve_standing(authz,&request).map_err(|e|format!("Standing review refused: {e:?}"))?,None=>false}};
        if allowed{granted=true;break}
       }

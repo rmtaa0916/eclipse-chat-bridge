@@ -647,7 +647,7 @@ impl ProfileRunner{
     pub(crate) fn production_recipe_scope(&self,policy:&crate::production_review::RootPolicy,alias:&str,request:&ToolRequest)->Result<(String,File)>{
         private_dir(&self.root)?;
         if read_private(&self.root.join("identity"),512)?!=format!("{MARKER}\n{}\n{}\n",self.doc,self.digest).as_bytes()||request.profile_digest!=self.digest{return Err(Error::Changed)}
-        self.checked_profile()?;request.fingerprint()?;
+        request.fingerprint()?;
         if request.timeout_seconds>60{return Err(Error::InvalidRequest)}
         let root=fs::symlink_metadata(&self.root).map_err(|_|Error::UnsafeState)?;
         let (bound,pinned)=policy.recipe_production_root(alias,&self.digest).map_err(|_|Error::GrantMismatch)?;

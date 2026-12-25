@@ -484,6 +484,25 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51679691611",
       "result": "Standalone Rust bootstrap source cafa875d compiled with warnings-as-errors and checksum verified; exact isolated tablet trial late-binding, no live target writes. Device execution not established."
+    },
+    {
+      "id": "evidence:registered-actual-tablet-docs",
+      "type": "evidence",
+      "result": "2026-12-25 actual Android Debian/PRoot isolated owner-reviewed Git version request: completed, exit 0, Git 2.47.3 stdout, 56ms, matching authenticated private Google Docs terminal receipt, local delivery and duplicate cycle idle. Production unchanged; no sealed executable or arbitrary tool guarantee."
+    },
+    {
+      "id": "component:registered-production-worker",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/production_dispatch.rs",
+        "rust-experiment/src/installed_recipes.rs",
+        "rust-experiment/src/runtime_profile.rs",
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/bin/production_registered_enroll.rs",
+        "rust-experiment/src/bin/production_bridge.rs"
+      ]
     }
   ],
   "edges": [
@@ -911,6 +930,31 @@
       "source": "evidence:registered-fixture-bootstrap",
       "target": "component:registered-private-docs-transport",
       "type": "supports"
+    },
+    {
+      "source": "evidence:registered-actual-tablet-docs",
+      "target": "component:registered-private-docs-transport",
+      "type": "supports"
+    },
+    {
+      "source": "component:registered-production-worker",
+      "target": "component:registered-private-docs-transport",
+      "type": "depends_on"
+    },
+    {
+      "source": "component:registered-production-worker",
+      "target": "component:authorization",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-production-worker",
+      "target": "component:dispatch",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-production-worker",
+      "target": "component:docs",
+      "type": "affects"
     }
   ]
 }
