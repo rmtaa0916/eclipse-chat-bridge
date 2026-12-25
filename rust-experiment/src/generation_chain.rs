@@ -150,6 +150,9 @@ impl RetainedGenerationChain{
  pub(crate) fn retained_proofs(&self,routes:&LocalReviewRoutes)->R<Vec<crate::production_review::BackgroundProof>>{
   self.checked_retired_identities(routes)?;let mut out=Vec::new();for l in &self.layers{let q=ApprovalReadSnapshot::open(&l.manifest.prior_review_root,routes,&l.policy).map_err(|_|Error::Approval)?;let(_,proofs)=q.retained_generation().map_err(|_|Error::Hold)?;out.extend(proofs);}Ok(out)
  }
+ pub(crate) fn dashboard_delivery_ack(&self,r:&crate::protocol::extended::ExtendedRequest,digest:&str,doc:&str,route:&str)->bool{
+  self.layers.iter().any(|l|l.ingress.dashboard_delivery_ack(r,digest,doc,route))
+ }
  pub(crate) fn archived_counts(&self)->(usize,usize){(self.layers.iter().map(|l|l.manifest.preview.verified_terminal).sum(),self.layers.iter().map(|l|l.manifest.preview.verified_abandoned).sum())}
  pub fn archive_links(&self)->Vec<ArchiveLink>{self.manifest.links.clone()}
  pub fn contains(&self,id:&str)->bool{self.owner.contains_key(id)}
