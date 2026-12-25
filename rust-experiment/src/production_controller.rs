@@ -317,7 +317,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
 pub fn cycle_with_native_capabilities_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:&crate::installed_recipes::RegisteredRegistry,profile_parent:Option<&Path>,https:&crate::https_ingress::Ingress,generation:&GenerationReviewSelection,issuer:&crate::production_native_fs::NativeFsIssuer,capabilities:&crate::owner_capabilities::CapabilityPolicy,load_profile:F)->(Result<Cycle>,CycleTiming)
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>>{
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
- if !matches!(mode,NativeMode::Production{..})||!generation.is_chained()||generation.candidate_registry.digest()!=registry.digest()||https.capability_policy_digest().ok().flatten().as_deref()!=Some(capabilities.digest())||capabilities.verify_native_transport(issuer,routes,policy).is_err(){return (Err(Error::Scope),timing)}
+ if !matches!(mode,NativeMode::Production{..})||!generation.capability_generation_authorized(capabilities.digest())||generation.candidate_registry.digest()!=registry.digest()||https.capability_policy_digest().ok().flatten().as_deref()!=Some(capabilities.digest())||capabilities.verify_native_transport(issuer,routes,policy).is_err(){return (Err(Error::Scope),timing)}
  let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,Some(registry),profile_parent,Some(https),None,Some(generation),Some(issuer),Some(capabilities),load_profile,&mut timing);
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
@@ -378,7 +378,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  if let (Some(ingress),NativeMode::Production{..})=(https,mode){
   // Only one owner-enrolled standing grant, and only when Docs has not
   // already placed an approved grant in this same queue.
-  if let (Some(c),Some(registry))=(capabilities,registry){ingress.admit_native_capability(registry,c,&mut q).map_err(|_|Error::Approval)?;}
+  if let (Some(c),Some(registry))=(capabilities,registry){ingress.admit_native_capability(registry,c,&mut q).map_err(|_|Error::Approval)?;if let Some(parent)=profile_parent{ingress.admit_reviewed_tool(registry,c,&mut q,parent).map_err(|_|Error::Approval)?;}}
   match ingress.admit_any_detailed(registry,standing,&mut q){
    Ok(report)=>{timing.direct_admission=Some(report.outcome);timing.expired_approvals=Some(report.expired_approvals);timing.direct_live_proposals=Some(report.live_proposals);timing.direct_refused_proposals=Some(report.refused_proposals);timing.direct_auth_busy=Some(report.auth_busy);timing.direct_auth_scope=Some(report.auth_scope);timing.direct_auth_expired=Some(report.auth_expired);timing.direct_auth_signature=Some(report.auth_signature);timing.direct_auth_other=Some(report.auth_other);timing.direct_standing_not_granted=Some(report.standing_not_granted);timing.direct_expired_after_scan=Some(report.expired_after_scan);},
    Err(crate::https_ingress::Error::Busy)=>{timing.direct_admission=Some("review_inventory_unavailable");},
@@ -411,7 +411,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   // Never begin a new execution when prior delivery for this lane is pending.
   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
   let pre=match registered{Some(p)=>p,None=>{
-   if matches!(proof.request().action,crate::protocol::extended::ExtendedAction::RunCapability{..}){let(Some(issuer),Some(c))=(native_fs,capabilities)else{return Err(Error::Scope)};d.preflight_native_capability(&mut q,&proof,policy,c,issuer).map_err(|_|Error::Approval)?}
+   if matches!(proof.request().action,crate::protocol::extended::ExtendedAction::RunCapability{..}){let Some(c)=capabilities else{return Err(Error::Scope)};if let Ok(a)=c.authorize_tool_extended(proof.request(),routes,policy){if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Scope)}let parent=profile_parent.ok_or(Error::Profile)?;let plan=a.tool_plan().ok_or(Error::Approval)?;let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});let runner=crate::runtime_profile::ProfileRunner::open(&path,proof.doc_id(),&plan.profile_digest).map_err(|_|Error::Profile)?;d.preflight_reviewed_tool(&mut q,&proof,policy,c,runner).map_err(|_|Error::Approval)?}else{let issuer=native_fs.ok_or(Error::Scope)?;d.preflight_native_capability(&mut q,&proof,policy,c,issuer).map_err(|_|Error::Approval)?}}
    else if let Some(issuer)=native_fs.filter(|i|i.matches_operation(&proof)){d.preflight_native_fs(&mut q,&proof,issuer).map_err(|_|Error::Approval)?}
    else{d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?}
   }};
@@ -724,7 +724,7 @@ pub fn prepare_capability_chain_successor(paths:&WorkerPaths,routes:&LocalReview
 /// Explicit owner-pinned generation selector; existing live worker uses
 /// its existing queue until a separately reviewed launcher integrates
 /// this selector. No alternate worker, process, transport or task spawned.
-pub struct GenerationReviewSelection{manifest:ScopeGenerationManifest,routes:LocalReviewRoutes,old_policy:RootPolicy,new_policy:RootPolicy,candidate_registry:crate::installed_recipes::RegisteredRegistry,prior_ingress:crate::https_ingress::Ingress,chain:Option<crate::generation_chain::RetainedGenerationChain>}
+pub struct GenerationReviewSelection{manifest:ScopeGenerationManifest,routes:LocalReviewRoutes,old_policy:RootPolicy,new_policy:RootPolicy,candidate_registry:crate::installed_recipes::RegisteredRegistry,prior_ingress:crate::https_ingress::Ingress,chain:Option<crate::generation_chain::RetainedGenerationChain>,activated_capability_digest:Option<String>}
 /// Read a pinned owner-private installed release file. Owner-only 0700
 /// is intentional: PRoot fake-root permission translation can transiently
 /// chmod 0500 paths. Require consistent complete real descriptor and path
@@ -811,25 +811,30 @@ pub fn generation_from_launch_args(paths:&WorkerPaths,routes:&LocalReviewRoutes,
  let review_path=stage.join("activation-review.unapproved.json");
  let review=if review_path.exists(){let (review,review_sha)=exact_private_json(&review_path)?;if approval["body"]["review_sha256"].as_str()!=Some(review_sha.as_str()){return Err(Error::Scope)}review}else{serde_json::Value::Null};
  let active=crate::https_ingress::Ingress::open(Path::new(&args[12]),routes,current_policy).map_err(|_|Error::Scope)?;
- let selected=if let Some(chain_sha)=review.get("archive_chain_sha256").and_then(serde_json::Value::as_str){
+ let mut selected=if let Some(chain_sha)=review.get("archive_chain_sha256").and_then(serde_json::Value::as_str){
   let chain_path=stage.join("archive-chain.json");
   let raw=crate::runtime_profile::read_owner_recipe(Path::new(&args[13])).map_err(|_|Error::Scope)?;
   if format!("{:x}",Sha256::digest(&raw))!=args[14]{return Err(Error::Scope)}
   let manifest:ScopeGenerationManifest=serde_json::from_slice(&raw).map_err(|_|Error::Scope)?;
   let chain=crate::generation_chain::RetainedGenerationChain::load(&chain_path,chain_sha,paths,routes,scope,history,current_policy,Path::new(&args[12]),&manifest.active_review_root)?;
   if !chain.ends_at(Path::new(&args[13]),&args[14])||manifest.preview.prior_policy_digest!=old.digest()||manifest.preview.candidate_registry_digest!=candidate.digest(){return Err(Error::Scope)}
-  let selected=GenerationReviewSelection{manifest,routes:routes.clone(),old_policy:old.clone(),new_policy:current_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:Some(chain)};
+  let selected=GenerationReviewSelection{manifest,routes:routes.clone(),old_policy:old.clone(),new_policy:current_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:Some(chain),activated_capability_digest:None};
   selected.retired_identities()?;selected
  }else{
   let prior=crate::installed_recipes::RegisteredRegistry::load(Path::new(&args[16]),routes,&old).map_err(|_|Error::Approval)?;
   GenerationReviewSelection::load(Path::new(&args[13]),&args[14],paths,routes,scope,history,&old,current_policy,&prior,&candidate,&prior_ingress)?
  };
  active.verify_active_generation(&prior_ingress,&args[14],&candidate).map_err(|_|Error::Scope)?;
+ if let Some(digest)=active.capability_policy_digest().map_err(|_|Error::Scope)?{
+  if review["capability_policy_sha256"].as_str()!=Some(digest.as_str())||review["capability_scope_preview"]["transport_scope_digest"]!=approval["body"]["new_scope_digest"]||review["capability_scope_preview"]["scope"]["registered_only"]["capability_scope"]["policy_digest"].as_str()!=Some(digest.as_str()){return Err(Error::Scope)}
+  selected.activated_capability_digest=Some(digest);
+ }
  Ok(selected)
 }
 impl GenerationReviewSelection{
  fn base_review_root(&self)->&Path{self.chain.as_ref().map(|c|c.base_queue()).unwrap_or(&self.manifest.prior_review_root)}
  pub fn is_chained(&self)->bool{self.chain.is_some()}
+ pub fn capability_generation_authorized(&self,digest:&str)->bool{self.activated_capability_digest.as_deref()==Some(digest)}
  /// The caller supplies the exact trusted local manifest byte SHA-256;
  /// a remote manifest string or unauthenticated scope cannot select a queue.
  pub fn load(manifest_path:&Path,expected_sha:&str,paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
@@ -842,7 +847,7 @@ impl GenerationReviewSelection{
   verify_generation_queue_path(&m.prior_review_root,&m.active_review_root)?;
   let (preview,digest)=preview_coldwatch_scope_generation(paths,routes,scope,history,old_policy,new_policy,prior,candidate)?;
   if m.preview!=preview||m.preview_digest!=digest{return Err(Error::Hold)}
-  let result=Self{manifest:m,routes:routes.clone(),old_policy:old_policy.clone(),new_policy:new_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:None};
+  let result=Self{manifest:m,routes:routes.clone(),old_policy:old_policy.clone(),new_policy:new_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:None,activated_capability_digest:None};
   // Validate actual prior IDs and active queue identity on every load;
   // do not return an unguarded active queue path to dispatch code.
   let _=result.retired_identities()?;
