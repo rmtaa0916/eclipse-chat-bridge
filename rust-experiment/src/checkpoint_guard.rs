@@ -213,9 +213,26 @@ impl CheckedCheckpoint{
   put(&root.join("tests/unit.test.mjs"),js,0o600);put(&root.join("tests/deployment-shell.test.mjs"),js,0o600);put(&root.join("node_modules/fixture.txt"),b"reviewed",0o600);
   let exe=base.join("guard");put(&exe,b"synthetic guard identity",0o700);let lock=base.join("checkpoint.lock");put(&lock,b"",0o600);
   let m=CheckpointManifest::capture(&work,&"c".repeat(40),runner.profile_digest(),&exe,&sha(b"synthetic guard identity"),BTreeSet::from([FixedTask::UnitTests])).unwrap();
+  let policy_path=base.join("roots.json");put(&policy_path,&serde_json::to_vec(&serde_json::json!({"schema_version":1,"roots":[{"alias":"checkpoint-fixture","path":work,"virtual_root":"/root/projects/checkpoint-fixture","profile_digests":[runner.profile_digest()]}]})).unwrap(),0o600);
+  let policy=crate::production_review::RootPolicy::load_private(&policy_path).unwrap();
   let checked=m.lock_and_verify(&lock).unwrap();let request=checked.request("checkpoint-fixed-node-fixture",FixedTask::UnitTests).unwrap();
-  runner.approve_local("synthetic-checkpoint-grant",&request,crate::runtime_profile::unix_now().unwrap()+60).unwrap();
-  let receipt=runner.execute(doc,&request).unwrap();assert_eq!(receipt.stop,Stop::Completed);assert_eq!(receipt.exit_code,Some(0));assert!(receipt.stdout.contains("fixed checkpoint fixture"));assert!(checked.verify_after().is_ok());
+  let digest="c".repeat(64);let (scope,cwd)=runner.production_recipe_scope(&policy,"checkpoint-fixture",&request).unwrap();
+  let expires=crate::runtime_profile::unix_now().unwrap()+60;
+  runner.approve_production_recipe("synthetic-checkpoint-grant",&request,expires,&digest,&scope,cwd.try_clone().unwrap()).unwrap();
+  let receipt=runner.execute_checkpoint_production_recipe(doc,"synthetic-checkpoint-grant",&request,&digest,&scope,cwd,&checked).unwrap();
+  assert_eq!(receipt.stop,Stop::Completed);assert_eq!(receipt.exit_code,Some(0));assert!(receipt.stdout.contains("fixed checkpoint fixture"));assert!(checked.verify_after().is_ok());
+  assert_eq!(runner.verify_scoped_recipe_terminal(doc,"synthetic-checkpoint-grant",&request,&digest,&scope).unwrap().exit_code,Some(0));
+  drop(checked);
+  // Actual reviewed synthetic Node mutates a checkpoint input; even exit=0
+  // must never persist a successful terminal receipt or allow a replay.
+  fs::write(root.join("tests/unit.test.mjs"),b"import {writeFileSync} from 'node:fs';writeFileSync('node_modules/fixture.txt','mutated');").unwrap();
+  let m=CheckpointManifest::capture(&work,&"c".repeat(40),runner.profile_digest(),&exe,&sha(b"synthetic guard identity"),BTreeSet::from([FixedTask::UnitTests])).unwrap();
+  let checked=m.lock_and_verify(&lock).unwrap();let request=checked.request("checkpoint-mutating-node-fixture",FixedTask::UnitTests).unwrap();let (scope,cwd)=runner.production_recipe_scope(&policy,"checkpoint-fixture",&request).unwrap();
+  runner.approve_production_recipe("synthetic-mutating-grant",&request,crate::runtime_profile::unix_now().unwrap()+60,&digest,&scope,cwd.try_clone().unwrap()).unwrap();
+  assert_eq!(runner.execute_checkpoint_production_recipe(doc,"synthetic-mutating-grant",&request,&digest,&scope,cwd,&checked).unwrap_err(),crate::runtime_profile::Error::Uncertain);
+  assert!(runner.verify_scoped_recipe_terminal(doc,"synthetic-mutating-grant",&request,&digest,&scope).is_err());
+  let (_scope,cwd)=runner.production_recipe_scope(&policy,"checkpoint-fixture",&request).unwrap();
+  assert!(runner.execute_checkpoint_production_recipe(doc,"synthetic-mutating-grant",&request,&digest,&scope,cwd,&checked).is_err());
  }
  #[test]fn sensitive_input_is_not_hashed(){let(_f,_work,root,_lock,m)=fixture();put(&root.join(".env"),b"synthetic-not-a-secret",0o600);assert!(m.verify().is_err());}
  #[test]fn dependency_external_link_refused(){
