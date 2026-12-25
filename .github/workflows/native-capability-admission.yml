@@ -12,12 +12,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: afa0944307ff8f4c6a16334f5bb9a84860b54e64
+          ref: ce2ca05c431ddc788197436b492069b7307697d1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-experiment
-      - run: cargo check --locked --bin production_bridge_visual --bin https_ingress_client
+      - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker --bin https_ingress_client --bin owner_capabilities
         working-directory: rust-experiment
       - run: cargo test --locked --lib owner_capabilities::tests
         working-directory: rust-experiment
