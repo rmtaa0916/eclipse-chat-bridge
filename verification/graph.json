@@ -832,7 +832,7 @@
       "id": "evidence:registered-only-client-artifact",
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51723808777",
-      "result": "Exact core 7b287c7 x86-64 release client, 8/8 renewal tests and 1/1 restricted encrypted integration test. Artifact ID 17824407186; ZIP SHA256 0bc88cb89c514fa45ec9be050c18e71faad8161a955bd64b251ba36bc2ce208f; binary SHA256 5946b22ec01b8432675bf5d58149f9cbb3e4112d8a9fb002bbc996e18976590f. Public binary/manifest only, no private key or setup secrets."
+      "result": "Exact core 7b287c7 x86-64 release client, 8/8 renewal tests and 1/1 restricted encrypted integration test. Artifact ID 17824407186; ZIP SHA256 0bc88cb89c514fa45ec9be050c18e71faad8161a955bd64b251ba36bc2ce208f; binary SHA256 5946b22ec01b8432675bf5d58149f9cbb3e4112d8a9fb002bbc996e18976590f. Public binary/manifest only, no private key or setup secrets. Dot independently materialized the ZIP, verified ZIP and executable hashes and exact source manifest, and observed bind-renewal in local executable help. No live request performed yet."
     }
   ],
   "edges": [
