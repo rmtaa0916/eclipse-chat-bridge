@@ -444,7 +444,7 @@ fn owner_confirm(expected:&str)->Result<bool,String>{
  use std::{fs::OpenOptions,io::{self,Read,Write,IsTerminal},os::{fd::AsRawFd,unix::fs::OpenOptionsExt}};
  let mut tty=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open("/dev/tty").map_err(|_|"Owner terminal unavailable")?;
  if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!tty.is_terminal(){return Err("Owner local terminal required".into())}
- let pending=|ms|{let mut p=libc::pollfd{fd:tty.as_raw_fd(),events:libc::POLLIN,revents:0};let n=unsafe{libc::poll(&mut p,1,ms)};if n<0{Err("Owner terminal unavailable")}else{Ok(n>0)}};
+ let tty_fd=tty.as_raw_fd();let pending=|ms|{let mut p=libc::pollfd{fd:tty_fd,events:libc::POLLIN,revents:0};let n=unsafe{libc::poll(&mut p,1,ms)};if n<0{Err("Owner terminal unavailable")}else{Ok(n>0)}};
  // The digest is newly displayed. No buffered pre-approval or extra lines.
  if pending(0)?{if unsafe{libc::tcflush(tty.as_raw_fd(),libc::TCIFLUSH)}!=0{return Err("Cannot clear queued owner input".into())}}
  write!(tty,"> ").and_then(|_|tty.flush()).map_err(|_|"Owner terminal unavailable")?;
