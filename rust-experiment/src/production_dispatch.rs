@@ -532,6 +532,13 @@ impl ProductionDispatcherStatusReader{
   let n=now().unwrap();let file=t.0.join("abandon-proof.json");
   write(&file,&json!({"schema_version":1,"provider":"chatgpt","doc_id":routes.doc_for(provider),"grant_id":format!("registered-{}-abandonfixture",&registry.digest()[..12]),"root_alias":"fixture-root","profile_digest":digest,"issued_at":n,"expires_at":n+10,"request_json":request.to_string(),"registered_registry_digest":registry.digest()}));
   let candidate=q.review_file(&file).unwrap();let proof=q.approve_local(&candidate,confirm_fixture_local(&candidate)).unwrap();
+  let (ingress,key)=crate::https_ingress::test_enroll(&t.0.join("rust-https-ingress-abandoned"),&routes,&policy,&registry,&profiles,provider);
+  let signed=crate::https_ingress::test_sign(&ingress,&registry,&key,crate::https_ingress::Operation::Submit,id);
+  ingress.submit(&registry,&signed).unwrap();
+  let obs=ProductionReviewedObservation::from_https(ingress.observe(&registry,&proof).unwrap().unwrap());
+  let journal_root=t.0.join("rust-prod-receipts-abandoned");fs::DirBuilder::new().mode(0o700).create(&journal_root).unwrap();
+  let mut journal=crate::production_receipts::ProductionReceiptJournal::create(&journal_root,&routes).unwrap();
+  journal.mark_https_origin(&proof,&obs).unwrap();
   let prep=d.prepare_registered_production_inner(&mut q,&proof,&scope,&policy,&registry,runner).unwrap();
   assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);
   assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
@@ -555,6 +562,32 @@ impl ProductionDispatcherStatusReader{
   assert!(!g.abandoned_registered_eligible(&proof,&d,&witness,now().unwrap()).unwrap());
   sql.execute("DELETE FROM events WHERE id=?1 AND kind='RENEWED'",[id]).unwrap();
   assert!(g.abandoned_registered_eligible(&proof,&d,&witness,now().unwrap()).unwrap());
+  drop(runner);
+  let inventory=g.unresolved_execution_ids().unwrap();assert_eq!(inventory,vec![id.to_owned()]);
+  assert!(crate::production_controller::verified_restricted_hold_inventory(&g,&d,&mut q,&journal,&routes,&policy,&registry,&profiles,&inventory).unwrap());
+  assert!(crate::production_controller::verified_restricted_hold_inventory(&g,&d,&mut q,&journal,&routes,&policy,&registry,&profiles,&[]).is_err());
+  // An independent approved selector can execute through the unchanged
+  // one-use dispatcher even while the first exact held record remains.
+  let independent_id="auto-independent-registered-fixture";
+  let signed=crate::https_ingress::test_sign(&ingress,&registry,&key,crate::https_ingress::Operation::Submit,independent_id);
+  let independent_request=ingress.submit(&registry,&signed).unwrap().request().clone();
+  assert!(q.approve_registered_standing(&registry,&independent_request).unwrap());
+  let independent=q.lookup(provider,routes.doc_for(provider),independent_id).unwrap();
+  assert!(crate::production_controller::held_mode_candidate_allowed(&independent,&routes,&policy,Some(&registry)));
+  let independent_runner=ProfileRunner::open(&runner_path,independent.doc_id(),independent.profile_digest().unwrap()).unwrap();
+  let independent_prepared=d.prepare_registered_production_inner(&mut q,&independent,&scope,&policy,&registry,independent_runner).unwrap();
+  assert_eq!(g.approve_background(&independent,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);
+  assert_eq!(g.admit_background(&independent,now().unwrap()).unwrap(),Decision::Queued);
+  let independent_obs=ProductionReviewedObservation::from_https(ingress.observe(&registry,&independent).unwrap().unwrap());
+  journal.mark_https_origin(&independent,&independent_obs).unwrap();
+  let Claim::Granted(independent_lease)=g.claim_background(&independent,"independent-fixture",now().unwrap(),120).unwrap()else{panic!("independent claim")};
+  let independent_receipt=d.dispatch_https_fixture(&mut q,&independent,&mut g,&independent_lease,&independent_obs,independent_prepared).unwrap();
+  assert_eq!(independent_receipt.status,"completed");
+  let independent_digest=sha(&serde_json::to_vec(&independent_receipt).unwrap());
+  assert!(g.finish_production_receipt(&independent_lease,&independent,&mut q,&d,&independent_digest,now().unwrap()).unwrap());
+  assert_eq!(g.state(id).unwrap().as_deref(),Some("UNCERTAIN_HOLD"));
+  assert!(!crate::production_controller::held_mode_candidate_allowed(&proof,&routes,&policy,None));
+  assert!(!g.release_drained(now().unwrap()).unwrap());
   assert!(g.mark_reviewed_abandoned_registered(&proof,&mut q,&d,&witness,now().unwrap()).unwrap());
   assert_eq!(g.state(id).unwrap().as_deref(),Some("ABANDONED_HOLD"));assert!(g.reviewed_abandoned_registered(&proof,&d).unwrap());
   assert_eq!(g.reviewed_abandoned_count().unwrap(),1);assert!(g.release_drained(now().unwrap()).unwrap());
@@ -570,6 +603,9 @@ impl ProductionDispatcherStatusReader{
   d.prepare_local(&mut q,&other,&scope,None).unwrap();g.approve_background(&other,&mut q,&d,now().unwrap()).unwrap();g.admit_background(&other,now().unwrap()).unwrap();
   let Claim::Granted(other_lease)=g.claim_background(&other,"other-hold",now().unwrap(),120).unwrap()else{panic!("other claim")};g.finish_uncertain(&other_lease,now().unwrap()).unwrap();
   assert!(!g.release_drained(now().unwrap()).unwrap());assert!(g.reviewed_abandoned_registered(&proof,&d).unwrap());
+  assert!(!crate::production_controller::held_mode_candidate_allowed(&other,&routes,&policy,Some(&registry)));
+  let ids=g.unresolved_execution_ids().unwrap();assert_eq!(ids,vec![other.request().id.clone()]);
+  assert!(crate::production_controller::verified_restricted_hold_inventory(&g,&d,&mut q,&journal,&routes,&policy,&registry,&profiles,&ids).is_err());
  }
  #[test]fn https_and_docs_share_exact_registered_approval_permit_and_receipt(){
   use crate::https_ingress::{self,Operation};

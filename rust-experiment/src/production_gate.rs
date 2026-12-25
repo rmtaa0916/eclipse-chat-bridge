@@ -171,6 +171,15 @@ impl ProductionGate{
   if self.state(&proof.request().id)?.as_deref()!=Some("ABANDONED_HOLD"){return Ok(false)}
   if !self.abandoned_registered_state(proof,dispatcher,true)?{return Err(Error::ReceiptMismatch)}Ok(true)
  }
+ /// Bounded complete set of active unresolved execution records. A still
+ /// running record cannot be independently classified as unused.
+ pub(crate) fn unresolved_execution_ids(&self)->Result<Vec<String>>{
+  self.check_root()?;
+  let mut stmt=self.inner.conn.prepare("SELECT id FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD') ORDER BY id LIMIT 257")?;
+  let ids=stmt.query_map([],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
+  if ids.len()>256{return Err(Error::ReceiptMismatch)}
+  Ok(ids)
+ }
  pub(crate) fn reviewed_abandoned_count(&self)->Result<usize>{
   self.check_root()?;Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state='ABANDONED_HOLD'",[],|r|r.get(0))?)
  }

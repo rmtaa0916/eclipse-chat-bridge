@@ -229,6 +229,38 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
  }
  Ok(serde_json::json!({"status":status,"id":r.id,"fingerprint":r.fingerprint}))
 }
+/// A held record does not confer authority. Independently prove every
+/// unresolved record is the exact expired Git-version request that never
+/// reached tool start. An unknown hold, missing proof, changed registry,
+/// pending publication, or running lease prevents all new execution.
+fn restricted_hold_mode(g:&ProductionGate,d:&ProductionDispatcher,q:&mut ApprovalQueue,j:&ProductionReceiptJournal,
+ routes:&LocalReviewRoutes,policy:&RootPolicy,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,mode:&NativeMode<'_>)->Result<bool>{
+ let ids=g.unresolved_execution_ids().map_err(|_|Error::History)?;
+ if ids.is_empty(){return Ok(false)}
+ let (Some(registry),Some(parent),NativeMode::Production{guard,..})=(registry,profile_parent,mode)else{return Err(Error::Hold)};
+ guard.assert_production_intact().map_err(|_|Error::Scope)?;
+ verified_restricted_hold_inventory(g,d,q,j,routes,policy,registry,parent,&ids)
+}
+/// Called only after the worker's production interlock is validated.
+/// Also exercised by isolated synthetic database tests.
+pub(crate) fn verified_restricted_hold_inventory(g:&ProductionGate,d:&ProductionDispatcher,q:&mut ApprovalQueue,j:&ProductionReceiptJournal,
+ routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&crate::installed_recipes::RegisteredRegistry,parent:&Path,ids:&[String])->Result<bool>{
+ if ids.is_empty()||g.unresolved_execution_ids().map_err(|_|Error::History)?!=ids{return Err(Error::Hold)}
+ for id in ids{
+  let proof=q.lookup_reserved(Protocol::Chatgpt,routes.doc_for(Protocol::Chatgpt),id).map_err(|_|Error::Hold)?;
+  q.verify_reserved(&proof).map_err(|_|Error::Hold)?;
+  j.verify_absent_for_reconciliation(id).map_err(|_|Error::Hold)?;
+  if !j.direct_only(&proof).map_err(|_|Error::Hold)?{return Err(Error::Hold)}
+  registry.https_git_scope(proof.request(),routes,policy).map_err(|_|Error::Hold)?;
+  let runner=crate::runtime_profile::ProfileRunner::open(&parent.join("rust-runtime-chatgpt"),proof.doc_id(),proof.profile_digest().ok_or(Error::Hold)?).map_err(|_|Error::Hold)?;
+  let witness=d.abandoned_registered_unused_witness(&proof,policy,registry,&runner).map_err(|_|Error::Hold)?;
+  if !g.abandoned_registered_eligible(&proof,d,&witness,now()?).map_err(|_|Error::Hold)?{return Err(Error::Hold)}
+ }
+ Ok(true)
+}
+pub(crate) fn held_mode_candidate_allowed(proof:&BackgroundProof,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:Option<&crate::installed_recipes::RegisteredRegistry>)->bool{
+ registry.is_some_and(|r|r.https_git_scope(proof.request(),routes,policy).is_ok()&&r.recipe_for_proof(proof,routes,policy).is_ok())
+}
 fn cycle_inner<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,standing:Option<&StandingAuthorization>,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
@@ -253,6 +285,8 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   if https.is_some(){timing.direct_admission=Some("receipt_recovery_first");}
   let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.prepare_ms=Some(elapsed_ms(prepare_started));let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Recovered)
  }
+ let restricted_hold=restricted_hold_mode(&g,&d,&mut q,&j,routes,policy,registry,profile_parent,mode)?;
+ if restricted_hold{timing.direct_admission=Some("verified_readonly_hold");}
  if let (Some(ingress),NativeMode::Production{..})=(https,mode){
   // Only one owner-enrolled standing grant, and only when Docs has not
   // already placed an approved grant in this same queue.
@@ -263,6 +297,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   }
  }
  for proof in q.list_approved().map_err(|e|{eprintln!("Available approval inventory: {e:?}");Error::Approval})? {
+  if restricted_hold&&!held_mode_candidate_allowed(&proof,routes,policy,registry){continue}
   let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){continue}
   if g.state(&r.id).map_err(|_|Error::History)?.as_deref().is_some_and(|s|s!="APPROVED"&&s!="QUEUED"){continue}
   let (profile,registered)=if matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){
@@ -312,7 +347,13 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
    if matches!(e,crate::production_dispatch::Error::PreparedExpired|crate::production_dispatch::Error::ObservationExpired|crate::production_dispatch::Error::Expired)&&g.finish_prepermit_refused(&lease,&proof,&d,now()?).map_err(|_|Error::Receipt)?{
     eprintln!("Dispatch pre-permit refusal verified; job not executed or replayed. Other requests may continue.");return Ok(Cycle::Deferred)
    }
-   let _=g.finish_uncertain(&lease,now()?);return Ok(Cycle::UncertainHold)
+   if !g.finish_uncertain(&lease,now()?).map_err(|_|Error::Receipt)?{return Ok(Cycle::UncertainHold)}
+   // Preserve the held record; no retry, no new action in this cycle.
+   // Only a complete exact proof allows this process to continue polling.
+   if matches!(restricted_hold_mode(&g,&d,&mut q,&j,routes,policy,registry,profile_parent,mode),Ok(true)){
+    timing.direct_admission=Some("verified_readonly_hold");return Ok(Cycle::Deferred)
+   }
+   return Ok(Cycle::UncertainHold)
   }};
   timing.tool_ms=Some(rec.elapsed_ms);
   if !g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{return Ok(Cycle::UncertainHold)}
