@@ -813,7 +813,7 @@ pub fn v3_retirement_callback_sha(path:&Path)->Result<String>{
  /// exit. Even parent death cannot release the core execution fence early.
  pub fn spawn_v3_retirement_callback(drain:&crate::production_drain::DrainGuard,interlock:&crate::production_interlock::Interlock,
   binary:&Path,binary_sha:&str,config:&Path,outer:&str,comment:&str,witness:&Path,evidence_sha:&str)->Result<std::process::Child>{
-  use std::{os::unix::{io::AsRawFd,process::CommandExt},process::{Command,Stdio}};
+  use std::{os::unix::io::AsRawFd,process::{Command,Stdio}};
   drain.assert_fence_intact().map_err(|_|Error::Scope)?;interlock.assert_production_intact().map_err(|_|Error::Scope)?;
   if v3_retirement_callback_sha(binary)?!=binary_sha||!crate::protocol::valid_id(outer)||comment.is_empty()||comment.len()>20||!comment.bytes().all(|b|b.is_ascii_digit())||
      !config.is_absolute()||!witness.is_absolute()||evidence_sha.len()!=64||!evidence_sha.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Scope)}
@@ -821,20 +821,44 @@ pub fn v3_retirement_callback_sha(path:&Path)->Result<String>{
   let(supervisor,watcher)=interlock.clone_v3_retirement_locks().map_err(|_|Error::Scope)?;
   let fds=[legacy.as_raw_fd(),supervisor.as_raw_fd(),watcher.as_raw_fd()];
   if fds.iter().any(|fd|*fd<3)||fds[0]==fds[1]||fds[0]==fds[2]||fds[1]==fds[2]{return Err(Error::Scope)}
-  for fd in fds{if unsafe{libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}!=0{return Err(Error::Scope)}}
-  let parent=unsafe{libc::getpid()};
   let mut command=Command::new(binary);
   command.arg("retire-outer-under-core-guard").arg(config).arg(outer).arg(comment).arg(witness).arg(evidence_sha)
-   .env("ECLIPSE_V3_CORE_GUARD_FDS",format!("{},{},{}",fds[0],fds[1],fds[2])).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-  // No arbitrary child code: exact executable digest and fixed command
-  // above. Descriptor flag changes happen only in this child process.
+   .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+  configure_v3_retirement_inheritance(&mut command,fds)?;
+  command.spawn().map_err(|_|Error::Storage)
+ }
+ /// Private to the exact fixed callback; not a generic execution API.
+ fn configure_v3_retirement_inheritance(command:&mut std::process::Command,fds:[i32;3])->Result<()>{
+  use std::os::unix::process::CommandExt;
+  for fd in fds{if unsafe{libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}!=0{return Err(Error::Scope)}}
+  let parent=unsafe{libc::getpid()};
+  command.env("ECLIPSE_V3_CORE_GUARD_FDS",format!("{},{},{}",fds[0],fds[1],fds[2]));
   unsafe{command.pre_exec(move||{
    if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL,0,0,0)!=0{return Err(std::io::Error::last_os_error())}
    if libc::getppid()!=parent{return Err(std::io::Error::from_raw_os_error(libc::ECHILD))}
    for fd in fds{if libc::fcntl(fd,libc::F_SETFD,0)!=0{return Err(std::io::Error::last_os_error())}}
    Ok(())
   });}
-  command.spawn().map_err(|_|Error::Storage)
+  Ok(())
+ }
+ #[cfg(test)]
+ #[test] fn v3_retirement_lock_inheritance_survives_parent_descriptor_drop(){
+  use std::os::unix::{fs::{DirBuilderExt,OpenOptionsExt},io::AsRawFd};
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("v3-retirement-fd-test-{}",std::process::id()));
+  fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(root.clone());
+  let paths=[root.join("legacy"),root.join("supervisor"),root.join("watcher")];
+  let files=paths.iter().map(|p|fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(p).unwrap()).collect::<Vec<_>>();
+  for f in &files{assert_eq!(unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)},0)}
+  let fds=[files[0].as_raw_fd(),files[1].as_raw_fd(),files[2].as_raw_fd()];
+  let mut cmd=std::process::Command::new("/bin/sleep");cmd.arg("30");
+  configure_v3_retirement_inheritance(&mut cmd,fds).unwrap();
+  let mut child=cmd.spawn().unwrap();drop(files);
+  let probes=paths.iter().map(|p|fs::OpenOptions::new().read(true).write(true).open(p).unwrap()).collect::<Vec<_>>();
+  let locked=probes.iter().all(|f|unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0);
+  child.kill().unwrap();child.wait().unwrap();
+  assert!(locked,"child did not retain the three exact lock descriptions");
+  for f in &probes{assert_eq!(unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)},0)}
  }
 fn launcher_binary(launcher:&[u8])->Result<PathBuf>{
  let script=std::str::from_utf8(launcher).map_err(|_|Error::Scope)?;
