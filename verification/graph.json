@@ -53,7 +53,11 @@
         "rust-experiment/src/*runner*",
         "rust-experiment/src/*scheduler*",
         "rust-experiment/src/bin/https_fixture_gateway.rs",
-        "rust-experiment/tools/https_fixture_install.rs"
+        "rust-experiment/tools/https_fixture_install.rs",
+        "rust-experiment/src/https_ingress*.rs",
+        "rust-experiment/src/bin/https_ingress_server.rs",
+        "rust-experiment/src/tunnel_*.rs",
+        "rust-experiment/src/bin/tunnel_discovery_stage.rs"
       ]
     },
     {
@@ -655,6 +659,53 @@
       "id": "proposal:https-production-adapter",
       "type": "proposal",
       "result": "Not implemented or deployed. Authenticated versioned HTTPS ingress only into existing shared Rust registered admission/review and one-use global queue; owner route/profile/root/recipe authorization unchanged, same cross-transport identity and durable receipt/hold recovery, signed exact receipt, bounded wake/backoff, stable owner-controlled endpoint and reviewed HTTP server. Docs fallback only same ID with verified recovery, no duplicate executor, staged cross-transport tests and explicit deployment gate."
+    },
+    {
+      "id": "component:shared-https-adapter",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/https_ingress*.rs",
+        "rust-experiment/src/bin/https_ingress_server.rs",
+        "rust-experiment/src/tunnel_*.rs",
+        "rust-experiment/src/bin/tunnel_discovery_stage.rs"
+      ]
+    },
+    {
+      "id": "check:rust-shared-https",
+      "type": "verification_check",
+      "invariant": "Shared HTTPS/Docs registered admission, authenticated observation, TCP bounds and exact receipt",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "check:rust-tunnel-discovery",
+      "type": "verification_check",
+      "invariant": "Signed renewal, discovery high-water and exact challenge binding",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "evidence:shared-https-wire-native",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51709743701",
+      "result": "Exact httparse 1.10.1 pinned with no new transitive deps; 6 real TCP wire tests and 387 existing library tests passed on x86-64/ARM64. Bounded serial parser, exact routes, strict HTTP/1.1 body framing, rate/timeout/cap limits."
+    },
+    {
+      "id": "evidence:tunnel-discovery-native",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51710017519",
+      "result": "Separate signed renewal/discovery supervisor native CI green. Exact public HTTPS origin, fresh ingress challenge, independent local key, dedicated private Docs CAS publication, antirollback generation, bounded child/retry/trial. No live activation."
     }
   ],
   "edges": [
@@ -1261,6 +1312,41 @@
     {
       "source": "evidence:https-fixture-live-smoke",
       "target": "proposal:https-production-adapter",
+      "type": "supports"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:rust-shared-https",
+      "type": "requires"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:rust-tunnel-discovery",
+      "type": "requires"
+    },
+    {
+      "source": "component:shared-https-adapter",
+      "target": "component:registered-production-worker",
+      "type": "affects"
+    },
+    {
+      "source": "component:shared-https-adapter",
+      "target": "check:rust-shared-https",
+      "type": "requires"
+    },
+    {
+      "source": "component:shared-https-adapter",
+      "target": "check:rust-tunnel-discovery",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:shared-https-wire-native",
+      "target": "component:shared-https-adapter",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:tunnel-discovery-native",
+      "target": "component:shared-https-adapter",
       "type": "supports"
     }
   ]

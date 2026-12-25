@@ -105,7 +105,11 @@
         "rust-experiment/src/*runner*",
         "rust-experiment/src/*scheduler*",
         "rust-experiment/src/bin/https_fixture_gateway.rs",
-        "rust-experiment/tools/https_fixture_install.rs"
+        "rust-experiment/tools/https_fixture_install.rs",
+        "rust-experiment/src/https_ingress*.rs",
+        "rust-experiment/src/bin/https_ingress_server.rs",
+        "rust-experiment/src/tunnel_*.rs",
+        "rust-experiment/src/bin/tunnel_discovery_stage.rs"
       ],
       "risk": "critical",
       "dependents": [
@@ -124,7 +128,9 @@
         "verus-model",
         "miri-model",
         "rust-worker-poll",
-        "rust-https-fixture"
+        "rust-https-fixture",
+        "rust-shared-https",
+        "rust-tunnel-discovery"
       ]
     },
     "docs": {
@@ -255,7 +261,9 @@
         "rust-global-integration",
         "rust-concurrency-integration",
         "rust-worker-poll",
-        "rust-https-fixture"
+        "rust-https-fixture",
+        "rust-shared-https",
+        "rust-tunnel-discovery"
       ]
     },
     {
@@ -812,6 +820,58 @@
       "recommendation": "Inspect exact signed scope, one-use durable claim, loopback HTTP bounds and interrupted state; correct failure without broadening the isolated recipe.",
       "lock": "cargo",
       "invariant": "Owner-local signature scope, authenticated fixed recipe, non-replay and signed receipt",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-shared-https",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "worker",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "https_"
+      ],
+      "timeout_s": 240,
+      "required": true,
+      "recommendation": "Preserve one shared owner-review and execution permit, exact signed scope, non-replay, verified receipt and fallback; no weaker route or separate executor.",
+      "lock": "cargo",
+      "invariant": "Shared HTTPS/Docs registered admission, authenticated observation, TCP bounds and exact receipt",
+      "memory_mb": 4096,
+      "lane": "native"
+    },
+    {
+      "id": "rust-tunnel-discovery",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "worker",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "tunnel_"
+      ],
+      "timeout_s": 240,
+      "required": true,
+      "recommendation": "Preserve one shared owner-review and execution permit, exact signed scope, non-replay, verified receipt and fallback; no weaker route or separate executor.",
+      "lock": "cargo",
+      "invariant": "Signed renewal, discovery high-water and exact challenge binding",
       "memory_mb": 4096,
       "lane": "native"
     }

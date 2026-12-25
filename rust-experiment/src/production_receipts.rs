@@ -61,7 +61,7 @@ impl ProductionReceiptJournal{
   // Add transport provenance only, never modify existing receipt/intent rows.
   // Old receipt readers do not understand direct-only origin; rollback after
   // direct use requires explicit reconciliation, not automatic restart.
-  j.conn.execute_batch("CREATE TABLE IF NOT EXISTS https_transport(id TEXT PRIMARY KEY,doc TEXT NOT NULL,provider TEXT NOT NULL,fingerprint TEXT NOT NULL,proof_digest TEXT NOT NULL,docs_seen INTEGER NOT NULL CHECK(docs_seen IN (0,1)));").map_err(db)?;Ok(j)
+  if j.conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='https_transport'",[],|r|r.get::<_,i64>(0)).map_err(db)?==0{j.conn.execute_batch("CREATE TABLE IF NOT EXISTS https_transport(id TEXT PRIMARY KEY,doc TEXT NOT NULL,provider TEXT NOT NULL,fingerprint TEXT NOT NULL,proof_digest TEXT NOT NULL,docs_seen INTEGER NOT NULL CHECK(docs_seen IN (0,1)));").map_err(db)?;}Ok(j)
  }
  fn check(&self)->Result<()>{
   if let Some(root)=&self.root{private_root(root)?;check_db(root)?;let a=self.lock.as_ref().ok_or(Error::Scope)?.metadata().map_err(|_|Error::Storage)?;let b=private_file(&root.join("writer.lock"))?;if a.dev()!=b.dev()||a.ino()!=b.ino(){return Err(Error::Scope)}}

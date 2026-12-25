@@ -353,11 +353,31 @@ impl ProductionDispatcher{
   let id="auto-https-mixed-transport";
   let signed=https_ingress::test_sign(&ingress,&registry,&key,Operation::Submit,id);
   assert!(ingress.authenticate(&registry,Operation::Status,&signed).is_err()); // domain separated
-  let mut wrong=signed.clone();wrong.signature="00".repeat(64);assert!(ingress.submit(&registry,&wrong).is_err());
-  let authorized=ingress.submit(&registry,&signed).unwrap();let request=authorized.request().clone();
-  assert_eq!(ingress.submit(&registry,&signed).unwrap().request(),&request);
-  assert_eq!(ingress.generation().unwrap(),1);
-  let mut q=ApprovalQueue::create(&t.0.join("rust-prod-review-https-shared"),&routes,&policy).unwrap();
+  let request=ingress.authenticate(&registry,Operation::Submit,&signed).unwrap().request().clone();
+  let qroot=t.0.join("rust-prod-review-https-shared");drop(ApprovalQueue::create(&qroot,&routes,&policy).unwrap());
+  let journal_root=t.0.join("rust-prod-receipts-https-shared");fs::DirBuilder::new().mode(0o700).create(&journal_root).unwrap();drop(crate::production_receipts::ProductionReceiptJournal::create(&journal_root,&routes).unwrap());
+  let droot=t.0.join("rust-prod-dispatch-fixture");let groot=t.0.join("rust-global-admission-production-fixture");
+  let hpath=t.0.join("rust-stage-history-rehearsal-prod-fixture/history-rehearsal.sqlite");let history=HistoryBinding::new(&hpath,&sha(&fs::read(&hpath).unwrap())).unwrap();
+  let paths=crate::production_controller::WorkerPaths{review:qroot.clone(),dispatcher:droot.clone(),gate:groot.clone(),receipts:journal_root.clone()};
+  drop(d);drop(g);
+  let mut service=crate::https_ingress_service::IngressService::new(ingress.clone(),routes.clone(),policy.clone(),paths,scope.clone(),history.clone(),registry_file.clone()).unwrap();
+  let public=service.public_key();
+  use std::{net::{TcpListener,TcpStream},io::{Read,Write},sync::{Arc,atomic::{AtomicBool,Ordering}}};
+  let listener=TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
+  let stop=Arc::new(AtomicBool::new(false));let thread_stop=stop.clone();
+  struct Stop(Arc<AtomicBool>);impl Drop for Stop{fn drop(&mut self){self.0.store(true,Ordering::Release);}}
+  let _stop=Stop(stop.clone());
+  let server=std::thread::spawn(move||crate::https_ingress_wire::serve(listener,&thread_stop,|m,p,b|service.handle(m,p,b)).unwrap());
+  let post=|route:&str,e:&https_ingress::Envelope|{
+   let raw=serde_json::to_vec(e).unwrap();let mut s=TcpStream::connect(addr).unwrap();s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+   write!(s,"POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",raw.len()).unwrap();s.write_all(&raw).unwrap();
+   let mut value=String::new();s.read_to_string(&mut value).unwrap();let (h,b)=value.split_once("\r\n\r\n").unwrap();(h.split_ascii_whitespace().nth(1).unwrap().parse::<u16>().unwrap(),b.as_bytes().to_vec())
+  };
+  let mut wrong=signed.clone();wrong.signature="00".repeat(64);assert_eq!(post("/v1/submit",&wrong).0,403);
+  let(code,body)=post("/v1/submit",&signed);assert_eq!(code,200);
+  let state=https_ingress::verify_response(&public,&signed.payload_json,&body).unwrap();assert_eq!(state.state(),https_ingress::RemoteState::Accepted);
+  assert_eq!(post("/v1/submit",&signed).0,200);assert_eq!(ingress.generation().unwrap(),1);
+  let mut q=ApprovalQueue::open(&qroot,&routes,&policy).unwrap();let mut d=ProductionDispatcher::open(&droot,&routes,&scope).unwrap();let mut g=ProductionGate::reopen(&groot,scope.clone(),history.clone(),&routes).unwrap();
   assert!(ingress.admit_one(&registry,&mut q).unwrap());assert!(!ingress.admit_one(&registry,&mut q).unwrap());
   assert!(!q.approve_registered_standing(&registry,&request).unwrap()); // Docs fallback same exact request
   let proof=q.lookup(p,routes.doc_for(p),id).unwrap();
@@ -366,8 +386,7 @@ impl ProductionDispatcher{
   assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
   let obs=ProductionReviewedObservation::from_https(ingress.observe(&registry,&proof).unwrap().unwrap());
   assert!(obs.is_https()&&obs.is_fresh(&proof));
-  let journal_root=t.0.join("rust-prod-receipts-https-shared");fs::DirBuilder::new().mode(0o700).create(&journal_root).unwrap();
-  let mut j=crate::production_receipts::ProductionReceiptJournal::create(&journal_root,&routes).unwrap();
+  let mut j=crate::production_receipts::ProductionReceiptJournal::reopen(&journal_root,&routes).unwrap();
   j.mark_https_origin(&proof,&obs).unwrap();assert!(j.direct_only(&proof).unwrap());
   let Claim::Granted(lease)=g.claim_background(&proof,"https-shared-test",now().unwrap(),120).unwrap()else{panic!("claim")};
   let receipt=d.dispatch_https_fixture(&mut q,&proof,&mut g,&lease,&obs,prep).unwrap();
@@ -377,7 +396,14 @@ impl ProductionDispatcher{
   // Interrupted terminal acknowledgement can recover only the stored exact receipt.
   assert!(g.reconcile_production_receipt(&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
   let verified=d.verified_publication(&proof,&mut q,&g).unwrap();assert_eq!(verified.receipt(),&receipt);
-  assert_eq!(j.pending_count(p).unwrap(),0);drop(j);
+  assert_eq!(j.pending_count(p).unwrap(),0);drop(j);drop(d);drop(g);drop(q);
+  let status=https_ingress::test_sign(&ingress,&registry,&key,Operation::Status,id);
+  let(code,body)=post("/v1/status",&status);assert_eq!(code,200);
+  let state=https_ingress::verify_response(&public,&status.payload_json,&body).unwrap();
+  assert_eq!(state.state(),https_ingress::RemoteState::Completed);
+  assert_eq!(state.value()["receipt_digest"],rd);
+  assert_eq!(post("/v1/submit",&signed),(200,body.clone())); // exact same signed terminal receipt
+  let mut q=ApprovalQueue::open(&qroot,&routes,&policy).unwrap();
   let mut j=crate::production_receipts::ProductionReceiptJournal::reopen(&journal_root,&routes).unwrap();
   assert!(j.direct_only(&proof).unwrap()); // restart without rerunning the request
   assert!(!q.approve_registered_standing(&registry,&request).unwrap());
@@ -385,8 +411,9 @@ impl ProductionDispatcher{
   let mut conflict=request.clone();conflict.fingerprint="f".repeat(64);assert!(j.mark_docs_candidate(&conflict).is_err());assert!(j.direct_only(&proof).unwrap());
   j.mark_docs_candidate(&request).unwrap();assert!(!j.direct_only(&proof).unwrap());
   j.record_verified(&verified).unwrap();j.record_verified(&verified).unwrap();assert_eq!(j.pending_count(p).unwrap(),1);
-  let status=https_ingress::test_sign(&ingress,&registry,&key,Operation::Status,id);assert_eq!(ingress.authenticate(&registry,Operation::Status,&status).unwrap().request(),&request);
-  fs::remove_file(t.0.join("rust-https-ingress-fixture/owner.json")).unwrap();assert!(ingress.authenticate(&registry,Operation::Status,&status).is_err()); // owner revocation
+  drop(j);drop(q);
+  fs::remove_file(t.0.join("rust-https-ingress-fixture/owner.json")).unwrap();assert_eq!(post("/v1/status",&status).0,403); // owner revocation
+  stop.store(true,Ordering::Release);server.join().unwrap();
  }
  #[test]fn prior_prepermit_hold_requires_absent_permit_and_expired_grant(){
   let(t,routes,scope,_policy,mut q,mut d,mut g,_profile)=prepare();

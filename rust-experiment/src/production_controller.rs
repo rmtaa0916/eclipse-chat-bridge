@@ -169,7 +169,7 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
  let g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
  let state=g.state(&r.id).map_err(|_|Error::History)?;
  let proof=q.lookup_reserved(r.protocol,doc,&r.id).or_else(|_|q.lookup(r.protocol,doc,&r.id)).ok();
- if proof.as_ref().is_some_and(|p|p.request()!=r){return Err(Error::Scope)}
+ if proof.as_ref().is_some_and(|p|!validated.matches_proof(p)){return Err(Error::Scope)}
  if g.terminal_digest(doc,r).map_err(|_|Error::Receipt)?.is_some(){
   let p=proof.as_ref().ok_or(Error::Receipt)?;
   let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
@@ -180,7 +180,7 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
   // result (which may include local paths or other private metadata).
   let stdout=if rec.status=="completed"{
    let v=rec.result["stdout"].as_str().ok_or(Error::Receipt)?;
-   if v.len()>128||!v.starts_with("git version ")||v.trim().lines().count()!=1{return Err(Error::Receipt)}v
+   if rec.result["exit_code"].as_i64()!=Some(0)||v.len()>128||!v.starts_with("git version ")||v.trim().lines().count()!=1{return Err(Error::Receipt)}v
   }else{""};
   return Ok(serde_json::json!({"status":rec.status,"id":r.id,"fingerprint":r.fingerprint,"recipe_id":"registered-git-version","receipt_digest":verified.receipt_digest(),"exit_code":rec.result["exit_code"].as_i64(),"stdout":stdout,"elapsed_ms":rec.elapsed_ms}))
  }

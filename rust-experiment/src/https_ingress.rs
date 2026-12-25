@@ -54,8 +54,17 @@ fn canonical(raw:&str)->R<Payload>{
  serde_json::from_value(v).map_err(|_|Error::Malformed)
 }
 #[derive(Clone)]
-pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64}
-impl ValidatedRequest{pub fn request(&self)->&ExtendedRequest{&self.request}}
+pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64,binding:String}
+impl ValidatedRequest{
+ pub fn request(&self)->&ExtendedRequest{&self.request}
+ pub fn binding(&self)->&str{&self.binding}
+ pub(crate) fn matches_proof(&self,proof:&BackgroundProof)->bool{
+  canonical(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.registered_registry_digest()==Some(p.registry_digest.as_str())&&proof.profile_digest()==Some(p.profile_digest.as_str())&&proof.root_alias()==p.root_alias)
+ }
+}
+fn binding(p:&Payload,r:&ExtendedRequest)->String{
+ sha(format!("ECLIPSE_HTTPS_SCOPE_V1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",p.provider,p.route_digest,p.root_policy_digest,p.registry_digest,p.profile_digest,p.root_alias,r.id,r.fingerprint).as_bytes())
+}
 #[derive(Clone)]
 pub struct Ingress{root:PathBuf,routes:LocalReviewRoutes,policy:RootPolicy}
 impl Ingress{
@@ -76,7 +85,7 @@ impl Ingress{
   let c=Connection::open_with_flags(self.root.join(DB),OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(db)?;
   c.busy_timeout(Duration::from_millis(300)).map_err(db)?;c.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;").map_err(db)?;
   if c.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0)).map_err(db)?!=APP||
-     c.query_row("SELECT identity FROM identity",[],|r|r.get::<_,String>(0)).map_err(db)?!=self.identity()?{return Err(Error::Scope)}Ok(c)
+     c.query_row("SELECT count(*) FROM identity",[],|r|r.get::<_,i64>(0)).map_err(db)?!=1||c.query_row("SELECT identity FROM identity",[],|r|r.get::<_,String>(0)).map_err(db)?!=self.identity()?{return Err(Error::Scope)}Ok(c)
  }
  fn owner(&self,registry:&RegisteredRegistry)->R<OwnerPolicy>{
   let raw=crate::runtime_profile::read_owner_recipe(&self.root.join("owner.json")).map_err(|_|Error::Scope)?;
@@ -100,7 +109,7 @@ impl Ingress{
   let request=extended::parse_review_transport_request(provider,&p.request.to_string()).map_err(|_|Error::Malformed)?;
   let actual=registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
   if actual.profile_digest!=rule.profile_digest||actual.root_alias!=rule.root_alias||actual.recipe_digest!=rule.recipe_digest{return Err(Error::Scope)}
-  Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at})
+  let bind=binding(&p,&request);Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding:bind})
  }
  /// A verified proposal can only enter the existing approval path. No claim,
  /// permit, execution status, or receipt lives in this bounded inbox.
@@ -113,7 +122,7 @@ impl Ingress{
   else{
    let count:u64=tx.query_row("SELECT count(*) FROM proposals",[],|r|r.get(0)).map_err(db)?;
    if count>=MAX_PROPOSALS{return Err(Error::Capacity)}
-   tx.execute("INSERT INTO proposals(id,provider,fingerprint,envelope) VALUES(?1,?2,?3,?4)",params![v.request.id,code(v.request.protocol),v.request.fingerprint,raw]).map_err(db)?;
+   tx.execute("INSERT INTO proposals(id,provider,fingerprint,envelope,expires_at) VALUES(?1,?2,?3,?4,?5)",params![v.request.id,code(v.request.protocol),v.request.fingerprint,raw,v.expires]).map_err(db)?;
   }
   tx.commit().map_err(db)?;Ok(v)
  }
@@ -133,8 +142,8 @@ impl Ingress{
  }
  pub fn generation(&self)->R<u64>{self.db()?.query_row("SELECT COALESCE(max(seq),0) FROM proposals",[],|r|r.get(0)).map_err(db)}
  pub fn pending(&self,registry:&RegisteredRegistry)->R<Vec<ValidatedRequest>>{
-  let c=self.db()?;let mut st=c.prepare("SELECT id,provider,fingerprint,envelope FROM proposals ORDER BY seq LIMIT 129").map_err(db)?;
-  let rows=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).map_err(db)?;
+  let c=self.db()?;let mut st=c.prepare("SELECT id,provider,fingerprint,envelope FROM proposals WHERE expires_at>?1 ORDER BY seq LIMIT 129").map_err(db)?;
+  let rows=st.query_map([now()?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).map_err(db)?;
   let mut result=vec![];let mut count=0;
   for row in rows{count+=1;if count>MAX_PROPOSALS{return Err(Error::Capacity)}
    let(id,p,fp,raw)=row.map_err(db)?;let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
@@ -160,7 +169,7 @@ impl Ingress{
   if !self.contains(proof.request())?{return Err(Error::Conflict)}
   let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
   let v=match self.authenticate(registry,Operation::Submit,&e){Ok(v)=>v,Err(Error::Expired|Error::Scope|Error::Authentication)=>return Ok(None),Err(e)=>return Err(e)};
-  if v.request!=*proof.request()||proof.registered_registry_digest()!=Some(registry.digest())||self.routes.doc_for(v.request.protocol)!=proof.doc_id()||proof.route_digest()!=self.routes.route_digest(){return Err(Error::Conflict)}
+  if !v.matches_proof(proof)||self.routes.doc_for(v.request.protocol)!=proof.doc_id(){return Err(Error::Conflict)}
   let p=canonical(&e.payload_json)?;
   if proof.profile_digest()!=Some(p.profile_digest.as_str())||proof.root_alias()!=p.root_alias{return Err(Error::Scope)}
   Ok(Some(HttpsObservation{ingress:self.clone(),registry:registry.clone(),proposal:v,approval:proof.proof_digest().into(),document:proof.doc_id().into(),observed:Instant::now(),revision:sha(raw.as_bytes())}))
@@ -201,7 +210,7 @@ impl Ingress{
   let value=Self{root:root.into(),routes:routes.clone(),policy:policy.clone()};
   let c=Connection::open_with_flags(root.join(DB),OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(db)?;
   c.pragma_update(None,"application_id",APP).map_err(db)?;
-  c.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE; CREATE TABLE identity(identity TEXT NOT NULL); CREATE TABLE proposals(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,provider TEXT NOT NULL,fingerprint TEXT NOT NULL,envelope TEXT NOT NULL); COMMIT;").map_err(db)?;
+  c.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE; CREATE TABLE identity(identity TEXT NOT NULL); CREATE TABLE proposals(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,provider TEXT NOT NULL,fingerprint TEXT NOT NULL,envelope TEXT NOT NULL,expires_at INTEGER NOT NULL); COMMIT;").map_err(db)?;
   c.execute("INSERT INTO identity(identity) VALUES(?1)",[value.identity()?]).map_err(db)?;
   File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(())
  }
@@ -217,7 +226,7 @@ impl HttpsObservation{
  pub(crate) fn revision(&self)->&str{&self.revision}
  pub(crate) fn fresh(&self,proof:&BackgroundProof)->bool{
   self.observed.elapsed()<=Duration::from_secs(5)&&now().is_ok_and(|n|n<self.proposal.expires&&n<proof.expires_at())&&
-  self.approval==proof.proof_digest()&&self.document==proof.doc_id()&&self.proposal.request==*proof.request()&&
+  self.approval==proof.proof_digest()&&self.document==proof.doc_id()&&self.proposal.matches_proof(proof)&&
   self.ingress.exact_proposal(&proof.request().id,&self.proposal.envelope)&&self.ingress.authenticate(&self.registry,Operation::Submit,&self.proposal.envelope).is_ok_and(|v|v.request==*proof.request())
  }
 }
@@ -249,4 +258,71 @@ pub(crate) fn test_sign(ingress:&Ingress,registry:&RegisteredRegistry,key:&Ed255
  let owner=ingress.owner(registry).unwrap();let rule=&owner.rules[0];let n=now().unwrap();
  let value=serde_json::json!({"schema_version":1,"provider":rule.provider,"route_digest":owner.route_digest,"root_policy_digest":owner.root_policy_digest,"registry_digest":owner.registry_digest,"profile_digest":rule.profile_digest,"root_alias":rule.root_alias,"issued_at":n,"expires_at":n+55,"request":{"id":id,"action":"run_registered","recipe_id":"registered-git-version","recipe_digest":rule.recipe_digest,"device_requirement":"background"}});
  let raw=serde_json::to_string(&value).unwrap();let sig=hex(key.sign(signature_bytes(op,&raw).as_bytes()).as_ref());Envelope{payload_json:raw,signature:sig}
+}
+
+/// Verified response at the caller side, bound to the exact signed request
+/// scope. This is not an execution permit and never changes an ID.
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]
+pub enum RemoteState{Completed,Failed,Accepted,Approved,Queued,Running,Busy,Hold,Unknown,ReviewRequired}
+pub struct VerifiedStatus{state:RemoteState,request:ExtendedRequest,value:serde_json::Value}
+impl VerifiedStatus{pub fn state(&self)->RemoteState{self.state}pub fn value(&self)->&serde_json::Value{&self.value}}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+struct SignedResponse{receipt_json:String,signature:String}
+pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[u8])->R<VerifiedStatus>{
+ if response.len()>8192{return Err(Error::Malformed)}
+ let expected=canonical(expected_payload_json)?;
+ let request=extended::parse_review_transport_request(protocol(&expected.provider)?,&expected.request.to_string()).map_err(|_|Error::Malformed)?;
+ if !matches!(&request.action,crate::protocol::extended::ExtendedAction::RunRegistered{recipe_id,..}if recipe_id=="registered-git-version"){return Err(Error::Scope)}
+ let signed:SignedResponse=serde_json::from_slice(response).map_err(|_|Error::Malformed)?;
+ if signed.receipt_json.len()>4096{return Err(Error::Malformed)}
+ let public=decode::<32>(server_public)?;
+ UnparsedPublicKey::new(&ED25519,public).verify(format!("ECLIPSE_HTTPS_INGRESS_RECEIPT_V1\n{}\n",signed.receipt_json).as_bytes(),&decode::<64>(&signed.signature)?).map_err(|_|Error::Authentication)?;
+ let value:serde_json::Value=serde_json::from_str(&signed.receipt_json).map_err(|_|Error::Malformed)?;
+ if value["id"].as_str()!=Some(request.id.as_str())||value["fingerprint"].as_str()!=Some(request.fingerprint.as_str())||value["scope_binding"].as_str()!=Some(binding(&expected,&request).as_str()){return Err(Error::Scope)}
+ let state=match value["status"].as_str(){
+  Some("completed")=>RemoteState::Completed,Some("failed")=>RemoteState::Failed,Some("accepted")=>RemoteState::Accepted,
+  Some("approved")=>RemoteState::Approved,Some("queued")=>RemoteState::Queued,Some("running")=>RemoteState::Running,
+  Some("busy")=>RemoteState::Busy,Some("hold")=>RemoteState::Hold,Some("unknown")=>RemoteState::Unknown,Some("review_required")=>RemoteState::ReviewRequired,_=>return Err(Error::Malformed)
+ };
+ if matches!(state,RemoteState::Completed|RemoteState::Failed){
+  decode::<32>(value["receipt_digest"].as_str().ok_or(Error::Malformed)?)?;
+  if value["recipe_id"]!="registered-git-version"{return Err(Error::Scope)}
+  if state==RemoteState::Completed&&(value["exit_code"].as_i64()!=Some(0)||!value["stdout"].as_str().is_some_and(|v|v.len()<=128&&v.starts_with("git version ")&&v.trim().lines().count()==1)){return Err(Error::Malformed)}
+ }
+ Ok(VerifiedStatus{state,request,value})
+}
+/// Caller must supply a freshly verified exact Docs state. The planner cannot
+/// query Docs or send anything, and never treats a timeout as nonexecution.
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum DocsState{VerifiedAbsent,ExactPending,ExactReceipt,ConflictOrUnknown}
+#[derive(Debug,PartialEq)]pub enum Fallback{UseTerminalReceipt,Wait,Review,SameIdDocsProposal(serde_json::Value)}
+pub fn fallback(status:&VerifiedStatus,docs:DocsState)->Fallback{
+ match status.state{
+  RemoteState::Completed|RemoteState::Failed=>Fallback::UseTerminalReceipt,
+  RemoteState::Hold|RemoteState::ReviewRequired=>Fallback::Review,
+  _=>match docs{
+   DocsState::ConflictOrUnknown=>Fallback::Review,
+   DocsState::ExactPending|DocsState::ExactReceipt=>Fallback::Wait,
+   DocsState::VerifiedAbsent=>match status.state{
+    RemoteState::Unknown|RemoteState::Accepted|RemoteState::Approved|RemoteState::Queued=>Fallback::SameIdDocsProposal(status.request.payload.clone()),
+    _=>Fallback::Wait
+   }
+  }
+ }
+}
+#[cfg(test)]
+mod client_tests{
+ use super::*;
+ #[test]fn signed_scope_and_same_id_fallback_after_verified_status(){
+  let p=serde_json::json!({"schema_version":1,"provider":"chatgpt","route_digest":"a".repeat(64),"root_policy_digest":"b".repeat(64),"registry_digest":"c".repeat(64),"profile_digest":"d".repeat(64),"root_alias":"fixture-root","issued_at":100,"expires_at":150,"request":{"id":"auto-https-client-fixture","action":"run_registered","recipe_id":"registered-git-version","recipe_digest":"e".repeat(64),"device_requirement":"background"}});
+  let payload=serde_json::to_string(&p).unwrap();let expected=canonical(&payload).unwrap();
+  let r=extended::parse_review_transport_request(Protocol::Chatgpt,&p["request"].to_string()).unwrap();
+  let key=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();let key=Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+  let sign=|status:&str|serde_json::to_vec(&signed_result(&key,&serde_json::json!({"status":status,"id":r.id,"fingerprint":r.fingerprint,"scope_binding":binding(&expected,&r)})).unwrap()).unwrap();
+  let v=verify_response(&public_key(&key),&payload,&sign("accepted")).unwrap();
+  assert_eq!(fallback(&v,DocsState::VerifiedAbsent),Fallback::SameIdDocsProposal(r.payload.clone()));
+  assert_eq!(fallback(&v,DocsState::ConflictOrUnknown),Fallback::Review);
+  assert_eq!(fallback(&verify_response(&public_key(&key),&payload,&sign("running")).unwrap(),DocsState::VerifiedAbsent),Fallback::Wait);
+  assert_eq!(fallback(&verify_response(&public_key(&key),&payload,&sign("hold")).unwrap(),DocsState::VerifiedAbsent),Fallback::Review);
+  let mut bad=p.clone();bad["provider"]=serde_json::json!("gemini");assert!(verify_response(&public_key(&key),&bad.to_string(),&sign("accepted")).is_err());
+ }
 }
