@@ -172,3 +172,6 @@ pub mod managed_transport;
 
 #[cfg(target_os="linux")]
 pub mod production_native_fs;
+
+#[cfg(target_os="linux")]
+pub mod generation_chain;
