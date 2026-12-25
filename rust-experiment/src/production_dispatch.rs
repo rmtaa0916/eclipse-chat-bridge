@@ -497,8 +497,16 @@ impl ProductionDispatcherStatusReader{
   assert!(g.finish_uncertain(&lease,now().unwrap()).unwrap());
   assert!(g.verify_native_fs_recovery_permit(&proof,&d.dispatch_root_digest().unwrap()).unwrap());
   assert!(g.reconcile_production_receipt(&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
-  assert_eq!(d.verified_publication(&proof,&mut q,&g).unwrap().receipt(),&receipt);
-  assert_eq!(fs::read_dir(&ipc).unwrap().count(),2);
+  let verified=d.verified_publication(&proof,&mut q,&g).unwrap();assert_eq!(verified.receipt(),&receipt);
+  let jr=t.0.join("rust-prod-receipts-native-ack");fs::DirBuilder::new().mode(0o700).create(&jr).unwrap();let mut journal=crate::production_receipts::ProductionReceiptJournal::create(&jr,&routes).unwrap();
+  assert!(!d.acknowledge_native_confirmed(&verified,&journal,&issuer).unwrap());assert_eq!(fs::read_dir(&ipc).unwrap().count(),2);
+  journal.record_verified(&verified).unwrap();assert!(!d.acknowledge_native_confirmed(&verified,&journal,&issuer).unwrap());
+  crate::production_receipts::tests::confirm_native_ack_fixture(&mut journal,&routes,Protocol::Chatgpt);
+  assert!(journal.is_confirmed(verified.document_id(),&proof.request().id,verified.receipt_digest()).unwrap());
+  assert!(d.acknowledge_native_confirmed(&verified,&journal,&issuer).unwrap());
+  let ack=fs::read_dir(&ipc).unwrap().flatten().find(|p|p.file_name().to_str().unwrap().starts_with("ack-")).unwrap().path();let raw=fs::read(&ack).unwrap();let signed:wire::SignedAck=serde_json::from_slice(&raw).unwrap();assert_eq!(signed.ack.verified_publication_digest,rd);
+  assert!(d.acknowledge_native_confirmed(&verified,&journal,&issuer).unwrap());assert_eq!(fs::read(&ack).unwrap(),raw);
+  assert_eq!(fs::read_dir(&ipc).unwrap().count(),3);
   assert!(d.preflight_native_fs(&mut q,&proof,&issuer).is_err());
   // Altered terminal projection may never be accepted by receipt verifier.
   let mut wrong=receipt.clone();wrong.result["native_result"]["content"]="changed".into();
