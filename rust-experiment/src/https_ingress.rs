@@ -283,6 +283,7 @@ impl Ingress{
   let(_,digest)=self.parity_owner()?;
   Ok(serde_json::json!({"scope":owner,"transport_scope_digest":digest,"server_public_key":public_key(&self.server_key()?)}))
  }
+ pub(crate) fn capability_policy_digest(&self)->R<Option<String>>{Ok(self.parity_owner()?.0.registered_only.and_then(|r|r.capability_scope).map(|c|c.policy_digest))}
  pub fn registered_only_mode(&self)->R<bool>{Ok(self.parity_anchor()?.0.registered_only.is_some())}
  fn restricted_policy(routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,profile_parent:&Path,clients:&[(String,String)],duration_hours:u64)->R<ParityPolicy>{
   if !(1..=2).contains(&clients.len())||!(1..=168).contains(&duration_hours){return Err(Error::Scope)}
