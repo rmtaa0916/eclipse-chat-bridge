@@ -1,0 +1,27 @@
+name: Coldwatch linked spatial metadata
+on:
+  push:
+    branches: [experiment/coldwatch-linked-spatial-20261225]
+    paths: ['.github/workflows/coldwatch-linked-spatial.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 70d72dadd130990d1df467c5ae7df81262f830a4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --lib checkpoint_guard::tests
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib successor_exact_fixed_tools_and_root_aliases
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib checkpoint_recipe_v1_bytes_unchanged_and_v2_exact_selector
+        working-directory: rust-experiment
+      - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker --bin production_registered_enroll --bin production_registered_release_check --bin coldwatch_checkpoint_guard
+        working-directory: rust-experiment
