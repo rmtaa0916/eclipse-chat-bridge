@@ -1,0 +1,25 @@
+name: Owner encrypted HTTPS parity upgrade helper staging
+on:
+  push:
+    branches: [experiment/https-parity-upgrade-helper-20261225]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Guarded owner-only parity installer regression tests
+        run: |
+          rustc --version
+          rustc --edition=2024 --test rust-experiment/tools/https_adapter_parity_upgrade.rs -o /tmp/https-parity-upgrade-test
+          /tmp/https-parity-upgrade-test
+          rustc --edition=2024 -O rust-experiment/tools/https_adapter_parity_upgrade.rs -o /tmp/https-parity-upgrade
+          sha256sum rust-experiment/tools/https_adapter_parity_upgrade.rs
