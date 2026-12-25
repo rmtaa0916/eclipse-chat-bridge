@@ -575,7 +575,9 @@ fn main(){if let Err(e)=go(){let report=format!("HTTPS_ENCRYPTED_PARITY_STOPPED\
   let guard=try_transport_idle(&new,&path,"127.0.0.1:0".parse().unwrap()).unwrap().expect("Both resources drained");
   let another=open();assert_ne!(unsafe{flock(another.as_raw_fd(),2|4)},0);
   assert!(std::net::TcpListener::bind(guard.local_addr().unwrap()).is_err());drop(guard);drop(new);
-  assert_eq!(unsafe{flock(another.as_raw_fd(),2|4)},0);drop(another);fs::remove_dir_all(root).unwrap();
+  let until=Instant::now()+Duration::from_millis(500);
+  loop{if unsafe{flock(another.as_raw_fd(),2|4)}==0{break}assert_eq!(io::Error::last_os_error().kind(),io::ErrorKind::WouldBlock);assert!(Instant::now()<until,"Discovery lock not released after guard drop");std::thread::sleep(Duration::from_millis(10));}
+  drop(another);fs::remove_dir_all(root).unwrap();
  }
 
  #[test]fn exact_new_enrollment_args_no_psk_no_implicit_provider(){
