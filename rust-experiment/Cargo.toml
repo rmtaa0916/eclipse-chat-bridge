@@ -11,6 +11,7 @@ serde_json = "1"
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 ring = "0.17.14" # Existing locked transitive dependency; Ed25519 fixture signatures
+httparse = "=1.10.1" # Reviewed bounded HTTP/1.1 framing for HTTPS ingress
 
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 libc = "0.2"

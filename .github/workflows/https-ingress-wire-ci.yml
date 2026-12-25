@@ -1,0 +1,33 @@
+name: HTTPS ingress wire verification
+on:
+  push:
+    branches: [experiment/https-ingress-wire-20261225]
+permissions:
+  contents: read
+jobs:
+  wire:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: eclipse-ingress-wire-${{ runner.arch }}-${{ hashFiles('rust-experiment/Cargo.lock') }}
+      - name: Locked mature parser and real TCP transport tests
+        run: |
+          rustc --version
+          cargo test --locked --manifest-path rust-experiment/Cargo.toml --test https_ingress_wire
+          cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib
