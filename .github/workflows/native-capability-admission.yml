@@ -1,0 +1,23 @@
+name: Native capability admission
+on:
+  push:
+    branches: [experiment/native-capability-admission-20261225]
+    paths: ['.github/workflows/native-capability-admission.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ef95f5efee7b607e11fbb5be4ae1bbbf769daab6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo check --locked --bin production_bridge_visual --bin https_ingress_client
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib owner_capabilities::tests
+        working-directory: rust-experiment
