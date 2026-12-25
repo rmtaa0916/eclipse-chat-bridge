@@ -3,7 +3,7 @@
   "kind": "verification dependency and evidence map",
   "provenance": {
     "base_commit": "db74b26e92c8ab7692275b8309784e47e0e24aae",
-    "source": "Reviewed repository paths and production admission APIs; static Graphify-compatible input, not a generated Graphify scan.",
+    "source": "Reviewed staged implementation, verified CI and actual observed capability/connection evidence; static Graphify-compatible input, not a generated Graphify scan.",
     "consolidated_from": [
       "6ff2ce8d8cc0c9a34f3d8b098d982e98928b2e70",
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
@@ -1065,6 +1065,55 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51723808777",
       "result": "Exact core 7b287c7 x86-64 release client, 8/8 renewal tests and 1/1 restricted encrypted integration test. Artifact ID 17824407186; ZIP SHA256 0bc88cb89c514fa45ec9be050c18e71faad8161a955bd64b251ba36bc2ce208f; binary SHA256 5946b22ec01b8432675bf5d58149f9cbb3e4112d8a9fb002bbc996e18976590f. Public binary/manifest only, no private key or setup secrets. Dot independently materialized the ZIP, verified ZIP and executable hashes and exact source manifest, and observed bind-renewal in local executable help. No live request performed yet."
+    },
+    {
+      "id": "component:bridge-managed-registered-transport",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/managed_transport.rs",
+        "rust-experiment/src/bin/production_bridge.rs",
+        "rust-experiment/src/visual_dashboard.rs"
+      ],
+      "result": "Normal Rust BRIDGE worker owns one optional managed registered-only transport child only after existing production interlock. Explicit local signed autostart marker binds existing restricted scope/config/server/renewal horizon; no new document/client/key/recipe/grant. Parent-death signal, fixed child executable, duplicate discovery lock/port refusal, bounded graceful and owned-child-only forced stop. Ctrl+C stops both; local tombstone revokes future autostart and terminates current managed child even when old authority/config invalid. Existing Docs fallback continues on transport failure; transient network retry within existing supervisor, fatal/integrity failure stops child until new normal BRIDGE launch, no unrelated GitHub supervisor."
+    },
+    {
+      "id": "evidence:bridge-managed-transport-native",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51725663067",
+      "result": "Exact staged core 1f0db436282b6962131897e796e65b96cc8b1a18; ARM64 and x86 both 7 managed tests, 3 dashboard tests, 1 actual encrypted registered-only fixture, full 443 library passes/4 ignored/0 failures, visual worker/ingress/supervisor compile. Tests include parent-death child cleanup, unrelated process retained, duplicate discovery lock, exact signed scope and revocation. Native Linux evidence, not actual Android combined activation."
+    },
+    {
+      "id": "evidence:bridge-managed-transport-installer",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51725689291",
+      "result": "Exact staged helper 3eb55eb1601dc5dca7a737ab061e6c21b651a092 SHA256 6142e36e44bddafd61edcd1cd3e7f6bf3a78cda9eecfffca5685e06cef569772, ARM64 and x86 each 7 tests, optimized -D warnings compile. Actual PRoot lifecycle preflight+7 managed tests+restricted wire tests before stopping old worker/transport; existing scope/registry/keys/Doc/history/receipts unchanged. Explicit activation and signed autostart choice, exact prior launcher witness and atomic path-only switch. No live activation confirmed."
+    },
+    {
+      "id": "component:https-encrypted-client-proxy",
+      "type": "component",
+      "risk": "high",
+      "paths": [
+        "rust-experiment/src/https_encrypted_client.rs"
+      ],
+      "result": "Cloud direct DNS failed before authenticated receipt. Configured permitted HTTPS proxy path honored by explicit Rust ureq proxy; no URI/credential logs, malformed/conflicting configuration refused, no direct fallback. End-to-end TLS/pins/encrypted payload/no redirects unchanged. Same-ID status only after uncertain submit; no replay or substitute request."
+    },
+    {
+      "id": "evidence:https-encrypted-client-proxy-artifact",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51725588489",
+      "result": "Exact proxy-only source 78da181ac6ee6385086ad1ed26365db5ce9ccb99; 3/3 synthetic proxy loopback CONNECT tests and offline client checks green. Artifact ID 17825490724 ZIP SHA256 e8fe0fd58b2b28857002ce7f0c65f0b4c655d25ad41c9e2fd78c878fdede47e8, binary SHA256 ef029c8b78d8f8df413554c32a4f79926ab34b7ba71c6b8fac68764f88b0703e, GLIBC 2.34. Synthetic route tests not live cloud acceptance."
+    },
+    {
+      "id": "evidence:bridge-managed-transport-full-gate",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51725663049",
+      "result": "Exact staged core 1f0db436282b6962131897e796e65b96cc8b1a18; all six production verification lanes and aggregate PASS. Native all-bin regression, Kani bounded model, Verus pure specification, Miri, concurrency/properties, 6,100,759 bounded sanitizer parser executions no failure, fuzz RSS 519 MB, 289.21s including build. Scoped evidence, not live Android proof or universal exactly-once external guarantees."
+    },
+    {
+      "id": "evidence:https-cloud-proxy-live-unresolved",
+      "type": "evidence",
+      "result": "Current exact registered-only tablet signed discovery generation 1 and renewal certificate authenticated. Cloud direct DNS failed, proxy-aware client reached configured network but returned generic transport unavailable in 4.14 seconds; existing trusted curl connection works. No authenticated terminal receipt or absence yet, same-ID status-only retained; no replay, no TLS bypass. Sanitized TLS/transport diagnosis underway separately."
     }
   ],
   "edges": [
@@ -2087,6 +2136,66 @@
       "source": "component:https-transport-renewal",
       "target": "component:continuous-discovery-lifecycle",
       "type": "affects"
+    },
+    {
+      "source": "component:bridge-managed-registered-transport",
+      "target": "component:https-registered-only",
+      "type": "depends_on"
+    },
+    {
+      "source": "component:bridge-managed-registered-transport",
+      "target": "component:https-transport-renewal",
+      "type": "requires"
+    },
+    {
+      "source": "component:bridge-managed-registered-transport",
+      "target": "component:continuous-discovery-lifecycle",
+      "type": "depends_on"
+    },
+    {
+      "source": "component:bridge-managed-registered-transport",
+      "target": "component:worker",
+      "type": "affects"
+    },
+    {
+      "source": "component:bridge-managed-registered-transport",
+      "target": "component:dashboard",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:bridge-managed-transport-native",
+      "target": "component:bridge-managed-registered-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:bridge-managed-transport-installer",
+      "target": "component:bridge-managed-registered-transport",
+      "type": "supports"
+    },
+    {
+      "source": "component:https-encrypted-client-proxy",
+      "target": "component:https-encrypted-v2",
+      "type": "depends_on"
+    },
+    {
+      "source": "component:https-encrypted-client-proxy",
+      "target": "component:https-parity-client",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:https-encrypted-client-proxy-artifact",
+      "target": "component:https-encrypted-client-proxy",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:bridge-managed-transport-full-gate",
+      "target": "component:bridge-managed-registered-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-cloud-proxy-live-unresolved",
+      "target": "component:https-encrypted-client-proxy",
+      "type": "constrains"
     }
   ]
 }
