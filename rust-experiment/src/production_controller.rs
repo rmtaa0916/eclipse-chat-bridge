@@ -332,7 +332,10 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
     j.verify_absent_for_reconciliation(&r.id).map_err(|_|Error::Receipt)?;continue
    }
    let verified=d.verified_publication(&proof,&mut old,&g).map_err(|_|Error::Receipt)?;
-   if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?||j.direct_only(&proof).map_err(|_|Error::Receipt)?{continue}
+   if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{
+   if let Some(issuer)=native_fs{let _=d.acknowledge_native_confirmed(&verified,&j,issuer);}
+   continue
+  }if j.direct_only(&proof).map_err(|_|Error::Receipt)?{continue}
    let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.direct_admission=Some("retained_receipt_recovery");timing.prepare_ms=Some(elapsed_ms(prepare_started));
    let t=std::time::Instant::now();session.deliver(&mut j,&verified)?;timing.publish_ms=Some(elapsed_ms(t));return Ok(Cycle::Recovered)
   }
@@ -349,7 +352,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
   if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?||j.direct_only(&proof).map_err(|_|Error::Receipt)?{continue}
   if https.is_some(){timing.direct_admission=Some("receipt_recovery_first");}
-  let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.prepare_ms=Some(elapsed_ms(prepare_started));let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Recovered)
+  let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.prepare_ms=Some(elapsed_ms(prepare_started));let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;if let Some(issuer)=native_fs{let _=d.acknowledge_native_confirmed(&verified,&j,issuer);}return Ok(Cycle::Recovered)
  }
  let restricted_hold=restricted_hold_mode(&g,&d,&mut q,&j,routes,policy,registry,profile_parent,mode)?;
  if restricted_hold{timing.direct_admission=Some("verified_readonly_hold");}
@@ -437,7 +440,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   timing.dispatch_ms=Some(elapsed_ms(dispatch_started));
   if j.direct_only(&proof).map_err(|_|Error::Receipt)?{return Ok(Cycle::DirectReady)}
   let mut session=match session{Some(v)=>v,None=>Session::open(routes,r.protocol,mode,auth)?};
-  let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Delivered)
+  let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;if let Some(issuer)=native_fs{let _=d.acknowledge_native_confirmed(&verified,&j,issuer);}return Ok(Cycle::Delivered)
  }
  Ok(Cycle::Idle)
 }
