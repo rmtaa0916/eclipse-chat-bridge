@@ -1,0 +1,42 @@
+name: Generation selector and retained old identity no-replay checks
+on:
+  push:
+    branches: [experiment/coldwatch-generation-selector-20261225]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Additive root and retained queue guard plus manifest binding
+        working-directory: rust-experiment
+        run: |
+          cargo test --locked --lib additive_
+          cargo test --locked --lib generation_manifest_binds
+      - name: Actual expired inbox ID retained and exact previous receipt state
+        working-directory: rust-experiment
+        run: cargo test --locked --lib https_and_docs_share_exact_registered_approval_permit_and_receipt
+      - name: Existing encrypted admission and held recovery
+        working-directory: rust-experiment
+        run: |
+          cargo test --locked --lib encrypted_registered_only_exact_dispatch_and_negative_actions
+          cargo test --locked --lib abandoned_registered
+      - name: Compile registered worker and owner tools
+        working-directory: rust-experiment
+        run: cargo check --locked --bin production_registered_enroll --bin production_bridge_visual --bin production_registered_release_check

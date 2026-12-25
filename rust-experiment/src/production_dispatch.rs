@@ -741,6 +741,18 @@ impl ProductionDispatcherStatusReader{
   assert!(!crate::production_controller::release_receipt_satisfied(&j,&proof,&verified).unwrap());
   j.record_verified(&verified).unwrap();j.record_verified(&verified).unwrap();assert_eq!(j.pending_count(p).unwrap(),1);
   drop(j);drop(q);
+  // The retired-generation ID inventory includes a real expired proposal
+  // that never reached approval and is unchanged by passage of time.
+  let never_approved="auto-retired-inbox-only-fixture";
+  let template=https_ingress::test_sign(&ingress,&registry,&key,Operation::Submit,never_approved);
+  let mut payload:serde_json::Value=serde_json::from_str(&template.payload_json).unwrap();
+  let expiry=now().unwrap()+4;payload["expires_at"]=json!(expiry);let raw=payload.to_string();
+  let signature:String=key.sign(format!("ECLIPSE_HTTPS_INGRESS_V1\nsubmit\n{raw}\n").as_bytes()).as_ref().iter().map(|b|format!("{b:02x}")).collect();
+  let request=https_ingress::Envelope{payload_json:raw,signature};ingress.submit(&registry,&request).unwrap();
+  let (old_digest,old_ids)=ingress.retained_generation_inventory().unwrap();assert!(old_ids.contains(never_approved));assert!(old_ids.contains(id));
+  let start=std::time::Instant::now();while now().unwrap()<expiry{assert!(start.elapsed()<Duration::from_secs(6));std::thread::sleep(Duration::from_millis(50));}
+  assert_eq!(ingress.retained_generation_inventory().unwrap(),(old_digest,old_ids));
+  assert!(ingress.pending(&registry).unwrap().iter().all(|v|v.request().id!=never_approved));
   fs::remove_file(t.0.join("rust-https-ingress-fixture/owner.json")).unwrap();assert_eq!(post("/v1/status",&status).0,403); // owner revocation
   stop.store(true,Ordering::Release);server.join().unwrap();
  }

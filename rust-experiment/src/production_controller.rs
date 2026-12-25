@@ -477,7 +477,8 @@ pub(crate) fn release_receipt_satisfied(j:&ProductionReceiptJournal,proof:&Backg
 /// verify delivery and strict drain under interlock, and explicitly enroll
 /// a fresh transport generation. Existing global gate/dispatcher/receipts
 /// remain unchanged and no new queue/state is created here.
-#[derive(serde::Serialize,Debug)]
+#[derive(Clone,serde::Serialize,serde::Deserialize,Debug,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ScopeGenerationPreview{
  pub schema_version:u32,pub prior_policy_digest:String,pub candidate_policy_digest:String,
  pub prior_registry_digest:String,pub candidate_registry_digest:String,pub new_root_digest:String,
@@ -507,6 +508,99 @@ pub fn preview_coldwatch_scope_generation(paths:&WorkerPaths,routes:&LocalReview
  let plan=ScopeGenerationPreview{schema_version:1,prior_policy_digest:old_policy.digest().into(),candidate_policy_digest:new_policy.digest().into(),prior_registry_digest:prior.digest().into(),candidate_registry_digest:candidate.digest().into(),new_root_digest:added,prior_queue_identity_digest:retained.identity_digest,prior_queue_inventory_digest:retained.inventory_digest,expired_approvals:retained.expired_approvals,reserved_approvals:retained.reserved_approvals,verified_terminal:terminals,verified_abandoned:abandoned,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_digest:history.sha256.clone(),owner_review_and_drain_required:true};
  let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&plan).map_err(|_|Error::Scope)?));Ok((plan,digest))
 }
+/// Owner-private generation manifest. All paths and hashes are pinned by an
+/// explicit owner-reviewed launcher parameter, not fetched from remote input.
+/// There is no automatic generation discovery and this type cannot claim jobs.
+#[derive(Clone,serde::Serialize,serde::Deserialize,Debug,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeGenerationManifest{
+ pub schema_version:u32,pub preview:ScopeGenerationPreview,pub preview_digest:String,
+ pub prior_review_root:PathBuf,pub active_review_root:PathBuf,pub active_queue_identity_digest:String,
+ pub prior_inbox_inventory_digest:String,pub retired_id_count:usize
+}
+fn generation_manifest_digest(m:&ScopeGenerationManifest)->Result<String>{
+ Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(m).map_err(|_|Error::Scope)?)))
+}
+fn verify_generation_queue_path(prior:&Path,active:&Path)->Result<()>{
+ if prior==active||prior.parent()!=active.parent()||!active.is_absolute()||
+ !active.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-prod-review-generation-"))||
+ active.canonicalize().map_err(|_|Error::Scope)?!=active{return Err(Error::Scope)}
+ Ok(())
+}
+/// Initial local handoff preflight only. Caller must hold the exact existing
+/// service interlock. Candidate queue was created separately under the
+/// candidate policy and must be empty. A manifest preview is not activation;
+/// later owner review must pin its complete byte digest in the launcher.
+pub fn prepare_coldwatch_generation_manifest(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
+ old_policy:&RootPolicy,new_policy:&RootPolicy,prior:&crate::installed_recipes::RegisteredRegistry,candidate:&crate::installed_recipes::RegisteredRegistry,
+ prior_ingress:&crate::https_ingress::Ingress,active_review_root:&Path,guard:&Interlock)->Result<(ScopeGenerationManifest,String)>{
+ guard.assert_production_intact().map_err(|_|Error::Scope)?;
+ verify_drained_release(paths,routes,scope,history,old_policy,false)?;
+ verify_generation_queue_path(&paths.review,active_review_root)?;
+ let (preview,preview_digest)=preview_coldwatch_scope_generation(paths,routes,scope,history,old_policy,new_policy,prior,candidate)?;
+ let prior_queue=crate::production_review::ApprovalReadSnapshot::open(&paths.review,routes,old_policy).map_err(|_|Error::Approval)?;
+ let (retained,mut ids)=prior_queue.retained_identity_set().map_err(|_|Error::Hold)?;
+ if retained.identity_digest!=preview.prior_queue_identity_digest||retained.inventory_digest!=preview.prior_queue_inventory_digest{return Err(Error::Hold)}
+ let (inbox_digest,inbox_ids)=prior_ingress.retained_generation_inventory().map_err(|_|Error::Receipt)?;
+ ids.request_ids.extend(inbox_ids);
+ let active=crate::production_review::ApprovalReadSnapshot::open(active_review_root,routes,new_policy).map_err(|_|Error::Approval)?;
+ if active.generation_approval_count().map_err(|_|Error::Approval)?!=0{return Err(Error::Hold)}
+ let m=ScopeGenerationManifest{schema_version:1,preview,preview_digest,prior_review_root:paths.review.clone(),active_review_root:active_review_root.into(),active_queue_identity_digest:active.generation_identity_digest().map_err(|_|Error::Approval)?,prior_inbox_inventory_digest:inbox_digest,retired_id_count:ids.request_ids.len()};
+ let digest=generation_manifest_digest(&m)?;guard.assert_production_intact().map_err(|_|Error::Scope)?;Ok((m,digest))
+}
+/// Explicit owner-pinned generation selector; existing live worker uses
+/// its existing queue until a separately reviewed launcher integrates
+/// this selector. No alternate worker, process, transport or task spawned.
+pub struct GenerationReviewSelection{manifest:ScopeGenerationManifest,routes:LocalReviewRoutes,old_policy:RootPolicy,new_policy:RootPolicy,prior_ingress:crate::https_ingress::Ingress}
+impl GenerationReviewSelection{
+ /// The caller supplies the exact trusted local manifest byte SHA-256;
+ /// a remote manifest string or unauthenticated scope cannot select a queue.
+ pub fn load(manifest_path:&Path,expected_sha:&str,paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
+  old_policy:&RootPolicy,new_policy:&RootPolicy,prior:&crate::installed_recipes::RegisteredRegistry,candidate:&crate::installed_recipes::RegisteredRegistry,
+  prior_ingress:&crate::https_ingress::Ingress)->Result<Self>{
+  let bytes=crate::runtime_profile::read_owner_recipe(manifest_path).map_err(|_|Error::Scope)?;
+  if format!("{:x}",Sha256::digest(&bytes))!=expected_sha{return Err(Error::Scope)}
+  let m:ScopeGenerationManifest=serde_json::from_slice(&bytes).map_err(|_|Error::Scope)?;
+  if m.schema_version!=1||serde_json::to_vec(&m).map_err(|_|Error::Scope)?!=bytes||generation_manifest_digest(&m)?!=expected_sha||m.prior_review_root!=paths.review{return Err(Error::Scope)}
+  verify_generation_queue_path(&m.prior_review_root,&m.active_review_root)?;
+  let (preview,digest)=preview_coldwatch_scope_generation(paths,routes,scope,history,old_policy,new_policy,prior,candidate)?;
+  if m.preview!=preview||m.preview_digest!=digest{return Err(Error::Hold)}
+  let result=Self{manifest:m,routes:routes.clone(),old_policy:old_policy.clone(),new_policy:new_policy.clone(),prior_ingress:prior_ingress.clone()};
+  // Validate actual prior IDs and active queue identity on every load;
+  // do not return an unguarded active queue path to dispatch code.
+  let _=result.retired_identities()?;
+  let active=crate::production_review::ApprovalReadSnapshot::open(&result.manifest.active_review_root,routes,new_policy).map_err(|_|Error::Approval)?;
+  if active.generation_identity_digest().map_err(|_|Error::Approval)?!=result.manifest.active_queue_identity_digest{return Err(Error::Scope)}
+  Ok(result)
+ }
+ fn retired_identities(&self)->Result<crate::production_review::RetiredIdentities>{
+  let q=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.prior_review_root,&self.routes,&self.old_policy).map_err(|_|Error::Approval)?;
+  let (retained,mut ids)=q.retained_identity_set().map_err(|_|Error::Hold)?;
+  if retained.identity_digest!=self.manifest.preview.prior_queue_identity_digest||retained.inventory_digest!=self.manifest.preview.prior_queue_inventory_digest{return Err(Error::Hold)}
+  let(inbox,old_ids)=self.prior_ingress.retained_generation_inventory().map_err(|_|Error::Receipt)?;
+  if inbox!=self.manifest.prior_inbox_inventory_digest{return Err(Error::Hold)}
+  ids.request_ids.extend(old_ids);if ids.request_ids.len()!=self.manifest.retired_id_count{return Err(Error::Hold)}Ok(ids)
+ }
+ /// The only queue returned by this selector is the exact new queue with
+ /// every old review/inbox ID (including expired/unadmitted) fenced.
+ pub fn open_active_review(&self)->Result<ApprovalQueue>{
+  let ids=self.retired_identities()?;
+  let mut q=ApprovalQueue::open(&self.manifest.active_review_root,&self.routes,&self.new_policy).map_err(|_|Error::Approval)?;
+  q.install_retired_identity_guard(ids).map_err(|_|Error::Hold)?;
+  let read=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.active_review_root,&self.routes,&self.new_policy).map_err(|_|Error::Approval)?;
+  if read.generation_identity_digest().map_err(|_|Error::Approval)?!=self.manifest.active_queue_identity_digest{return Err(Error::Scope)}
+  Ok(q)
+ }
+ /// Historical proof lookup remains read-only under the original policy.
+ /// No active approval queue or permit can be obtained for an old proof.
+ pub(crate) fn retained_proof(&self,p:Protocol,doc:&str,id:&str)->Result<Option<BackgroundProof>>{
+  let ids=self.retired_identities()?;
+  if !ids.request_ids.contains(id){return Ok(None)}
+  let q=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.prior_review_root,&self.routes,&self.old_policy).map_err(|_|Error::Approval)?;
+  q.lookup_any(p,doc,id).map_err(|_|Error::Approval)
+ }
+}
+
 /// Local release check, with the independent legacy launch lock held by the
 /// operator's updater. Read-only inspection and no queued execution.
 pub fn verify_drained_release(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,rollback_to_old:bool)->Result<()>{
@@ -573,6 +667,19 @@ pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Sc
 #[cfg(test)]
 mod cycle_lock_tests{
  use super::*;use std::{io::Write,os::unix::fs::{OpenOptionsExt,PermissionsExt}};
+ #[test]fn generation_manifest_binds_candidate_queue_and_prior_inbox(){
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("rust-background-worker-generation-test-{}",std::process::id()));
+  fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(root.clone());
+  let old=root.join("rust-prod-review-main");let new=root.join("rust-prod-review-generation-one");
+  for p in [&old,&new]{fs::DirBuilder::new().mode(0o700).create(p).unwrap();}
+  assert!(verify_generation_queue_path(&old,&new).is_ok());assert!(verify_generation_queue_path(&old,&old).is_err());
+  let link=root.join("rust-prod-review-generation-link");std::os::unix::fs::symlink(&new,&link).unwrap();assert!(verify_generation_queue_path(&old,&link).is_err());
+  let preview=ScopeGenerationPreview{schema_version:1,prior_policy_digest:"1".repeat(64),candidate_policy_digest:"2".repeat(64),prior_registry_digest:"3".repeat(64),candidate_registry_digest:"4".repeat(64),new_root_digest:"5".repeat(64),prior_queue_identity_digest:"6".repeat(64),prior_queue_inventory_digest:"7".repeat(64),expired_approvals:1,reserved_approvals:1,verified_terminal:1,verified_abandoned:0,route_digest:"8".repeat(64),epoch:"synthetic-generation".into(),history_digest:"9".repeat(64),owner_review_and_drain_required:true};
+  let mut manifest=ScopeGenerationManifest{schema_version:1,preview,preview_digest:"a".repeat(64),prior_review_root:old,active_review_root:new,active_queue_identity_digest:"b".repeat(64),prior_inbox_inventory_digest:"c".repeat(64),retired_id_count:3};
+  let digest=generation_manifest_digest(&manifest).unwrap();manifest.prior_inbox_inventory_digest="d".repeat(64);assert_ne!(digest,generation_manifest_digest(&manifest).unwrap());
+  let digest=generation_manifest_digest(&manifest).unwrap();manifest.active_queue_identity_digest="e".repeat(64);assert_ne!(digest,generation_manifest_digest(&manifest).unwrap());
+ }
  #[test]fn temporarily_held_review_queue_is_deferred_not_fatal(){
   let root=std::env::temp_dir().canonicalize().unwrap().join(format!("rust-background-worker-lock-test-{}",std::process::id()));
   fs::DirBuilder::new().mode(0o700).create(&root).unwrap();

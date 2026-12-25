@@ -277,13 +277,18 @@ impl BackgroundProof{pub fn request(&self)->&ExtendedRequest{&self.request}pub f
    policy.validate_direct_status_scope(r,root_alias,profile).is_ok()
  }
 }
-pub struct ApprovalQueue{root:PathBuf,conn:Connection,routes:LocalReviewRoutes,policy:RootPolicy,identity_digest:String,_lock:File}
+#[derive(Clone,Default)]
+pub(crate) struct RetiredIdentities{pub(crate) request_ids:std::collections::BTreeSet<String>,pub(crate) grant_ids:std::collections::BTreeSet<String>}
+impl RetiredIdentities{
+ pub(crate) fn contains(&self,id:&str,grant:&str)->bool{self.request_ids.contains(id)||self.grant_ids.contains(grant)}
+}
+pub struct ApprovalQueue{root:PathBuf,conn:Connection,routes:LocalReviewRoutes,policy:RootPolicy,identity_digest:String,retired:Option<RetiredIdentities>,_lock:File}
 impl ApprovalQueue{
  fn root_identity(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<String>{private_dir(root)?;if !root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(PREFIX)){return Err(Error::Root)}let m=fs::symlink_metadata(root).map_err(|_|Error::Root)?;Ok(format!("rust-production-background-review-v1\n{}\n{}\n{}\n{}\n{}\n",routes.route_digest(),policy.digest(),m.dev(),m.ino(),sha(root.as_os_str().as_encoded_bytes())))}
  fn lock(root:&Path,create:bool)->Result<File>{let p=root.join("review.lock");let f=if create{new_file(&p)?}else{let m=private_file(&p)?;let f=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(p).map_err(|_|Error::LocalFile)?;if stamp(&m)!=stamp(&f.metadata().map_err(|_|Error::LocalFile)?){return Err(Error::LocalFile)}f};if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(if io::Error::last_os_error().kind()==io::ErrorKind::WouldBlock{Error::Busy}else{Error::LocalFile})}Ok(f)}
  fn open_db(root:&Path)->Result<Connection>{private_file(&root.join(DB))?;for suffix in ["-wal","-shm","-journal"]{let p=root.join(format!("{DB}{suffix}"));match fs::symlink_metadata(&p){Ok(_)=>{private_file(&p)?;},Err(e) if e.kind()==io::ErrorKind::NotFound=>(),Err(_)=>return Err(Error::LocalFile)}}let c=Connection::open_with_flags(root.join(DB),OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;c.busy_timeout(Duration::from_secs(3))?;c.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;Ok(c)}
- pub fn create(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{private_dir(root.parent().ok_or(Error::Root)?)?;if !root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(PREFIX)){return Err(Error::Root)}fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Root)?;let lock=Self::lock(root,true)?;let id=Self::root_identity(root,routes,policy)?;let mut f=new_file(&root.join("identity"))?;f.write_all(id.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;new_file(&root.join(DB))?;let conn=Self::open_db(root)?;conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE identity(marker TEXT NOT NULL,clock_floor INTEGER NOT NULL); CREATE TABLE approvals(id TEXT PRIMARY KEY, grant_id TEXT UNIQUE NOT NULL, provider TEXT NOT NULL,doc TEXT NOT NULL, nonce TEXT UNIQUE NOT NULL,body TEXT NOT NULL,proof_digest TEXT NOT NULL,confirmed INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('APPROVED','RESERVED')));")?;conn.execute("INSERT INTO identity VALUES(?1,?2)",params![id,now()?])?;File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(Self{root:root.into(),conn,routes:routes.clone(),policy:policy.clone(),identity_digest:sha(id.as_bytes()),_lock:lock})}
- pub fn open(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{let id=Self::root_identity(root,routes,policy)?;let lock=Self::lock(root,false)?;if read_local(&root.join("identity"))?!=id.as_bytes(){return Err(Error::Root)}let conn=Self::open_db(root)?;let n:i64=conn.query_row("SELECT count(*) FROM identity WHERE marker=?1",[&id],|r|r.get(0))?;let all:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;if n!=1||all!=1{return Err(Error::Root)}Ok(Self{root:root.into(),conn,routes:routes.clone(),policy:policy.clone(),identity_digest:sha(id.as_bytes()),_lock:lock})}
+ pub fn create(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{private_dir(root.parent().ok_or(Error::Root)?)?;if !root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(PREFIX)){return Err(Error::Root)}fs::DirBuilder::new().mode(0o700).create(root).map_err(|_|Error::Root)?;let lock=Self::lock(root,true)?;let id=Self::root_identity(root,routes,policy)?;let mut f=new_file(&root.join("identity"))?;f.write_all(id.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;new_file(&root.join(DB))?;let conn=Self::open_db(root)?;conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE identity(marker TEXT NOT NULL,clock_floor INTEGER NOT NULL); CREATE TABLE approvals(id TEXT PRIMARY KEY, grant_id TEXT UNIQUE NOT NULL, provider TEXT NOT NULL,doc TEXT NOT NULL, nonce TEXT UNIQUE NOT NULL,body TEXT NOT NULL,proof_digest TEXT NOT NULL,confirmed INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('APPROVED','RESERVED')));")?;conn.execute("INSERT INTO identity VALUES(?1,?2)",params![id,now()?])?;File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(Self{root:root.into(),conn,routes:routes.clone(),policy:policy.clone(),identity_digest:sha(id.as_bytes()),retired:None,_lock:lock})}
+ pub fn open(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{let id=Self::root_identity(root,routes,policy)?;let lock=Self::lock(root,false)?;if read_local(&root.join("identity"))?!=id.as_bytes(){return Err(Error::Root)}let conn=Self::open_db(root)?;let n:i64=conn.query_row("SELECT count(*) FROM identity WHERE marker=?1",[&id],|r|r.get(0))?;let all:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;if n!=1||all!=1{return Err(Error::Root)}Ok(Self{root:root.into(),conn,routes:routes.clone(),policy:policy.clone(),identity_digest:sha(id.as_bytes()),retired:None,_lock:lock})}
  fn check_identity(&self)->Result<()> {let id=Self::root_identity(&self.root,&self.routes,&self.policy)?;if sha(id.as_bytes())!=self.identity_digest||read_local(&self.root.join("identity"))?!=id.as_bytes(){return Err(Error::Root)}Ok(())}
  fn clock(&mut self)->Result<u64>{self.check_identity()?;let t=now()?;let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;let floor:u64=tx.query_row("SELECT clock_floor FROM identity",[],|r|r.get(0))?;if t<floor{return Err(Error::ClockRollback)}tx.execute("UPDATE identity SET clock_floor=?1",[t])?;tx.commit()?;Ok(t)}
  pub fn review_file(&self,path:&Path)->Result<ReviewCandidate>{self.check_identity()?;let raw=read_local(path)?;let f:RequestFile=serde_json::from_slice(&raw).map_err(|_|Error::InvalidRequest)?;let t=now()?;if f.schema_version!=1||!protocol::valid_id(&f.grant_id)||f.issued_at>t||f.expires_at<=f.issued_at||f.expires_at-f.issued_at>MAX_TTL{return Err(Error::InvalidRequest)}if t>=f.expires_at{return Err(Error::Expired)}let p=provider(&f.provider)?;if self.routes.doc_for(p)!=f.doc_id{return Err(Error::Route)}let r=extended::parse_review_transport_request(p,&f.request_json).map_err(|_|Error::InvalidRequest)?;if matches!(r.action,ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..})&&f.grant_id.starts_with("policy-"){return Err(Error::Unsupported)}if f.registered_registry_digest.as_deref().is_some_and(|d|!digest_ok(d)||!f.grant_id.starts_with("registered-")||!matches!(&r.action,ExtendedAction::RunRegistered{..}))||f.grant_id.starts_with("registered-")!=f.registered_registry_digest.is_some(){return Err(Error::Unsupported)}let root=self.policy.root(&f.root_alias)?;let target=inspect_request(&r,root,f.profile_digest.as_deref())?;let binding=Binding{schema_version:1,route_digest:self.routes.route_digest().into(),root_policy_digest:self.policy.digest().into(),root_alias:f.root_alias,root_digest:root.digest()?,target_relative:target,provider:f.provider,doc_id:f.doc_id,request_id:r.id.clone(),fingerprint:r.fingerprint.clone(),grant_id:f.grant_id,profile_digest:f.profile_digest,issued_at:f.issued_at,expires_at:f.expires_at,request_json:r.payload.to_string(),file_digest:sha(&raw),registered_registry_digest:f.registered_registry_digest};Ok(ReviewCandidate{binding,request:r,request_file:path.into(),physical_root:root.path.clone()})}
@@ -328,11 +333,26 @@ impl ApprovalQueue{
  /// Manual TTY confirmation is the only non-test constructor for the proof.
  /// Re-read exact local file and root after confirmation. No remote input.
  pub fn approve_local(&mut self,candidate:&ReviewCandidate,confirmation:OperatorConfirmation)->Result<BackgroundProof>{let t=self.clock()?;let fresh=self.review_file(&candidate.request_file)?;if fresh.binding!=candidate.binding||fresh.request!=candidate.request||confirmation.digest!=candidate.digest()?||confirmation.confirmed_at>t||t-confirmation.confirmed_at>60{return Err(Error::Confirmation)}self.persist_authorized(fresh,confirmation.confirmed_at)}
- fn persist_authorized(&mut self,fresh:ReviewCandidate,confirmed_at:u64)->Result<BackgroundProof>{if matches!(fresh.request.action,ExtendedAction::RunRust{..})&&fresh.binding.grant_id.starts_with("policy-"){return Err(Error::Unsupported)}if self.clock()?>=fresh.binding.expires_at{return Err(Error::Expired)}let mut rng=[0u8;32];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let nonce=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();let body=serde_json::to_string(&fresh.binding).map_err(|_|Error::Storage)?;let proof=proof_hash(&self.identity_digest,&nonce,&body,confirmed_at);let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;let count:i64=tx.query_row("SELECT count(*) FROM approvals",[],|r|r.get(0))?;if count>=MAX_GRANTS{return Err(Error::Capacity)}let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1 OR grant_id=?2)",params![fresh.binding.request_id,fresh.binding.grant_id],|r|r.get(0))?;if exists{return Err(Error::Conflict)}tx.execute("INSERT INTO approvals VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'APPROVED')",params![fresh.binding.request_id,fresh.binding.grant_id,fresh.binding.provider,fresh.binding.doc_id,nonce,body,proof,confirmed_at])?;tx.commit()?;Ok(BackgroundProof{binding:fresh.binding,request:fresh.request,proof_digest:proof,queue_root_digest:self.identity_digest.clone(),nonce})}
+ /// The generation loader supplies the retained IDs only after verifying
+ /// its owner-pinned manifest. Existing queue contents also must be disjoint.
+ pub(crate) fn install_retired_identity_guard(&mut self,retired:RetiredIdentities)->Result<()>{
+  self.check_identity()?;
+  if self.retired.is_some(){return Err(Error::Conflict)}
+  let mut st=self.conn.prepare("SELECT id,grant_id FROM approvals LIMIT ?1")?;
+  let mut count=0usize;
+  for row in st.query_map([MAX_GRANTS+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
+   let(id,grant)=row?;count+=1;if count>MAX_GRANTS as usize||retired.contains(&id,&grant){return Err(Error::Conflict)}
+  }
+  self.retired=Some(retired);Ok(())
+ }
+ fn persist_authorized(&mut self,fresh:ReviewCandidate,confirmed_at:u64)->Result<BackgroundProof>{
+  if self.retired.as_ref().is_some_and(|r|r.contains(&fresh.binding.request_id,&fresh.binding.grant_id)){return Err(Error::Conflict)}
+if matches!(fresh.request.action,ExtendedAction::RunRust{..})&&fresh.binding.grant_id.starts_with("policy-"){return Err(Error::Unsupported)}if self.clock()?>=fresh.binding.expires_at{return Err(Error::Expired)}let mut rng=[0u8;32];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let nonce=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();let body=serde_json::to_string(&fresh.binding).map_err(|_|Error::Storage)?;let proof=proof_hash(&self.identity_digest,&nonce,&body,confirmed_at);let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;let count:i64=tx.query_row("SELECT count(*) FROM approvals",[],|r|r.get(0))?;if count>=MAX_GRANTS{return Err(Error::Capacity)}let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1 OR grant_id=?2)",params![fresh.binding.request_id,fresh.binding.grant_id],|r|r.get(0))?;if exists{return Err(Error::Conflict)}tx.execute("INSERT INTO approvals VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'APPROVED')",params![fresh.binding.request_id,fresh.binding.grant_id,fresh.binding.provider,fresh.binding.doc_id,nonce,body,proof,confirmed_at])?;tx.commit()?;Ok(BackgroundProof{binding:fresh.binding,request:fresh.request,proof_digest:proof,queue_root_digest:self.identity_digest.clone(),nonce})}
 
  /// Independent standing scope; never constructs a fake interactive token.
  pub fn approve_standing(&mut self,authorization:&StandingAuthorization,request:&ExtendedRequest)->Result<bool>{
    self.check_identity()?;
+  if self.retired.as_ref().is_some_and(|v|v.request_ids.contains(&request.id)){return Ok(false)}
    let Some((root,profile))=authorization.matching_rule(request,&self.routes,&self.policy)? else{return Ok(false)};
    let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&request.id],|row|row.get(0))?;
    if exists{return Ok(false)}
@@ -350,6 +370,7 @@ impl ApprovalQueue{
  /// remain manual-TTY-only. No transport policy can mint approval.
  pub(crate) fn approve_direct_standing(&mut self,standing:Option<&StandingAuthorization>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,request:&ExtendedRequest,root_alias:&str,profile:Option<&str>)->Result<bool>{
   self.check_identity()?;
+  if self.retired.as_ref().is_some_and(|v|v.request_ids.contains(&request.id)){return Ok(false)}
   self.policy.validate_direct_request(request,root_alias,profile)?;
   match &request.action{
    ExtendedAction::RunRegistered{..}=>{
@@ -371,6 +392,7 @@ impl ApprovalQueue{
  /// one selector ID only; old shell standing rules gain no new authority.
  pub fn approve_registered_standing(&mut self,registry:&crate::installed_recipes::RegisteredRegistry,request:&ExtendedRequest)->Result<bool>{
    self.check_identity()?;
+  if self.retired.as_ref().is_some_and(|v|v.request_ids.contains(&request.id)){return Ok(false)}
    let Some(rule)=registry.standing_scope(request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)? else{return Ok(false)};
    let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&request.id],|row|row.get(0))?;
    if exists{return Ok(false)}
@@ -514,6 +536,26 @@ impl ApprovalReadSnapshot{
    Ok((retained,reserved))
   })
  }
+ /// Return only bounded identities for rejecting old IDs, never granting
+ /// authority. The inventory is independently proof-validated before/after.
+ pub(crate) fn retained_identity_set(&self)->Result<(QueueRetention,RetiredIdentities)>{
+  let before=self.retained_generation()?.0;
+  let set=self.read(|conn,_|{
+   let mut st=conn.prepare("SELECT id,grant_id FROM approvals ORDER BY id LIMIT ?1").map_err(status_db)?;
+   let mut result=RetiredIdentities::default();
+   for row in st.query_map([MAX_GRANTS+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(status_db)?{
+    let(id,grant)=row.map_err(status_db)?;
+    if !protocol::valid_id(&id)||!protocol::valid_id(&grant)||!result.request_ids.insert(id)||!result.grant_ids.insert(grant)||result.request_ids.len()>MAX_GRANTS as usize{return Err(Error::Conflict)}
+   }
+   Ok(result)
+  })?;
+  if self.retained_generation()?.0!=before||set.request_ids.len()!=before.expired_approvals+before.reserved_approvals{return Err(Error::Conflict)}
+  Ok((before,set))
+ }
+ pub(crate) fn generation_identity_digest(&self)->Result<String>{self.check_identity()?;Ok(self.identity_digest.clone())}
+ pub(crate) fn generation_approval_count(&self)->Result<usize>{
+  self.read(|c,_|{let n:usize=c.query_row("SELECT count(*) FROM approvals",[],|r|r.get(0)).map_err(status_db)?;if n>MAX_GRANTS as usize{return Err(Error::Capacity)}Ok(n)})
+ }
  pub(crate) fn lookup_any(&self,p:Protocol,doc:&str,id:&str)->Result<Option<BackgroundProof>>{
   self.read(|conn,t|{
    if self.routes.doc_for(p)!=doc||!protocol::valid_id(id){return Err(Error::Route)}
@@ -570,6 +612,22 @@ fn local_confirmation(c:&ReviewCandidate)->OperatorConfirmation{OperatorConfirma
  assert_eq!(reserved.len(),1);assert_eq!(reserved[0].proof_digest(),proof.proof_digest());assert_eq!(before.reserved_approvals,1);
  assert!(ApprovalReadSnapshot::open(&t.0.join("rust-prod-review-fixture"),&routes,&candidate).is_err(),"old queue cannot be reopened as a new policy");
  assert_eq!(retained.retained_generation().unwrap().0,before);assert!(matches!(q.lookup(Protocol::Chatgpt,CHAT,&proof.request().id),Err(Error::Consumed)));
+ let (witness,mut ids)=retained.retained_identity_set().unwrap();assert_eq!(witness,before);assert!(ids.request_ids.contains(&proof.request().id));
+ assert!(ids.grant_ids.contains(proof.grant_id()));
+ // A proposal that never reached any prior approval or global gate still
+ // cannot be approved in the new queue after retiring its inbox identity.
+ ids.request_ids.insert("retired-inbox-only-01".into());
+ let mut active=ApprovalQueue::create(&t.0.join("rust-prod-review-generation-fixture"),&routes,&candidate).unwrap();
+ active.install_retired_identity_guard(ids).unwrap();
+ let same=active.review_file(&request).unwrap();assert!(matches!(active.approve_local(&same,local_confirmation(&same)),Err(Error::Conflict)));
+ let inbox=t.0.join("inbox-approval.json");write(&inbox,&manifest(Protocol::Chatgpt,"retired-inbox-only-01",json!({"action":"read_file","path":"demo.txt"})));
+ let attempted=active.review_file(&inbox).unwrap();assert!(matches!(active.approve_local(&attempted,local_confirmation(&attempted)),Err(Error::Conflict)));
+ let new=t.0.join("fresh-approval.json");let mut reused_grant=manifest(Protocol::Chatgpt,"new-request-01",json!({"action":"read_file","path":"demo.txt"}));reused_grant["grant_id"]=json!(proof.grant_id());write(&new,&reused_grant);
+ let attempted=active.review_file(&new).unwrap();assert!(matches!(active.approve_local(&attempted,local_confirmation(&attempted)),Err(Error::Conflict)));
+ let independent=t.0.join("independent-approval.json");write(&independent,&manifest(Protocol::Chatgpt,"new-independent-01",json!({"action":"read_file","path":"demo.txt"})));
+ let independent=active.review_file(&independent).unwrap();assert!(active.approve_local(&independent,local_confirmation(&independent)).is_ok());
+ assert_eq!(retained.retained_generation().unwrap().0,before);
+
 }
 #[test]fn exact_review_both_providers_and_no_replay_after_restart(){let(t,routes,p,mut q)=setup();for provider in [Protocol::Chatgpt,Protocol::Gemini]{let id=if provider==Protocol::Chatgpt{"owner-read-chat-001"}else{"owner-read-gem-002"};let path=t.0.join(format!("{id}.json"));write(&path,&manifest(provider,id,json!({"action":"read_file","path":"/root/projects/fixture-root/demo.txt"})));let c=q.review_file(&path).unwrap();assert!(c.review_text().unwrap().contains("NO EXECUTION"));assert!(matches!(q.lookup(provider,routes.doc_for(provider),id),Err(Error::Missing)));let proof=q.approve_local(&c,local_confirmation(&c)).unwrap();assert_eq!(proof.request().id,id);assert_eq!(proof.target_relative(),Some("demo.txt"));assert_eq!(q.lookup(provider,routes.doc_for(provider),id).unwrap().proof_digest(),proof.proof_digest());assert!(matches!(q.approve_local(&c,local_confirmation(&c)),Err(Error::Conflict)));q.reserve_for_future_dispatch(&proof).unwrap();assert!(matches!(q.reserve_for_future_dispatch(&proof),Err(Error::Consumed)));drop(q);let deadline=std::time::Instant::now()+Duration::from_secs(1);q=loop{match ApprovalQueue::open(&t.0.join("rust-prod-review-fixture"),&routes,&p){Ok(v)=>break v,Err(Error::Busy) if std::time::Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(5)),Err(e)=>panic!("reopen: {e:?}")}};assert!(matches!(q.lookup(provider,routes.doc_for(provider),id),Err(Error::Consumed)));}}
 #[test]fn changed_file_wrong_confirmation_root_profile_and_foreground_refused(){let(t,_routes,_p,mut q)=setup();let path=t.0.join("request.json");let m=manifest(Protocol::Chatgpt,"owner-change-001",json!({"action":"read_file","path":"demo.txt"}));write(&path,&m);let c=q.review_file(&path).unwrap();let mut changed=m.clone();changed["grant_id"]=json!("different-grant-id");fs::write(&path,serde_json::to_vec(&changed).unwrap()).unwrap();assert!(matches!(q.approve_local(&c,local_confirmation(&c)),Err(Error::Confirmation)));fs::write(&path,serde_json::to_vec(&m).unwrap()).unwrap();let c=q.review_file(&path).unwrap();assert!(matches!(q.approve_local(&c,OperatorConfirmation{digest:"f".repeat(64),confirmed_at:now().unwrap()}),Err(Error::Confirmation)));let outside=t.0.join("outside.txt");fs::write(&outside,"synthetic").unwrap();std::os::unix::fs::symlink(&outside,t.0.join("project/link.txt")).unwrap();for action in [json!({"action":"read_file","path":"link.txt"}),json!({"action":"read_file","path":"/root/projects/another-project/demo.txt"}),json!({"action":"read_file","path":"../outside.txt"}),json!({"action":"run","script":"printf held","cwd":"trial","device_requirement":"awake","timeout_seconds":5}),json!({"action":"run","script":"printf held","cwd":"trial","timeout_seconds":90})]{let x=manifest(Protocol::Chatgpt,"owner-bad-001",action);fs::write(&path,serde_json::to_vec(&x).unwrap()).unwrap();assert!(q.review_file(&path).is_err());}let mut run=manifest(Protocol::Chatgpt,"owner-profile-001",json!({"action":"run","script":"printf fixture-only","cwd":"trial","timeout_seconds":5}));run["profile_digest"]=json!("b".repeat(64));fs::write(&path,serde_json::to_vec(&run).unwrap()).unwrap();assert!(matches!(q.review_file(&path),Err(Error::Unsupported)));run["profile_digest"]=json!("a".repeat(64));fs::write(&path,serde_json::to_vec(&run).unwrap()).unwrap();let c=q.review_file(&path).unwrap();let proof=q.approve_local(&c,local_confirmation(&c)).unwrap();assert_eq!(proof.profile_digest(),Some("a".repeat(64).as_str()));assert_eq!(proof.target_relative(),Some("trial"));}

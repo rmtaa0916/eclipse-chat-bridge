@@ -355,6 +355,30 @@ impl Ingress{
   let c=self.db_mode(true)?;let row:Option<(String,String,u64)>=c.query_row("SELECT provider,fingerprint,expires_at FROM proposals WHERE id=?1",[&r.id],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?))).optional().map_err(db)?;
   match row{None=>Ok(ProposalPresence::Absent),Some((p,fp,expiry))if p==code(r.protocol)&&fp==r.fingerprint=>Ok(if expiry>now()?{ProposalPresence::Live}else{ProposalPresence::Expired}),_=>Err(Error::Conflict)}
  }
+ /// Immutable prior-generation inbox inventory. Includes expired/unadmitted
+ /// proposal IDs even if no local proof or global gate record exists.
+ /// This API never authenticates, renews, submits, approves or writes.
+ pub(crate) fn retained_generation_inventory(&self)->R<(String,std::collections::BTreeSet<String>)>{
+  let root_identity=self.identity()?;
+  let result={
+   let c=self.db_mode(true)?;let mut st=c.prepare("SELECT id,provider,fingerprint,envelope,expires_at FROM proposals ORDER BY id LIMIT 129").map_err(db)?;
+   let mut ids=std::collections::BTreeSet::new();let mut h=Sha256::new();h.update(b"ECLIPSE_RETAINED_HTTPS_INBOX_V1\n");h.update(root_identity.as_bytes());
+   for row in st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,u64>(4)?))).map_err(db)?{
+    let(id,p,fp,raw,expiry)=row.map_err(db)?;if ids.len()>=MAX_PROPOSALS as usize||!crate::protocol::valid_id(&id)||!ids.insert(id.clone())||fp.len()!=64||decode::<32>(&fp).is_err(){return Err(Error::Conflict)}
+    let envelope:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
+    let(provider_code,request_json,signed_expiry)=match request_version(&envelope)?{
+     1=>{let v=canonical(&envelope.payload_json)?;(v.provider,v.request,v.expires_at)},
+     2=>{let v=canonical_parity(&envelope.payload_json)?;(v.provider,v.request,v.expires_at)},
+     _=>return Err(Error::Malformed)
+    };
+    let req=extended::parse_review_transport_request(protocol(&provider_code)?,&request_json.to_string()).map_err(|_|Error::Malformed)?;
+    if provider_code!=p||req.id!=id||req.fingerprint!=fp||signed_expiry!=expiry||decode::<64>(&envelope.signature).is_err(){return Err(Error::Conflict)}
+    h.update(b"\n");h.update(id.as_bytes());h.update(b"\n");h.update(p.as_bytes());h.update(b"\n");h.update(fp.as_bytes());h.update(b"\n");h.update(expiry.to_be_bytes());h.update(Sha256::digest(raw.as_bytes()));
+   }
+   (format!("{:x}",h.finalize()),ids)
+  };
+  if self.identity()?!=root_identity{return Err(Error::Scope)}Ok(result)
+ }
  pub fn contains(&self,r:&ExtendedRequest)->R<bool>{Ok(self.proposal_presence(r)?!=ProposalPresence::Absent)}
  /// Scheduling hint only, not admission/authentication. A fresh direct inbox
  /// must get an opportunity before potentially blocking Docs network reads.
