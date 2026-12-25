@@ -169,9 +169,11 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
  // owner of execution locks. Observe the durable gate first, then approval:
  // a concurrent transition may yield an older in-progress status, never a
  // new permit or an unverified terminal receipt.
- let g=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
- let state=g.state_for(doc,r).map_err(|_|Error::History)?;
  let busy=||serde_json::json!({"status":"busy","id":r.id,"fingerprint":r.fingerprint});
+ let g=match crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes){
+  Ok(v)=>v,Err(crate::global_admission::Error::StatusBusy)=>return Ok(busy()),Err(_)=>return Err(Error::History)
+ };
+ let state=g.state_for(doc,r).map_err(|_|Error::History)?;
  let q=match crate::production_review::ApprovalReadSnapshot::open(&paths.review,routes,policy){
   Ok(v)=>v,Err(crate::production_review::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Approval)
  };
@@ -181,8 +183,12 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
  if proof.as_ref().is_some_and(|p|!validated.matches_proof(p)){return Err(Error::Scope)}
  if g.terminal_digest(doc,r).map_err(|_|Error::Receipt)?.is_some(){
   let p=proof.as_ref().ok_or(Error::Receipt)?;
-  let d=crate::production_dispatch::ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
-  let verified=d.verified_publication(p,&q,&g).map_err(|_|Error::Receipt)?;
+  let d=match crate::production_dispatch::ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope){
+   Ok(v)=>v,Err(crate::production_dispatch::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Storage)
+  };
+  let verified=match d.verified_publication(p,&q,&g){
+   Ok(v)=>v,Err(crate::production_dispatch::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Receipt)
+  };
   let rec=verified.receipt();
   if rec.action!="run_registered"||rec.request_id!=r.id||rec.fingerprint!=r.fingerprint{return Err(Error::Receipt)}
   // Only harmless Git version is enrolled. Never expose raw dispatcher
@@ -193,7 +199,7 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
   }else{""};
   return Ok(serde_json::json!({"status":rec.status,"id":r.id,"fingerprint":r.fingerprint,"recipe_id":"registered-git-version","receipt_digest":verified.receipt_digest(),"exit_code":rec.result["exit_code"].as_i64(),"stdout":stdout,"elapsed_ms":rec.elapsed_ms}))
  }
- let exists=ingress.contains(r).map_err(|_|Error::Scope)?;
+ let exists=match ingress.contains(r){Ok(v)=>v,Err(crate::https_ingress::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Scope)};
  let status=match(state.as_deref(),proof.is_some()){
   (Some("RUNNING"),true)=>"running",(Some("UNCERTAIN_HOLD"|"NOT_EXECUTED_HOLD"),true)=>"hold",
   (Some("APPROVED"|"QUEUED"),true)=>"queued",(None,true)=>"approved",

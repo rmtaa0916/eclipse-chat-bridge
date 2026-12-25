@@ -176,6 +176,7 @@ impl ProductionGate{
 /** Private typed status snapshot. No execution/admission/clock mutation methods
  * are exposed. It opens a genuine read-only SQLite transaction (never a
  * borrowed writable gate and never a synthetic execution authority). */
+fn status_sqlite(e:rusqlite::Error)->Error{match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::StatusBusy,_=>Error::Storage}}
 pub struct ProductionGateStatusReader{gate:ProductionGate}
 impl ProductionGateStatusReader{
  pub fn open(root:&Path,scope:Scope,history:HistoryBinding,routes:&LocalReviewRoutes)->Result<Self>{
@@ -189,9 +190,12 @@ impl ProductionGateStatusReader{
    let mut name=path.as_os_str().to_os_string();name.push(suffix);let p=PathBuf::from(name);
    match fs::symlink_metadata(&p){Ok(_)=>{private_file(&p)?;},Err(e) if e.kind()==ErrorKind::NotFound=>(),Err(_)=>return Err(Error::Scope)}
   }
-  let conn=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-  conn.busy_timeout(Duration::from_millis(150))?;
-  conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED;")?;
+  let conn=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(status_sqlite)?;
+  conn.busy_timeout(Duration::from_millis(150)).map_err(status_sqlite)?;
+  conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED;").map_err(status_sqlite)?;
+  // Acquire the shared snapshot now, classifying only SQLite BUSY/LOCKED
+  // as retryable. All subsequent integrity checks use this same snapshot.
+  conn.query_row("SELECT count(*) FROM sqlite_master",[],|r|r.get::<_,i64>(0)).map_err(status_sqlite)?;
   Gate::check_db(&conn,&scope,&history)?;
   Gate::check_production(&conn,root,Some(routes.route_digest()))?;
   // No migrate_clock: production schema was checked as VERSION, and a

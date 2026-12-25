@@ -219,9 +219,10 @@ impl ProductionDispatcher{
 /** Read-only dispatcher view. The wrapped dispatcher is private, has no
  * flock handle, and uses SQLite READ_ONLY (query_only as additional defense).
  * Reuse the existing receipt verification, not a second receipt model. */
-pub struct VerifiedStatusReceipt{receipt:DispatchReceipt,receipt_digest:String}
+fn status_sqlite(e:rusqlite::Error)->Error{match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::Busy,_=>Error::Storage}}
+pub(crate) struct VerifiedStatusReceipt{receipt:DispatchReceipt,receipt_digest:String}
 impl VerifiedStatusReceipt{pub fn receipt(&self)->&DispatchReceipt{&self.receipt}pub fn receipt_digest(&self)->&str{&self.receipt_digest}}
-pub struct ProductionDispatcherStatusReader{dispatcher:ProductionDispatcher,db_identity:(u64,u64)}
+pub(crate) struct ProductionDispatcherStatusReader{dispatcher:ProductionDispatcher,db_identity:(u64,u64)}
 impl ProductionDispatcherStatusReader{
  pub fn open(root:&Path,routes:&LocalReviewRoutes,scope:&Scope)->Result<Self>{
   let marker=ProductionDispatcher::marker(root,routes,scope)?;
@@ -231,9 +232,10 @@ impl ProductionDispatcherStatusReader{
    let p=root.join(format!("{DB}{suffix}"));
    match fs::symlink_metadata(&p){Ok(_)=>{private_file(&p)?;},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),Err(_)=>return Err(Error::Scope)}
   }
-  let conn=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-  conn.busy_timeout(Duration::from_millis(150))?;
-  conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED;")?;
+  let conn=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(status_sqlite)?;
+  conn.busy_timeout(Duration::from_millis(150)).map_err(status_sqlite)?;
+  conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED;").map_err(status_sqlite)?;
+  conn.query_row("SELECT count(*) FROM sqlite_master",[],|r|r.get::<_,i64>(0)).map_err(status_sqlite)?;
   let dispatcher=ProductionDispatcher{root:root.into(),routes:routes.clone(),scope:scope.clone(),conn,_lock:None};
   dispatcher.dispatch_root_digest()?;
   let after=private_file(&path)?;
@@ -248,7 +250,7 @@ impl ProductionDispatcherStatusReader{
  pub fn verified_publication(&self,proof:&BackgroundProof,queue:&ApprovalReadSnapshot,gate:&ProductionGateStatusReader)->Result<VerifiedStatusReceipt>{
   let root=self.check_root()?;
   let d=&self.dispatcher;let b=d.binding(proof)?;d.exact_row(proof,&b)?;
-  queue.verify_reserved(proof).map_err(|_|Error::Approval)?;
+  queue.verify_reserved(proof).map_err(|e|if e==crate::production_review::Error::Busy{Error::Busy}else{Error::Approval})?;
   let receipt=d.verified_terminal_receipt(proof.doc_id(),proof.request(),proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|_|Error::Approval)?)?;
   let digest=sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Receipt)?);
   let terminal=gate.verified_terminal_for(proof,&root).map_err(|_|Error::Gate)?;
@@ -454,6 +456,17 @@ impl ProductionDispatcherStatusReader{
   assert_eq!(https_ingress::verify_response(&public,&status.payload_json,&terminal_body).unwrap().value()["receipt_digest"],rd);
   assert_eq!(post("/v1/status",&status),(200,terminal_body.clone()));
   assert!(crate::production_controller::release_receipt_satisfied(&j,&proof,&verified).unwrap());
+  // SQLite writer contention is distinct from the unrelated long-lived
+  // worker flock. A transient actual SQLite lock yields signed busy only;
+  // once unlocked, the same exact terminal receipt remains available.
+  for path in [groot.join("global.sqlite"),qroot.join("background-review.sqlite"),droot.join(DB)]{
+   let lock=Connection::open(&path).unwrap();
+   lock.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+   let(code,body)=post("/v1/status",&status);assert_eq!(code,503);
+   assert_eq!(https_ingress::verify_response(&public,&status.payload_json,&body).unwrap().state(),https_ingress::RemoteState::Busy);
+   lock.execute_batch("ROLLBACK;").unwrap();drop(lock);
+   assert_eq!(post("/v1/status",&status),(200,terminal_body.clone()));
+  }
   // The genuine worker still holds its exclusive review and dispatch locks.
   // New status readers must verify the exact receipt without either flock and
   // must not mutate the durable database bytes or emit a second execution.

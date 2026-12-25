@@ -19,7 +19,7 @@ const MARKER:&str="rust-global-admission-v1\n";
 const PROD_MARKER:&str="rust-global-admission-production-background-v1\n";
 const PROD_PREFIX:&str="rust-global-admission-production-";
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{Scope,InvalidRequest,InvalidApproval,HistoryChanged,HistorySchema,Storage,Capacity,ClockRollback,ReceiptMismatch}
+pub enum Error{Scope,InvalidRequest,InvalidApproval,HistoryChanged,HistorySchema,Storage,StatusBusy,Capacity,ClockRollback,ReceiptMismatch}
 pub type Result<T>=std::result::Result<T,Error>;
 impl From<rusqlite::Error> for Error{fn from(_:rusqlite::Error)->Self{Self::Storage}}
 #[derive(Debug,Clone,PartialEq,Eq)]

@@ -14,7 +14,7 @@ const APP:i64=0x45484931;
 const MAX_PAYLOAD:usize=8192;
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Authentication,Expired,Malformed,Storage,Conflict,Capacity,Busy}
 type R<T>=Result<T,Error>;
-fn db(_:rusqlite::Error)->Error{Error::Storage}
+fn db(e:rusqlite::Error)->Error{match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::Busy,_=>Error::Storage}}
 fn now()->R<u64>{unix_now().map_err(|_|Error::Expired)}
 fn hex(b:&[u8])->String{b.iter().map(|v|format!("{v:02x}")).collect()}
 fn sha(b:&[u8])->String{hex(&Sha256::digest(b))}
