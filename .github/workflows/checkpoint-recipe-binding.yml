@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d0ce9742702458da8d551c6fe0ba79ad45448b47
+          ref: 9fef61c838eac1709f0d30d4543a4f9fe27e9382
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -20,6 +20,8 @@ jobs:
       - run: cargo test --locked --lib checkpoint_recipe_v1_bytes_unchanged_and_v2_exact_selector
         working-directory: rust-experiment
       - run: cargo test --locked --lib checkpoint_guard::tests
+        working-directory: rust-experiment
+      - run: CHECKPOINT_TEST_NODE=$(command -v node) cargo test --locked --lib reviewed_node_fixed_test -- --ignored
         working-directory: rust-experiment
       - run: cargo check --locked --bin production_bridge_visual --bin coldwatch_checkpoint_guard
         working-directory: rust-experiment
