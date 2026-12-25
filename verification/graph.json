@@ -929,6 +929,30 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51719528813",
       "result": "Exact combined core f963f3c5950b487620091a8d82bfd397af4555ea descendant of verified lifecycle 3a1eafe9. Native Linux x86/ARM64 full 426 pass/4 ignored each; actual loopback encrypted TCP all-five action fixture with one shared gate, exact manual native approval, duplicate/changed scope/replay, matching receipt digest, deleted target status, same-ID Docs provenance. Full library durations 28.46s x86 and 27.71s ARM64 include deliberate pacing at the unchanged production token bucket. All integration/binary builds passed. Actual Termux/PRoot native artifact and lifecycle capability not inferred."
+    },
+    {
+      "id": "evidence:https-full-parity-owner-helper",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51719976512",
+      "result": "Exact final owner-local installer ba60ec567e9dc082be6937827b78aaec29c10bd8 SHA256 b6a4c172dc748d4cfc030418fcbed63ce81e120be283016727e6cab93701fb3e pinned f963f3c5; both native architecture 6/6 and optimized compile. Gates actual owner-local lifecycle preflight and all-five targeted tests before service stop, exact drain and distinct transport enrollment consent. Existing identity/grants/registry/receipts preserved. Actual owner activation not claimed."
+    },
+    {
+      "id": "evidence:https-full-parity-client-artifact",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51719845986",
+      "result": "Exact source f963f3c5 client artifact workflow b447ee35. Linux x86 artifact 17822916296 ZIP SHA256 a4e05b7157664bfa98398727d4fe06339bca88405b7132a6259ca38aba14474c, binary SHA256 12672d54def5294e4376a9efcff4777184acbc54628c14bf52b1c6dc026e36ff, GLIBC≥2.34. Actual OpenSSL Ed25519 DER interop, exact signed terminal private file, same-ID fallback and no terminal replay, wrong key/tamper, invalid private output/expired discovery pre-network denial. No actual public network send tested."
+    },
+    {
+      "id": "evidence:https-full-parity-selector",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51720040815",
+      "result": "Metadata evidence branch 6dd48879 selector CI 15/15 tests, explicit parity client/owner/probe/registry/auth/receipt paths select relevant actual checks. Source binary core f963f3c5 unchanged."
+    },
+    {
+      "id": "evidence:https-full-parity-release-gate",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51719528831",
+      "result": "Exact f963f3c5 full production verification: all six lanes and aggregate pass; actual 426 library tests (4 ignored), integration, property/Loom, bounded Kani, Miri, Verus, sanitizer parser fuzz 5,582,615 executions with no failure (522 MB peak fuzz RSS; 300.99s including build). Scoped verification, not complete cryptographic correctness or exactly-once external proof. Actual PRoot tests and live encrypted trial pending."
     }
   ],
   "edges": [
@@ -1750,6 +1774,61 @@
     {
       "source": "evidence:https-full-parity-native",
       "target": "component:continuous-discovery-lifecycle",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-owner-helper",
+      "target": "component:continuous-discovery-lifecycle",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-owner-helper",
+      "target": "component:https-direct-authorization",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-client-artifact",
+      "target": "component:https-parity-client",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-selector",
+      "target": "check:rust-https-parity-e2e",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-selector",
+      "target": "check:rust-direct-receipt-inventory",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-selector",
+      "target": "check:rust-shared-oauth-refresh",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-release-gate",
+      "target": "component:https-encrypted-v2",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-release-gate",
+      "target": "component:https-direct-authorization",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-release-gate",
+      "target": "component:docs-receipt-inventory",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-release-gate",
+      "target": "component:continuous-discovery-lifecycle",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-full-parity-release-gate",
+      "target": "component:shared-oauth-refresh",
       "type": "supports"
     }
   ]
