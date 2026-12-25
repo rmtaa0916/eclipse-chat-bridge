@@ -70,11 +70,12 @@ fn owner_confirm(expected:&str)->R<bool>{
  if line.starts_with("\x1b[200~")||line.ends_with("\x1b[201~"){let Some(v)=line.strip_prefix("\x1b[200~").and_then(|v|v.strip_suffix("\x1b[201~"))else{return Ok(false)};line=v.trim_matches([' ','\t']);}Ok(line==expected)
 }
 fn run()->R<()>{
- let a=std::env::args().skip(1).collect::<Vec<_>>();
- if a.len()!=4{return Err("Usage: generation_artifact_repair2 PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA".into())}
+ let mut a=std::env::args().skip(1).collect::<Vec<_>>();let inspect=a.first().is_some_and(|v|v=="--inspect");if inspect{a.remove(0);}
+ if a.len()!=4{return Err("Usage: generation_artifact_repair2 [--inspect] PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA".into())}
  let stage=Path::new(&a[0]);let new=Path::new(&a[1]);if !hex(&a[2],64)||!hex(&a[3],40)||!safe_path(stage)||stage.canonicalize().map_err(|_|"Stage canonical path unavailable")?!=stage{return Err("Exact owner repair inputs required".into())}
  let sm=fs::symlink_metadata(stage).map_err(|_|"Stage unavailable")?;if !sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o7777!=0o700{return Err("Private stage required".into())}
- if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner local TTY required".into())}
+ if !inspect&&(!io::stdin().is_terminal()||!io::stdout().is_terminal()){return Err("Owner local TTY required".into())}
+ if inspect{println!("REPAIR2_INSPECT original signed artifacts and exact candidate");}
  let commit_path=stage.join("activation-commit.json");let approval_path=stage.join("activation-review.approved.json");let review_path=stage.join("activation-review.unapproved.json");let first_path=stage.join("generation-artifact-recovery.json");let marker=stage.join("generation-artifact-recovery-2.json");
  if !absent(&marker){return Err("Existing second repair marker retained; no further repair".into())}
  let(commit,commit_sha,_)=canonical(&commit_path,8192)?;let(approval,approval_sha,_)=canonical(&approval_path,8192)?;let(review,review_sha,review_len)=canonical(&review_path,65536)?;let(first,first_sha,_)=canonical(&first_path,8192)?;
@@ -100,15 +101,21 @@ fn run()->R<()>{
  let prior_ingress=Ingress::open(Path::new(&args[18]),&routes,&prior_policy).map_err(|e|format!("Prior ingress refused: {e:?}"))?;
  let pin=field(&prior_ingress.registered_only_public_setup().map_err(|e|format!("Prior pin refused: {e:?}"))?,"server_public_key")?.to_owned();
  https_ingress::verify_generation_activation_commit(&commit,&approval,&pin).map_err(|e|format!("Original commit verification refused: {e:?}"))?;https_ingress::verify_generation_artifact_repair(&first,&commit,&approval,&pin).map_err(|e|format!("First signed repair verification refused: {e:?}"))?;
+ if inspect{println!("REPAIR2_INSPECT prior history and production drain");}
  let witness=production_controller::resume_witness(&paths,&routes,&scope,&history,&prior_policy).map_err(|e|format!("Prior drain witness refused: {e:?}"))?;
  let drain=DrainGuard::acquire_resume(&fence,&fence_sha,&witness,routes.route_digest()).map_err(|e|e.code())?;
  if !drain.matches_history(&history){return Err("History changed".into())}let n=unix_now().map_err(|_|"Clock unavailable")?;let binding=drain.review_binding(n,n+300).map_err(|e|e.code())?;let digest=binding.digest().map_err(|_|"Drain digest unavailable")?;
  let guard=Interlock::acquire_production(&binding,&digest,||drain.observe().map(|x|x.0).map_err(|_|production_interlock::Error::DrainRequired)).map_err(|e|format!("Production lock refused: {e:?}"))?;
- let _active_idle=eclipse_bridge_rust_experiment::managed_transport::acquire_generation_transport_idle(Path::new(&args[12]),&routes,&current)?;
+ // The existing owner root retains the discovery publisher state and
+ // loopback listener lock shared by all sibling generations. The helper
+ // intentionally accepts only this original owner root, not a sibling.
+ if inspect{println!("REPAIR2_INSPECT original discovery owner and loopback idle");}
+ let _transport_idle=eclipse_bridge_rust_experiment::managed_transport::acquire_generation_transport_idle(Path::new(&args[18]),&routes,&prior_policy)?;
  let vp=&review["v3_plan"];let vp_raw=serde_json::to_vec(vp).map_err(|_|"V3 plan encoding refused")?;let vp_sha=hash(&vp_raw);
  if vp_sha!=field(cb,"v3_plan_sha256")?||field(&review,"v3_plan_sha256")?!=vp_sha||path_field(vp,"activation_commit_path")?!=commit_path{return Err("Original V3 plan differs".into())}
  let native=Path::new("/data/data/com.termux/files/home/.eclipse-execution-pilot/rust-v3-release");let cutlock=native.join("cutover.lock");let worker=Path::new("/data/data/com.termux/files/home/.eclipse-execution-pilot/worker.lock");
  if path_field(vp,"native_lock_path")?!=cutlock||path_field(vp,"worker_lock_path")?!=worker{return Err("Native lock path differs".into())}
+ if inspect{println!("REPAIR2_INSPECT native cutover and worker locks");}
  let lock=Lock::take(&cutlock,None)?;let worker_lock=Lock::take(worker,Some((vp["worker_lock_dev"].as_u64().ok_or("Native worker dev")?,vp["worker_lock_ino"].as_u64().ok_or("Native worker ino")?)))?;
  let deployment=field(vp,"new_deployment")?;let old_deploy=field(vp,"old_deployment")?;if !hex(deployment,64)||!hex(old_deploy,64)||deployment==old_deploy{return Err("Native token refused".into())}
  let pending=native.join("rebind-pending");
@@ -124,7 +131,10 @@ fn run()->R<()>{
  let verify=||->R<()>{guard.assert_production_intact().map_err(|_|"Production lock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_readback()?;
   if pinned(&active,32768,true)?.1!=old_raw||pinned(&original,32768,true)?.1!=original_raw||pinned(&original_binary,512*1024*1024,false)?.0!=field(cb,"candidate_binary_sha256")?||pinned(&old_binary,512*1024*1024,false)?.0!=field(fb,"new_binary_sha256")?||hash(&private(&first_path,8192)?)!=first_sha||(!absent(&first_witness)&&pinned(&first_witness,32768,true)?.1!=old_raw)||pinned(new,512*1024*1024,false)?.0!=a[2]||hash(&private(&review_path,65536)?)!=review_sha||hash(&private(&approval_path,8192)?)!=approval_sha||hash(&private(&commit_path,8192)?)!=commit_sha||!absent(&marker){return Err("Exact signed repair evidence changed".into())}
   production_controller::verify_generation_artifact_repair_v2_preflight(&paths,&routes,&scope,&history,&current,&args).map_err(|e|format!("Corrected generation preflight refused: {e:?}"))?;Ok(())
- };verify()?;
+ };
+ if inspect{println!("REPAIR2_INSPECT active generation signed scope and strict drained state");}
+ verify()?;
+ if inspect{println!("REPAIR2_PREFLIGHT_PASS; no owner prompt, signature, launcher or repair marker written");return Ok(())}
  let approved_at=unix_now().map_err(|_|"Clock unavailable")?;let expires_at=approved_at+300;
  let mut body=json!({"schema_version":2,"reason":"native_ipc_regular_publication_and_hold_continuity","original_commit_sha256":commit_sha,"original_approval_sha256":approval_sha,"original_review_sha256":review_sha,"generation_manifest_sha256":cb["generation_manifest_sha256"],"ingress_setup_sha256":cb["ingress_setup_sha256"],"prior_scope_digest":cb["prior_scope_digest"],"new_scope_digest":cb["new_scope_digest"],"server_public_key":pin,"previous_repair_sha256":first_sha,"previous_launcher_sha256":old_sha,"previous_binary_sha256":fb["new_binary_sha256"],"previous_source_sha":fb["new_source_sha"],"new_launcher_sha256":new_sha,"new_binary_sha256":a[2],"new_source_sha":a[3],"review_bytes":review_len,"approved_at":approved_at,"expires_at":expires_at});
  let owner_sha=hash(&serde_json::to_vec(&body).map_err(|_|"Repair review encoding refused")?);
