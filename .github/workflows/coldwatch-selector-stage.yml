@@ -1,0 +1,20 @@
+name: Exact registered selector stage
+on:
+  push:
+    branches: ["experiment/coldwatch-exact-selectors-20261225"]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 87d2aeb03b19e9126dca8794f2db47be8c41a150
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib registered_selector_tests
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib https_ingress::client_tests
