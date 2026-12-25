@@ -1,0 +1,126 @@
+name: Exact encrypted HTTPS client artifact
+on:
+  push:
+    branches: [experiment/https-parity-client-artifact-20261225]
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CORE_SHA: '26bf3ffe12eebd7a914bcb920e6a7e5a722302b3'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CORE_SHA }}
+          persist-credentials: false
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "$CORE_SHA"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: eclipse-parity-client-${{ runner.arch }}-${{ hashFiles('rust-experiment/Cargo.lock') }}
+      - name: Build exact locked x86 Linux client
+        run: cargo build --release --locked --manifest-path rust-experiment/Cargo.toml --bin https_ingress_client
+      - name: Offline OpenSSL DER interoperability and private output tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          BIN="$PWD/rust-experiment/target/release/https_ingress_client"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          chmod 700 "$D"
+          for key in client server discovery wrong; do
+            openssl genpkey -algorithm Ed25519 -outform DER -out "$D/$key.der"
+            openssl pkey -inform DER -in "$D/$key.der" -pubout -outform DER -out "$D/$key.pub.der"
+          done
+          pubhex(){ tail -c 32 "$D/$1.pub.der" | xxd -p -c 32; }
+          CLIENT="$(pubhex client)"
+          SERVER="$(pubhex server)"
+          OWNER="$(pubhex discovery)"
+          ROUTE="$(printf 'ab%.0s' {1..32})"
+          ROOT="$(printf 'cd%.0s' {1..32})"
+          NOW="$(date +%s)"
+          EXPIRY="$((NOW+300))"
+          # Keys and scope are synthetic, generated only in this private test
+          # directory. No production configuration, secret, account or network.
+          OWNER_JSON="$(jq -cn --arg route "$ROUTE" --arg root "$ROOT" --arg key "$CLIENT" --argjson now "$NOW" --argjson expiry "$EXPIRY" '{schema_version:2,route_digest:$route,root_policy_digest:$root,issued_at:$now,expires_at:$expiry,rules:[{provider:"chatgpt",client_public_key:$key,root_alias:"fixture-root",profile_digest:null,actions:["read_file","list_files"]}]}')"
+          SCOPE="$(printf %s "$OWNER_JSON" | sha256sum | cut -d' ' -f1)"
+          jq -cn --argjson owner "$OWNER_JSON" --arg scope "$SCOPE" --arg server "$SERVER" --arg discovery "$OWNER" '{scope:$owner,transport_scope_digest:$scope,server_public_key:$server,discovery_owner_public_key:$discovery}' > "$D/setup.json"
+          printf '%s\n' '{"id":"sample-001","action":"read_file","path":"demo/ñ-📁.txt","line_count":10}' > "$D/request.json"
+          "$BIN" sign-parity "$D/setup.json" "$D/client.der" chatgpt fixture-root - - "$D/request.json" submit "$D/signed.json"
+          "$BIN" sign-parity "$D/setup.json" "$D/client.der" chatgpt fixture-root - - "$D/request.json" status "$D/status.json"
+          test "$(stat -c %a "$D/signed.json")" = 600
+          test "$(stat -c %a "$D/status.json")" = 600
+          if "$BIN" sign-parity "$D/setup.json" "$D/wrong.der" chatgpt fixture-root - - "$D/request.json" submit "$D/wrong.json"; then exit 1; fi
+          test ! -e "$D/wrong.json"
+          for pair in 'submit signed' 'status status'; do
+            read -r op file <<< "$pair"
+            { printf 'ECLIPSE_HTTPS_INGRESS_V2\n%s\n' "$op"; jq -j .payload_json "$D/$file.json"; printf '\n'; } > "$D/$file.msg"
+            jq -r .signature "$D/$file.json" | xxd -r -p > "$D/$file.sig"
+            openssl pkeyutl -verify -pubin -keyform DER -inkey "$D/client.pub.der" -rawin -in "$D/$file.msg" -sigfile "$D/$file.sig" >/dev/null
+          done
+          # Existing protocol test vector has this exact Python-compatible
+          # fingerprint, including Unicode. Binding derivation is independent
+          # of the Rust client's signing implementation.
+          FP=9073134ccf7aed2fb439bcebe2e8d4d8265aebaf7bdc018e02876af75c65d595
+          BINDING="$(printf 'ECLIPSE_HTTPS_SCOPE_V2\nchatgpt\n%s\n%s\n%s\n-\n-\nfixture-root\nsample-001\n%s\n' "$ROUTE" "$ROOT" "$SCOPE" "$FP" | sha256sum | cut -d' ' -f1)"
+          ACCEPTED="$(jq -cn --arg fp "$FP" --arg binding "$BINDING" '{status:"accepted",id:"sample-001",fingerprint:$fp,scope_binding:$binding}')"
+          # This is a fake receipt solely for signature/serialization tests;
+          # it deliberately performs no file read or actual action.
+          RECEIPT="$(jq -cn --arg fp "$FP" '{request_id:"sample-001",fingerprint:$fp,action:"read_file",status:"completed",elapsed_ms:5,result:{text:"synthetic private fixture text"}}')"
+          RECEIPT_DIGEST="$(printf %s "$RECEIPT" | sha256sum | cut -d' ' -f1)"
+          TERMINAL="$(jq -cn --arg fp "$FP" --arg binding "$BINDING" --arg digest "$RECEIPT_DIGEST" --argjson receipt "$RECEIPT" '{status:"completed",id:"sample-001",fingerprint:$fp,scope_binding:$binding,receipt_digest:$digest,receipt:$receipt}')"
+          sign_receipt(){
+            local result="$1" name="$2" sig
+            printf 'ECLIPSE_HTTPS_INGRESS_RECEIPT_V2\n%s\n' "$result" > "$D/$name.message"
+            openssl pkeyutl -sign -inkey "$D/server.der" -keyform DER -rawin -in "$D/$name.message" -out "$D/$name.signature"
+            sig="$(xxd -p -c 64 "$D/$name.signature")"
+            jq -cn --arg result "$result" --arg sig "$sig" '{receipt_json:$result,signature:$sig}' > "$D/$name.json"
+          }
+          sign_receipt "$ACCEPTED" accepted
+          sign_receipt "$TERMINAL" terminal
+          "$BIN" verify-parity "$D/setup.json" "$D/status.json" "$D/terminal.json" "$D/verified.json" > "$D/verify.log"
+          test "$(stat -c %a "$D/verified.json")" = 600
+          test "$(jq -r .receipt.result.text "$D/verified.json")" = 'synthetic private fixture text'
+          if grep -q 'synthetic private fixture text' "$D/verify.log"; then exit 1; fi
+          "$BIN" fallback-parity "$D/setup.json" "$D/status.json" "$D/accepted.json" verified-absent "$D/fallback.json"
+          test "$(stat -c %a "$D/fallback.json")" = 600
+          test "$(jq -S -c . "$D/request.json")" = "$(jq -S -c . "$D/fallback.json")"
+          "$BIN" fallback-parity "$D/setup.json" "$D/status.json" "$D/terminal.json" verified-absent "$D/no-fallback.json"
+          test ! -e "$D/no-fallback.json"
+          jq -c '.receipt_json = (.receipt_json + " ")' "$D/terminal.json" > "$D/tampered.json"
+          if "$BIN" verify-parity "$D/setup.json" "$D/status.json" "$D/tampered.json" "$D/tampered-output.json"; then exit 1; fi
+          test ! -e "$D/tampered-output.json"
+          # Exercise the actual send-parity entry point only on a deterministically
+          # expired signed discovery record, guaranteed to refuse BEFORE HTTP.
+          # The synthetic hostname is never contacted.
+          "$BIN" pin-discovery "$D/setup.json" "$D/discovery-state"
+          RECORD="$(jq -cn --arg server "$SERVER" --argjson issued "$((NOW-200))" --argjson expires "$((NOW-20))" '{schema:1,generation:1,epoch:"11111111111111111111111111111111",issued_at:$issued,expires_at:$expires,origin:"https://expired-synthetic-fixture.trycloudflare.com",server_key:$server,revoked:false}')"
+          printf 'ECLIPSE-STAGING-TUNNEL-DISCOVERY-V1\n%s' "$RECORD" > "$D/discovery.message"
+          openssl pkeyutl -sign -inkey "$D/discovery.der" -keyform DER -rawin -in "$D/discovery.message" -out "$D/discovery.signature"
+          jq -cn --argjson record "$RECORD" --arg sig "$(xxd -p -c 64 "$D/discovery.signature")" '{record:$record,signature:$sig}' > "$D/expired-record.json"
+          if "$BIN" send-parity "$D/setup.json" "$D/client.der" "$D/signed.json" submit "$D/discovery-state" "$D/expired-record.json" "$D/no-network-output.json" > "$D/send.log" 2>&1; then exit 1; fi
+          test ! -e "$D/no-network-output.json"
+          grep -q 'Discovery record stale, conflicting or revoked' "$D/send.log"
+          printf 'Offline DER interoperability, exact private receipt, same-ID fallback, tamper refusal and pre-network stale discovery passed.\n'
+      - name: Prepare binary and checksum only
+        run: |
+          mkdir -p "$RUNNER_TEMP/encrypted-client"
+          cp rust-experiment/target/release/https_ingress_client "$RUNNER_TEMP/encrypted-client/"
+          cd "$RUNNER_TEMP/encrypted-client"
+          sha256sum https_ingress_client > SHA256SUMS
+          printf '%s\n' "$CORE_SHA" > SOURCE_COMMIT
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eclipse-https-parity-client-linux-x86_64
+          path: ${{ runner.temp }}/encrypted-client/
+          if-no-files-found: error
+          retention-days: 7
