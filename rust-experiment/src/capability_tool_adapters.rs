@@ -17,10 +17,15 @@ pub struct GitDestination{pub https_repository:String,pub branch:String}
 pub struct ClaspDestination{pub script_id:String,pub deployment_id:String,pub dialect:ClaspDialect}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
 pub struct ToolScope{
+ pub execution_boundary:ExecutionBoundary,pub build_checkpoints:BTreeSet<BuildCheckpoint>,
  pub root_alias:String,pub profile_digest:String,pub categories:BTreeSet<ToolCategory>,
  pub git_destination:Option<GitDestination>,pub clasp_destination:Option<ClaspDestination>,
  pub build_tasks:BTreeSet<BuildTask>,
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
+pub enum ExecutionBoundary{Confined,TrustedUserLevel}
+#[derive(Clone,Debug,PartialEq,Eq,Ord,PartialOrd,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
+pub struct BuildCheckpoint{pub source_commit:String,pub dependency_sha256:String}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Ord,PartialOrd,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum BuildTask{CargoCheck,CargoTest,CargoBuild,NpmBuild,NpmTest,NpmLint}
@@ -48,7 +53,7 @@ pub enum Effect{ReadOnly,LocalMutation,ReviewedProjectCode,ExternalMutation}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(tag="check",rename_all="snake_case")]
 pub enum RequiredCheck{
- ProfileToolIdentity,RootIdentity,OwnerGrantAndExpiry,ExecutionIsolation,
+ ProfileToolIdentity,RootIdentity,OwnerGrantAndExpiry,ExecutionIsolation,TrustedUserLevelBoundary,
  OrdinaryGitConfigAndNoExternalHooks,ExactHead{oid:String},ExactIndexTree{oid:String},SafeGitStagePaths{paths:Vec<String>},
  ApprovedGitHttpsDestination{repository:String,branch:String},RemoteGitHead{oid:String},SourceCommitInApprovedProject{oid:String},
  ClaspLocalScriptBinding{script_id:String,dialect:ClaspDialect},ClaspExactDeployment{deployment_id:String,current_version:u32},
@@ -100,13 +105,13 @@ impl ToolScope{
   if git!=self.git_destination.is_some()||self.git_destination.as_ref().is_some_and(|x|!repository(&x.https_repository)||!branch(&x.branch)){return Err(Error::InvalidScope)}
   let clasp=self.categories.iter().any(|x|matches!(x,ToolCategory::ClaspInspect|ToolCategory::ClaspReplace|ToolCategory::ClaspVersion|ToolCategory::ClaspDeploy));
   if clasp!=self.clasp_destination.is_some()||self.clasp_destination.as_ref().is_some_and(|x|!token(&x.script_id)||!token(&x.deployment_id)){return Err(Error::InvalidScope)}
-  if self.categories.contains(&ToolCategory::ReviewedBuild)==self.build_tasks.is_empty(){return Err(Error::InvalidScope)}
+  if self.categories.contains(&ToolCategory::ReviewedBuild)==self.build_tasks.is_empty()||self.categories.contains(&ToolCategory::ReviewedBuild)==self.build_checkpoints.is_empty()||self.build_checkpoints.len()>32||self.build_checkpoints.iter().any(|c|!hex(&c.source_commit,40)||!hex(&c.dependency_sha256,64)){return Err(Error::InvalidScope)}
   Ok(())
  }
  pub fn plan(&self,request:&ToolPlanRequest)->Result<ToolPlan,Error>{
   self.validate()?;if !id(&request.id)||request.root_alias!=self.root_alias{return Err(Error::InvalidRequest)}
   let cat=category(&request.operation);if !self.categories.contains(&cat){return Err(Error::CategoryDenied)}
-  let mut checks=vec![RequiredCheck::ProfileToolIdentity,RequiredCheck::RootIdentity,RequiredCheck::OwnerGrantAndExpiry,RequiredCheck::ExecutionIsolation];
+  let mut checks=vec![RequiredCheck::ProfileToolIdentity,RequiredCheck::RootIdentity,RequiredCheck::OwnerGrantAndExpiry,match self.execution_boundary{ExecutionBoundary::Confined=>RequiredCheck::ExecutionIsolation,ExecutionBoundary::TrustedUserLevel=>RequiredCheck::TrustedUserLevelBoundary}];
   let(mut tool,mut argv,mut effect,mut timeout)=(String::from("git"),git_args(),Effect::ReadOnly,15);
   use ToolOperation::*;
   match &request.operation{
@@ -132,7 +137,7 @@ impl ToolScope{
      ClaspDeploy{version,expected_current_version,expected_remote_sha256,version_sha256}=>{sha(expected_remote_sha256)?;sha(version_sha256)?;if *version==0||*expected_current_version==0||version==expected_current_version{return Err(Error::InvalidRequest)}checks.push(RequiredCheck::ClaspExactDeployment{deployment_id:d.deployment_id.clone(),current_version:*expected_current_version});checks.push(RequiredCheck::ClaspRemoteContent{sha256:expected_remote_sha256.clone()});checks.push(RequiredCheck::ClaspRequestedVersion{version:*version,sha256:version_sha256.clone()});checks.push(RequiredCheck::VerifiedReleaseCheckpoint{sha256:version_sha256.clone()});checks.push(RequiredCheck::ExternalReceiptNoReplay);effect=Effect::ExternalMutation;argv=args(&[if legacy{"deploy"}else{"create-deployment"},"--deploymentId",&d.deployment_id,"--versionNumber",&version.to_string()]);}
      _=>return Err(Error::InvalidRequest)
     }}
-   ReviewedBuild{task,source_commit,dependency_sha256}=>{oid(source_commit)?;sha(dependency_sha256)?;if !self.build_tasks.contains(task){return Err(Error::CategoryDenied)}checks.push(RequiredCheck::SourceCommitInApprovedProject{oid:source_commit.clone()});checks.push(RequiredCheck::DependencyCheckpoint{sha256:dependency_sha256.clone()});checks.push(RequiredCheck::TrustedReviewedProjectCode);effect=Effect::ReviewedProjectCode;timeout=60;
+   ReviewedBuild{task,source_commit,dependency_sha256}=>{oid(source_commit)?;sha(dependency_sha256)?;if !self.build_tasks.contains(task)||!self.build_checkpoints.contains(&BuildCheckpoint{source_commit:source_commit.clone(),dependency_sha256:dependency_sha256.clone()}){return Err(Error::CategoryDenied)}checks.push(RequiredCheck::SourceCommitInApprovedProject{oid:source_commit.clone()});checks.push(RequiredCheck::DependencyCheckpoint{sha256:dependency_sha256.clone()});checks.push(RequiredCheck::TrustedReviewedProjectCode);effect=Effect::ReviewedProjectCode;timeout=60;
     match task{BuildTask::CargoCheck|BuildTask::CargoTest|BuildTask::CargoBuild=>{tool="cargo".into();argv=args(&[match task{BuildTask::CargoCheck=>"check",BuildTask::CargoTest=>"test",_=>"build"},"--locked","--offline"])}
      BuildTask::NpmBuild|BuildTask::NpmTest|BuildTask::NpmLint=>{tool="npm".into();argv=args(&["--offline","--ignore-scripts","run",match task{BuildTask::NpmBuild=>"build",BuildTask::NpmTest=>"test",_=>"lint"}])}}
    }
@@ -142,12 +147,12 @@ impl ToolScope{
  }
 }
 #[cfg(test)]mod tests{use super::*;
- fn scope()->ToolScope{ToolScope{root_alias:"project-fixture".into(),profile_digest:"a".repeat(64),categories:[ToolCategory::GitHistory,ToolCategory::GitFetch,ToolCategory::GitStage,ToolCategory::GitCommit,ToolCategory::GitPush,ToolCategory::ClaspInspect,ToolCategory::ClaspReplace,ToolCategory::ClaspVersion,ToolCategory::ClaspDeploy,ToolCategory::ReviewedBuild].into_iter().collect(),git_destination:Some(GitDestination{https_repository:"https://github.com/owner/repo.git".into(),branch:"release/main".into()}),clasp_destination:Some(ClaspDestination{script_id:"reviewed-script".into(),deployment_id:"reviewed-deployment".into(),dialect:ClaspDialect::V3}),build_tasks:[BuildTask::CargoTest,BuildTask::NpmBuild].into_iter().collect()}}
+ fn scope()->ToolScope{ToolScope{execution_boundary:ExecutionBoundary::TrustedUserLevel,build_checkpoints:[BuildCheckpoint{source_commit:"b".repeat(40),dependency_sha256:"d".repeat(64)}].into_iter().collect(),root_alias:"project-fixture".into(),profile_digest:"a".repeat(64),categories:[ToolCategory::GitHistory,ToolCategory::GitFetch,ToolCategory::GitStage,ToolCategory::GitCommit,ToolCategory::GitPush,ToolCategory::ClaspInspect,ToolCategory::ClaspReplace,ToolCategory::ClaspVersion,ToolCategory::ClaspDeploy,ToolCategory::ReviewedBuild].into_iter().collect(),git_destination:Some(GitDestination{https_repository:"https://github.com/owner/repo.git".into(),branch:"release/main".into()}),clasp_destination:Some(ClaspDestination{script_id:"reviewed-script".into(),deployment_id:"reviewed-deployment".into(),dialect:ClaspDialect::V3}),build_tasks:[BuildTask::CargoTest,BuildTask::NpmBuild].into_iter().collect()}}
  fn req(operation:ToolOperation)->ToolPlanRequest{ToolPlanRequest{id:"auto-capability-test".into(),root_alias:"project-fixture".into(),operation}}
  #[test]fn reusable_scope_exact_plan_and_fingerprint(){let s=scope();let a=s.plan(&req(ToolOperation::GitLog{limit:4})).unwrap();let b=s.plan(&req(ToolOperation::GitLog{limit:5})).unwrap();assert_eq!(a.scope_sha256,b.scope_sha256);assert_ne!(a.fingerprint(),b.fingerprint());assert_eq!(a.effect,Effect::ReadOnly);assert!(s.plan(&req(ToolOperation::GitLog{limit:101})).is_err());let mut r=req(ToolOperation::GitHead{});r.root_alias="other".into();assert!(s.plan(&r).is_err());}
  #[test]fn git_destination_and_path_injection_refused(){let mut s=scope();for x in ["https://github.com/owner/repo.git?x=1","https://user@github.com/owner/repo.git","ext::sh -c x","https://github.com.evil/owner/repo.git","https://github.com/a/b/c.git"]{s.git_destination.as_mut().unwrap().https_repository=x.into();assert!(s.validate().is_err());}let mut s=scope();for x in ["-f","main:refs/heads/other","main..other","../main","release/.hidden","main.lock"]{s.git_destination.as_mut().unwrap().branch=x.into();assert!(s.validate().is_err());}let s=scope();for x in ["../secret","/etc/passwd",".git/config","src/.env","src/*.rs",":(glob)src","--all","src/token.json"]{assert!(s.plan(&req(ToolOperation::GitStage{paths:vec![x.into()],expected_head:"b".repeat(40)})).is_err());}}
  #[test]fn exact_nonforce_push_and_clasp_destination(){let s=scope();let p=s.plan(&req(ToolOperation::GitPush{source_commit:"b".repeat(40),expected_remote_head:"c".repeat(40)})).unwrap();assert_eq!(p.args.last().unwrap(),&format!("{}:refs/heads/release/main","b".repeat(40)));assert!(!p.args.iter().any(|x|x=="--force"||x=="--all"||x=="--mirror"));assert!(p.checks.contains(&RequiredCheck::ExternalReceiptNoReplay));let p=s.plan(&req(ToolOperation::ClaspDeploy{version:4,expected_current_version:3,expected_remote_sha256:"d".repeat(64),version_sha256:"e".repeat(64)})).unwrap();assert_eq!(p.args,args(&["create-deployment","--deploymentId","reviewed-deployment","--versionNumber","4"]));assert!(s.plan(&req(ToolOperation::ClaspDeploy{version:3,expected_current_version:3,expected_remote_sha256:"d".repeat(64),version_sha256:"e".repeat(64)})).is_err());let p=s.plan(&req(ToolOperation::ClaspReplace{source_sha256:"d".repeat(64),expected_remote_sha256:"e".repeat(64)})).unwrap();assert_eq!(p.args,args(&["push"]));assert_eq!(p.effect,Effect::ExternalMutation);}
- #[test]fn build_is_reviewed_code_not_read_and_categories_revocable(){let mut s=scope();let r=req(ToolOperation::ReviewedBuild{task:BuildTask::NpmBuild,source_commit:"b".repeat(40),dependency_sha256:"d".repeat(64)});let p=s.plan(&r).unwrap();assert_eq!(p.args,args(&["--offline","--ignore-scripts","run","build"]));assert_eq!(p.effect,Effect::ReviewedProjectCode);assert!(p.checks.contains(&RequiredCheck::TrustedReviewedProjectCode));assert!(p.checks.contains(&RequiredCheck::ExecutionIsolation));assert!(s.plan(&req(ToolOperation::ReviewedBuild{task:BuildTask::NpmTest,source_commit:"b".repeat(40),dependency_sha256:"d".repeat(64)})).is_err());s.categories.remove(&ToolCategory::ReviewedBuild);s.build_tasks.clear();assert_eq!(s.plan(&r),Err(Error::CategoryDenied));}
+ #[test]fn build_is_reviewed_code_not_read_and_categories_revocable(){let mut s=scope();let r=req(ToolOperation::ReviewedBuild{task:BuildTask::NpmBuild,source_commit:"b".repeat(40),dependency_sha256:"d".repeat(64)});let p=s.plan(&r).unwrap();assert_eq!(p.args,args(&["--offline","--ignore-scripts","run","build"]));assert_eq!(p.effect,Effect::ReviewedProjectCode);assert!(p.checks.contains(&RequiredCheck::TrustedReviewedProjectCode));assert!(p.checks.contains(&RequiredCheck::TrustedUserLevelBoundary));assert!(!p.checks.contains(&RequiredCheck::ExecutionIsolation));let mut confined=s.clone();confined.execution_boundary=ExecutionBoundary::Confined;assert!(confined.plan(&r).unwrap().checks.contains(&RequiredCheck::ExecutionIsolation));assert!(s.plan(&req(ToolOperation::ReviewedBuild{task:BuildTask::NpmTest,source_commit:"b".repeat(40),dependency_sha256:"d".repeat(64)})).is_err());s.categories.remove(&ToolCategory::ReviewedBuild);s.build_tasks.clear();s.build_checkpoints.clear();assert_eq!(s.plan(&r),Err(Error::CategoryDenied));}
  #[test]fn actual_local_git_metadata_stage_commit_fixture(){
   use std::{fs,process::Command};
   let mut nonce=[0;8];getrandom::getrandom(&mut nonce).unwrap();let root=std::env::temp_dir().join(format!("typed-git-fixture-{}",nonce.iter().map(|b|format!("{b:02x}")).collect::<String>()));
