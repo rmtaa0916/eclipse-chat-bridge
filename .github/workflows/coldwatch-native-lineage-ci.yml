@@ -1,0 +1,25 @@
+name: Coldwatch native read-only lineage
+on:
+  push:
+    branches: [experiment/coldwatch-native-lineage-20261225]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact native and virtual process path and lineage parser
+        run: |
+          rustc --edition=2024 -D warnings --test rust-experiment/tools/coldwatch_native_lineage.rs -o /tmp/coldwatch-lineage-test
+          /tmp/coldwatch-lineage-test
+          rustc --edition=2024 -D warnings -O rust-experiment/tools/coldwatch_native_lineage.rs -o /tmp/coldwatch-lineage
+          sha256sum rust-experiment/tools/coldwatch_native_lineage.rs
