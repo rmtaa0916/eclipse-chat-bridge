@@ -1,0 +1,40 @@
+name: Renewed scope x86 client
+on:
+  push:
+    branches: [experiment/renewed-scope-x86-client-20261226]
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+          key: current-core-https-x86-release
+      - name: Focused same-rights client signing and strict proxy checks
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --manifest-path rust-experiment/Cargo.toml --lib https_encrypted_client::proxy_tests
+          cargo test --release --locked --manifest-path rust-experiment/Cargo.toml --lib historical
+          cargo build --release --locked --manifest-path rust-experiment/Cargo.toml --bin https_ingress_client
+      - name: Package exact client
+        run: |
+          mkdir -p client-artifact
+          install -m755 rust-experiment/target/release/https_ingress_client client-artifact/https_ingress_client
+          printf '%s\n' "$GITHUB_SHA" > client-artifact/SOURCE_COMMIT
+          printf '%s\n' cf06b42d0cd7b99bc39a1b98353079792dc4e004 > client-artifact/CORE_BASE
+          (cd client-artifact && sha256sum https_ingress_client > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: renewed-scope-https-client-x86
+          path: client-artifact
+          retention-days: 2
