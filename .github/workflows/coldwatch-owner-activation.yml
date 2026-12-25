@@ -1,0 +1,24 @@
+name: Coordinated Coldwatch activation checks
+on:
+  push:
+    branches: [experiment/coldwatch-owner-activation-20261225]
+    paths:
+      - rust-experiment/src/bin/production_registered_release_check.rs
+      - .github/workflows/coldwatch-owner-activation.yml
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --bin production_registered_release_check generation_preview_tests
+      - run: cargo check --locked --bin production_registered_release_check --bin production_registered_enroll --bin production_bridge_visual
