@@ -1,0 +1,24 @@
+name: HTTPS adapter owner preparation helper
+on:
+  push:
+    branches: [experiment/https-adapter-owner-prepare]
+permissions:
+  contents: read
+jobs:
+  helper:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and compile exact helper
+        run: |
+          rustc --edition=2024 --test rust-experiment/tools/https_adapter_prepare.rs -o "$RUNNER_TEMP/https-adapter-prepare-tests"
+          "$RUNNER_TEMP/https-adapter-prepare-tests"
+          rustc --edition=2024 -O rust-experiment/tools/https_adapter_prepare.rs -o "$RUNNER_TEMP/https-adapter-prepare"
+          sha256sum rust-experiment/tools/https_adapter_prepare.rs
