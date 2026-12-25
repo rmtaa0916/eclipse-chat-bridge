@@ -152,9 +152,12 @@ fn bounded_submit(a:&SubmitArgs)->Res<(String,Value)>{
     }
     Ok((id.into(),req))
 }
-fn available(root:&Path)->Res<Binding>{
+fn available(root:&Path,reserve:usize)->Res<Binding>{
     let b=binding(root)?;
-    if fs::read_dir(root.join("queue")).map_err(|_|"private queue unavailable")?.take(MAX_QUEUE_RECORDS).count()>=MAX_QUEUE_RECORDS{return Err("local receipt queue capacity reached; retain exact records and reconcile before new work".into())}
+    if fs::read_dir(root.join("queue")).map_err(|_|"private queue unavailable")?.take(MAX_QUEUE_RECORDS).count()>=MAX_QUEUE_RECORDS-reserve{return Err("local receipt queue capacity reached; retain exact records and reconcile before new work".into())}
+    // Check local signed discovery input exists before registering a new ID.
+    // Actual signature and current freshness still checked by HTTPS client.
+    let _=read(&q(root,RECORD)?,2048)?;
     Ok(b)
 }
 fn run_quiet(root:&Path,b:&Binding,args:&[String])->Res<()>{
@@ -188,7 +191,7 @@ fn mcp_tool(root:&Path,name:&str,args:Value)->Res<Value>{
     match name{
         "eclipse_https_submit"=>{
             let a:SubmitArgs=serde_json::from_value(args).map_err(|_|"invalid typed submit arguments")?;
-            let (id,req)=bounded_submit(&a)?;let b=available(root)?;
+            let (id,req)=bounded_submit(&a)?;let b=available(root,24)?;
             let req_name=format!("{id}-request.json");let meta_name=format!("{id}-meta.json");
             // Immutable local identity precedes any network command.
             // A prior/partial record prohibits repeated submit.
@@ -199,7 +202,7 @@ fn mcp_tool(root:&Path,name:&str,args:Value)->Res<Value>{
         "eclipse_https_status"=>{
             let x:StatusArgs=serde_json::from_value(args).map_err(|_|"invalid same-ID status arguments")?;
             if !safe_id(&x.request_id){return Err("invalid same-ID request".into())}
-            let b=available(root)?;let id=x.request_id;
+            let b=available(root,4)?;let id=x.request_id;
             let req_name=format!("{id}-request.json");let meta_name=format!("{id}-meta.json");
             let a:SubmitArgs=serde_json::from_slice(&read(&q(root,&meta_name)?,64*1024)?).map_err(|_|"exact prior request metadata absent")?;
             let (stored,req)=bounded_submit(&a)?;
