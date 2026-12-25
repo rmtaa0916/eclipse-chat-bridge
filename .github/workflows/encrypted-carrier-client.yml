@@ -1,0 +1,32 @@
+name: Split encrypted carrier client
+on:
+  push:
+    branches: [experiment/encrypted-carrier-client]
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --bin encrypted_carrier_client
+      - run: cargo build --locked --bin encrypted_carrier_client
+      - run: |
+          mkdir -p artifact
+          cp target/debug/encrypted_carrier_client artifact/
+          cd artifact
+          sha256sum encrypted_carrier_client > SHA256SUMS
+          git rev-parse HEAD > SOURCE_COMMIT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-carrier-client-linux-x86_64
+          path: rust-experiment/artifact
+          retention-days: 5
