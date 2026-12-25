@@ -11,9 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: aa8656949d6cf237341739c123ed8692b380e139
+          ref: 92dfed3d494ba727bd87f2e4bb6859959d1cbc46
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-experiment
       - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --bin v3_outer_retirement_guard
+
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib v3_retirement_lock_inheritance
