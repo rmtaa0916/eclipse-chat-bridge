@@ -69,6 +69,20 @@ impl RootPolicy{
   if added.path!=physical||added.virtual_root!=virtual_root||added.profile_digests.len()!=1||added.profile_digests[0]!=profile{return Err(Error::Root)}
   added.verify()?;added.digest()
  }
+ /// Verify exactly two independently approved Coldwatch roots, retaining every
+ /// earlier physical root identity and profile. Never infer either root from remote input.
+ pub(crate) fn verify_coldwatch_successor_roots(&self,candidate:&Self,profile:&str)->Result<String>{
+  let pairs=[("coldwatch-capture","/root/projects/cw-vendor-action-diagnostics-20261223"),("coldwatch-spatial","/root/projects/cw-stocked-spatial-source-20261224")];
+  if self.roots.len().checked_add(pairs.len())!=Some(candidate.roots.len())||self.digest==candidate.digest{return Err(Error::Root)}
+  for previous in &self.roots{previous.verify()?;if previous!=candidate.root(&previous.alias)?{return Err(Error::Root)}}
+  let mut hashes=Vec::new();
+  for (alias,path) in pairs{if self.roots.iter().any(|r|r.alias==alias){return Err(Error::Root)}
+   let added=candidate.root(alias)?;
+   if added.path!=Path::new(path)||added.virtual_root!=path||added.profile_digests!=[profile.to_owned()]{return Err(Error::Root)}
+   added.verify()?;hashes.push(added.digest()?);
+  }
+  Ok(sha(format!("coldwatch-successor-root-pair-v1\n{}\n{}",hashes[0],hashes[1]).as_bytes()))
+ }
  /// Enumerate the existing owner-approved root aliases and profile digests
  /// for a local proposal-transport enrollment. No physical filesystem path
  /// or additional authorization is returned.
