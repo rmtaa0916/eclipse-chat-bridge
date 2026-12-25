@@ -8,7 +8,10 @@ use std::path::{Path,PathBuf};
 type Result<T>=runtime_profile::Result<T>;
 #[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Recipe{schema_version:u32,recipe_id:String,profile_digest:String,tool:String,argv:Vec<String>,cwd:String,timeout_seconds:u64}
+struct Recipe{schema_version:u32,recipe_id:String,profile_digest:String,tool:String,argv:Vec<String>,cwd:String,timeout_seconds:u64,#[serde(default,skip_serializing_if="Option::is_none")] checkpoint:Option<CheckpointBinding>}
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CheckpointBinding{manifest_file:PathBuf,manifest_sha256:String,lock_file:PathBuf,task:crate::checkpoint_guard::FixedTask}
 #[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeSelector{pub id:String,pub recipe_id:String,pub recipe_digest:String}
@@ -23,13 +26,16 @@ impl RecipeSelector{
 }
 impl Recipe{
  fn request(&self,id:&str)->Result<ToolRequest>{
-  if self.schema_version!=1||!valid_id(&self.recipe_id){return Err(Error::InvalidRequest)}
+  if !valid_id(&self.recipe_id){return Err(Error::InvalidRequest)}
+  match (self.schema_version,&self.checkpoint){(1,None)=>{},(2,Some(c))=>{
+   if !digest_ok(&c.manifest_sha256)||!c.manifest_file.is_absolute()||!c.lock_file.is_absolute()||self.tool!="node"||self.cwd!="webapp/coldwatch/spatial"||self.argv!=c.task.literal_argv()||self.timeout_seconds!=c.task.timeout_secs(){return Err(Error::InvalidRequest)}
+  },_=>return Err(Error::InvalidRequest)}
   let r=ToolRequest{id:id.into(),profile_digest:self.profile_digest.clone(),tool:self.tool.clone(),args:self.argv.clone(),cwd:self.cwd.clone(),timeout_seconds:self.timeout_seconds};
   r.fingerprint()?;Ok(r)
  }
  fn digest(&self)->Result<String>{
   self.request("recipe-template-check")?;
-  let mut h=Sha256::new();h.update(b"owner-installed-recipe-v1\n");
+  let mut h=Sha256::new();h.update(if self.schema_version==1{b"owner-installed-recipe-v1\n"}else{b"owner-installed-recipe-v2\n"});
   h.update(serde_json::to_vec(self).map_err(|_|Error::InvalidRequest)?);Ok(format!("{:x}",h.finalize()))
  }
 }
@@ -58,12 +64,23 @@ impl OwnerRecipe{
   if live.initial!=self.initial||live.digest!=self.digest||s.recipe_id!=self.initial.recipe_id||s.recipe_digest!=self.digest{return Err(Error::GrantMismatch)}
   self.initial.request(&s.id)
  }
+ fn checked_checkpoint(&self,request:&ToolRequest,cwd:&std::fs::File)->Result<Option<crate::checkpoint_guard::CheckedCheckpoint>>{
+  let Some(c)=&self.initial.checkpoint else{return Ok(None)};
+  let m=crate::checkpoint_guard::CheckpointManifest::read_owner_manifest(&c.manifest_file,&c.manifest_sha256).map_err(|_|Error::Changed)?;
+  if &m.task_request(&request.id,&c.task).map_err(|_|Error::GrantMismatch)?!=request{return Err(Error::GrantMismatch)}
+  let guard=m.lock_and_verify(&c.lock_file).map_err(|_|Error::Changed)?;
+  guard.verify_pinned_cwd(cwd).map_err(|_|Error::Changed)?;
+  Ok(Some(guard))
+ }
+ fn require_unbound_v1(&self)->Result<()>{if self.initial.checkpoint.is_some(){Err(Error::GrantMismatch)}else{Ok(())}}
  /// Owner-local explicit review of this request+recipe only. The existing
  /// runtime journal persists domain-separated recipe grants and claims once.
  pub fn approve_local(&self,runner:&mut ProfileRunner,grant:&str,s:&RecipeSelector,expires:u64)->Result<()>{
+  self.require_unbound_v1()?;
   runner.approve_recipe_local(grant,&self.bind(s)?,expires,&self.digest)
  }
  pub fn approve_scoped_local(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,grant:&str,s:&RecipeSelector,expires:u64)->Result<ScopedRecipeBinding>{
+  self.require_unbound_v1()?;
   let request=self.bind(s)?;let scope=runner.scoped_recipe_binding(policy,alias)?;
   runner.approve_scoped_recipe(grant,&request,expires,&self.digest,&scope)?;
   Ok(ScopedRecipeBinding{request_id:s.id.clone(),recipe_digest:self.digest.clone(),scope_digest:scope,grant_id:grant.into()})
@@ -74,6 +91,7 @@ impl OwnerRecipe{
   Ok((request,scope))
  }
  pub(crate) fn prepare_scoped_fixture(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,grant:&str,s:&RecipeSelector,expires:u64)->Result<ScopedRecipeBinding>{
+  self.require_unbound_v1()?;
   let request=self.bind(s)?;let scope=runner.scoped_recipe_binding(policy,alias)?;
   match runner.verify_scoped_recipe_approved(doc,grant,&request,&self.digest,&scope,expires){
    Ok(())=>{},
@@ -84,14 +102,17 @@ impl OwnerRecipe{
   self.verify_scoped_ready(runner,policy,alias,doc,s,&binding,expires)?;Ok(binding)
  }
  pub(crate) fn verify_scoped_ready(&self,runner:&ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding,expires:u64)->Result<()>{
+  self.require_unbound_v1()?;
   let(request,scope)=self.verify_scope(runner,policy,alias,s,b)?;
   runner.verify_scoped_recipe_approved(doc,&b.grant_id,&request,&self.digest,&scope,expires)
  }
  pub fn execute_scoped_local(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding)->Result<ToolReceipt>{
+  self.require_unbound_v1()?;
   let(request,scope)=self.verify_scope(runner,policy,alias,s,b)?;
   runner.execute_scoped_recipe(doc,&b.grant_id,&request,&self.digest,&scope)
  }
  pub fn verify_scoped_terminal(&self,runner:&ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding)->Result<ToolReceipt>{
+  self.require_unbound_v1()?;
   let(request,scope)=self.verify_scope(runner,policy,alias,s,b)?;
   runner.verify_scoped_recipe_terminal(doc,&b.grant_id,&request,&self.digest,&scope)
  }
@@ -99,16 +120,18 @@ impl OwnerRecipe{
  /// the reviewed recipe's relative cwd. No policy roots are added.
  pub(crate) fn prepare_scoped_production(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,grant:&str,s:&RecipeSelector,expires:u64)->Result<ScopedRecipeBinding>{
   let request=self.bind(s)?;let(scope,cwd)=runner.production_recipe_scope(policy,alias,&request)?;
+  let _checkpoint=self.checked_checkpoint(&request,&cwd)?;
   match runner.verify_scoped_recipe_approved(doc,grant,&request,&self.digest,&scope,expires){
    Ok(())=>{},
    Err(Error::MissingApproval)=>runner.approve_production_recipe(grant,&request,expires,&self.digest,&scope,cwd)?,
    Err(e)=>return Err(e),
   }
   let binding=ScopedRecipeBinding{request_id:s.id.clone(),recipe_digest:self.digest.clone(),scope_digest:scope,grant_id:grant.into()};
-  self.verify_production_ready(runner,policy,alias,doc,s,&binding,expires)?;Ok(binding)
+  drop(_checkpoint);self.verify_production_ready(runner,policy,alias,doc,s,&binding,expires)?;Ok(binding)
  }
  pub(crate) fn verify_production_ready(&self,runner:&ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding,expires:u64)->Result<()>{
-  let request=self.bind(s)?;let(scope,_)=runner.production_recipe_scope(policy,alias,&request)?;
+  let request=self.bind(s)?;let(scope,cwd)=runner.production_recipe_scope(policy,alias,&request)?;
+  let _checkpoint=self.checked_checkpoint(&request,&cwd)?;
   if b.request_id!=s.id||b.recipe_digest!=self.digest||b.scope_digest!=scope||!valid_id(&b.grant_id){return Err(Error::GrantMismatch)}
   runner.verify_scoped_recipe_approved(doc,&b.grant_id,&request,&self.digest,&scope,expires)
  }
@@ -120,7 +143,7 @@ impl OwnerRecipe{
  pub(crate) fn execute_production_local(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding)->Result<ToolReceipt>{
   let request=self.bind(s)?;let(scope,cwd)=runner.production_recipe_scope(policy,alias,&request)?;
   if b.request_id!=s.id||b.recipe_digest!=self.digest||b.scope_digest!=scope||!valid_id(&b.grant_id){return Err(Error::GrantMismatch)}
-  runner.execute_production_recipe(doc,&b.grant_id,&request,&self.digest,&scope,cwd)
+  match self.checked_checkpoint(&request,&cwd)?{Some(guard)=>runner.execute_checkpoint_production_recipe(doc,&b.grant_id,&request,&self.digest,&scope,cwd,&guard),None=>runner.execute_production_recipe(doc,&b.grant_id,&request,&self.digest,&scope,cwd)}
  }
  /// Receipt-only; a revocation after legitimate dispatch cannot invalidate
  /// a durable terminal receipt. Never use this method for execution.
@@ -129,6 +152,7 @@ impl OwnerRecipe{
   runner.verify_scoped_recipe_terminal(doc,&b.grant_id,&self.initial.request(&s.id)?,&self.digest,&b.scope_digest)
  }
  pub fn execute_local(&self,runner:&mut ProfileRunner,doc:&str,s:&RecipeSelector)->Result<ToolReceipt>{
+  self.require_unbound_v1()?;
   runner.execute_recipe_local(doc,&self.bind(s)?,&self.digest)
  }
 }
@@ -404,7 +428,7 @@ mod tests{
   let repo=runner.workspace().join("repo");DirBuilder::new().mode(0o700).create(&repo).unwrap();
   // Synthetic setup only, no network or existing repository mutation.
   assert!(Command::new(git).env_clear().env("HOME",&root).env("PATH","/usr/bin:/bin").current_dir(&repo).args(["init","--quiet"]).status().unwrap().success());
-  let definition=Recipe{schema_version:1,recipe_id:"git-status-fixture".into(),profile_digest:runner.profile_digest().into(),tool:"git".into(),argv:vec!["--no-optional-locks".into(),"status".into(),"--porcelain=v1".into(),"--untracked-files=no".into()],cwd:"repo".into(),timeout_seconds:5};
+  let definition=Recipe{schema_version:1,recipe_id:"git-status-fixture".into(),profile_digest:runner.profile_digest().into(),tool:"git".into(),argv:vec!["--no-optional-locks".into(),"status".into(),"--porcelain=v1".into(),"--untracked-files=no".into()],cwd:"repo".into(),timeout_seconds:5,checkpoint:None};
   let file=root.join("recipe.json");write(&file,&definition);
   let recipe=OwnerRecipe::load_private(&file).unwrap();
   let selector=recipe.selector("recipe-status-request-one").unwrap();
@@ -436,7 +460,7 @@ mod tests{
   let profile=RuntimeProfile::review_local("scoped-recipe-profile",&[review(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:review(git)}]).unwrap();
   let doc="synthetic-scoped-recipe-document";let runner_root=root.join("rust-runtime-scoped-recipe");
   let mut runner=ProfileRunner::create(&runner_root,doc,profile).unwrap();
-  let definition=Recipe{schema_version:1,recipe_id:"scoped-recipe-fixture".into(),profile_digest:runner.profile_digest().into(),tool:"git".into(),argv:vec!["--version".into()],cwd:".".into(),timeout_seconds:5};
+  let definition=Recipe{schema_version:1,recipe_id:"scoped-recipe-fixture".into(),profile_digest:runner.profile_digest().into(),tool:"git".into(),argv:vec!["--version".into()],cwd:".".into(),timeout_seconds:5,checkpoint:None};
   let file=root.join("recipe.json");write(&file,&definition);
   let recipe=OwnerRecipe::load_private(&file).unwrap();
   let selector=recipe.selector("scoped-recipe-request-one").unwrap();
