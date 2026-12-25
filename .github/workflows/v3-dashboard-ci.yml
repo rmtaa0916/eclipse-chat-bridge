@@ -1,0 +1,32 @@
+name: Focused GitHub V3 dashboard
+on:
+  push:
+    branches: [experiment/v3-dashboard-20261225]
+permissions:
+  contents: read
+concurrency:
+  group: v3-dashboard-ci
+  cancel-in-progress: true
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Focused dashboard rendering and read-only slot status
+        working-directory: rust-experiment
+        run: cargo test --locked --lib visual_dashboard::tests -- --test-threads=1
