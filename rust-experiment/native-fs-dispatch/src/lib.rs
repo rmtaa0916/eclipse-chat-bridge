@@ -1,0 +1,161 @@
+//! Native-side one-shot dispatcher. No independent remote approval,
+//! no sockets, no shell or command execution. The enrolled issuer must be
+//! the existing dispatcher after its one-use permit is durably consumed.
+//! Journal and target roots are separately owner-selected native physical
+//! paths. Native primitive's trusted same-UID topology assumptions apply.
+pub mod wire;
+use eclipse_native_posix_fixture::{NativeRoot,RootIdentity,Error as FsError};
+use ring::signature::{Ed25519KeyPair,KeyPair};
+use serde::{Serialize,Deserialize};
+use std::{fs::{self,OpenOptions},io::Read,os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},time::{SystemTime,UNIX_EPOCH}};
+use wire::{Action,Operation,Provider,Grant,SignedGrant,Receipt,SignedReceipt,Status};
+
+const MAX_POLICY:usize=65_536;
+const MAX_ROOTS:usize=16;
+const MAX_RESULT:usize=2048;
+const MAX_FILE:usize=2_000_000;
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Error{Policy,Signature,Scope,Expired,Held,Journal,Receipt,Key,Io}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pin{pub physical:PathBuf,pub dev:u64,pub ino:u64,pub uid:u32}
+impl Pin{
+    fn open(&self)->Result<NativeRoot,Error>{
+        NativeRoot::open(&self.physical,RootIdentity{device:self.dev,inode:self.ino,uid:self.uid}).map_err(|_|Error::Scope)
+    }
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule{pub alias:String,pub pin:Pin,pub providers:Vec<Provider>,pub operations:Vec<Operation>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPolicy{
+    pub schema_version:u32,
+    pub issuer_public_key:String,pub receipt_public_key:String,
+    pub route_digest:String,pub bridge_root_policy_digest:String,
+    pub expires_at:u64,pub journal:Pin,pub rules:Vec<Rule>,
+}
+impl OwnerPolicy{
+    fn valid(&self)->bool{
+        self.schema_version==1&&wire::hex_valid(&self.issuer_public_key,32)&&wire::hex_valid(&self.receipt_public_key,32)&&
+        self.issuer_public_key!=self.receipt_public_key&&wire::hex_valid(&self.route_digest,32)&&wire::hex_valid(&self.bridge_root_policy_digest,32)&&
+        !self.rules.is_empty()&&self.rules.len()<=MAX_ROOTS&&self.rules.iter().enumerate().all(|(i,r)|{
+            wire::valid_id(&r.alias,64)&&!r.providers.is_empty()&&!r.operations.is_empty()&&
+            r.pin.physical.is_absolute()&&r.pin.uid==unsafe{libc::geteuid()}&&
+            !self.rules[..i].iter().any(|p|p.alias==r.alias)&&
+            // Never permit remotely accessing the private receipt journal.
+            r.pin.physical!=self.journal.physical&&!self.journal.physical.starts_with(&r.pin.physical)&&!r.pin.physical.starts_with(&self.journal.physical)
+        })
+    }
+    fn rule(&self,g:&Grant)->Option<&Rule>{
+        self.rules.iter().find(|r|r.alias==g.root_alias&&r.providers.contains(&g.provider)&&r.operations.contains(&g.action.operation()))
+    }
+}
+// These are explicit local owner-controlled configuration paths, not request
+// fields. Require canonical physical, non-symlink paths and private regular file.
+fn local_read(path:&Path,limit:usize)->Result<Vec<u8>,Error>{
+    if !path.is_absolute()||fs::canonicalize(path).map_err(|_|Error::Io)?!=path{return Err(Error::Policy)}
+    let mut f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(path).map_err(|_|Error::Io)?;
+    let m=f.metadata().map_err(|_|Error::Io)?;
+    if !m.is_file()||m.nlink()!=1||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.len()>limit as u64{return Err(Error::Policy)}
+    let mut bytes=Vec::new();Read::by_ref(&mut f).take((limit+1) as u64).read_to_end(&mut bytes).map_err(|_|Error::Io)?;
+    let after=f.metadata().map_err(|_|Error::Io)?;
+    if bytes.len()>limit||bytes.len() as u64!=m.len()||
+      (m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec(),m.mode(),m.nlink())!=
+      (after.dev(),after.ino(),after.len(),after.mtime(),after.mtime_nsec(),after.ctime(),after.ctime_nsec(),after.mode(),after.nlink()){return Err(Error::Policy)}
+    Ok(bytes)
+}
+fn now()->Result<u64,Error>{SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs()).map_err(|_|Error::Io)}
+fn name(prefix:&str,value:&str)->String{format!("{prefix}-{}.json",wire::hash(value.as_bytes()))}
+fn truncate_utf8(s:&mut String,limit:usize)->bool{if s.len()<=limit{return false}let mut n=limit;while !s.is_char_boundary(n){n-=1}s.truncate(n);true}
+fn fs_code(e:FsError)->&'static str{match e{
+    FsError::UnsafePath=>"UNSAFE_PATH",FsError::Root=>"ROOT_REFUSED",FsError::Changed=>"CHANGED",
+    FsError::UnsupportedHost=>"UNSUPPORTED_HOST",FsError::Io=>"IO",FsError::TooLarge=>"TOO_LARGE",
+    FsError::Sensitive=>"SENSITIVE",FsError::WriteUnavailable=>"WRITE_UNAVAILABLE",
+    FsError::AlreadyExists=>"ALREADY_EXISTS",FsError::PublishedUncertain=>"PUBLISHED_UNCERTAIN"
+}}
+fn action(root:&NativeRoot,a:&Action)->Result<serde_json::Value,FsError>{
+    match a{
+        Action::NativeRead{relative,start_line,line_count}=>{
+            let bytes=root.read_text(relative,MAX_FILE)?;
+            let text=std::str::from_utf8(&bytes).map_err(|_|FsError::Sensitive)?;
+            let mut part=text.lines().skip((*start_line-1) as usize).take(*line_count as usize).collect::<Vec<_>>().join("\n");
+            let truncated=truncate_utf8(&mut part,MAX_RESULT);
+            Ok(serde_json::json!({"relative":relative,"total_lines":text.lines().count(),"start_line":start_line,"content":part,"truncated":truncated}))
+        },
+        Action::NativeList{relative}=>{
+            let (mut names,mut truncated)=root.list(relative)?;
+            // Count JSON escaping as part of the output cap, not only UTF-8.
+            let mut used=0;let keep=names.iter().take_while(|s|{used+=serde_json::to_vec(s).map_or(MAX_RESULT+1,|x|x.len()+1);used<=MAX_RESULT}).count();
+            truncated|=keep<names.len();names.truncate(keep);
+            Ok(serde_json::json!({"relative":relative,"entries":names,"truncated":truncated}))
+        },
+        Action::NativeCreateNew{relative,text,content_sha256}=>{
+            root.create_text(relative,text.as_bytes())?;
+            Ok(serde_json::json!({"relative":relative,"content_sha256":content_sha256,"bytes":text.len()}))
+        },
+    }
+}
+pub struct Adapter{policy:OwnerPolicy,policy_digest:String,journal:NativeRoot,receipt_key:Ed25519KeyPair}
+impl Adapter{
+    pub fn load(policy_path:&Path,expected_policy_digest:&str,key_path:&Path)->Result<Self,Error>{
+        let raw=local_read(policy_path,MAX_POLICY)?;
+        if !wire::hex_valid(expected_policy_digest,32)||wire::hash(&raw)!=expected_policy_digest{return Err(Error::Policy)}
+        let policy:OwnerPolicy=serde_json::from_slice(&raw).map_err(|_|Error::Policy)?;
+        if !policy.valid(){return Err(Error::Policy)}
+        let key=Ed25519KeyPair::from_pkcs8(&local_read(key_path,2048)?).map_err(|_|Error::Key)?;
+        if wire::hex(key.public_key().as_ref())!=policy.receipt_public_key{return Err(Error::Key)}
+        // A target root must also not contain the policy or receipt signing key.
+        if policy.rules.iter().any(|r|policy_path.starts_with(&r.pin.physical)||key_path.starts_with(&r.pin.physical)){return Err(Error::Policy)}
+        let journal=policy.journal.open()?;
+        Ok(Self{policy,policy_digest:expected_policy_digest.into(),journal,receipt_key:key})
+    }
+    fn existing(&self,g:&Grant,receipt_name:&str)->Result<SignedReceipt,Error>{
+        let raw=self.journal.read_text(receipt_name,wire::MAX_RECEIPT).map_err(|_|Error::Held)?;
+        let r:SignedReceipt=serde_json::from_slice(&raw).map_err(|_|Error::Held)?;
+        if !r.verify_for(&self.policy.receipt_public_key,g){return Err(Error::Held)}
+        Ok(r)
+    }
+    pub fn dispatch(&self,raw:&[u8])->Result<SignedReceipt,Error>{
+        if raw.len()>wire::MAX_ENVELOPE{return Err(Error::Scope)}
+        let signed:SignedGrant=serde_json::from_slice(raw).map_err(|_|Error::Scope)?;
+        if !signed.verify(&self.policy.issuer_public_key){return Err(Error::Signature)}
+        let g=&signed.grant;
+        if g.native_policy_digest!=self.policy_digest||g.route_digest!=self.policy.route_digest||
+            g.bridge_root_policy_digest!=self.policy.bridge_root_policy_digest||g.expires_at>self.policy.expires_at{return Err(Error::Scope)}
+        let rule=self.policy.rule(g).ok_or(Error::Scope)?;
+        // Global request namespace (provider is included). Claim both request
+        // and grant, making either reuse fail closed after crashes/races.
+        let request_key=format!("{:?}:{}:{}",g.provider,g.route_digest,g.request_id);
+        let req=name("request",&request_key);let grant=name("grant",&g.grant_id);
+        let receipt_name=name("receipt",&request_key);
+        if let Ok(existing)=self.existing(g,&receipt_name){return Ok(existing)}
+        if !g.fresh(now()?)||now()?>=self.policy.expires_at{return Err(Error::Expired)}
+        let digest=g.digest().ok_or(Error::Scope)?;
+        let claim=serde_json::to_vec(&serde_json::json!({"grant_digest":digest,"request_id":g.request_id,"grant_id":g.grant_id})).map_err(|_|Error::Journal)?;
+        match self.journal.create_text(&req,&claim){
+            Ok(())=>(),
+            Err(FsError::AlreadyExists)=>return self.existing(g,&receipt_name),
+            Err(_)=>return Err(Error::Held),
+        }
+        if self.journal.create_text(&grant,&claim).is_err(){return Err(Error::Held)}
+        // Recheck expiry after the durable claims, immediately before action.
+        let (status,code,result)=if !g.fresh(now()?)||now()?>=self.policy.expires_at{
+            (Status::Failed,"EXPIRED_BEFORE_EXECUTION",serde_json::Value::Null)
+        }else{
+            match rule.pin.open().map_err(|_|FsError::Root).and_then(|root|action(&root,&g.action)){
+                Ok(result)=>(Status::Completed,"OK",result),
+                Err(e)=>(if e==FsError::PublishedUncertain{Status::Uncertain}else{Status::Failed},fs_code(e),serde_json::Value::Null),
+            }
+        };
+        // No success is emitted without a durable signed native receipt.
+        // After any I/O error here the already-claimed request stays held.
+        let signed=SignedReceipt::sign(Receipt::for_grant(g,status,code,result).ok_or(Error::Held)?,&self.receipt_key).ok_or(Error::Held)?;
+        let bytes=serde_json::to_vec(&signed).map_err(|_|Error::Held)?;
+        if self.journal.create_text(&receipt_name,&bytes).is_err(){return Err(Error::Held)}
+        let durable=self.existing(g,&receipt_name)?;
+        if durable!=signed{return Err(Error::Held)}
+        Ok(durable)
+    }
+}
