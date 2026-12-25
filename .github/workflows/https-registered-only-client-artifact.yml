@@ -1,0 +1,42 @@
+name: Exact registered-only client artifact
+on:
+  push:
+    branches: [experiment/https-registered-only-client-artifact-20261225]
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7b287c71411b8acb3d058217b294d711a1944ac5
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Verify pinned source and compile exact x86-64 client
+        working-directory: rust-experiment
+        run: |
+          test "$(git rev-parse HEAD)" = "7b287c71411b8acb3d058217b294d711a1944ac5"
+          cargo test --locked --lib https_transport_renewal -- --test-threads=1
+          cargo test --locked --lib encrypted_registered_only_exact_dispatch_and_negative_actions -- --test-threads=1
+          cargo build --locked --release --bin https_ingress_client
+          mkdir -m 700 "$RUNNER_TEMP/eclipse-exact-client"
+          cp target/release/https_ingress_client "$RUNNER_TEMP/eclipse-exact-client/"
+          cd "$RUNNER_TEMP/eclipse-exact-client"
+          printf 'source_commit=7b287c71411b8acb3d058217b294d711a1944ac5\narchitecture=x86_64-unknown-linux-gnu\n' > manifest.txt
+          rustc -Vv >> manifest.txt
+          sha256sum https_ingress_client > SHA256SUMS
+          cat manifest.txt SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eclipse-registered-only-client-7b287c71411b
+          path: ${{ runner.temp }}/eclipse-exact-client/
+          if-no-files-found: error
+          retention-days: 5
