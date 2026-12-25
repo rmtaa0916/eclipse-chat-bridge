@@ -4,7 +4,7 @@
 #[cfg(target_os="linux")]
 fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{auth::{AuthProvider,GoogleRefresh},global_admission::{HistoryBinding,Scope},
- production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization,ApprovalQueue},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,
+ production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization,ApprovalQueue},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,timing_log::TimingLog},
  production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,protocol::Protocol,
  android_notifications::{NativeConfig,Notifier,Event,TOAST_PATH,NOTIFICATION_PATH},visual_dashboard::{LiveView,ViewRole,Notice}};
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
@@ -86,11 +86,16 @@ fn run()->Result<(),String>{
  println!("Eclipse Bridge • Rust\nRunning • background jobs only\nWaiting for locally approved requests.");
  let mut delivered=0u64;let mut prior=None;let mut dashboard=None;let mut failures=0u8;
  let mut standing=standing_config;
- let mut seen:[Option<String>;2]=[None,None];let mut next_provider=0usize;let mut last_intake=std::time::Instant::now()-Duration::from_secs(10);
+ let mut seen:[Option<String>;2]=[None,None];let mut next_provider=0usize;
+ let origin=std::time::Instant::now();let mut cadence=WorkerPoll::new();
+ let mut timing_log=TimingLog::open(root).ok();
+ if timing_log.is_none(){eprintln!("Optional private timing journal unavailable.");}
  let ui=LiveView::start(ViewRole::Worker,Some(standing.is_some()));
  if standing.is_some()&&!ui.active(){println!("Standing authorization enabled in this worker. No second policy session needed.");}
 
  let mut registry_seen:Option<String>=None;
+ // Same fixed local route and provider; retain each HTTP connection pool.
+ let mut readers:[Option<ProductionReadSession>;2]=[None,None];
  let profile_parent=a.get(10).map(|p|Path::new(p));
  let registry_path=profile_parent.map(|p|p.join("registered-recipes.json"));
  while !STOP.load(Ordering::Acquire){
@@ -99,8 +104,9 @@ fn run()->Result<(),String>{
   let registry=registry_path.as_ref().and_then(|p|eclipse_bridge_rust_experiment::installed_recipes::RegisteredRegistry::load(p,&routes,&policy).ok());
   let live_digest=registry.as_ref().map(|v|v.digest().to_owned());
   if live_digest!=registry_seen{seen=[None,None];registry_seen=live_digest;}
-  if (standing.is_some()||registry.is_some())&&last_intake.elapsed()>=Duration::from_secs(10){
-   last_intake=std::time::Instant::now();
+  let mut intake_duration=None;let mut metadata_reads=0u8;let mut body_reads=0u8;let mut intake_granted=false;let mut intake_failed=false;
+  if (standing.is_some()||registry.is_some())&&cadence.due(origin.elapsed()){
+   cadence.started(origin.elapsed());let intake_started=std::time::Instant::now();
    {
     if standing.is_some()&&a.get(11).and_then(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).ok()).is_none(){
       standing=None;ui.standing(Some(false));println!("Old standing authorization expired or revoked. Manual review remains available.");
@@ -110,13 +116,17 @@ fn run()->Result<(),String>{
      // command must not consume the next provider's authorization lifetime.
      { let mut q=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(v)=>v,Err(_)=>return Ok(())};
        if !q.list_approved().map_err(|e|format!("Standing queue inventory: {e:?}"))?.is_empty(){return Ok(())} }
-     let token=auth.access_token().map_err(|_|"Standing authorization connection unavailable")?.to_owned();
      for offset in 0..2{
       let i=(next_provider+offset)%2;let p=[Protocol::Chatgpt,Protocol::Gemini][i];
-      let mut reader=ProductionReadSession::open_local(&routes,p,token.clone()).map_err(|_|"Standing route unavailable")?;
-      let revision=reader.metadata_revision().map_err(|_|"Standing revision unavailable")?;
+      if readers[i].is_none(){
+       let token=auth.access_token().map_err(|_|"Standing authorization connection unavailable")?.to_owned();
+       readers[i]=Some(ProductionReadSession::open_local(&routes,p,token).map_err(|_|"Standing route unavailable")?);
+      }
+      let reader=readers[i].as_mut().ok_or("Standing route unavailable")?;
+      reader.refresh_from(&mut auth).map_err(|_|"Standing authorization connection unavailable")?;
+      metadata_reads+=1;let revision=reader.metadata_revision().map_err(|_|"Standing revision unavailable")?;
       if seen[i].as_ref()==Some(&revision){continue}
-      let pending=reader.standing_candidates().map_err(|_|"Standing request read refused")?;
+      body_reads+=1;let pending=reader.standing_candidates().map_err(|_|"Standing request read refused")?;
       let mut queue=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(q)=>q,Err(e)=>{eprintln!("Standing queue retry: {e:?}");continue}};
       let mut granted=false;for request in pending{
        let allowed=if matches!(request.action,eclipse_bridge_rust_experiment::protocol::extended::ExtendedAction::RunRegistered{..}){
@@ -124,19 +134,33 @@ fn run()->Result<(),String>{
        }else{match standing.as_ref(){Some(authz)=>queue.approve_standing(authz,&request).map_err(|e|format!("Standing review refused: {e:?}"))?,None=>false}};
        if allowed{granted=true;break}
       }
-      if granted{if ui.active(){ui.notice(Notice::Authorized)}else{println!("Automatically authorized the next enrolled request.");}next_provider=(i+1)%2;seen[i]=None;break}
+      if granted{intake_granted=true;if ui.active(){ui.notice(Notice::Authorized)}else{println!("Automatically authorized the next enrolled request.");}next_provider=(i+1)%2;seen[i]=None;break}
       seen[i]=Some(revision);
      }
      Ok(())
     })();
+    intake_duration=Some(intake_started.elapsed());intake_failed=attempt.is_err();
+    cadence.finished(origin.elapsed(),!intake_failed);
+    // An unavailable provider must not permanently prevent inspection of the other.
+    if intake_failed{next_provider=(next_provider+1)%2;readers=[None,None];}
     if let Err(e)=attempt {if ui.active(){ui.notice(Notice::Attention)}else{eprintln!("{e}");} if e=="Standing policy expired or revoked"{standing=None;ui.standing(Some(false));if !ui.active(){println!("Standing authorization disabled. Manual review remains available.");}}}
    }
   }
-  match production_controller::cycle_with_registry(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,|proof|{
+  let cycle_started=std::time::Instant::now();
+  let (cycle_result,cycle_timing)=production_controller::cycle_with_registry_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,|proof|{
    match proof.profile_digest(){None=>Ok(None),Some(d)=>{let parent=a.get(10).ok_or(Error::Profile)?;
     let p=Path::new(parent).join(if proof.request().protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
     ProfileRunner::open(&p,proof.doc_id(),d).and_then(|v|v.reviewed_profile()).map(Some).map_err(|_|Error::Profile)}}
-  }){
+  });
+  let confirmed=matches!(cycle_result,Ok(Cycle::Delivered|Cycle::Recovered));
+  if confirmed{cadence.delivered(origin.elapsed());}
+  if intake_granted||intake_failed||!matches!(cycle_result,Ok(Cycle::Idle)){
+   let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Err(_)=>"error"};
+   if let Some(log)=&mut timing_log{
+    if let Ok(now)=unix_now(){if log.record(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing).is_err(){timing_log=None;}}
+   }
+  }
+  match cycle_result{
    Ok(c)=>{
     failures=0;
     match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified result delivered. Completed: {delivered}.");}if let Some(n)=&notifier{let _=n.submit(Event::Completed);}},
@@ -152,8 +176,10 @@ fn run()->Result<(),String>{
       if dashboard.as_ref()!=Some(&current){if ui.active(){ui.snapshot(current)}else{print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));}dashboard=Some(current);}
     }
   }
-  let wait=if failures==0{5}else{5u64<<failures};
-  for _ in 0..wait*4{if STOP.load(Ordering::Acquire){break}std::thread::sleep(Duration::from_millis(250))}
+  let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some(),confirmed,failures,cycle_started.elapsed());
+  let deadline=std::time::Instant::now()+wait;
+  while !STOP.load(Ordering::Acquire){let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
+
  }
  drop(ui);
  if let Some(n)=notifier{let _=n.shutdown();}

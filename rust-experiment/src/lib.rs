@@ -138,3 +138,5 @@ pub mod visual_dashboard;
 pub mod installed_tasks;
 #[cfg(target_os="linux")]
 pub mod installed_recipes;
+
+pub mod worker_poll;

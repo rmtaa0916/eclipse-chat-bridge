@@ -562,6 +562,24 @@
       "id": "evidence:registered-timing-live-20261225",
       "type": "evidence",
       "result": "2026-12-25 09:26 PHT owner confirmed exact launcher installed with registry/history retained; fresh Gemini Git completed inner 19ms, ChatGPT Git dispatch 227ms, legacy V1 read-only list 3ms. Original held request not replayed; guarded drain/classification completed before switch. Smoke evidence, not all slow network cases."
+    },
+    {
+      "id": "check:rust-worker-poll",
+      "type": "verification_check",
+      "invariant": "Bounded live polling cadence, error backoff, private timing and healthy drain",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "evidence:bridge-adaptive-poll-design",
+      "type": "evidence",
+      "url": "https://developers.google.com/workspace/docs/api/limits",
+      "result": "Staged design, not yet measured live. REST quota 300 reads and 60 writes per minute per user/project; 4s ordinary idle, 3s active minimum, 10s after 10min inactivity; capped intake backoff. Preserve one grant and exact independent observation/readback. Per-provider connection pool reuse and private bounded stage timing."
     }
   ],
   "edges": [
@@ -1083,6 +1101,16 @@
     {
       "source": "evidence:registered-timing-gate-20261225",
       "target": "evidence:registered-pre-permit-hold",
+      "type": "refines"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:rust-worker-poll",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:bridge-adaptive-poll-design",
+      "target": "component:registered-production-worker",
       "type": "refines"
     }
   ]

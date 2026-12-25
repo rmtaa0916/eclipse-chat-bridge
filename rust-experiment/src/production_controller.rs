@@ -15,6 +15,12 @@ use std::{fs,os::unix::fs::{DirBuilderExt,MetadataExt},path::{Path,PathBuf}};
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Storage,Approval,History,Profile,Remote,Lease,Receipt,Hold}
 type Result<T>=std::result::Result<T,Error>;
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Cycle{Idle,Deferred,HistoricalHold,UncertainHold,Delivered,Recovered}
+#[derive(Debug,Default,serde::Serialize)]
+pub struct CycleTiming{
+ pub prepare_ms:Option<u64>,pub observe_ms:Option<u64>,pub dispatch_ms:Option<u64>,
+ pub tool_ms:Option<u64>,pub publish_ms:Option<u64>,pub total_ms:u64
+}
+fn elapsed_ms(t:std::time::Instant)->u64{t.elapsed().as_millis().min(u64::MAX as u128) as u64}
 pub struct WorkerPaths{pub review:PathBuf,pub gate:PathBuf,pub dispatcher:PathBuf,pub receipts:PathBuf}
 impl WorkerPaths{
  pub fn under(root:&Path)->Result<Self>{let m=fs::symlink_metadata(root).map_err(|_|Error::Scope)?;
@@ -113,7 +119,7 @@ pub fn resume_witness(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,
 pub fn cycle<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
- cycle_inner(paths,routes,scope,history,policy,mode,auth,None,None,load_profile)
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,None,None,load_profile,&mut CycleTiming::default())
 }
 /// Optional owner-enrolled registry for genuine live operation only. Ordinary
 /// V1 work and reserved receipt recovery continue when no registry exists.
@@ -121,11 +127,22 @@ pub fn cycle_with_registry<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,sco
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  if !matches!(mode,NativeMode::Production{..}){return Err(Error::Scope)}
- cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,load_profile)
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,load_profile,&mut CycleTiming::default())
+}
+/// Same production entry point and safety gate, with payload-free local timing.
+pub fn cycle_with_registry_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,load_profile:F)->(Result<Cycle>,CycleTiming)
+where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
+ let started=std::time::Instant::now();let mut timing=CycleTiming::default();
+ let result=if matches!(mode,NativeMode::Production{..}){
+  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,load_profile,&mut timing)
+ }else{Err(Error::Scope)};
+ timing.total_ms=elapsed_ms(started);(result,timing)
 }
 fn cycle_inner<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
- mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,mut load_profile:F)->Result<Cycle>
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
+ let prepare_started=std::time::Instant::now();
  let Some(mut q)=open_cycle_queue(paths,routes,policy)? else{return Ok(Cycle::Deferred)};
  let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
  let mut d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
@@ -142,7 +159,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   }
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
   if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{continue}
-  let mut session=Session::open(routes,r.protocol,mode,auth)?;session.deliver(&mut j,&verified)?;return Ok(Cycle::Recovered)
+  let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.prepare_ms=Some(elapsed_ms(prepare_started));let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Recovered)
  }
  for proof in q.list_approved().map_err(|e|{eprintln!("Available approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){continue}
@@ -166,7 +183,10 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
   let mut session=Session::open(routes,r.protocol,mode,auth)?;
   let pre=match registered{Some(p)=>p,None=>d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?};
-  let observation=match session.observe(&proof){Ok(o)=>o,Err(Error::Remote)=>return Ok(Cycle::Deferred),Err(e)=>return Err(e)};
+  timing.prepare_ms=Some(elapsed_ms(prepare_started));let observed_at=std::time::Instant::now();
+  let observation_result=session.observe(&proof);timing.observe_ms=Some(elapsed_ms(observed_at));
+  let observation=match observation_result{Ok(o)=>o,Err(Error::Remote)=>return Ok(Cycle::Deferred),Err(e)=>return Err(e)};
+  let dispatch_started=std::time::Instant::now();
   let Claim::Granted(lease)=g.claim_background(&proof,"native-background-worker",now()?,120).map_err(|_|Error::Lease)? else{continue};
   let rec=match session.dispatch(&mut d,&mut q,&proof,&mut g,&lease,&observation,pre){Ok(v)=>v,Err(e)=>{
    eprintln!("Dispatch refused: {e:?}; checking exact durable one-use permit.");
@@ -175,9 +195,11 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
    }
    let _=g.finish_uncertain(&lease,now()?);return Ok(Cycle::UncertainHold)
   }};
+  timing.tool_ms=Some(rec.elapsed_ms);
   if !g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{return Ok(Cycle::UncertainHold)}
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
-  session.deliver(&mut j,&verified)?;return Ok(Cycle::Delivered)
+  timing.dispatch_ms=Some(elapsed_ms(dispatch_started));
+  let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Delivered)
  }
  Ok(Cycle::Idle)
 }

@@ -120,7 +120,8 @@
         "abstract-model",
         "kani-model",
         "verus-model",
-        "miri-model"
+        "miri-model",
+        "rust-worker-poll"
       ]
     },
     "docs": {
@@ -249,7 +250,8 @@
         "rust-docs",
         "rust-dashboard",
         "rust-global-integration",
-        "rust-concurrency-integration"
+        "rust-concurrency-integration",
+        "rust-worker-poll"
       ]
     },
     {
@@ -756,6 +758,32 @@
           "FUZZ_SECONDS": 120
         }
       }
+    },
+    {
+      "id": "rust-worker-poll",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ],
+      "kind": "targeted-tests",
+      "component": "worker",
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "rust-experiment/Cargo.toml",
+        "--lib",
+        "worker_poll"
+      ],
+      "timeout_s": 180,
+      "required": true,
+      "recommendation": "Inspect retained output; preserve cadence bounds, one-grant admission and receipt freshness.",
+      "lock": "cargo",
+      "invariant": "Bounded live polling cadence, error backoff, private timing and healthy drain",
+      "memory_mb": 4096,
+      "lane": "native"
     }
   ]
 }
