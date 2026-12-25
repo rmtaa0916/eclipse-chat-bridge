@@ -1,7 +1,7 @@
 name: Selective Eclipse verification
 on:
   push:
-    branches: [experiment/verification-first, experiment/native-rust-task-transport]
+    branches: [experiment/verification-first, experiment/native-rust-task-transport, experiment/registered-prepermit-freshness-20261225]
   pull_request:
     branches: [main, experiment/verification-first]
   workflow_dispatch:
@@ -45,8 +45,8 @@ jobs:
         run: cargo build --locked --manifest-path verification/runner/Cargo.toml --bins
       - id: select
         env:
-          BASE: ${{ (github.ref == 'refs/heads/experiment/native-rust-task-transport' && '3d74761061b20f2d750660a15bbba0887a3c558a') || github.event.pull_request.base.sha || github.event.before || '' }}
-          PHASE: ${{ inputs.phase || (github.ref == 'refs/heads/experiment/native-rust-task-transport' && 'production') || 'merge' }}
+          BASE: ${{ (github.ref == 'refs/heads/experiment/registered-prepermit-freshness-20261225' && 'dc763a4640694a6a5483fe92f7bde93fec8d2169') || (github.ref == 'refs/heads/experiment/native-rust-task-transport' && '3d74761061b20f2d750660a15bbba0887a3c558a') || github.event.pull_request.base.sha || github.event.before || '' }}
+          PHASE: ${{ inputs.phase || (github.ref == 'refs/heads/experiment/registered-prepermit-freshness-20261225' && 'production') || (github.ref == 'refs/heads/experiment/native-rust-task-transport' && 'production') || 'merge' }}
           BASELINE_TRIAL: ${{ github.event.before == 'eb7cd9f9d1669816bd6e4223902d11c470431fbd' }}
         run: verification/runner/target/debug/verify ci-plan
   checks:
