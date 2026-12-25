@@ -1,0 +1,18 @@
+name: Trusted inline Rust gate
+on:
+  push:
+    branches: [experiment/trusted-inline-rust-20261226]
+    paths: [.github/workflows/trusted-inline-rust.yml]
+jobs:
+  gate:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4986b30b001db324018f16414f86f3460bdec9f5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --lib trusted_workspace_scripts_real_shared_gate
+      - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker
