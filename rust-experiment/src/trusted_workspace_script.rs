@@ -8,15 +8,15 @@ use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom},os::unix::{
 const MAX_SCRIPT:usize=16*1024;
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum Interpreter{Bash,Sh,Python3,Python,Node}
+pub enum Interpreter{Bash,Sh,Python3,Python,Node,Rustc}
 impl Interpreter{
- pub fn tool(self)->&'static str{match self{Self::Bash=>"bash",Self::Sh=>"sh",Self::Python3=>"python3",Self::Python=>"python",Self::Node=>"node"}}
+ pub fn tool(self)->&'static str{match self{Self::Bash=>"bash",Self::Sh=>"sh",Self::Python3=>"python3",Self::Python=>"python",Self::Node=>"node",Self::Rustc=>"rustc"}}
  /// Fixed stdin invocation, remote argv never supplies interpreter options.
  pub fn arguments(self,args:&[String])->Vec<String>{
-  let prefix:&[&str]=match self{Self::Bash|Self::Sh=>&["-s","--"],Self::Python3|Self::Python=>&["-E","-s","-"],Self::Node=>&["-"]};
+  let prefix:&[&str]=match self{Self::Bash|Self::Sh=>&["-s","--"],Self::Python3|Self::Python=>&["-E","-s","-"],Self::Node=>&["-"],Self::Rustc=>&[]};
   prefix.iter().map(|s|s.to_string()).chain(args.iter().cloned()).collect()
  }
- pub fn accepts_path(self,p:&str)->bool{match self{Self::Bash|Self::Sh=>p.ends_with(".sh"),Self::Python3|Self::Python=>p.ends_with(".py"),Self::Node=>p.ends_with(".js")}}
+ pub fn accepts_path(self,p:&str)->bool{match self{Self::Bash|Self::Sh=>p.ends_with(".sh"),Self::Python3|Self::Python=>p.ends_with(".py"),Self::Node=>p.ends_with(".js"),Self::Rustc=>false}}
 }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]

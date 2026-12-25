@@ -239,7 +239,7 @@ impl CapabilityPolicy{
    let runner=crate::runtime_profile::ProfileRunner::open(&profiles.join(format!("rust-runtime-{name}")),routes.doc_for(provider),profile).map_err(|_|Error::Scope)?;
    match &r.class{
     CapabilityClass::TrustedWorkspaceScripts{scripts,..}=>{for spec in scripts{crate::trusted_workspace_script::Snapshot::from_owner_file(roots,&r.root_alias,&spec.entrypoint,&spec.source_sha256).map_err(|_|Error::Scope)?;runner.verify_reviewed_tool_hash(spec.interpreter.tool()).map_err(|_|Error::Scope)?;}},
-    CapabilityClass::TrustedInlineWorkspaceScript{interpreters,..}=>{for interpreter in interpreters{runner.verify_reviewed_tool_hash(interpreter.tool()).map_err(|_|Error::Scope)?;}},
+    CapabilityClass::TrustedInlineWorkspaceScript{interpreters,..}=>{for interpreter in interpreters{runner.verify_reviewed_tool_hash(interpreter.tool()).map_err(|_|Error::Scope)?;if *interpreter==crate::trusted_workspace_script::Interpreter::Rustc&&runner.verified_tool_canonical_path("rustc").map_err(|_|Error::Scope)?.file_name().and_then(|n|n.to_str())!=Some("rustc"){return Err(Error::Scope)}}},
     _=>return Err(Error::Scope)
    }
    out.rules.push(r.clone());
@@ -252,6 +252,23 @@ impl CapabilityPolicy{
  }
  /// Candidate-only write, awaiting signed owner generation review.
  pub fn stage_script_scope_expansion(&self,destination:&Path,additions:&[CapabilityRule],routes:&LocalReviewRoutes,roots:&RootPolicy,profiles:&Path)->R<String>{
+  use crate::{protocol::Protocol,trusted_workspace_script::Interpreter};
+  self.script_expansion_policy(additions,routes,roots,profiles,now()?)?;
+  let mut tested=BTreeSet::new();
+  for r in additions{if let CapabilityClass::TrustedInlineWorkspaceScript{profile_digest,interpreters,..}=&r.class{
+   if interpreters.contains(&Interpreter::Rustc)&&tested.insert((r.provider.clone(),profile_digest.clone())){
+    let(p,name)=match r.provider.as_str(){"chatgpt"=>(Protocol::Chatgpt,"chatgpt"),"gemini"=>(Protocol::Gemini,"gemini"),_=>return Err(Error::Scope)};
+    let runner=crate::runtime_profile::ProfileRunner::open(&profiles.join(format!("rust-runtime-{name}")),routes.doc_for(p),profile_digest).map_err(|_|Error::Scope)?;
+    runner.verify_reviewed_rustc_fixture().map_err(|_|Error::Scope)?;println!("Reviewed real Rust compiler fixture PASS for {name}");
+   }
+  }}
+  self.write_script_scope_expansion(destination,additions,routes,roots,profiles)
+ }
+ pub fn stage_default_script_scope_expansion(&self,destination:&Path,routes:&LocalReviewRoutes,roots:&RootPolicy,profiles:&Path)->R<(String,Vec<CapabilityRule>)>{
+  let additions=self.script_expansion_candidates(routes,roots,profiles)?;
+  let digest=self.write_script_scope_expansion(destination,&additions,routes,roots,profiles)?;Ok((digest,additions))
+ }
+ fn write_script_scope_expansion(&self,destination:&Path,additions:&[CapabilityRule],routes:&LocalReviewRoutes,roots:&RootPolicy,profiles:&Path)->R<String>{
   let old=Self::load(&self.path,&self.digest,routes,roots)?;let issued=now()?;if destination==old.path{return Err(Error::Scope)}
   let p=old.script_expansion_policy(additions,routes,roots,profiles,issued)?;
   let parent=destination.parent().ok_or(Error::Scope)?;let m=fs::symlink_metadata(parent).map_err(|_|Error::Scope)?;
@@ -266,12 +283,15 @@ impl CapabilityPolicy{
  /// or new roots/account scopes; owner sees full exact candidate before review.
  pub fn script_expansion_candidates(&self,routes:&LocalReviewRoutes,roots:&RootPolicy,profiles:&Path)->R<Vec<CapabilityRule>>{
   use crate::{capability_tool_adapters::ExecutionBoundary,protocol::Protocol,trusted_workspace_script::{Interpreter,Limits}};
-  let old=Self::load(&self.path,&self.digest,routes,roots)?;let mut seen=BTreeSet::new();let mut out=Vec::new();
+  let old=Self::load(&self.path,&self.digest,routes,roots)?;let mut seen=BTreeSet::new();let mut out=Vec::new();let mut rust_fixture=std::collections::BTreeMap::<(String,String),bool>::new();
   for r in &old.policy.rules{
    let CapabilityClass::ReviewedTool{scope,..}=&r.class else{continue};if scope.execution_boundary!=ExecutionBoundary::TrustedUserLevel||r.root_alias=="chat-run-docs"||!seen.insert((r.provider.clone(),r.root_alias.clone(),scope.profile_digest.clone())){continue}
    let(provider,name)=match r.provider.as_str(){"chatgpt"=>(Protocol::Chatgpt,"chatgpt"),"gemini"=>(Protocol::Gemini,"gemini"),_=>return Err(Error::Scope)};
    let runner=crate::runtime_profile::ProfileRunner::open(&profiles.join(format!("rust-runtime-{name}")),routes.doc_for(provider),&scope.profile_digest).map_err(|_|Error::Scope)?;
-   let interpreters=[Interpreter::Bash,Interpreter::Sh,Interpreter::Python3,Interpreter::Python,Interpreter::Node].into_iter().filter(|i|runner.verify_reviewed_tool_hash(i.tool()).is_ok()).collect::<BTreeSet<_>>();
+   let mut interpreters=[Interpreter::Bash,Interpreter::Sh,Interpreter::Python3,Interpreter::Python,Interpreter::Node].into_iter().filter(|i|runner.verify_reviewed_tool_hash(i.tool()).is_ok()).collect::<BTreeSet<_>>();
+   let rust_ok=*rust_fixture.entry((r.provider.clone(),scope.profile_digest.clone())).or_insert_with(||{
+    let ok=runner.verify_reviewed_rustc_fixture().is_ok();if ok{println!("Reviewed real Rust compiler fixture PASS for {name}")}else{println!("Rust compiler fixture unavailable for {name}; no Rust interpreter authority added")}ok
+   });if rust_ok{interpreters.insert(Interpreter::Rustc);}
    if interpreters.is_empty(){continue}
    let capability_id=format!("{}-trusted-inline",r.root_alias);
    if old.policy.rules.iter().any(|v|v.provider==r.provider&&v.capability_id==capability_id){continue}

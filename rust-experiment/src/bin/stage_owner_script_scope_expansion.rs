@@ -88,13 +88,13 @@ fn run()->R<()>{
  let old_cap=CapabilityPolicy::load(&old_cap_path,old_cap_sha,&routes,&roots).map_err(|_|"Prior capability scope unavailable")?;
  let old_issuer=NativeFsIssuer::load(&old_policy,old_native,&issuer_key).map_err(|_|"Prior native issuer unavailable")?;
  let expiry=old_cap.expires_at();let profiles=PathBuf::from(&args[10]);
- let additions=if let Some(plan)=a.get(2){serde_json::from_slice::<Vec<eclipse_bridge_rust_experiment::owner_capabilities::CapabilityRule>>(&private(Path::new(plan),64*1024)?).map_err(|_|"Explicit script additions JSON refused")?}else{old_cap.script_expansion_candidates(&routes,&roots,&profiles).map_err(|e|format!("No independently reviewed script interpreter/project pair: {e:?}"))?};
+ let explicit=if let Some(plan)=a.get(2){Some(serde_json::from_slice::<Vec<eclipse_bridge_rust_experiment::owner_capabilities::CapabilityRule>>(&private(Path::new(plan),64*1024)?).map_err(|_|"Explicit script additions JSON refused")?)}else{None};
  let old=RegisteredRegistry::load(Path::new(&args[17]),&routes,&roots).map_err(|_|"Prior registered scope unavailable")?;
  let issued=unix_now().map_err(|_|"Clock unavailable")?;if expiry<=issued||expiry-issued>7*86400{return Err("Owner renewal horizon must not exceed seven days".into())}
  let root_copy=stage.join("roots.candidate.json");let registry=stage.join("registered-recipes.unapproved-candidate.json");let cap_path=stage.join("owner-capabilities.unapproved-candidate.json");
  create(&root_copy,&private(Path::new(&args[3]),128*1024)?,0o600)?;
  create(&registry,&private(Path::new(&args[17]),128*1024)?,0o600)?;let reg_sha=old.digest().to_owned();
- let cap_sha=old_cap.stage_script_scope_expansion(&cap_path,&additions,&routes,&roots,&profiles).map_err(|e|format!("Exact script scope staging refused: {e:?}"))?;
+ let(cap_sha,additions)=if let Some(additions)=explicit{let digest=old_cap.stage_script_scope_expansion(&cap_path,&additions,&routes,&roots,&profiles).map_err(|e|format!("Explicit script scope staging refused: {e:?}"))?;(digest,additions)}else{old_cap.stage_default_script_scope_expansion(&cap_path,&routes,&roots,&profiles).map_err(|e|format!("No independently reviewed script interpreter/project pair: {e:?}"))?};
  let candidate=RegisteredRegistry::load(&registry,&routes,&roots).map_err(|_|"Staged registry unavailable")?;let new_cap=CapabilityPolicy::load(&cap_path,&cap_sha,&routes,&roots).map_err(|_|"Staged capability scope unavailable")?;
  let ingress=Ingress::open(Path::new(&args[12]),&routes,&roots).map_err(|_|"Current ingress unavailable")?;
  if candidate.digest()!=reg_sha{return Err("Exact registered scope copy differs".into())}let preview=ingress.preview_script_scope_expansion(&candidate,&old_cap,&new_cap,&old_issuer,&profiles).map_err(|e|format!("Exact script scope preview refused: {e:?}"))?;
@@ -105,7 +105,7 @@ fn run()->R<()>{
  create(&stage.join("native-generation-input.json"),&input,0o600)?;
  let summary=json!({"schema_version":1,"candidate_only":true,"script_scope_expansion":true,"prior_stage":current,"issued_at":issued,"expires_at":expiry,"prior_registry_digest":old.digest(),"candidate_registry_digest":reg_sha,"prior_capability_policy_digest":old_cap.digest(),"candidate_capability_policy_digest":cap_sha,"prior_native_policy_digest":old_native,"candidate_native_policy_digest":old_native,"script_additions_count":additions.len(),"script_additions_digest":hash(&serde_json::to_vec(&additions).map_err(|_|"Script additions encode refused")?),"scope_preview_digest":hash(&serde_json::to_vec(&preview).map_err(|_|"Scope preview encoding refused")?),"old_grants_reused":false,"profile_refresh":null});
  create(&stage.join("candidate-review.json"),&serde_json::to_vec(&summary).map_err(|_|"Renewal review encode refused")?,0o600)?;sync_dir(stage)?;
- println!("SCRIPT_SCOPE_EXPANSION_STAGED\nRegistry/capability candidate digests: {reg_sha} {cap_sha}\nExpiry: {expiry}\nTrusted application scripts run with device owner access, no filesystem/network sandbox. No owner approval, no execution, no live changes.");Ok(())
+ println!("SCRIPT_SCOPE_EXPANSION_STAGED\nRegistry/capability candidate digests: {reg_sha} {cap_sha}\nExpiry: {expiry}\nTrusted Rust and application scripts run with device owner access, no filesystem/network sandbox. No owner approval, no execution, no live changes.");Ok(())
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
 
