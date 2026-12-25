@@ -604,6 +604,78 @@ pub fn prepare_coldwatch_generation_manifest(paths:&WorkerPaths,routes:&LocalRev
 /// its existing queue until a separately reviewed launcher integrates
 /// this selector. No alternate worker, process, transport or task spawned.
 pub struct GenerationReviewSelection{manifest:ScopeGenerationManifest,routes:LocalReviewRoutes,old_policy:RootPolicy,new_policy:RootPolicy,candidate_registry:crate::installed_recipes::RegisteredRegistry,prior_ingress:crate::https_ingress::Ingress}
+/// Read a pinned owner-private installed release file. Owner-only 0700
+/// is intentional: PRoot fake-root permission translation can transiently
+/// chmod 0500 paths. Require consistent complete real descriptor and path
+/// metadata, digest every byte, reject link/mode/path replacement. This
+/// proves the installed artifact named by the owner launcher, not a
+/// kernel process-image claim under PRoot.
+fn pinned_release_file(path:&Path,cap:u64,keep:bool)->Result<(String,Vec<u8>)>{
+ use std::{io::Read,os::unix::fs::OpenOptionsExt};
+ fn stamp(m:&fs::Metadata)->(u64,u64,u64,u64,u32,u32,i64,i64,i64,i64){
+  (m.dev(),m.ino(),m.len(),m.nlink(),m.uid(),m.mode(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())
+ }
+ fn acceptable(m:&fs::Metadata,cap:u64)->bool{
+  m.is_file()&&m.uid()==unsafe{libc::geteuid()}&&m.nlink()==1&&m.mode()&0o7777==0o700&&m.len()>0&&m.len()<=cap
+ }
+ if !path.is_absolute()||path.canonicalize().map_err(|_|Error::Scope)?!=path{return Err(Error::Scope)}
+ let before=fs::symlink_metadata(path).map_err(|_|Error::Scope)?;if !acceptable(&before,cap){return Err(Error::Scope)}
+ let mut file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(path).map_err(|_|Error::Scope)?;
+ let pinned=file.metadata().map_err(|_|Error::Scope)?;if !acceptable(&pinned,cap)||stamp(&before)!=stamp(&pinned){return Err(Error::Scope)}
+ let mut bytes=Vec::new();let mut hash=Sha256::new();let mut buf=[0u8;32*1024];let mut total=0u64;
+ loop{let n=file.read(&mut buf).map_err(|_|Error::Storage)?;if n==0{break}total=total.checked_add(n as u64).ok_or(Error::Storage)?;if total>cap||total>pinned.len(){return Err(Error::Scope)}
+  hash.update(&buf[..n]);if keep{bytes.extend_from_slice(&buf[..n]);}
+ }
+ let after_fd=file.metadata().map_err(|_|Error::Scope)?;let after_path=fs::symlink_metadata(path).map_err(|_|Error::Scope)?;
+ if total!=pinned.len()||stamp(&after_fd)!=stamp(&pinned)||stamp(&after_path)!=stamp(&pinned)||path.canonicalize().map_err(|_|Error::Scope)?!=path{return Err(Error::Scope)}
+ Ok((format!("{:x}",hash.finalize()),bytes))
+}
+fn launcher_binary(launcher:&[u8])->Result<PathBuf>{
+ let script=std::str::from_utf8(launcher).map_err(|_|Error::Scope)?;
+ let mut names=script.lines().filter_map(|line|line.strip_prefix("B="));
+ let value=names.next().ok_or(Error::Scope)?;
+ if names.next().is_some()||value.is_empty()||value.bytes().any(|b|!(b.is_ascii_alphanumeric()||matches!(b,b'/'|b'.'|b'_'|b'-'))){return Err(Error::Scope)}
+ let binary=PathBuf::from(value);
+ if !binary.is_absolute()||binary.file_name().and_then(|n|n.to_str())!=Some("production_bridge_visual"){return Err(Error::Scope)}
+ Ok(binary)
+}
+fn exact_private_json(path:&Path)->Result<(serde_json::Value,String)>{
+ let bytes=crate::runtime_profile::read_owner_recipe(path).map_err(|_|Error::Scope)?;
+ let value:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|Error::Scope)?;
+ if serde_json::to_vec(&value).map_err(|_|Error::Scope)?!=bytes{return Err(Error::Scope)}
+ Ok((value,format!("{:x}",Sha256::digest(&bytes))))
+}
+fn activation_fields_match(body:&serde_json::Value,manifest_sha:&str,prior_setup:&serde_json::Value,new_setup:&serde_json::Value,
+ ingress_setup_sha:&str,launcher_sha:&str,binary_sha:&str)->bool{
+ body["generation_manifest_sha256"].as_str()==Some(manifest_sha)&&body["ingress_setup_sha256"].as_str()==Some(ingress_setup_sha)&&
+ body["launcher_sha256"].as_str()==Some(launcher_sha)&&body["candidate_binary_sha256"].as_str()==Some(binary_sha)&&
+ prior_setup["transport_scope_digest"].as_str().is_some()&&new_setup["transport_scope_digest"].as_str().is_some()&&
+ body["prior_scope_digest"]==prior_setup["transport_scope_digest"]&&body["new_scope_digest"]==new_setup["transport_scope_digest"]&&
+ prior_setup["server_public_key"].as_str().is_some()&&body["server_public_key"]==prior_setup["server_public_key"]&&body["server_public_key"]==new_setup["server_public_key"]
+}
+/// Atomic two-service generation activation marker is written last after
+/// owner review of exact scope/launcher. Startup only accepts the committed
+/// artifact and same manifest, never an uncommitted rebind preview. Historical
+/// approval deadline is checked by the signature verifier; live transport
+/// and action expiry are independently checked by ordinary generation load.
+fn verify_generation_activation_startup(args:&[String],prior:&crate::https_ingress::Ingress)->Result<()>{
+ let stage=Path::new(&args[13]).parent().ok_or(Error::Scope)?;
+ let (commit,_)=exact_private_json(&stage.join("activation-commit.json"))?;
+ let (approval,approval_sha)=exact_private_json(&stage.join("activation-review.approved.json"))?;
+ let manifest_bytes=crate::runtime_profile::read_owner_recipe(Path::new(&args[13])).map_err(|_|Error::Scope)?;
+ let manifest_sha=format!("{:x}",Sha256::digest(&manifest_bytes));if manifest_sha!=args[14]{return Err(Error::Scope)}
+ let prior_setup=prior.registered_only_public_setup().map_err(|_|Error::Scope)?;
+ let pin=prior_setup["server_public_key"].as_str().ok_or(Error::Scope)?;
+ crate::https_ingress::verify_generation_activation_commit(&commit,&approval,pin).map_err(|_|Error::Scope)?;
+ let body=&commit["body"];if body["approval_sha256"].as_str()!=Some(approval_sha.as_str()){return Err(Error::Scope)}
+ let(new_setup,ingress_setup_sha)=exact_private_json(&Path::new(&args[12]).join("generation-public-setup.json"))?;
+ crate::https_ingress::verify_generation_rebind(&prior_setup,&new_setup,&manifest_sha).map_err(|_|Error::Scope)?;
+ let launch_path=Path::new(&args[2]).parent().ok_or(Error::Scope)?.join("bridge-launch.sh");
+ let(launcher_sha,launcher)=pinned_release_file(&launch_path,64*1024,true)?;
+ let binary=launcher_binary(&launcher)?;let(binary_sha,_)=pinned_release_file(&binary,128*1024*1024,false)?;
+ if !activation_fields_match(body,&manifest_sha,&prior_setup,&new_setup,&ingress_setup_sha,&launcher_sha,&binary_sha){return Err(Error::Scope)}
+ Ok(())
+}
 /// Reusable explicit generation launch argument loader for the single worker,
 /// transport child and owner-local review tools. The manifest path and hash
 /// are accepted only from the owner-reviewed local launcher.
@@ -613,6 +685,9 @@ pub fn generation_from_launch_args(paths:&WorkerPaths,routes:&LocalReviewRoutes,
  let prior=crate::installed_recipes::RegisteredRegistry::load(Path::new(&args[16]),routes,&old).map_err(|_|Error::Approval)?;
  let candidate=crate::installed_recipes::RegisteredRegistry::load(Path::new(&args[17]),routes,current_policy).map_err(|_|Error::Approval)?;
  let prior_ingress=crate::https_ingress::Ingress::open(Path::new(&args[18]),routes,&old).map_err(|_|Error::Scope)?;
+ // Do not open candidate queue or active ingress before the atomic owner
+ // activation commit, exact launch artifacts and signed generation agree.
+ verify_generation_activation_startup(args,&prior_ingress)?;
  let selected=GenerationReviewSelection::load(Path::new(&args[13]),&args[14],paths,routes,scope,history,&old,current_policy,&prior,&candidate,&prior_ingress)?;
  // The active transport must carry the signed same-owner generation binding.
  let active=crate::https_ingress::Ingress::open(Path::new(&args[12]),routes,current_policy).map_err(|_|Error::Scope)?;
@@ -809,6 +884,28 @@ pub fn dashboard_snapshot_generation(paths:&WorkerPaths,routes:&LocalReviewRoute
 #[cfg(test)]
 mod cycle_lock_tests{
  use super::*;use std::{io::Write,os::unix::fs::{OpenOptionsExt,PermissionsExt}};
+ #[test]fn generation_activation_startup_pinned_artifacts_and_body_fields(){
+  use std::os::unix::fs::PermissionsExt;
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("rust-background-worker-activation-gate-test-{}",std::process::id()));
+  fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(root.clone());
+  let binary=root.join("production_bridge_visual");fs::write(&binary,b"synthetic executable bytes").unwrap();fs::set_permissions(&binary,fs::Permissions::from_mode(0o700)).unwrap();
+  let launch=root.join("bridge-launch.sh");fs::write(&launch,format!("#!/bin/bash\nB={}\n",binary.display())).unwrap();fs::set_permissions(&launch,fs::Permissions::from_mode(0o700)).unwrap();
+  let(lh,bytes)=pinned_release_file(&launch,65536,true).unwrap();assert_eq!(launcher_binary(&bytes).unwrap(),binary);
+  let(bh,out)=pinned_release_file(&binary,1024,false).unwrap();assert!(out.is_empty());assert_eq!(bh,format!("{:x}",Sha256::digest(b"synthetic executable bytes")));
+  assert!(launcher_binary(b"B=/tmp/production_bridge_visual\nB=/tmp/production_bridge_visual\n").is_err());
+  assert!(launcher_binary(b"B=/tmp/production_bridge_visual;false\n").is_err());
+  let link=root.join("binary-link");std::os::unix::fs::symlink(&binary,&link).unwrap();assert!(pinned_release_file(&link,1024,false).is_err());
+  fs::set_permissions(&binary,fs::Permissions::from_mode(0o750)).unwrap();assert!(pinned_release_file(&binary,1024,false).is_err());fs::set_permissions(&binary,fs::Permissions::from_mode(0o700)).unwrap();
+  let old=serde_json::json!({"server_public_key":"1".repeat(64),"transport_scope_digest":"2".repeat(64)});
+  let new=serde_json::json!({"server_public_key":"1".repeat(64),"transport_scope_digest":"3".repeat(64)});
+  let manifest="4".repeat(64);let ingress="5".repeat(64);
+  let body=serde_json::json!({"generation_manifest_sha256":manifest,"ingress_setup_sha256":ingress,"launcher_sha256":lh,"candidate_binary_sha256":bh,"prior_scope_digest":old["transport_scope_digest"],"new_scope_digest":new["transport_scope_digest"],"server_public_key":old["server_public_key"]});
+  assert!(activation_fields_match(&body,&manifest,&old,&new,&ingress,&lh,&bh));
+  for field in ["generation_manifest_sha256","ingress_setup_sha256","launcher_sha256","candidate_binary_sha256","prior_scope_digest","new_scope_digest","server_public_key"]{
+   let mut changed=body.clone();changed[field]=serde_json::json!("f".repeat(64));assert!(!activation_fields_match(&changed,&manifest,&old,&new,&ingress,&lh,&bh));
+  }
+ }
  #[test]fn generation_manifest_binds_candidate_queue_and_prior_inbox(){
   let root=std::env::temp_dir().canonicalize().unwrap().join(format!("rust-background-worker-generation-test-{}",std::process::id()));
   fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
