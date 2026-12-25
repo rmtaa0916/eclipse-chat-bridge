@@ -1,0 +1,19 @@
+name: V3 opaque retirement core guard
+on:
+  push:
+    branches: ["experiment/v3-opaque-retirement-core-20261225"]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: aa8656949d6cf237341739c123ed8692b380e139
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --bin v3_outer_retirement_guard
