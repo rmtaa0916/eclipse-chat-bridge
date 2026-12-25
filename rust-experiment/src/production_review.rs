@@ -382,7 +382,21 @@ impl ApprovalQueue{
  /// Bounded locally verified inventory, excluding expired unclaimed grants.
  /// Does not claim, execute or expose any raw output; consumers still need
  /// the full independent production gate and fresh provider observation.
- pub fn list_approved(&mut self)->Result<Vec<BackgroundProof>> {let t=self.clock()?;let rows=self.select_ids("APPROVED")?;let mut out=Vec::new();for(p,doc,id) in rows{match self.lookup(p,&doc,&id){Ok(proof) if proof.expires_at()>t=>out.push(proof),Ok(_)|Err(Error::Expired)=>(),Err(e)=>return Err(e)}}Ok(out)}
+ pub fn list_approved(&mut self)->Result<Vec<BackgroundProof>> {self.live_approval_inventory().map(|(v,_)|v)}
+ /// Authenticated expired approvals remain immutable history and do not block
+ /// a fresh standing selector. An invalid proof/clock/identity is still fatal;
+ /// never treat corrupt approval metadata as an ordinary expiry.
+ pub(crate) fn live_approval_inventory(&mut self)->Result<(Vec<BackgroundProof>,usize)>{
+  let t=self.clock()?;let rows=self.select_ids("APPROVED")?;let mut out=Vec::new();let mut expired=0usize;
+  for(p,doc,id) in rows{match self.lookup(p,&doc,&id){Ok(proof) if proof.expires_at()>t=>out.push(proof),Ok(_)|Err(Error::Expired)=>expired+=1,Err(e)=>return Err(e)}}
+  Ok((out,expired))
+ }
+ #[cfg(test)]pub(crate) fn test_expire_authentic_approval(&mut self,id:&str){
+  let(nonce,body):(String,String)=self.conn.query_row("SELECT nonce,body FROM approvals WHERE id=?1 AND state='APPROVED'",[id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+  let mut b:Binding=serde_json::from_str(&body).unwrap();let n=now().unwrap();b.issued_at=n.saturating_sub(120);b.expires_at=n.saturating_sub(1);let confirmed=b.issued_at;
+  let body=serde_json::to_string(&b).unwrap();let digest=proof_hash(&self.identity_digest,&nonce,&body,confirmed);
+  assert_eq!(self.conn.execute("UPDATE approvals SET body=?1,proof_digest=?2,confirmed=?3 WHERE id=?4 AND state='APPROVED'",params![body,digest,confirmed,id]).unwrap(),1);
+ }
  /// Compatibility rollback guard; inspect every durable approval, including
  /// expired or reserved records that must remain preserved.
  pub(crate) fn registered_records_present(&self)->Result<bool>{

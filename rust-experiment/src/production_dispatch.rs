@@ -450,13 +450,28 @@ impl ProductionDispatcherStatusReader{
    let e=https_ingress::Envelope{payload_json:payload,signature:sig};assert_eq!(exchange(&e,SecureOperation::Submit).0,403);
   }
   assert_eq!(ingress.generation().unwrap(),0);
+  // Preserve a genuine local proof that has expired. It is not removed or
+  // reused, and it cannot obstruct the next exact registered proposal.
+  let stale=json!({"id":"auto-restricted-stale-approval","action":"run_registered","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"device_requirement":"background"});
+  {let mut q=ApprovalQueue::open(&qroot,&routes,&policy).unwrap();let r=extended::parse_review_transport_request(p,&stale.to_string()).unwrap();assert!(q.approve_registered_standing(&registry,&r).unwrap());q.test_expire_authentic_approval(&r.id);let(live,expired)=q.live_approval_inventory().unwrap();assert!(live.is_empty());assert_eq!(expired,1);}
+  let expired_request=json!({"id":"auto-restricted-expired-proposal","action":"run_registered","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"device_requirement":"background"});
+  let expired_submit=https_ingress::sign_parity(&setup,&key,"chatgpt","fixture-root",Some(&digest),Some(registry.digest()),&expired_request,Operation::Submit).unwrap();
+  assert_eq!(exchange(&expired_submit,SecureOperation::Submit).1.unwrap().state(),RemoteState::Accepted);
+  ingress.test_expire_proposal(expired_request["id"].as_str().unwrap());assert_eq!(ingress.pending_hint().unwrap(),None);
+  let expired_status=https_ingress::sign_parity(&setup,&key,"chatgpt","fixture-root",Some(&digest),Some(registry.digest()),&expired_request,Operation::Status).unwrap();
+  let expired_state=exchange(&expired_status,SecureOperation::Status).1.unwrap();
+  assert_eq!(expired_state.state(),RemoteState::ReviewRequired);assert_eq!(expired_state.value()["reason"],"expired_unadmitted");
+  assert_eq!(https_ingress::fallback(&expired_state,https_ingress::DocsState::VerifiedAbsent),https_ingress::Fallback::Review);
   let request=json!({"id":"auto-restricted-registered","action":"run_registered","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"device_requirement":"background"});
   let signed=https_ingress::sign_parity(&setup,&key,"chatgpt","fixture-root",Some(&digest),Some(registry.digest()),&request,Operation::Submit).unwrap();
   assert_ne!(post("/v1/submit",&serde_json::to_vec(&signed).unwrap()).0,200);
   let(code,state)=exchange(&signed,SecureOperation::Submit);assert_eq!(code,200);assert_eq!(state.unwrap().state(),RemoteState::Accepted);
   let mut q=ApprovalQueue::open(&qroot,&routes,&policy).unwrap();let mut d=ProductionDispatcher::open(&droot,&routes,&scope).unwrap();let mut g=ProductionGate::reopen(&groot,scope.clone(),history.clone(),&routes).unwrap();
   let mut j=crate::production_receipts::ProductionReceiptJournal::reopen(&journal_root,&routes).unwrap();
-  assert!(ingress.admit_any(Some(&registry),None,&mut q).unwrap());
+  assert!(ingress.pending_hint().unwrap().is_some());
+  let report=ingress.admit_any_detailed(Some(&registry),None,&mut q).unwrap();
+  assert_eq!(report.outcome,"granted");assert_eq!(report.expired_approvals,1);assert_eq!(report.live_proposals,1);
+  assert_eq!(q.live_approval_inventory().unwrap().1,1);
   let id=request["id"].as_str().unwrap();let proof=q.lookup(p,routes.doc_for(p),id).unwrap();assert_eq!(proof.registered_registry_digest(),Some(registry.digest()));
   let prep=d.prepare_registered_production_inner(&mut q,&proof,&scope,&policy,&registry,runner).unwrap();
   assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
@@ -466,12 +481,12 @@ impl ProductionDispatcherStatusReader{
   let rd=sha(&serde_json::to_vec(&receipt).unwrap());assert!(g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
   let status=https_ingress::sign_parity(&setup,&key,"chatgpt","fixture-root",Some(&digest),Some(registry.digest()),&request,Operation::Status).unwrap();
   let(code,result)=exchange(&status,SecureOperation::Status);assert_eq!(code,200);let result=result.unwrap();assert_eq!(result.state(),RemoteState::Completed);assert_eq!(result.value()["receipt_digest"],rd);
-  let(code,dup)=exchange(&signed,SecureOperation::Submit);assert_eq!(code,200);assert_eq!(dup.unwrap().value(),result.value());assert_eq!(ingress.generation().unwrap(),1);
+  let(code,dup)=exchange(&signed,SecureOperation::Submit);assert_eq!(code,200);assert_eq!(dup.unwrap().value(),result.value());assert_eq!(ingress.generation().unwrap(),2);
   assert!(!g.consume_production_dispatch_permit(&lease,&proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));
   // Action expiry remains independently enforced even while transport is
   // renewed: changing only registry expiry invalidates exact registry scope.
   let mut expired:serde_json::Value=serde_json::from_slice(&fs::read(&registry_file).unwrap()).unwrap();expired["expires_at"]=json!(now().unwrap().saturating_sub(1));fs::write(&registry_file,serde_json::to_vec(&expired).unwrap()).unwrap();
-  assert_eq!(exchange(&signed,SecureOperation::Submit).0,403);assert_eq!(ingress.generation().unwrap(),1);
+  assert_eq!(exchange(&signed,SecureOperation::Submit).0,403);assert_eq!(ingress.generation().unwrap(),2);
   stop.store(true,AOrdering::Release);server.join().unwrap();
  }
 

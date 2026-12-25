@@ -88,6 +88,10 @@ fn request_version(e:&Envelope)->R<u64>{
  let v:serde_json::Value=serde_json::from_str(&e.payload_json).map_err(|_|Error::Malformed)?;
  v["schema_version"].as_u64().ok_or(Error::Malformed)
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ProposalPresence{Absent,Live,Expired}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct AdmissionReport{pub outcome:&'static str,pub expired_approvals:usize,pub live_proposals:usize,pub refused_proposals:usize}
 #[derive(Clone)]
 pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64,binding:String,parity:bool,registered_only:bool}
 impl ValidatedRequest{
@@ -340,10 +344,18 @@ impl Ingress{
   }
   tx.commit().map_err(db)?;Ok(v)
  }
- pub fn contains(&self,r:&ExtendedRequest)->R<bool>{
-  let c=self.db_mode(true)?;let row:Option<(String,String)>=c.query_row("SELECT provider,fingerprint FROM proposals WHERE id=?1",[&r.id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?;
-  match row{None=>Ok(false),Some((p,fp))if p==code(r.protocol)&&fp==r.fingerprint=>Ok(true),_=>Err(Error::Conflict)}
+ pub(crate) fn proposal_presence(&self,r:&ExtendedRequest)->R<ProposalPresence>{
+  let c=self.db_mode(true)?;let row:Option<(String,String,u64)>=c.query_row("SELECT provider,fingerprint,expires_at FROM proposals WHERE id=?1",[&r.id],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?))).optional().map_err(db)?;
+  match row{None=>Ok(ProposalPresence::Absent),Some((p,fp,expiry))if p==code(r.protocol)&&fp==r.fingerprint=>Ok(if expiry>now()?{ProposalPresence::Live}else{ProposalPresence::Expired}),_=>Err(Error::Conflict)}
  }
+ pub fn contains(&self,r:&ExtendedRequest)->R<bool>{Ok(self.proposal_presence(r)?!=ProposalPresence::Absent)}
+ /// Scheduling hint only, not admission/authentication. A fresh direct inbox
+ /// must get an opportunity before potentially blocking Docs network reads.
+ pub fn pending_hint(&self)->R<Option<(u64,u64)>>{
+  let c=self.db_mode(true)?;
+  c.query_row("SELECT seq,expires_at FROM proposals WHERE expires_at>?1 ORDER BY seq DESC LIMIT 1",[now()?],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)
+ }
+ #[cfg(test)]pub(crate) fn test_expire_proposal(&self,id:&str){let c=self.db().unwrap();assert_eq!(c.execute("UPDATE proposals SET expires_at=?1 WHERE id=?2",params![now().unwrap().saturating_sub(1),id]).unwrap(),1);}
  pub fn wake_stamp(&self)->R<(i64,i64,u64)>{
   private_file(&self.root.join(DB))?;let m=fs::symlink_metadata(self.root.join(DB)).map_err(|_|Error::Storage)?;
   Ok((m.mtime(),m.mtime_nsec(),m.len()))
@@ -358,17 +370,18 @@ impl Ingress{
  pub fn pending(&self,registry:&RegisteredRegistry)->R<Vec<ValidatedRequest>>{
   self.pending_all(Some(registry)).map(|v|v.into_iter().filter(|v|!v.parity).collect())
  }
- pub fn pending_all(&self,registry:Option<&RegisteredRegistry>)->R<Vec<ValidatedRequest>>{
+ fn pending_scan(&self,registry:Option<&RegisteredRegistry>)->R<(Vec<ValidatedRequest>,usize,usize)>{
   let c=self.db_mode(true)?;let mut st=c.prepare("SELECT id,provider,fingerprint,envelope FROM proposals WHERE expires_at>?1 ORDER BY seq LIMIT 129").map_err(db)?;
   let rows=st.query_map([now()?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).map_err(db)?;
-  let mut result=vec![];let mut count=0;
+  let mut result=vec![];let mut count=0;let mut refused=0;
   for row in rows{count+=1;if count>MAX_PROPOSALS{return Err(Error::Capacity)}
    let(id,p,fp,raw)=row.map_err(db)?;let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
    if let Ok(v)=self.authenticate_any(registry,&e){
     if v.request.id!=id||code(v.request.protocol)!=p||v.request.fingerprint!=fp{return Err(Error::Conflict)}result.push(v)
-   }
-  }Ok(result)
+   }else{refused+=1}
+  }Ok((result,count,refused))
  }
+ pub fn pending_all(&self,registry:Option<&RegisteredRegistry>)->R<Vec<ValidatedRequest>>{self.pending_scan(registry).map(|v|v.0)}
  /// Compatibility v1 fixture still admits only exact registered Git.
  pub fn admit_one(&self,registry:&RegisteredRegistry,queue:&mut ApprovalQueue)->R<bool>{
   if !queue.list_approved().map_err(|_|Error::Busy)?.is_empty(){return Ok(false)}
@@ -379,22 +392,34 @@ impl Ingress{
  /// At most one existing standing grant, and never an implicit manual grant.
  /// The parity owner transport policy alone cannot authorize execution.
  pub fn admit_any(&self,registry:Option<&RegisteredRegistry>,standing:Option<&StandingAuthorization>,queue:&mut ApprovalQueue)->R<bool>{
-  if !queue.list_approved().map_err(|_|Error::Busy)?.is_empty(){return Ok(false)}
-  for v in self.pending_all(registry)?{
-   if v.registered_only{
+  Ok(self.admit_any_detailed(registry,standing,queue)?.outcome=="granted")
+ }
+ pub(crate) fn admit_any_detailed(&self,registry:Option<&RegisteredRegistry>,standing:Option<&StandingAuthorization>,queue:&mut ApprovalQueue)->R<AdmissionReport>{
+  let(approved,expired)=queue.live_approval_inventory().map_err(|_|Error::Busy)?;
+  let mut report=AdmissionReport{outcome:"idle",expired_approvals:expired,live_proposals:0,refused_proposals:0};
+  if !approved.is_empty(){report.outcome="existing_live_approval";return Ok(report)}
+  let(pending,total,refused)=self.pending_scan(registry)?;report.live_proposals=total;report.refused_proposals=refused;
+  for v in pending{
+   // No new local approval if a previously read proposal has since expired.
+   if v.expires<=now()?{report.refused_proposals+=1;continue}
+   let granted=if v.registered_only{
     let registry=registry.ok_or(Error::Scope)?;
-    if queue.approve_registered_standing(registry,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
+    queue.approve_registered_standing(registry,&v.request).map_err(|_|Error::Scope)?
    }else if v.parity{
     let root=v.root_alias()?;let profile=v.profile_digest()?;
     match queue.approve_direct_standing(standing,registry,&v.request,&root,profile.as_deref()){
-     Ok(true)=>return Ok(true),Ok(false)=>(),
-     Err(crate::production_review::Error::Root|crate::production_review::Error::Unsupported|crate::production_review::Error::InvalidRequest|crate::production_review::Error::Confirmation|crate::production_review::Error::Expired)=>continue,
+     Ok(v)=>v,
+     Err(crate::production_review::Error::Root|crate::production_review::Error::Unsupported|crate::production_review::Error::InvalidRequest|crate::production_review::Error::Confirmation|crate::production_review::Error::Expired)=>false,
      Err(_)=>return Err(Error::Scope)
     }
    }else if let Some(registry)=registry{
-    if queue.approve_registered_standing(registry,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
-   }
-  }Ok(false)
+    queue.approve_registered_standing(registry,&v.request).map_err(|_|Error::Scope)?
+   }else{false};
+   if granted{report.outcome="granted";return Ok(report)}
+   report.refused_proposals+=1;
+  }
+  if total!=0{report.outcome="no_eligible_proposal"}
+  Ok(report)
  }
  /// Exact authenticated local observation. Worker independently verifies
  /// existing local approval, fresh proposal, transport scope and registry.

@@ -18,7 +18,8 @@ type Result<T>=std::result::Result<T,Error>;
 #[derive(Debug,Default,serde::Serialize)]
 pub struct CycleTiming{
  pub prepare_ms:Option<u64>,pub observe_ms:Option<u64>,pub dispatch_ms:Option<u64>,
- pub tool_ms:Option<u64>,pub publish_ms:Option<u64>,pub total_ms:u64
+ pub tool_ms:Option<u64>,pub publish_ms:Option<u64>,pub total_ms:u64,
+ pub direct_admission:Option<&'static str>,pub expired_approvals:Option<usize>,pub direct_live_proposals:Option<usize>,pub direct_refused_proposals:Option<usize>,pub registered_scope_available:Option<bool>
 }
 fn elapsed_ms(t:std::time::Instant)->u64{t.elapsed().as_millis().min(u64::MAX as u128) as u64}
 pub struct WorkerPaths{pub review:PathBuf,pub gate:PathBuf,pub dispatcher:PathBuf,pub receipts:PathBuf}
@@ -208,20 +209,28 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
   }else{""};
   return Ok(serde_json::json!({"status":rec.status,"id":r.id,"fingerprint":r.fingerprint,"recipe_id":"registered-git-version","receipt_digest":verified.receipt_digest(),"exit_code":rec.result["exit_code"].as_i64(),"stdout":stdout,"elapsed_ms":rec.elapsed_ms}))
  }
- let exists=match ingress.contains(r){Ok(v)=>v,Err(crate::https_ingress::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Scope)};
+ use crate::https_ingress::ProposalPresence;
+ let presence=match ingress.proposal_presence(r){Ok(v)=>v,Err(crate::https_ingress::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Scope)};
  let status=match(state.as_deref(),proof.is_some()){
   (Some("RUNNING"),true)=>"running",(Some("UNCERTAIN_HOLD"|"NOT_EXECUTED_HOLD"),true)=>"hold",
   (Some("APPROVED"|"QUEUED"),true)=>"queued",(None,true)=>"approved",
-  (None,false) if exists=>"accepted",(None,false)=>"unknown",
+  (None,false) if presence==ProposalPresence::Live=>"accepted",(None,false) if presence==ProposalPresence::Absent=>"unknown",
   _=>"review_required"
  };
+ if state.is_none()&&proof.is_none()&&presence==ProposalPresence::Expired{
+  let absent=g.unadmitted_snapshot(doc,r).map_err(|_|Error::History)?;
+  // Compatible signed review state; reason does not claim a terminal
+  // receipt or authorize any replay/replacement. This is a snapshot only.
+  return Ok(serde_json::json!({"status":"review_required","reason":if absent{"expired_unadmitted"}else{"expired_admission_evidence_requires_review"},"id":r.id,"fingerprint":r.fingerprint}))
+ }
  Ok(serde_json::json!({"status":status,"id":r.id,"fingerprint":r.fingerprint}))
 }
 fn cycle_inner<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,standing:Option<&StandingAuthorization>,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let prepare_started=std::time::Instant::now();
- let Some(mut q)=open_cycle_queue(paths,routes,policy)? else{return Ok(Cycle::Deferred)};
+ if https.is_some(){timing.registered_scope_available=Some(registry.is_some());}
+ let Some(mut q)=open_cycle_queue(paths,routes,policy)? else{if https.is_some(){timing.direct_admission=Some("review_queue_busy");}return Ok(Cycle::Deferred)};
  let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
  let mut d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
  let mut j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
@@ -237,12 +246,17 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   }
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
   if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?||j.direct_only(&proof).map_err(|_|Error::Receipt)?{continue}
+  if https.is_some(){timing.direct_admission=Some("receipt_recovery_first");}
   let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.prepare_ms=Some(elapsed_ms(prepare_started));let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Recovered)
  }
  if let (Some(ingress),NativeMode::Production{..})=(https,mode){
   // Only one owner-enrolled standing grant, and only when Docs has not
   // already placed an approved grant in this same queue.
-  if ingress.admit_any(registry,standing,&mut q).is_err(){eprintln!("Direct intake unavailable; existing Docs path remains available.");}
+  match ingress.admit_any_detailed(registry,standing,&mut q){
+   Ok(report)=>{timing.direct_admission=Some(report.outcome);timing.expired_approvals=Some(report.expired_approvals);timing.direct_live_proposals=Some(report.live_proposals);timing.direct_refused_proposals=Some(report.refused_proposals);},
+   Err(crate::https_ingress::Error::Busy)=>{timing.direct_admission=Some("review_inventory_unavailable");},
+   Err(_)=>{timing.direct_admission=Some("direct_admission_refused");}
+  }
  }
  for proof in q.list_approved().map_err(|e|{eprintln!("Available approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){continue}

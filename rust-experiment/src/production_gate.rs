@@ -210,6 +210,15 @@ impl ProductionGateStatusReader{
   let old=row(&self.gate.inner.conn,&r.id)?;
   match old{None=>Ok(None),Some(v) if v.matches(doc,r)=>Ok(Some(v.state)),_=>Err(Error::InvalidRequest)}
  }
+ /// Read-only snapshot: an expired proposal without a current local proof
+ /// is not terminal execution evidence. Refuse to label it unadmitted if
+ /// any exact global grant/permit/event or historical identity exists.
+ pub(crate) fn unadmitted_snapshot(&self,doc:&str,r:&ExtendedRequest)->Result<bool>{
+  self.gate.check_root()?;check_request(&self.gate.inner.scope,doc,r)?;
+  if row(&self.gate.inner.conn,&r.id)?.is_some()||self.gate.inner.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?!=HistoryDecision::NotFound{return Ok(false)}
+  let(on_grant,on_permit,on_event):(bool,bool,bool)=self.gate.inner.conn.query_row("SELECT EXISTS(SELECT 1 FROM production_grants WHERE id=?1),EXISTS(SELECT 1 FROM dispatch_permits WHERE id=?1),EXISTS(SELECT 1 FROM events WHERE id=?1)",[&r.id],|q|Ok((q.get(0)?,q.get(1)?,q.get(2)?)))?;
+  Ok(!on_grant&&!on_permit&&!on_event)
+ }
  pub fn terminal_digest(&self,doc:&str,r:&ExtendedRequest)->Result<Option<TerminalDigest>>{
   self.gate.terminal_digest(doc,r)
  }

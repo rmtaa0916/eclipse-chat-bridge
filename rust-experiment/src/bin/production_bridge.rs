@@ -4,7 +4,7 @@
 #[cfg(target_os="linux")]
 fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{auth::{AuthProvider,GoogleRefresh},global_admission::{HistoryBinding,Scope},
- production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization,ApprovalQueue},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,timing_log::TimingLog},
+ production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization,ApprovalQueue},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,DirectPriority,timing_log::TimingLog},
  production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,protocol::Protocol,
  android_notifications::{NativeConfig,Notifier,Event,TOAST_PATH,NOTIFICATION_PATH},visual_dashboard::{LiveView,ViewRole,Notice}};
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
@@ -92,6 +92,7 @@ fn run()->Result<(),String>{
  let mut seen:[Option<String>;2]=[None,None];let mut next_provider=0usize;
  let origin=std::time::Instant::now();let mut cadence=WorkerPoll::new();
  let mut timing_log=TimingLog::open(root).ok();
+ let mut last_timing:Option<std::time::Instant>=None;let mut prior_admission=None;let mut direct_priority=DirectPriority::default();
  if timing_log.is_none(){eprintln!("Optional private timing journal unavailable.");}
  let ui=LiveView::start(ViewRole::Worker,Some(standing.is_some()));
  if standing.is_some()&&!ui.active(){println!("Standing authorization enabled in this worker. No second policy session needed.");}
@@ -116,8 +117,14 @@ fn run()->Result<(),String>{
   let registry=registry_path.as_ref().and_then(|p|eclipse_bridge_rust_experiment::installed_recipes::RegisteredRegistry::load(p,&routes,&policy).ok());
   let live_digest=registry.as_ref().map(|v|v.digest().to_owned());
   if live_digest!=registry_seen{seen=[None,None];registry_seen=live_digest;}
+  let hint=ingress.as_ref().and_then(|v|v.pending_hint().ok().flatten());
+  let prefer_direct=direct_priority.prefer(hint);
+  let newly_direct=||DirectPriority::newly_arrived(hint,ingress.as_ref().and_then(|v|v.pending_hint().ok().flatten()));
   let mut intake_duration=None;let mut metadata_reads=0u8;let mut body_reads=0u8;let mut intake_granted=false;let mut intake_failed=false;
-  if (standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
+  // Native cycle performs the existing recovery, exact approval and permit
+  // gates. A newly accepted proposal should not wait behind two remote
+  // Docs provider requests whose combined bounded timeouts may exceed 60s.
+  if !prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
    cadence.started(origin.elapsed());let intake_started=std::time::Instant::now();
    {
     if standing.is_some()&&a.get(11).and_then(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).ok()).is_none(){
@@ -129,15 +136,19 @@ fn run()->Result<(),String>{
      { let mut q=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(v)=>v,Err(_)=>return Ok(())};
        if !q.list_approved().map_err(|e|format!("Standing queue inventory: {e:?}"))?.is_empty(){return Ok(())} }
      for offset in 0..2{
+      if newly_direct(){break}
       let i=(next_provider+offset)%2;let p=[Protocol::Chatgpt,Protocol::Gemini][i];
       if readers[i].is_none(){
        let token=auth.access_token().map_err(|_|"Standing authorization connection unavailable")?.to_owned();
        readers[i]=Some(ProductionReadSession::open_local(&routes,p,token).map_err(|_|"Standing route unavailable")?);
       }
+      if newly_direct(){break}
       let reader=readers[i].as_mut().ok_or("Standing route unavailable")?;
       reader.refresh_from(&mut auth).map_err(|_|"Standing authorization connection unavailable")?;
+      if newly_direct(){break}
       metadata_reads+=1;let revision=reader.metadata_revision().map_err(|_|"Standing revision unavailable")?;
       if seen[i].as_ref()==Some(&revision){continue}
+      if newly_direct(){break}
       body_reads+=1;let inventories=reader.candidate_inventories().map_err(|_|"Docs request inventory read refused")?;
       // Exact observed fallback may publish an already verified direct receipt;
       // it does not issue a new grant or alter the global execution ledger.
@@ -170,10 +181,15 @@ fn run()->Result<(),String>{
   });
   let confirmed=matches!(cycle_result,Ok(Cycle::Delivered|Cycle::Recovered|Cycle::DirectReady));
   if confirmed{cadence.delivered(origin.elapsed());}
-  if intake_granted||intake_failed||!matches!(cycle_result,Ok(Cycle::Idle)){
+  let current_admission=(cycle_timing.direct_admission,cycle_timing.expired_approvals,cycle_timing.direct_live_proposals,cycle_timing.direct_refused_proposals,cycle_timing.registered_scope_available);
+  let changed=prior_admission.as_ref()!=Some(&current_admission);prior_admission=Some(current_admission);
+  // Bounded heartbeat distinguishes a truly idle live worker from an
+  // apparently live process that has not completed a native cycle.
+  let heartbeat=last_timing.is_none_or(|v|v.elapsed()>=Duration::from_secs(60));
+  if heartbeat||changed||intake_granted||intake_failed||!matches!(cycle_result,Ok(Cycle::Idle)){
    let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(_)=>"error"};
    if let Some(log)=&mut timing_log{
-    if let Ok(now)=unix_now(){if log.record(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing).is_err(){timing_log=None;}}
+    if let Ok(now)=unix_now(){if log.record(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing).is_err(){timing_log=None;}else{last_timing=Some(std::time::Instant::now());}}
    }
   }
   match cycle_result{

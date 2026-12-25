@@ -51,12 +51,31 @@ impl WorkerPoll {
         self.next.saturating_sub(now).min(LOCAL_IDLE).max(MIN_SLEEP)
     }
 }
+/// Give each new live direct proposal up to three immediate native cycles
+/// before another Docs poll; no unbounded preference or authorization.
+#[derive(Default)]
+pub struct DirectPriority{hint:Option<(u64,u64)>,remaining:u8}
+impl DirectPriority{
+ pub fn prefer(&mut self,hint:Option<(u64,u64)>)->bool{
+  if hint.is_none(){self.hint=None;self.remaining=0;return false}
+  if hint!=self.hint{self.hint=hint;self.remaining=3;}
+  if self.remaining==0{return false}
+  self.remaining-=1;true
+ }
+ pub fn newly_arrived(baseline:Option<(u64,u64)>,current:Option<(u64,u64)>)->bool{current.is_some()&&current!=baseline}
+}
 impl Default for WorkerPoll{fn default()->Self{Self::new()}}
 
 #[cfg(test)]
 mod tests{
  use super::*;
  fn s(n:u64)->Duration{Duration::from_secs(n)}
+ #[test]fn bounded_direct_priority_and_new_arrival_yield(){
+  let mut d=DirectPriority::default();assert!(!d.prefer(None));let a=Some((3,100));let b=Some((4,110));
+  assert!(d.prefer(a));assert!(d.prefer(a));assert!(d.prefer(a));assert!(!d.prefer(a));
+  assert!(!DirectPriority::newly_arrived(a,a));assert!(DirectPriority::newly_arrived(a,b));assert!(!DirectPriority::newly_arrived(a,None));
+  assert!(d.prefer(b));assert!(!d.prefer(None));assert!(d.prefer(b));
+ }
  #[test]fn ordinary_idle_is_four_seconds_and_long_idle_ten(){
   let mut p=WorkerPoll::new();assert!(p.due(s(0)));p.started(s(0));p.finished(s(1),true);
   assert!(!p.due(s(3)));assert!(p.due(s(4)));assert_eq!(p.sleep(s(1),true,false,0,Duration::ZERO),s(3));
