@@ -5,13 +5,14 @@ fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{production_controller::{self,WorkerPaths},production_review::{RootPolicy,LocalReviewRoutes},global_admission::{Scope,HistoryBinding},protocol::Protocol};
  use std::{env,path::Path,io::{self,IsTerminal,BufRead,Read,Write}};
  let a:Vec<_>=env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("production_registered_release_check activate|rollback ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\\nreconcile-prepermit-incident ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH MANIFEST MANIFEST_SHA PROFILE_PARENT\nreview-abandoned-registered ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH MANIFEST MANIFEST_SHA PROFILE_PARENT ID FINGERPRINT");return Ok(())}
- if !((a.len()==7&&matches!(a[0].as_str(),"activate"|"rollback"))||(a.len()==10&&a[0]=="reconcile-prepermit-incident")||(a.len()==12&&a[0]=="review-abandoned-registered")){return Err("Explicit local release configuration required.".into())}
+ if a.as_slice()==["--help"]{println!("production_registered_release_check activate|rollback ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\\nreconcile-prepermit-incident ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH MANIFEST MANIFEST_SHA PROFILE_PARENT\nreview-abandoned-registered ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH MANIFEST MANIFEST_SHA PROFILE_PARENT ID FINGERPRINT\npreview-coldwatch-generation ROOT ROUTES OLD_POLICY HISTORY_DB HISTORY_SHA EPOCH DRAIN_MANIFEST DRAIN_SHA PROFILE_PARENT OLD_REGISTRY CANDIDATE_POLICY CANDIDATE_REGISTRY OLD_INGRESS NEW_INGRESS PRIVATE_STAGE ACTIVE_REVIEW_ROOT ACTIVE_LAUNCHER LAUNCHER_TEMPLATE OLD_LAUNCHER_SHA SOURCE_SHA DURATION_HOURS EXPECTED_NEW_BINARY_SHA\napprove-coldwatch-generation SAME_PREVIEW_ARGUMENTS V3_PLAN\ncommit-coldwatch-generation SAME_PREVIEW_ARGUMENTS V3_PLAN V3_RECEIPT");return Ok(())}
+ if !(((a.len()==23&&a[0]=="preview-coldwatch-generation")||(a.len()==24&&a[0]=="approve-coldwatch-generation")||(a.len()==25&&a[0]=="commit-coldwatch-generation"))||(a.len()==7&&matches!(a[0].as_str(),"activate"|"rollback"))||(a.len()==10&&a[0]=="reconcile-prepermit-incident")||(a.len()==12&&a[0]=="review-abandoned-registered")){return Err("Explicit local release configuration required.".into())}
  let paths=WorkerPaths::under(Path::new(&a[1])).map_err(|e|format!("Worker path refused: {e:?}"))?;
  let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|e|format!("Routes refused: {e:?}"))?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|e|format!("Roots refused: {e:?}"))?;
  let history=HistoryBinding::new(Path::new(&a[4]),&a[5]).map_err(|e|format!("History refused: {e:?}"))?;
  let scope=Scope::new(&a[6],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|e|format!("Epoch refused: {e:?}"))?;
+ if matches!(a[0].as_str(),"preview-coldwatch-generation"|"approve-coldwatch-generation"|"commit-coldwatch-generation"){return preview_coldwatch_generation(&a,&paths,&routes,&policy,&history,&scope)}
  if matches!(a[0].as_str(),"reconcile-prepermit-incident"|"review-abandoned-registered"){
   use eclipse_bridge_rust_experiment::{production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now};
   if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner terminal required; no changes".into())}
@@ -45,6 +46,243 @@ fn run()->Result<(),String>{
  }
  production_controller::verify_drained_release(&paths,&routes,&scope,&history,&policy,a[0]=="rollback").map_err(|e|format!("Release stopped safely: {e:?}. Active/uncertain or unconfirmed receipt evidence must be resolved first."))?;
  println!("Existing worker state drained. Verified receipt history retained. {} compatibility gate passed.",a[0]);Ok(())
+}
+
+#[cfg(target_os="linux")]
+fn generation_safe_path(p:&std::path::Path)->bool{p.is_absolute()&&p.to_str().is_some_and(|s|s.starts_with("/")&&!s.ends_with("/")&&!s.contains("//")&&!s[1..].split("/").any(|x|x=="."||x=="..")&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"/._-".contains(&b)))}
+#[cfg(target_os="linux")]
+fn render_generation_plan(plan:&[u8],manifest:&std::path::Path,digest:&str)->Result<Vec<u8>,String>{if !generation_safe_path(manifest)||digest.len()!=64||!digest.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err("Generation placeholder input invalid".into())}let raw=std::str::from_utf8(plan).map_err(|_|"Launcher plan must be UTF8")?;if raw.matches("@GENERATION_MANIFEST_PATH@").count()!=2||raw.matches("@GENERATION_MANIFEST_SHA@").count()!=2{return Err("Expected exact two launcher generation placeholders".into())}let x=raw.replace("@GENERATION_MANIFEST_PATH@",manifest.to_str().ok_or("Manifest path refused")?).replace("@GENERATION_MANIFEST_SHA@",digest);if x.contains("@GENERATION_"){return Err("Unknown generation placeholder".into())}Ok(x.into_bytes())}
+
+#[cfg(target_os="linux")]
+fn canonical_generation_launcher(c:&std::path::Path,b:&std::path::Path,w:&std::path::Path,h:&std::path::Path,epoch:&str,candidate_policy:&std::path::Path,candidate_registry:&std::path::Path,new_ingress:&std::path::Path,old_ingress:&std::path::Path)->Result<Vec<u8>,String>{
+ if [c,b,w,h,candidate_policy,candidate_registry,new_ingress,old_ingress].iter().any(|p|!generation_safe_path(p))||!epoch.bytes().all(|v|v.is_ascii_alphanumeric()||b"-_".contains(&v))||epoch.is_empty()||b.file_name().and_then(|n|n.to_str())!=Some("production_bridge_visual"){return Err("Generation launcher inputs invalid".into())}
+ let args=format!("\"$W\" \"$C/routes.json\" \"{}\" \"$H\" \"$HASH\" {} /root/.local/state/rust-stage-auth \"$C/fence-manifest.json\" \"$M\" \"$C/rust-production-profiles-main\" - \"{}\" \"@GENERATION_MANIFEST_PATH@\" \"@GENERATION_MANIFEST_SHA@\" \"$C/roots.json\" \"$C/rust-production-profiles-main/registered-recipes.json\" \"{}\" \"{}\"",candidate_policy.display(),epoch,new_ingress.display(),candidate_registry.display(),old_ingress.display());
+ let s=format!("#!/bin/bash\nset -euo pipefail\nC={}\nB={}\nW={}\nO=/root/.local/state/eclipse-chat-bridge\nH={}\nHASH=$(sha256sum \"$H\"|cut -d' ' -f1)\nM=$(sha256sum \"$C/fence-manifest.json\"|cut -d' ' -f1)\ntest -f \"$O/legacy-launch.lock\"\nexec 9<>\"$O/legacy-launch.lock\"\nif flock -n 9; then\n flock -u 9; exec 9>&-\n exec \"$B\" resume-generation {args}\nelse\n exec 9>&-\n exec \"$B\" status-watch-generation {args}\nfi\n",c.display(),b.display(),w.display(),h.display());Ok(s.into_bytes())
+}
+#[cfg(all(target_os="linux",test))]
+mod generation_preview_tests{
+ use super::*;
+ #[test]fn canonical_launcher_refuses_nonbinary_target_and_has_exact_modes(){let p=std::path::Path::new("/root/private");let b=p.join("production_bridge_visual");let v=canonical_generation_launcher(p,&b,p,p,"production-demo",p,p,p,p).unwrap();let txt=std::str::from_utf8(&v).unwrap();assert_eq!(txt.matches(" resume-generation ").count(),1);assert_eq!(txt.matches(" status-watch-generation ").count(),1);assert_eq!(txt.matches("@GENERATION_MANIFEST_PATH@").count(),2);assert!(canonical_generation_launcher(p,p,p,p,"production-demo",p,p,p,p).is_err());}
+ #[test]fn exact_placeholder_counts_and_paths(){let raw=b"@GENERATION_MANIFEST_PATH@ @GENERATION_MANIFEST_SHA@\n@GENERATION_MANIFEST_PATH@ @GENERATION_MANIFEST_SHA@";
+ assert!(render_generation_plan(raw,std::path::Path::new("/root/project/manifest.json"),&"a".repeat(64)).is_ok());
+ assert!(render_generation_plan(raw,std::path::Path::new("/root/../escape"),&"a".repeat(64)).is_err());
+ assert!(render_generation_plan(raw,std::path::Path::new("/root/$(bad)"),&"a".repeat(64)).is_err());
+ assert!(render_generation_plan(raw,std::path::Path::new("/root/project"),&"A".repeat(64)).is_err());
+ assert!(render_generation_plan(b"@GENERATION_MANIFEST_PATH@",std::path::Path::new("/root/project"),&"a".repeat(64)).is_err());
+ }
+}
+#[cfg(target_os="linux")]
+fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experiment::production_controller::WorkerPaths,routes:&eclipse_bridge_rust_experiment::production_review::LocalReviewRoutes,old_policy:&eclipse_bridge_rust_experiment::production_review::RootPolicy,history:&eclipse_bridge_rust_experiment::global_admission::HistoryBinding,scope:&eclipse_bridge_rust_experiment::global_admission::Scope)->Result<(),String>{
+ use eclipse_bridge_rust_experiment::{production_controller::{self,GenerationReviewSelection},production_review::{RootPolicy,ApprovalQueue},installed_recipes::RegisteredRegistry,production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,https_ingress::Ingress,tunnel_discovery_state};
+ use std::{path::Path,fs::{self,File,OpenOptions,Metadata},io::{self,Read,Write,IsTerminal},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}}};
+ use sha2::{Digest,Sha256};use serde_json::{json,Value};
+ let is_preview=a[0]=="preview-coldwatch-generation";let is_approve=a[0]=="approve-coldwatch-generation";let is_commit=a[0]=="commit-coldwatch-generation";
+ fn hash(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
+ fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+
+ fn same(a:&Metadata,b:&Metadata)->bool{a.uid()==b.uid()&&a.mode()==b.mode()&&a.dev()==b.dev()&&a.ino()==b.ino()&&a.nlink()==b.nlink()&&a.len()==b.len()&&a.mtime()==b.mtime()&&a.mtime_nsec()==b.mtime_nsec()&&a.ctime()==b.ctime()&&a.ctime_nsec()==b.ctime_nsec()}
+ fn owned_script(p:&Path)->Result<Vec<u8>,String>{let a=fs::symlink_metadata(p).map_err(|_|"Local launcher unavailable")?;if !generation_safe_path(p)||p.canonicalize().map_err(|_|"Launcher canonical path unavailable")?!=p||!a.is_file()||a.uid()!=unsafe{libc::geteuid()}||a.mode()&0o777!=0o700||a.nlink()!=1||a.len()>32768{return Err("Owner launcher identity invalid".into())}let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p).map_err(|_|"Owner launcher unreadable")?;let b=f.metadata().map_err(|_|"Launcher descriptor unavailable")?;if !same(&a,&b){return Err("Launcher changed during open".into())}let mut raw=Vec::new();(&f).take(32769).read_to_end(&mut raw).map_err(|_|"Launcher read refused")?;if raw.len()>32768||!same(&b,&f.metadata().map_err(|_|"Launcher metadata unavailable")?)||!same(&a,&fs::symlink_metadata(p).map_err(|_|"Launcher path changed")?){return Err("Launcher changed during read".into())}Ok(raw)}
+
+ fn binary_hash(p:&Path)->Result<String,String>{let a=fs::symlink_metadata(p).map_err(|_|"Candidate binary unavailable")?;if !generation_safe_path(p)||p.canonicalize().map_err(|_|"Candidate binary path unavailable")?!=p||!a.is_file()||a.uid()!=unsafe{libc::geteuid()}||a.mode()&0o777!=0o700||a.nlink()!=1||a.len()==0||a.len()>512*1024*1024{return Err("Candidate binary identity invalid".into())}let mut f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p).map_err(|_|"Candidate binary unreadable")?;let b=f.metadata().map_err(|_|"Binary descriptor unavailable")?;if !same(&a,&b){return Err("Candidate binary changed during open".into())}let mut h=Sha256::new();let n=io::copy(&mut (&mut f).take(a.len()+1),&mut DigestWriter(&mut h)).map_err(|_|"Candidate binary hash read refused")?;if n!=a.len()||!same(&b,&f.metadata().map_err(|_|"Binary metadata unavailable")?)||!same(&a,&fs::symlink_metadata(p).map_err(|_|"Binary path changed")?){return Err("Candidate binary changed during verification".into())}Ok(format!("{:x}",h.finalize()))}
+ struct DigestWriter<'a>(&'a mut Sha256);impl Write for DigestWriter<'_>{fn write(&mut self,b:&[u8])->io::Result<usize>{self.0.update(b);Ok(b.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
+ fn create(path:&Path,raw:&[u8],mode:u32)->Result<(),String>{let mut f=OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|_|"Existing generation draft retained; no overwrite")?;f.write_all(raw).and_then(|_|f.sync_all()).map_err(|_|"Generation draft write refused".into())}
+
+ if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner local terminal required; no generation state written".into())}
+ let stage=Path::new(&a[15]);let sm=fs::symlink_metadata(stage).map_err(|_|"Private candidate stage missing")?;if !generation_safe_path(stage)||stage.canonicalize().map_err(|_|"Private candidate stage unavailable")?!=stage||!sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o777!=0o700{return Err("Private candidate stage refused".into())}
+ let candidate_policy_path=Path::new(&a[11]);let candidate_registry_path=Path::new(&a[12]);
+ if candidate_policy_path!=stage.join("roots.candidate.json")||candidate_registry_path!=stage.join("registered-recipes.unapproved-candidate.json"){return Err("Require exact nonactive candidate policy+registry within private stage".into())}
+ let active_launcher=Path::new(&a[17]);let launch_plan=Path::new(&a[18]);let prior_launcher=owned_script(active_launcher)?;let plan=owned_script(launch_plan)?;
+ if active_launcher.file_name().and_then(|n|n.to_str())!=Some("bridge-launch.sh")||launch_plan!=stage.join("bridge-launch.generation-plan.sh")||!hex(&a[19],64)||hash(&prior_launcher)!=a[19]||!hex(&a[20],40){return Err("Existing launcher hash or exact candidate source refused".into())}
+ let duration=a[21].parse::<u64>().ok().filter(|v|(1..=168).contains(v)).ok_or("Transport duration refused")?;
+ let old_registry_path=Path::new(&a[10]);let prior=RegisteredRegistry::load(old_registry_path,routes,old_policy).map_err(|e|format!("Prior registry refused: {e:?}"))?;
+ let candidate_policy=RootPolicy::load_private(candidate_policy_path).map_err(|e|format!("Candidate roots refused: {e:?}"))?;
+ let candidate=RegisteredRegistry::load(candidate_registry_path,routes,&candidate_policy).map_err(|e|format!("Candidate registry refused: {e:?}"))?;
+ let prior_ingress=Ingress::open(Path::new(&a[13]),routes,old_policy).map_err(|e|format!("Prior ingress refused: {e:?}"))?;
+ let new_ingress=Path::new(&a[14]);if !generation_safe_path(new_ingress)||new_ingress==Path::new(&a[13])||new_ingress.parent()!=Path::new(&a[13]).parent()||!new_ingress.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-"))||(!is_commit&&!matches!(fs::symlink_metadata(new_ingress),Err(e) if e.kind()==io::ErrorKind::NotFound)){return Err("New ingress must be distinct and unused before approval".into())}
+
+ let cut=active_launcher.parent().ok_or("Launcher parent missing")?;
+ if Path::new(&a[2])!=cut.join("routes.json")||Path::new(&a[3])!=cut.join("roots.json")||Path::new(&a[7])!=cut.join("fence-manifest.json")||Path::new(&a[9])!=cut.join("rust-production-profiles-main")||old_registry_path!=cut.join("rust-production-profiles-main/registered-recipes.json"){return Err("Existing launcher paths do not match current cutover".into())}
+ let plan_text=std::str::from_utf8(&plan).map_err(|_|"Launcher plan not UTF8")?;
+ let candidate_binary=std::path::PathBuf::from(plan_text.lines().find_map(|l|l.strip_prefix("B=")).ok_or("Candidate binary missing in exact template")?);
+ let canonical=canonical_generation_launcher(cut,&candidate_binary,Path::new(&a[1]),Path::new(&a[4]),&a[6],candidate_policy_path,candidate_registry_path,new_ingress,Path::new(&a[13]))?;
+ if canonical!=plan{return Err("Launcher template differs from exact fixed generation entry point".into())}
+ let candidate_binary_sha=binary_hash(&candidate_binary)?;if !hex(&a[22],64)||candidate_binary_sha!=a[22]{return Err("Candidate binary does not match verified installer artifact".into())}
+ let queue=Path::new(&a[16]);if !generation_safe_path(queue)||queue==paths.review||queue.parent()!=paths.review.parent()||!queue.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-prod-review-generation-")){return Err("Generation queue path refused".into())}
+ // The actual legacy lock, drained worker state and interlock are mandatory.
+ let witness=production_controller::resume_witness(paths,routes,scope,history,old_policy).map_err(|e|format!("Prior installation refused: {e:?}"))?;
+ let drain=DrainGuard::acquire_resume(Path::new(&a[7]),&a[8],&witness,routes.route_digest()).map_err(|e|e.code())?;
+ if !drain.matches_history(history){return Err("History differs; no changes".into())}
+ let n=unix_now().map_err(|_|"Clock unavailable")?;let binding=drain.review_binding(n,n+300).map_err(|e|e.code())?;
+ let lock_digest=binding.digest().map_err(|_|"Drain binding unavailable")?;
+ let guard=Interlock::acquire_production(&binding,&lock_digest,||drain.observe().map(|x|x.0).map_err(|_|production_interlock::Error::DrainRequired)).map_err(|e|format!("Production lock refused: {e:?}"))?;
+ let _transport_idle=eclipse_bridge_rust_experiment::managed_transport::acquire_generation_transport_idle(Path::new(&a[13]),routes,old_policy)?;
+ // Check old history/drain before any candidate state is created. Existing
+ // production state and source authorization are untouched by preparation.
+ production_controller::verify_drained_release(paths,routes,scope,history,old_policy,false).map_err(|e|format!("Current worker is not safely drained: {e:?}"))?;
+ production_controller::preview_coldwatch_scope_generation(paths,routes,scope,history,old_policy,&candidate_policy,&prior,&candidate).map_err(|e|format!("Exact additive scope refused: {e:?}"))?;
+ match fs::symlink_metadata(queue){Err(e) if e.kind()==io::ErrorKind::NotFound=>{ApprovalQueue::create_generation_candidate(queue,routes,&candidate_policy).map_err(|e|format!("Empty candidate approval queue refused: {e:?}"))?;},Ok(_)=>(),Err(_)=>return Err("Candidate queue path unavailable".into())}
+ let(manifest,manifest_sha)=production_controller::prepare_coldwatch_generation_manifest(paths,routes,scope,history,old_policy,&candidate_policy,&prior,&candidate,&prior_ingress,queue,&guard).map_err(|e|format!("Generation manifest refused: {e:?}"))?;
+ let mb=serde_json::to_vec(&manifest).map_err(|_|"Generation manifest encoding refused")?;
+ if hash(&mb)!=manifest_sha{return Err("Generation manifest bytes disagree".into())}
+ let manifest_path=stage.join("generation-manifest.json");if is_preview{create(&manifest_path,&mb,0o600)?;}else if tunnel_discovery_state::read_private(&manifest_path,128*1024).map_err(|_|"Existing generation manifest unavailable")?!=mb{return Err("Generation review no longer matches exact retained state".into())}
+ let _selection=GenerationReviewSelection::load(&manifest_path,&manifest_sha,paths,routes,scope,history,old_policy,&candidate_policy,&prior,&candidate,&prior_ingress).map_err(|e|format!("Generation selector readback refused: {e:?}"))?;
+ let old_review_path=stage.join("generation-review.unapproved.json");
+ let prior_review_raw=if is_preview{Vec::new()}else{tunnel_discovery_state::read_private(&old_review_path,256*1024).map_err(|_|"Generation review unavailable")?};
+ let prior_review:Value=if is_preview{Value::Null}else{serde_json::from_slice(&prior_review_raw).map_err(|_|"Generation review JSON refused")?};
+ let transport=if is_preview{prior_ingress.preview_registered_generation(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration).map_err(|e|format!("Signed scope generation preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_registered_generation_preview(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,&v).map_err(|e|format!("Recorded scope preview changed: {e:?}"))?;}v};
+
+ let final_plan=render_generation_plan(&plan,&manifest_path,&manifest_sha)?;let final_plan_path=stage.join("bridge-launch.generation-final.sh");if is_preview{create(&final_plan_path,&final_plan,0o700)?;}else if owned_script(&final_plan_path)?!=final_plan{return Err("Final launcher plan changed".into())}
+ let candidate_summary=tunnel_discovery_state::read_private(&stage.join("candidate-review.json"),128*1024).map_err(|_|"Candidate summary unavailable")?;
+ let candidate_measured=serde_json::from_slice::<serde_json::Value>(&candidate_summary).map_err(|_|"Candidate summary invalid")?;
+ let review=json!({"schema_version":1,"candidate_only":true,"source_commit":a[20],"candidate_binary_path":candidate_binary,"candidate_binary_sha256":candidate_binary_sha,"previous_policy_digest":old_policy.digest(),"candidate_policy_digest":candidate_policy.digest(),"previous_registry_digest":prior.digest(),"candidate_registry_digest":candidate.digest(),"manifest_sha256":manifest_sha,"manifest_path":manifest_path,"old_launcher_sha256":hash(&prior_launcher),"new_launcher_sha256":hash(&final_plan),"launcher_plan_path":final_plan_path,"active_launcher":active_launcher,"new_ingress_root":new_ingress,"transport":transport,"candidate":candidate_measured,"activation_requires_v3_rebind":true});
+ let rb=serde_json::to_vec(&review).map_err(|_|"Generation review encoding refused")?;
+ if is_preview{create(&old_review_path,&rb,0o600)?;}else if rb!=prior_review_raw{return Err("Prior review does not match current verified generation".into())}File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Generation draft sync refused")?;
+ guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;
+ for (p,expected) in [(v3_plan_path,&v3_plan_raw),(receipt_path,&receipt_raw),(pending_path,&pending_raw),(&native_plan_path,&native_plan_raw),(Path::new(field("new_setup_path")?),&new_setup_raw),(Path::new(field("new_marker_path")?),&new_marker_raw),(Path::new(field("new_config_path")?),&new_config_raw),(&new_ingress.join("generation-public-setup.json"),&ingress_setup_raw)]{
+  if tunnel_discovery_state::read_private(p,256*1024).map_err(|_|"Final staged artifact unavailable")?!=*expected{return Err("Final staged artifact changed; no launcher swap".into())}
+ }
+ if hash(&owned_script(active_launcher)?)!=a[19]||binary_hash(&candidate_binary)?!=candidate_binary_sha{return Err("Original launcher or candidate binary changed; no activation".into())}
+
+ if is_preview{println!("COLDWATCH_GENERATION_PREVIEW {}\nExact drained history retained, empty new approval queue staged. No owner activation approval, new ingress materialization, launcher change or command execution. V3-compatible rebind must pass before switch.",hash(&rb));return Ok(())}
+ // The native coordinator has stopped the old V3 worker, retained its
+ // original configuration, and supplied a canonical identity-only plan.
+ // Never invoke native proot helpers from within Debian.
+ let v3_plan_path=Path::new(&a[23]);
+ let v3_plan_raw=tunnel_discovery_state::read_private(v3_plan_path,32*1024).map_err(|_|"Native V3 plan unavailable")?;
+ let v3_plan:Value=serde_json::from_slice(&v3_plan_raw).map_err(|_|"Native V3 plan JSON refused")?;
+ let v3_plan_sha=hash(&v3_plan_raw);
+ let field=|key:&str|->Result<&str,String>{v3_plan[key].as_str().ok_or_else(||format!("Missing exact V3 plan field {key}"))};
+ let old_scope=transport["prior_scope_digest"].as_str().ok_or("Prior transport scope unavailable")?;
+ let new_scope=transport["transport_scope_digest"].as_str().ok_or("Candidate transport scope unavailable")?;
+ let server=transport["server_public_key"].as_str().ok_or("Existing server pin unavailable")?;
+ if v3_plan["schema_version"]!=1||field("generation_manifest_sha256")?!=manifest_sha||field("new_scope_digest")?!=new_scope||field("server_public_key")?!=server||field("managed_old_launcher_sha256")?!=a[19]{return Err("V3 plan does not bind exact candidate scope and launcher".into())}
+ let commit_path=stage.join("activation-commit.json");
+ if Path::new(field("activation_commit_path")?)!=commit_path||!matches!(fs::symlink_metadata(&commit_path),Err(e) if e.kind()==io::ErrorKind::NotFound){return Err("V3 activation commit path invalid or already active".into())}
+ for (path_key,sha_key) in [("old_config_path","old_config_sha256"),("old_setup_path","old_setup_sha256"),("old_marker_path","old_marker_sha256"),("new_config_path","new_config_sha256")]{
+  let p=Path::new(field(path_key)?);if !generation_safe_path(p)||hash(&tunnel_discovery_state::read_private(p,256*1024).map_err(|_|"V3 plan file unavailable")?)!=field(sha_key)?{return Err("V3 plan file hash changed".into())}
+ }
+
+ // Native helper paths are fixed to the existing Termux service, not
+ // supplied as arbitrary executables by the plan.
+ let pilot=Path::new("/data/data/com.termux/files/home/.eclipse-execution-pilot");
+ let native_release=pilot.join("rust-v3-release");
+ let cutover_lock_path=native_release.join("cutover.lock");
+ if Path::new(field("native_lock_path")?)!=cutover_lock_path{return Err("Unexpected native cutover lock".into())}
+ let cm=fs::symlink_metadata(&cutover_lock_path).map_err(|_|"Native cutover lock unavailable")?;
+ if !cm.is_file()||cm.nlink()!=1||cm.uid()!=unsafe{libc::geteuid()}||cm.mode()&0o777!=0o600||cutover_lock_path.canonicalize().map_err(|_|"Native lock path unavailable")?!=cutover_lock_path{return Err("Native cutover lock identity invalid".into())}
+ let _native_lock=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&cutover_lock_path).map_err(|_|"Native cutover lock refused")?;
+ if !same(&cm,&_native_lock.metadata().map_err(|_|"Native cutover lock descriptor unavailable")?)||unsafe{libc::flock(_native_lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err("Native cutover still active; no generation activation".into())}
+ let lock_path=Path::new(field("worker_lock_path")?);if lock_path!=Path::new("/data/data/com.termux/files/home/.eclipse-execution-pilot/worker.lock"){return Err("Unexpected native worker lock".into())}
+ let lm=fs::symlink_metadata(lock_path).map_err(|_|"Native worker lock unavailable")?;
+ if !lm.is_file()||lm.nlink()!=1||lm.dev()!=v3_plan["worker_lock_dev"].as_u64().ok_or("V3 lock device missing")?||lm.ino()!=v3_plan["worker_lock_ino"].as_u64().ok_or("V3 lock inode missing")?{return Err("Native worker lock identity differs in Debian".into())}
+ let v3_lock=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(lock_path).map_err(|_|"Native worker lock unreadable")?;
+ if !same(&lm,&v3_lock.metadata().map_err(|_|"Native lock descriptor unavailable")?)||unsafe{libc::flock(v3_lock.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err("Native worker not safely idle; no generation activation".into())}
+
+ if !hex(field("old_deployment")?,64)||!hex(field("new_deployment")?,64)||field("old_deployment")?==field("new_deployment")?{return Err("Native deployment tokens refused".into())}
+ let deployment=native_release.join(format!("deployment-{}",field("new_deployment")?));
+ let native_plan_path=deployment.join("rebind-plan.json");let native_receipt_path=deployment.join("rebind-receipt.json");
+ if Path::new(field("native_receipt_path")?)!=native_receipt_path||Path::new(field("native_pending_path")?)!=native_release.join("rebind-pending"){return Err("Native plan paths do not match exact deployment".into())}
+ let native_plan_raw=tunnel_discovery_state::read_private(&native_plan_path,128*1024).map_err(|_|"Native identity plan unavailable")?;
+ let native_plan_sha=hash(&native_plan_raw);let native_plan:Value=serde_json::from_slice(&native_plan_raw).map_err(|_|"Native identity plan malformed")?;
+ if native_plan["v3_plan_sha256"]!=v3_plan_sha{return Err("Native and core V3 plans differ".into())}
+ let pending_path=Path::new(field("native_pending_path")?);
+ let pending_raw=tunnel_discovery_state::read_private(pending_path,8192).map_err(|_|"Native fail-closed pending marker unavailable")?;
+ let pending_expected=format!("schema=1\nold_deployment={}\nnew_deployment={}\nv3_plan_sha256={}\nnative_plan_sha256={}\n",field("old_deployment")?,field("new_deployment")?,v3_plan_sha,native_plan_sha);
+ if pending_raw!=pending_expected.as_bytes(){return Err("Native pending marker differs from exact plan".into())}
+ let active_run=Path::new("/data/data/com.termux/files/home/.eclipse-services/eclipse-execution/run");
+ if hash(&owned_script(&deployment.join("old-run"))?)!=field("old_run_sha256")?||hash(&owned_script(&deployment.join("new-run"))?)!=field("new_run_sha256")?||hash(&owned_script(active_run)?)!=field(if is_approve{"old_run_sha256"}else{"new_run_sha256"})?{return Err("Native run plan/current launcher differs".into())}
+ if binary_hash(Path::new(field("candidate_binary_path")?))?!=field("candidate_binary_sha256")?||binary_hash(&native_release.join("github_v3_release"))?!=field("native_helper_sha256")?{return Err("Native candidate/helper artifact differs".into())}
+
+ let original_registry:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(old_registry_path,128*1024).map_err(|_|"Original registry unavailable")?).map_err(|_|"Original registry malformed")?;
+ let staged_registry:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(candidate_registry_path,128*1024).map_err(|_|"Staged registry unavailable")?).map_err(|_|"Staged registry malformed")?;
+ let original_rules=original_registry["rules"].as_array().ok_or("Original rules unavailable")?;
+ let mut exact_added_recipes=Vec::new();for rule in staged_registry["rules"].as_array().ok_or("Staged rules unavailable")?.iter().filter(|r|!original_rules.contains(r)){
+  let p=Path::new(rule["recipe_file"].as_str().ok_or("Added recipe file missing")?);if p.parent()!=Some(stage){return Err("Added recipe path outside stage".into())}
+  let checked=eclipse_bridge_rust_experiment::installed_recipes::OwnerRecipe::load_private(p).map_err(|e|format!("Exact added recipe unavailable: {e:?}"))?;
+  if rule["recipe_digest"]!=checked.digest()||rule["root_alias"]!="coldwatch"{return Err("Added recipe rule binding changed".into())}
+  let raw=tunnel_discovery_state::read_private(p,128*1024).map_err(|_|"Added recipe unavailable")?;let recipe:Value=serde_json::from_slice(&raw).map_err(|_|"Added recipe malformed")?;exact_added_recipes.push(recipe);
+ }
+ if exact_added_recipes.len()!=3{return Err("Expected exactly three reviewed metadata recipes".into())}
+ let native_locks_unchanged=||->Result<(),String>{
+  if !same(&cm,&fs::symlink_metadata(&cutover_lock_path).map_err(|_|"Native cutover lock changed")?)||!same(&cm,&_native_lock.metadata().map_err(|_|"Native cutover lock descriptor changed")?)||!same(&lm,&fs::symlink_metadata(lock_path).map_err(|_|"Native worker lock changed")?)||!same(&lm,&v3_lock.metadata().map_err(|_|"Native worker lock descriptor changed")?){return Err("Native lock identity changed; no activation".into())}
+  Ok(())
+ };
+ let activation_review=json!({"schema_version":1,"generation_review":review,"generation_review_sha256":hash(&rb),"exact_added_recipes":exact_added_recipes,"v3_plan":v3_plan,"v3_plan_sha256":v3_plan_sha});
+ let ar=serde_json::to_vec(&activation_review).map_err(|_|"Combined review encoding refused")?;if ar.len()>64*1024{return Err("Combined review exceeds native verifier bound".into())}let review_sha=hash(&ar);
+ let ar_path=stage.join("activation-review.unapproved.json");let approval_path=stage.join("activation-review.approved.json");
+ if is_approve{
+  if fs::symlink_metadata(field("new_setup_path")?).is_ok()||fs::symlink_metadata(field("new_marker_path")?).is_ok(){return Err("Native candidate descriptor/marker already present before approval".into())}
+  create(&ar_path,&ar,0o600)?;
+  println!("Review exact Coldwatch root and three read-only Git recipes only (HEAD, status, tracked spatial files). Prior expiry, authorizations, history and both existing transports retained. No raw commands or build grants. Exact managed launcher, V3 plan, new signed scope and manifest are bound below. Successful deterministic guarded activation will switch both existing entry points; any incomplete transition remains blocked.\n{}",serde_json::to_string_pretty(&activation_review).map_err(|_|"Combined review display refused")?);
+  if !owner_confirm(&format!("ACTIVATE COLDWATCH GENERATION {review_sha}"))?{return Err("Cancelled; no activation authority or ingress created".into())}
+  guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;
+  if hash(&owned_script(active_launcher)?)!=a[19]||binary_hash(&candidate_binary)?!=candidate_binary_sha||hash(&tunnel_discovery_state::read_private(v3_plan_path,128*1024).map_err(|_|"V3 plan unavailable")?)!=v3_plan_sha{return Err("Reviewed artifacts changed; no activation".into())}
+  production_controller::verify_drained_release(paths,routes,scope,history,old_policy,false).map_err(|e|format!("Old state changed after review: {e:?}"))?;
+  let approved_at=unix_now().map_err(|_|"Clock unavailable")?;let expires_at=approved_at.saturating_add(300).min(transport["scope"]["expires_at"].as_u64().ok_or("Scope expiry unavailable")?);
+  if expires_at<=approved_at{return Err("Owner review expiry unavailable".into())}
+  let body=json!({"schema_version":1,"review_sha256":review_sha,"generation_manifest_sha256":manifest_sha,"prior_scope_digest":old_scope,"new_scope_digest":new_scope,"server_public_key":server,"v3_plan_sha256":v3_plan_sha,"launcher_sha256":hash(&final_plan),"candidate_binary_sha256":candidate_binary_sha,"candidate_source_sha":a[20],"approved_at":approved_at,"expires_at":expires_at});
+  let approval=prior_ingress.sign_generation_owner_review(&body).map_err(|e|format!("Signed owner review refused: {e:?}"))?;
+  let approval_raw=serde_json::to_vec(&approval).map_err(|_|"Signed approval encoding refused")?;create(&approval_path,&approval_raw,0o600)?;
+  let setup=prior_ingress.materialize_registered_generation(new_ingress,&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,&transport).map_err(|e|format!("Generation ingress materialization refused: {e:?}"))?;
+  Ingress::verify_generation_rebind(&prior_ingress.registered_only_public_setup().map_err(|_|"Prior setup refused")?,&setup,&manifest_sha).map_err(|e|format!("Signed generation descriptor refused: {e:?}"))?;
+  eclipse_bridge_rust_experiment::managed_transport::materialize_generation_autostart(Path::new(&a[13]),new_ingress,routes,old_policy,&candidate_policy,&manifest_sha,&candidate)?;
+  let setup_raw=serde_json::to_vec(&setup).map_err(|_|"Generation setup encoding refused")?;create(&stage.join("generation-public-setup.json"),&setup_raw,0o600)?;
+  let active=Ingress::open(new_ingress,routes,&candidate_policy).map_err(|e|format!("New ingress readback refused: {e:?}"))?;active.verify_active_generation(&prior_ingress,&manifest_sha,&candidate).map_err(|e|format!("Signed active generation preflight refused: {e:?}"))?;
+  File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Generation approval sync refused")?;
+  println!("COLDWATCH_GENERATION_APPROVED_NONACTIVE {}\nOnly signed candidate materialized. Existing shared launcher untouched; native V3 marker and fail-closed pending handoff still required.",hash(&approval_raw));return Ok(())
+ }
+ if !is_commit{return Err("Unsupported generation phase".into())}
+
+ // Native installation is complete only as a fail-closed staged handoff.
+ // The shared startup commit marker is still absent.
+ let review_read=tunnel_discovery_state::read_private(&ar_path,512*1024).map_err(|_|"Exact owner review unavailable")?;
+ if review_read!=ar{return Err("Combined owner review changed".into())}
+ let approval_raw=tunnel_discovery_state::read_private(&approval_path,32*1024).map_err(|_|"Signed owner approval unavailable")?;
+ let approval:Value=serde_json::from_slice(&approval_raw).map_err(|_|"Signed owner approval JSON refused")?;
+ eclipse_bridge_rust_experiment::https_ingress::verify_generation_owner_review(&approval,server,unix_now().map_err(|_|"Clock unavailable")?,true).map_err(|e|format!("Exact signed owner approval refused: {e:?}"))?;
+ let ap=&approval["body"];
+ if ap["review_sha256"]!=review_sha||ap["generation_manifest_sha256"]!=manifest_sha||ap["prior_scope_digest"]!=old_scope||ap["new_scope_digest"]!=new_scope||ap["v3_plan_sha256"]!=v3_plan_sha||ap["launcher_sha256"]!=hash(&final_plan)||ap["candidate_binary_sha256"]!=candidate_binary_sha||ap["candidate_source_sha"]!=a[20]{return Err("Signed owner approval does not bind exact current artifacts".into())}
+ let receipt_path=Path::new(&a[24]);if receipt_path!=native_receipt_path{return Err("Wrong native staged receipt".into())}
+ let receipt_raw=tunnel_discovery_state::read_private(receipt_path,128*1024).map_err(|_|"Native staged receipt unavailable")?;
+ let receipt:Value=serde_json::from_slice(&receipt_raw).map_err(|_|"Native staged receipt malformed")?;
+ if receipt["schema_version"]!=1||receipt["state"]!="v3-staged"||receipt["native_plan_sha256"]!=native_plan_sha||receipt["native_pending_sha256"]!=hash(&pending_raw)||receipt["v3_plan_path"]!=v3_plan_path.to_str().ok_or("V3 plan path refused")?||receipt["v3_plan_sha256"]!=v3_plan_sha||receipt["approval_path"]!=approval_path.to_str().ok_or("Approval path refused")?||receipt["approval_sha256"]!=hash(&approval_raw){return Err("Native staged receipt does not bind pending exact approval".into())}
+ for key in ["old_deployment","new_deployment","old_config_path","old_config_sha256","new_config_path","new_config_sha256","candidate_binary_path","candidate_binary_sha256","activation_commit_path","native_pending_path","old_run_sha256","new_run_sha256","worker_lock_path","worker_lock_dev","worker_lock_ino","managed_old_launcher_sha256"]{if receipt.get(key)!=v3_plan.get(key){return Err(format!("Native staged receipt differs at {key}"))}}
+ let new_setup_raw=tunnel_discovery_state::read_private(Path::new(field("new_setup_path")?),128*1024).map_err(|_|"New V3 setup unavailable")?;
+ let new_marker_raw=tunnel_discovery_state::read_private(Path::new(field("new_marker_path")?),32*1024).map_err(|_|"New V3 marker unavailable")?;
+ let new_config_raw=tunnel_discovery_state::read_private(Path::new(field("new_config_path")?),32*1024).map_err(|_|"New V3 config unavailable")?;
+ if receipt["new_setup_sha256"]!=hash(&new_setup_raw)||receipt["new_marker_sha256"]!=hash(&new_marker_raw)||receipt["new_config_sha256"]!=hash(&new_config_raw){return Err("Native staged setup, marker or config changed".into())}
+ let v3_setup:Value=serde_json::from_slice(&new_setup_raw).map_err(|_|"New V3 setup invalid")?;let inner=v3_setup.get("setup").unwrap_or(&v3_setup);
+ let prior_setup=prior_ingress.registered_only_public_setup().map_err(|_|"Prior setup unavailable")?;
+ Ingress::verify_generation_rebind(&prior_setup,inner,&manifest_sha).map_err(|e|format!("New V3 signed scope rebind refused: {e:?}"))?;
+ let active=Ingress::open(new_ingress,routes,&candidate_policy).map_err(|e|format!("New ingress unavailable: {e:?}"))?;active.verify_active_generation(&prior_ingress,&manifest_sha,&candidate).map_err(|e|format!("New ingress generation witness refused: {e:?}"))?;
+ let ingress_setup_raw=tunnel_discovery_state::read_private(&new_ingress.join("generation-public-setup.json"),128*1024).map_err(|_|"Raw new ingress setup unavailable")?;
+ if tunnel_discovery_state::read_private(&stage.join("generation-public-setup.json"),128*1024).map_err(|_|"Stage new ingress setup unavailable")?!=ingress_setup_raw{return Err("Stage and actual signed ingress descriptor differ".into())}
+ let now=unix_now().map_err(|_|"Clock unavailable")?;
+ let mut body=ap.clone();body["approval_sha256"]=json!(hash(&approval_raw));body["generation_setup_sha256"]=json!(hash(&new_setup_raw));body["ingress_setup_sha256"]=json!(hash(&ingress_setup_raw));body["v3_config_sha256"]=json!(hash(&new_config_raw));body["v3_marker_sha256"]=json!(hash(&new_marker_raw));body["committed_at"]=json!(now);
+ let commit=prior_ingress.sign_generation_activation_commit(&body,&approval).map_err(|e|format!("Signed activation commit refused: {e:?}"))?;
+ eclipse_bridge_rust_experiment::https_ingress::verify_generation_activation_commit(&commit,&approval,server).map_err(|e|format!("Exact activation commit readback refused: {e:?}"))?;
+ let commit_raw=serde_json::to_vec(&commit).map_err(|_|"Commit encoding refused")?;
+ // Retain original launcher and durable signed commit temp before switching.
+ // Both new entry points fail closed until the final commit marker appears.
+ let backup=stage.join("bridge-launch.prior.sh");create(&backup,&prior_launcher,0o700)?;
+ let candidate_tmp=cut.join("bridge-launch.generation.pending");create(&candidate_tmp,&final_plan,0o700)?;
+ let commit_tmp=stage.join("activation-commit.pending.json");create(&commit_tmp,&commit_raw,0o600)?;
+ guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;
+ if hash(&owned_script(active_launcher)?)!=a[19]||owned_script(&candidate_tmp)?!=final_plan||owned_script(&backup)?!=prior_launcher||hash(&owned_script(active_run)?)!=field("new_run_sha256")?||binary_hash(&candidate_binary)?!=candidate_binary_sha||unix_now().map_err(|_|"Clock unavailable")?>ap["expires_at"].as_u64().ok_or("Signed approval expiry missing")?{return Err("Final commit preflight changed; old shared launcher retained".into())}
+ if !matches!(fs::symlink_metadata(&commit_path),Err(e) if e.kind()==io::ErrorKind::NotFound){return Err("Commit already exists or invalid; no launcher swap".into())}
+ // Atomic launcher replace under retained existing locks. An interruption
+ // before the one final marker cannot permit generation startup.
+ fs::rename(&candidate_tmp,active_launcher).map_err(|_|"Exact launcher swap refused; no commit")?;
+ File::open(cut).and_then(|f|f.sync_all()).map_err(|_|"Launcher sync failed; no commit; startup must remain blocked")?;
+ native_locks_unchanged()?;if owned_script(active_launcher)?!=final_plan||hash(&owned_script(active_run)?)!=field("new_run_sha256")?||unix_now().map_err(|_|"Clock unavailable")?>ap["expires_at"].as_u64().ok_or("Signed approval expiry missing")?{return Err("Launcher readback or approval expiry failed; no commit; do not start generation".into())}
+ // create-new final marker via hard link; remove temporary link before
+ // any startup can verify single-link private record. No overwrite.
+ fs::hard_link(&commit_tmp,&commit_path).map_err(|_|"Activation marker refused; launcher remains fail-closed")?;
+ fs::remove_file(&commit_tmp).map_err(|_|"Activation marker exists; verify exact commit before any restart")?;
+ File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Activation marker exists; verify exact durable commit before restart")?;
+ if tunnel_discovery_state::read_private(&commit_path,32*1024).map_err(|_|"Activation marker exists; exact readback unavailable")?!=commit_raw{return Err("Activation marker exists; do not retry or rollback without receipt reconciliation".into())}
+ println!("COLDWATCH_GENERATION_COMMIT_INSTALLED {}\nBoth startup paths now require this exact signed marker. No worker started by this command; native coordinator must verify ingress readiness and live receipt.",hash(&commit_raw));Ok(())
+
 }
 #[cfg(target_os="linux")]
 fn owner_confirm(expected:&str)->Result<bool,String>{
