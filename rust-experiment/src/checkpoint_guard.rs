@@ -30,15 +30,90 @@ fn read_digest(p:&Path,max:u64,required_mode:Option<u32>)->R<(u64,String)>{
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
 #[serde(rename_all="snake_case")]
-pub enum FixedTask {UnitTests,ModelTests,ViteBundle}
+pub enum FixedTask {UnitTests,ModelTests,ViteBundle,GitHead,GitStatus,GitFiles}
 impl FixedTask{
  pub fn literal_argv(&self)->Vec<String>{match self{
  Self::UnitTests=>vec!["--test","tests/unit.test.mjs","tests/deployment-shell.test.mjs"],
  Self::ModelTests=>vec!["--test","tests/sculta-door-dock.test.mjs"],
  Self::ViteBundle=>vec!["node_modules/vite/bin/vite.js","build"],
+ Self::GitHead=>vec!["--no-optional-locks","--no-pager","rev-parse","--verify","HEAD"],
+ Self::GitStatus=>vec!["--no-optional-locks","--no-pager","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","status","--porcelain=v1","--untracked-files=no","--ignore-submodules=all"],
+ Self::GitFiles=>vec!["--no-optional-locks","--no-pager","ls-files","--","webapp/coldwatch/spatial"],
  }.into_iter().map(str::to_owned).collect()}
- pub fn timeout_secs(&self)->u64{match self{Self::UnitTests=>30,Self::ModelTests=>45,Self::ViteBundle=>55}}
+ pub fn timeout_secs(&self)->u64{match self{Self::UnitTests=>30,Self::ModelTests=>45,Self::ViteBundle=>55,Self::GitHead|Self::GitFiles=>5,Self::GitStatus=>10}}
+ pub fn is_git(&self)->bool{matches!(self,Self::GitHead|Self::GitStatus|Self::GitFiles)}
+ pub fn tool(&self)->&'static str{if self.is_git(){"git"}else{"node"}}
+ pub fn cwd(&self)->&'static str{if self.is_git(){"."}else{SPATIAL}}
 }
+
+const LINKED_SPATIAL:&str="/root/projects/cw-stocked-spatial-source-20261224";
+const LINKED_GITDIR:&str="/root/projects/cw-sculta17-frontend-20261223/repo/.git/worktrees/cw-stocked-spatial-source-20261224";
+const LINKED_COMMON:&str="/root/projects/cw-sculta17-frontend-20261223/repo/.git";
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct DirPin{path:PathBuf,dev:u64,ino:u64,uid:u32,mode:u32}
+impl DirPin{fn at(p:&Path)->R<Self>{let m=clean_dir(p)?;Ok(Self{path:p.into(),dev:m.dev(),ino:m.ino(),uid:m.uid(),mode:m.mode()})}}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct LinkedGitBinding{workspace:DirPin,gitdir:DirPin,common:DirPin,objects:DirPin,pointer_sha256:String,backpointer_sha256:String,commondir_sha256:String,head_sha256:String,index_sha256:String,config_sha256:String}
+fn bounded_metadata(p:&Path,max:u64)->R<(String,String)>{
+ let (n,digest)=read_digest(p,max,None)?;
+ let mut f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p).map_err(|_|"Linked Git metadata open refused")?;
+ let a=f.metadata().map_err(|_|"Linked Git metadata descriptor unavailable")?;let mut b=Vec::new();(&mut f).take(n+1).read_to_end(&mut b).map_err(|_|"Linked Git metadata read refused")?;
+ if b.len() as u64!=n||sha(&b)!=digest||!identity(&a,&f.metadata().map_err(|_|"Linked Git metadata descriptor changed")?)||!identity(&a,&fs::symlink_metadata(p).map_err(|_|"Linked Git metadata path changed")?){return fail("Linked Git metadata changed")}
+ Ok((String::from_utf8(b).map_err(|_|"Linked Git metadata encoding refused")?,digest))
+}
+fn absent_git_file(p:&Path)->R<()>{match fs::symlink_metadata(p){Err(e)if e.kind()==io::ErrorKind::NotFound=>Ok(()),_=>fail("External or mutable Git metadata is not in the reviewed linked scope")}}
+fn inspect_git_objects(root:&Path)->R<()>{
+ let mut count=0usize;let mut dirs=vec![(root.to_path_buf(),0usize)];
+ while let Some((dir,depth))=dirs.pop(){clean_dir(&dir)?;for e in fs::read_dir(&dir).map_err(|_|"Linked Git object inventory unavailable")?{
+  let e=e.map_err(|_|"Linked Git object entry unavailable")?;count+=1;if count>100_000{return fail("Linked Git object inventory limit exceeded")}
+  let p=e.path();let m=fs::symlink_metadata(&p).map_err(|_|"Linked Git object metadata unavailable")?;
+  if m.uid()!=owner()||m.mode()&0o022!=0{return fail("Linked Git object ownership or mode refused")}
+  if m.is_dir()&&depth==0{dirs.push((p,depth+1));}
+  else if !m.is_file(){return fail("Linked Git object symlink or special entry refused")}
+ }}Ok(())
+}
+fn config_fixed_read_only(s:&str)->R<()>{
+ let mut section=String::new();
+ for line in s.lines(){let l=line.trim();
+  if l.is_empty()||l.starts_with('#')||l.starts_with(';'){continue}
+  if l.contains('\\')||l.chars().any(char::is_control){return fail("Complex Git config requires separate review")}
+  if l.starts_with('[')&&l.ends_with(']'){section=l[1..l.len()-1].to_ascii_lowercase();if section!="core"&&!section.starts_with("remote \"")&&!section.starts_with("branch \""){return fail("Git config section outside fixed read-only scope")}continue}
+  let (key,_)=l.split_once('=').ok_or("Git config key format refused")?;
+  let key=key.trim().to_ascii_lowercase();
+  if section=="core"&&!matches!(key.as_str(),"repositoryformatversion"|"filemode"|"bare"|"logallrefupdates"|"ignorecase"|"precomposeunicode"|"symlinks"){return fail("Git core config key requires separate review")}
+  else if section.starts_with("remote \"")&&!matches!(key.as_str(),"url"|"fetch"|"pushurl"){return fail("Git remote config key requires separate review")}
+  else if section.starts_with("branch \"")&&!matches!(key.as_str(),"remote"|"merge"){return fail("Git branch config key requires separate review")}
+  else if section.is_empty(){return fail("Git config section missing")}
+ }
+ Ok(())
+}
+impl LinkedGitBinding{
+ fn capture(work:&Path,gitdir:&Path,common:&Path,commit:&str)->R<Self>{
+  if !hex(commit,40)||gitdir.parent()!=Some(common.join("worktrees").as_path()){return fail("Exact linked Git paths refused")}
+  clean_dir(&common.join("worktrees"))?;let workspace=DirPin::at(work)?;let gitdir_pin=DirPin::at(gitdir)?;let common_pin=DirPin::at(common)?;let objects=DirPin::at(&common.join("objects"))?;inspect_git_objects(&common.join("objects"))?;
+  let (pointer,pointer_sha256)=bounded_metadata(&work.join(".git"),4096)?;
+  if pointer!=format!("gitdir: {}\n",gitdir.display()){return fail("Linked Git pointer differs from exact reviewed metadata root")}
+  let(back,backpointer_sha256)=bounded_metadata(&gitdir.join("gitdir"),4096)?;
+  if back!=format!("{}\n",work.join(".git").display()){return fail("Linked Git backpointer differs")}
+  let (commondir,commondir_sha256)=bounded_metadata(&gitdir.join("commondir"),4096)?;
+  if commondir.trim_end_matches('\n')!="../.."&&commondir.trim_end_matches('\n')!=common.to_str().ok_or("Linked common path encoding refused")?{return fail("Linked Git common metadata pointer differs")}
+  if gitdir.join(commondir.trim_end_matches('\n')).canonicalize().map_err(|_|"Linked Git common metadata unavailable")?!=common{return fail("Linked Git common metadata canonical path differs")}
+  let (head,head_sha256)=bounded_metadata(&gitdir.join("HEAD"),4096)?;
+  if head!=format!("{commit}\n"){return fail("Linked Git must remain at exact detached reviewed commit")}
+  let (config,config_sha256)=bounded_metadata(&common.join("config"),128*1024)?;config_fixed_read_only(&config)?;
+  let (_,index_sha256)=read_digest(&gitdir.join("index"),32*1024*1024,None)?;
+  for p in [common.join("objects/info/alternates"),common.join("objects/info/http-alternates"),gitdir.join("config.worktree"),common.join("config.worktree"),gitdir.join("index.lock"),gitdir.join("HEAD.lock")] {absent_git_file(&p)?;}
+  for p in [gitdir,common]{for e in fs::read_dir(p).map_err(|_|"Git metadata directory unavailable")?{let e=e.map_err(|_|"Git metadata entry unavailable")?;if e.file_name().to_string_lossy().starts_with("sharedindex."){return fail("Split Git index requires separate review")}}}
+  Ok(Self{workspace,gitdir:gitdir_pin,common:common_pin,objects,pointer_sha256,backpointer_sha256,commondir_sha256,head_sha256,index_sha256,config_sha256})
+ }
+ fn exact(work:&Path,commit:&str)->R<Self>{
+  if work!=Path::new(LINKED_SPATIAL){return fail("Linked Git authorization limited to exact spatial checkout")}
+  Self::capture(work,Path::new(LINKED_GITDIR),Path::new(LINKED_COMMON),commit)
+ }
+}
+
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum Entry{File{path:String,size:u64,sha256:String},BinLink{path:String,target:String}}
@@ -48,7 +123,7 @@ impl Entry{fn path(&self)->&str{match self{Self::File{path,..}|Self::BinLink{pat
 pub struct CheckpointManifest{
  schema_version:u8,workspace:PathBuf,declared_source_commit:String,profile_digest:String,
  guard_source_sha256:String,reviewed_guard_artifact:PathBuf,reviewed_guard_artifact_sha256:String,
- package_lock_sha256:String,tasks:BTreeSet<FixedTask>,source:Vec<Entry>,dependencies:Vec<Entry>
+ package_lock_sha256:String,tasks:BTreeSet<FixedTask>,source:Vec<Entry>,dependencies:Vec<Entry>,#[serde(default,skip_serializing_if="Option::is_none")] linked_git:Option<LinkedGitBinding>
 }
 #[derive(Clone,Copy)] enum Walk{Source,Deps,Output}
 #[derive(Default)] struct Budget{files:usize,bytes:u64}
@@ -100,6 +175,7 @@ fn output_check(work:&Path,root:&Path)->R<()>{
 impl CheckpointManifest{
  pub fn capture(workspace:&Path,declared_source_commit:&str,profile_digest:&str,guard_artifact:&Path,artifact_sha:&str,tasks:BTreeSet<FixedTask>)->R<Self>{
   if !hex(declared_source_commit,40)||!hex(profile_digest,64)||!hex(artifact_sha,64)||tasks.is_empty(){return fail("Checkpoint identity or task scope refused")}
+  let linked_git=if tasks.iter().any(FixedTask::is_git){Some(LinkedGitBinding::exact(workspace,declared_source_commit)?)}else{None};
   let root=spatial(workspace)?;let deps=root.join("node_modules");clean_dir(&deps)?;
   // Do not trust a source commit string or lock file alone. All actual
   // source/dependency bytes are captured separately and verified.
@@ -107,13 +183,13 @@ impl CheckpointManifest{
   output_check(workspace,&root)?;
   let mut b=Budget::default();let source=collect(&root,Walk::Source,&mut b)?;let dependencies=collect(&deps,Walk::Deps,&mut b)?;
   let lock=source.iter().find_map(|x|match x{Entry::File{path,sha256,..} if path=="package-lock.json"=>Some(sha256.clone()),_=>None}).ok_or("Package lock missing from checkpoint")?;
-  for task in &tasks{for required in match task{FixedTask::UnitTests=>vec!["tests/unit.test.mjs","tests/deployment-shell.test.mjs"],FixedTask::ModelTests=>vec!["tests/sculta-door-dock.test.mjs"],FixedTask::ViteBundle=>vec!["vite.config.js","package.json"]}{if !source.iter().any(|e|matches!(e,Entry::File{path,..} if path==required)){return fail("Fixed task source missing")}}if *task==FixedTask::ViteBundle&&!dependencies.iter().any(|e|matches!(e,Entry::File{path,..} if path=="vite/bin/vite.js")){return fail("Installed pinned Vite entry point missing")}}
-  Ok(Self{schema_version:1,workspace:workspace.into(),declared_source_commit:declared_source_commit.into(),profile_digest:profile_digest.into(),guard_source_sha256:guard_version(),reviewed_guard_artifact:guard_artifact.into(),reviewed_guard_artifact_sha256:artifact_sha.into(),package_lock_sha256:lock,tasks,source,dependencies})
+  for task in &tasks{for required in match task{FixedTask::UnitTests=>vec!["tests/unit.test.mjs","tests/deployment-shell.test.mjs"],FixedTask::ModelTests=>vec!["tests/sculta-door-dock.test.mjs"],FixedTask::ViteBundle=>vec!["vite.config.js","package.json"],FixedTask::GitHead|FixedTask::GitStatus|FixedTask::GitFiles=>vec![]}{if !source.iter().any(|e|matches!(e,Entry::File{path,..} if path==required)){return fail("Fixed task source missing")}}if *task==FixedTask::ViteBundle&&!dependencies.iter().any(|e|matches!(e,Entry::File{path,..} if path=="vite/bin/vite.js")){return fail("Installed pinned Vite entry point missing")}}
+  Ok(Self{schema_version:1,workspace:workspace.into(),declared_source_commit:declared_source_commit.into(),profile_digest:profile_digest.into(),guard_source_sha256:guard_version(),reviewed_guard_artifact:guard_artifact.into(),reviewed_guard_artifact_sha256:artifact_sha.into(),package_lock_sha256:lock,tasks,source,dependencies,linked_git})
  }
  pub fn profile_digest(&self)->&str{&self.profile_digest}
  pub fn task_request(&self,id:&str,task:&FixedTask)->R<crate::runtime_profile::ToolRequest>{
   if !crate::protocol::valid_id(id)||!self.tasks.contains(task){return fail("Task not in exact checkpoint scope")}
-  let request=crate::runtime_profile::ToolRequest{id:id.into(),profile_digest:self.profile_digest.clone(),tool:"node".into(),args:task.literal_argv(),cwd:SPATIAL.into(),timeout_seconds:task.timeout_secs()};
+  let request=crate::runtime_profile::ToolRequest{id:id.into(),profile_digest:self.profile_digest.clone(),tool:task.tool().into(),args:task.literal_argv(),cwd:task.cwd().into(),timeout_seconds:task.timeout_secs()};
   request.fingerprint().map_err(|_|"Fixed reviewed request refused")?;Ok(request)
  }
  pub fn read_owner_manifest(path:&Path,digest:&str)->R<Self>{
@@ -129,7 +205,7 @@ impl CheckpointManifest{
  pub fn from_exact_bytes(raw:&[u8],digest:&str)->R<Self>{
   if raw.len()>8*1024*1024||!hex(digest,64)||sha(raw)!=digest{return fail("Checkpoint digest refused")}
   let m:Self=serde_json::from_slice(raw).map_err(|_|"Checkpoint manifest refused")?;
-  if m.schema_version!=1||m.guard_source_sha256!=guard_version()||m.canonical_bytes()?!=raw{return fail("Checkpoint manifest version or canonical bytes refused")}
+  if m.schema_version!=1||m.guard_source_sha256!=guard_version()||m.canonical_bytes()?!=raw||m.tasks.iter().any(FixedTask::is_git)!=m.linked_git.is_some(){return fail("Checkpoint manifest version or canonical bytes refused")}
   Ok(m)
  }
  pub fn verify(&self)->R<()>{
@@ -138,21 +214,26 @@ impl CheckpointManifest{
  }
  pub fn summary(&self)->serde_json::Value{
   let sizes=|v:&Vec<Entry>|v.iter().map(|e|match e{Entry::File{size,..}=>*size,_=>0}).sum::<u64>();
-  serde_json::json!({"declared_source_commit":self.declared_source_commit,"source_entries":self.source.len(),"source_bytes":sizes(&self.source),"dependency_entries":self.dependencies.len(),"dependency_bytes":sizes(&self.dependencies),"package_lock_sha256":self.package_lock_sha256,"guard_source_sha256":self.guard_source_sha256,"tasks":self.tasks,"profile_digest":self.profile_digest})
+  serde_json::json!({"declared_source_commit":self.declared_source_commit,"source_entries":self.source.len(),"source_bytes":sizes(&self.source),"dependency_entries":self.dependencies.len(),"dependency_bytes":sizes(&self.dependencies),"package_lock_sha256":self.package_lock_sha256,"guard_source_sha256":self.guard_source_sha256,"tasks":self.tasks,"profile_digest":self.profile_digest,"linked_git":self.linked_git})
  }
  /// Cooperative local workspace lock must remain held until the calling
  /// reviewed execution and post-verification complete. It does not provide
  /// kernel isolation from another same-owner process ignoring this lock.
- pub fn lock_and_verify(self,lock:&Path)->R<CheckedCheckpoint>{
+ pub fn lock_and_verify(self,lock:&Path)->R<CheckedCheckpoint>{self.lock_and_verify_mode(lock,None)}
+ pub(crate) fn lock_and_verify_task(self,lock:&Path,task:&FixedTask)->R<CheckedCheckpoint>{if !self.tasks.contains(task){return fail("Task not in exact checkpoint scope")}self.lock_and_verify_mode(lock,Some(task.clone()))}
+ fn verify_mode(&self,task:Option<&FixedTask>)->R<()>{
+  if task.is_some_and(FixedTask::is_git){let current=LinkedGitBinding::exact(&self.workspace,&self.declared_source_commit)?;if self.linked_git.as_ref()!=Some(&current){return fail("Reviewed linked Git metadata changed")}return Ok(())}self.verify()
+ }
+ fn lock_and_verify_mode(self,lock:&Path,task:Option<FixedTask>)->R<CheckedCheckpoint>{
   let parent=lock.parent().ok_or("Checkpoint lock parent missing")?;clean_dir(parent)?;
   let a=fs::symlink_metadata(lock).map_err(|_|"Existing owner checkpoint lock missing")?;
   if !a.is_file()||a.uid()!=owner()||a.mode()&0o777!=0o600||a.nlink()!=1||lock.canonicalize().map_err(|_|"Checkpoint lock path unavailable")?!=lock{return fail("Checkpoint lock identity refused")}
   let f=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(lock).map_err(|_|"Checkpoint lock unavailable")?;
   if !identity(&a,&f.metadata().map_err(|_|"Checkpoint lock descriptor unavailable")?)||unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return fail("Checkpoint already in use")}
-  self.verify()?;Ok(CheckedCheckpoint{manifest:self,lock:lock.into(),identity:a,file:f})
+  self.verify_mode(task.as_ref())?;Ok(CheckedCheckpoint{manifest:self,lock:lock.into(),identity:a,file:f,task})
  }
 }
-pub struct CheckedCheckpoint{manifest:CheckpointManifest,lock:PathBuf,identity:Metadata,file:File}
+pub struct CheckedCheckpoint{manifest:CheckpointManifest,lock:PathBuf,identity:Metadata,file:File,task:Option<FixedTask>}
 impl CheckedCheckpoint{
  /// Fixed request only, never grants or invokes it. Existing exact
  /// local/global approval and reviewed installed tool runner still required.
@@ -161,14 +242,15 @@ impl CheckedCheckpoint{
   let request=crate::runtime_profile::ToolRequest{id:id.into(),profile_digest:self.manifest.profile_digest.clone(),tool:"node".into(),args:task.literal_argv(),cwd:SPATIAL.into(),timeout_seconds:task.timeout_secs()};
   request.fingerprint().map_err(|_|"Fixed reviewed request refused")?;Ok(request)
  }
+ pub(crate) fn is_git(&self)->bool{self.task.as_ref().is_some_and(FixedTask::is_git)}
  pub(crate) fn verify_pinned_cwd(&self,cwd:&File)->R<()>{
-  let expected=clean_dir(&spatial(&self.manifest.workspace)?)?;let actual=cwd.metadata().map_err(|_|"Checkpoint working directory refused")?;
+  let expected=if self.task.as_ref().is_some_and(FixedTask::is_git){clean_dir(&self.manifest.workspace)?}else{clean_dir(&spatial(&self.manifest.workspace)?)?};let actual=cwd.metadata().map_err(|_|"Checkpoint working directory refused")?;
   if !actual.is_dir()||actual.dev()!=expected.dev()||actual.ino()!=expected.ino()||actual.uid()!=expected.uid(){return fail("Checkpoint working directory differs")}
   Ok(())
  }
  pub fn verify_after(&self)->R<()>{
   if !identity(&self.identity,&fs::symlink_metadata(&self.lock).map_err(|_|"Checkpoint lock changed")?)||!identity(&self.identity,&self.file.metadata().map_err(|_|"Checkpoint lock descriptor changed")?){return fail("Checkpoint lock changed")}
-  self.manifest.verify()
+  self.manifest.verify_mode(self.task.as_ref())
  }
 }
 #[cfg(test)]mod tests{
@@ -182,6 +264,19 @@ impl CheckedCheckpoint{
   let exe=base.join("guard");put(&exe,b"test only",0o700);let lock=base.join("checkpoint.lock");put(&lock,b"",0o600);
   let m=CheckpointManifest::capture(&work,&"a".repeat(40),&"b".repeat(64),&exe,&sha(b"test only"),BTreeSet::from([FixedTask::UnitTests,FixedTask::ViteBundle])).unwrap();
   (f,work,root,lock,m)
+ }
+ #[test]fn linked_git_exact_pointer_backpointer_and_mutation(){
+  let(f,_work,_root,_lock,_m)=fixture();let w=f.0.join("linked");let common=f.0.join("common.git");let gd=common.join("worktrees/linked");
+  fs::create_dir_all(&w).unwrap();fs::create_dir_all(&gd).unwrap();fs::create_dir_all(common.join("objects/info")).unwrap();
+  let head="a".repeat(40);let pointer=format!("gitdir: {}\n",gd.display());let back=format!("{}\n",w.join(".git").display());
+  put(&w.join(".git"),pointer.as_bytes(),0o600);put(&gd.join("gitdir"),back.as_bytes(),0o600);put(&gd.join("commondir"),b"../..\n",0o600);put(&gd.join("HEAD"),format!("{head}\n").as_bytes(),0o600);put(&gd.join("index"),b"synthetic index",0o600);put(&common.join("config"),b"[core]\n repositoryformatversion = 0\n bare = false\n[remote \"origin\"]\n url = https://example.invalid/test\n",0o600);
+  let baseline=LinkedGitBinding::capture(&w,&gd,&common,&head).unwrap();assert_eq!(LinkedGitBinding::capture(&w,&gd,&common,&head).unwrap(),baseline);
+  fs::write(gd.join("index"),b"changed").unwrap();assert_ne!(LinkedGitBinding::capture(&w,&gd,&common,&head).unwrap(),baseline);
+  fs::write(gd.join("HEAD"),format!("{}\n","b".repeat(40))).unwrap();assert!(LinkedGitBinding::capture(&w,&gd,&common,&head).is_err());fs::write(gd.join("HEAD"),format!("{head}\n")).unwrap();
+  fs::write(gd.join("gitdir"),b"/outside/.git\n").unwrap();assert!(LinkedGitBinding::capture(&w,&gd,&common,&head).is_err());fs::write(gd.join("gitdir"),back).unwrap();
+  put(&common.join("objects/info/alternates"),b"/outside\n",0o600);assert!(LinkedGitBinding::capture(&w,&gd,&common,&head).is_err());fs::remove_file(common.join("objects/info/alternates")).unwrap();
+  fs::write(common.join("config"),b"[include]\n path = /outside/config\n").unwrap();assert!(LinkedGitBinding::capture(&w,&gd,&common,&head).is_err());
+  assert!(LinkedGitBinding::exact(&w,&head).is_err());assert_eq!(FixedTask::GitStatus.tool(),"git");assert_eq!(FixedTask::GitStatus.cwd(),".");
  }
  #[test]fn exact_source_and_dependency_checkpoint(){
   let(_f,_work,root,lock,m)=fixture();let raw=m.canonical_bytes().unwrap();let checked=CheckpointManifest::from_exact_bytes(&raw,&m.digest().unwrap()).unwrap().lock_and_verify(&lock).unwrap();
