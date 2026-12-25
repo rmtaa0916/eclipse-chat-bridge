@@ -579,7 +579,6 @@ impl ProfileRunner{
         let now=unix_now()?;let fp=bound_fingerprint(reviewed,native_hash,recipe_digest,scope)?;
         if !valid_id(grant_id)||reviewed.profile_digest!=self.digest||expires_at<=now||expires_at-now>MAX_TTL{return Err(Error::InvalidRequest)}
         self.checked_profile()?;self.profile.tool_pin(&reviewed.tool)?;
-        let production=external.is_some()&&scope.is_some()&&recipe_digest.is_some();
         let cwd=match external{Some(c)=>{exact_cwd(&c,&c)?;c},None=>self.cwd_pin(&reviewed.cwd)?};drop(cwd);
         let payload=serde_json::to_string(reviewed).map_err(|_|Error::Storage)?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -718,6 +717,7 @@ impl ProfileRunner{
         let (tool,pin)=self.profile.tool_pin(&request.tool)?;
         let sealed=native_hash.map(|expected|seal_native_image(tool,&pin,expected)).transpose()?;
         let exec=sealed.as_ref().unwrap_or(&pin);
+        let production=external.is_some()&&scope.is_some()&&recipe_digest.is_some();
         let cwd=match external{Some(c)=>{exact_cwd(&c,&c)?;c},None=>self.cwd_pin(&request.cwd)?};
         let now=unix_now()?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
