@@ -1,0 +1,25 @@
+name: Owner managed registered transport upgrade helper staging
+on:
+  push:
+    branches: [experiment/managed-registered-transport-upgrade-helper-20261225]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Guarded owner-local managed transport installer regression tests
+        run: |
+          rustc --version
+          rustc --edition=2024 -D warnings --test rust-experiment/tools/https_managed_transport_upgrade.rs -o /tmp/https-managed-upgrade-test
+          /tmp/https-managed-upgrade-test --test-threads=1
+          rustc --edition=2024 -D warnings -O rust-experiment/tools/https_managed_transport_upgrade.rs -o /tmp/https-managed-upgrade
+          sha256sum rust-experiment/tools/https_managed_transport_upgrade.rs
