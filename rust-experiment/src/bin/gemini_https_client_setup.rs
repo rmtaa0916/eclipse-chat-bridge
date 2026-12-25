@@ -213,7 +213,7 @@ fn mcp_tool(root:&Path,name:&str,args:Value)->Res<Value>{
         "eclipse_https_ack"=>{
             let x:AckArgs=serde_json::from_value(args).map_err(|_|"invalid delivery ACK arguments")?;
             if !safe_id(&x.request_id){return Err("invalid ACK request identity".into())}
-            let b=available(root)?;let id=x.request_id;
+            let b=available(root,2)?;let id=x.request_id;
             let prefix=format!("{id}-");
             let attempt=x.response_filename.strip_prefix(&prefix).and_then(|s|s.strip_suffix("-response.json")).ok_or("exact response filename required")?;
             if attempt!="submit"&& !attempt.strip_prefix("status-").is_some_and(|n|!n.is_empty()&&n.bytes().all(|b|b.is_ascii_digit())){return Err("response is not an exact submit/status receipt".into())}
