@@ -1,0 +1,21 @@
+name: Native helper owner repair proof
+on:
+  push:
+    branches: [experiment/native-helper-repair-signer-20261225]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: |
+          cargo test --locked --lib exact_generation_artifact_repair_preserves_original_scope
+          cargo check --locked --bin native_helper_artifact_repair
