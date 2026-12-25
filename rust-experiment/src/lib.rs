@@ -181,3 +181,5 @@ pub mod provider_credential_scope;
 pub(crate) mod reviewed_tool_execution;
 
 pub(crate) mod trusted_git_index;
+
+pub(crate) mod clasp_content;

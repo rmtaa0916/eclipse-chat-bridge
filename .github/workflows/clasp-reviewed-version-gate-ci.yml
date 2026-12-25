@@ -1,0 +1,32 @@
+name: Reviewed CLASP immutable version checks
+on:
+  push:
+    branches: [experiment/clasp-reviewed-version-gate-20261225]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Exact content snapshot and reviewed CLI response
+        working-directory: rust-experiment
+        run: cargo test --locked --lib clasp_content::tests -- --nocapture
+      - name: Existing trusted shared gate and adapters
+        working-directory: rust-experiment
+        run: |
+          cargo test --locked --lib trusted_reviewed_tool_real_git_same_global_gate
+          cargo test --locked --lib capability_tool_adapters::tests
+          cargo test --locked --lib provider_credential_scope::tests
+          cargo check --locked --bin production_bridge --bin production_bridge_visual --bin production_background_worker

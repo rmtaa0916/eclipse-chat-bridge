@@ -708,8 +708,8 @@ impl ProfileRunner{
     /// Fixed local read-only checks for a trusted owner tool proposal; no
     /// arbitrary argv, no output publication. No external mutation here.
     pub(crate) fn reviewed_tool_preflight(&self,cwd:&File,kind:crate::reviewed_tool_execution::PreflightKind,env:&std::collections::BTreeMap<String,String>)->Result<String>{
-      self.checked_profile()?;let (alias,args)=kind.command();let (tool,pin)=self.profile.tool_pin(alias)?;
-      let request=ToolRequest{id:"local-reviewed-preflight".into(),profile_digest:self.digest.clone(),tool:alias.into(),args,cwd:".".into(),timeout_seconds:15};
+      self.checked_profile()?;let timeout_seconds=kind.timeout_seconds();let (alias,args)=kind.command();let (tool,pin)=self.profile.tool_pin(alias)?;
+      let request=ToolRequest{id:"local-reviewed-preflight".into(),profile_digest:self.digest.clone(),tool:alias.into(),args,cwd:".".into(),timeout_seconds};
       let fp=request.fingerprint()?;let receipt=supervise_env(&self.profile,tool,&pin,cwd,&request,&fp,None,Some(env));
       if receipt.stop!=Stop::Completed||receipt.exit_code!=Some(0)||receipt.truncated||receipt.redacted||receipt.cleanup_incomplete{return Err(Error::Changed)}Ok(receipt.stdout.trim().to_owned())
     }
