@@ -806,6 +806,36 @@ pub fn v3_retirement_callback_sha(path:&Path)->Result<String>{
  if path.file_name().and_then(|n|n.to_str())!=Some("github_production_v3"){return Err(Error::Scope)}
  let (digest,_)=pinned_release_file(path,128*1024*1024,false)?;Ok(digest)
 }
+
+ /// Spawn only the pinned V3 quarantine-retirement entry point, retaining
+ /// the three already-held authoritative flock descriptions across exec.
+ /// The exact V3 child must set CLOEXEC and hold these descriptions until
+ /// exit. Even parent death cannot release the core execution fence early.
+ pub fn spawn_v3_retirement_callback(drain:&crate::production_drain::DrainGuard,interlock:&crate::production_interlock::Interlock,
+  binary:&Path,binary_sha:&str,config:&Path,outer:&str,comment:&str,witness:&Path,evidence_sha:&str)->Result<std::process::Child>{
+  use std::{os::unix::{io::AsRawFd,process::CommandExt},process::{Command,Stdio}};
+  drain.assert_fence_intact().map_err(|_|Error::Scope)?;interlock.assert_production_intact().map_err(|_|Error::Scope)?;
+  if v3_retirement_callback_sha(binary)?!=binary_sha||!crate::protocol::valid_id(outer)||comment.is_empty()||comment.len()>20||!comment.bytes().all(|b|b.is_ascii_digit())||
+     !config.is_absolute()||!witness.is_absolute()||evidence_sha.len()!=64||!evidence_sha.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Scope)}
+  let legacy=drain.clone_v3_retirement_lock().map_err(|_|Error::Scope)?;
+  let(supervisor,watcher)=interlock.clone_v3_retirement_locks().map_err(|_|Error::Scope)?;
+  let fds=[legacy.as_raw_fd(),supervisor.as_raw_fd(),watcher.as_raw_fd()];
+  if fds.iter().any(|fd|*fd<3)||fds[0]==fds[1]||fds[0]==fds[2]||fds[1]==fds[2]{return Err(Error::Scope)}
+  for fd in fds{if unsafe{libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}!=0{return Err(Error::Scope)}}
+  let parent=unsafe{libc::getpid()};
+  let mut command=Command::new(binary);
+  command.arg("retire-outer-under-core-guard").arg(config).arg(outer).arg(comment).arg(witness).arg(evidence_sha)
+   .env("ECLIPSE_V3_CORE_GUARD_FDS",format!("{},{},{}",fds[0],fds[1],fds[2])).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+  // No arbitrary child code: exact executable digest and fixed command
+  // above. Descriptor flag changes happen only in this child process.
+  unsafe{command.pre_exec(move||{
+   if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL,0,0,0)!=0{return Err(std::io::Error::last_os_error())}
+   if libc::getppid()!=parent{return Err(std::io::Error::from_raw_os_error(libc::ECHILD))}
+   for fd in fds{if libc::fcntl(fd,libc::F_SETFD,0)!=0{return Err(std::io::Error::last_os_error())}}
+   Ok(())
+  });}
+  command.spawn().map_err(|_|Error::Storage)
+ }
 fn launcher_binary(launcher:&[u8])->Result<PathBuf>{
  let script=std::str::from_utf8(launcher).map_err(|_|Error::Scope)?;
  let mut names=script.lines().filter_map(|line|line.strip_prefix("B="));
