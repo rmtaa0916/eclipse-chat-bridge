@@ -1,0 +1,27 @@
+name: Owner profile rotation release check
+on:
+  push:
+    branches: [experiment/profile-rotation-release-check-20261225]
+    paths: ['.github/workflows/profile-rotation-release-check.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1e426543d1f33e0d24f9c628e1546bcab04461a3
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker --bin production_registered_release_check --bin production_registered_enroll --bin https_ingress_client --bin owner_capabilities
+        working-directory: rust-experiment
+      - run: cargo test --locked --bin production_registered_release_check
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib profile_refresh
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib native_reusable_capability_classes_authenticated_admission_and_gate
+        working-directory: rust-experiment
