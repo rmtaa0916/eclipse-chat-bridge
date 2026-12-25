@@ -108,6 +108,9 @@ pub struct Interlock{
  supervisor:File,watcher:File,
 }
 impl Interlock{
+ /// Retain existing audited lock descriptions only for the exact
+ /// retirement callback. No new locks or generic child authority.
+ pub(crate) fn clone_v3_retirement_locks(&self)->Result<(File,File)>{self.assert_production_intact()?;Ok((self.supervisor.try_clone().map_err(|_|Error::Storage)?,self.watcher.try_clone().map_err(|_|Error::Storage)?))}
  /// Acquire in Python's supervisor->watcher ordering; no blocking wait.
  /// The verifier is trusted local process/queue inspection, not a remote
  /// callback. It must scan current process identities and confirm disabled
