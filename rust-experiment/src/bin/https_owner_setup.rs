@@ -19,6 +19,47 @@ fn run()->Result<(),String>{
   Ok(format!("{:x}",hash.finalize()))
  }
  let a:Vec<String>=std::env::args().skip(1).collect();
+ // Separate registered-only setup inherits only exact existing local auth and
+ // cloudflared integrity pin. It NEVER reuses or resets previous discovery state.
+ if a.first().is_some_and(|v|v=="prepare-registered-only"){
+  if !(a.len()==11||a.len()==13)||!io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("prepare-registered-only NEW_STATE ROUTES ROOT_POLICY PROFILE_PARENT OLD_DISCOVERY_CONFIG NEW_DOC TRANSPORT_HOURS STANDING_HOURS PROVIDER CLIENT_PUBLIC_HEX [PROVIDER CLIENT_PUBLIC_HEX]".into())}
+  let state=Path::new(&a[1]);tunnel_discovery_state::private_dir(state).map_err(|_|"Private setup state refused")?;
+  let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Existing routes refused")?;
+  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Existing root policy refused")?;
+  let profiles=Path::new(&a[4]);let registry=RegisteredRegistry::load(&profiles.join("registered-recipes.json"),&routes,&policy).map_err(|_|"Existing registry unavailable or expired; no scope renewal")?;
+  let original=tunnel_discovery_state::read_private(Path::new(&a[5]),8192).map_err(|_|"Old discovery config refused")?;
+  let original:serde_json::Value=serde_json::from_slice(&original).map_err(|_|"Old discovery config refused")?;
+  let old_doc=original["discovery_doc"].as_str().ok_or("Existing discovery document unavailable")?;
+  let doc=&a[6];let denied=[routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)];
+  if doc==old_doc||doc.is_empty()||doc.len()>128||!doc.bytes().all(|v|v.is_ascii_alphanumeric()||v==b'-'||v==b'_')||denied.contains(&doc.as_str()){return Err("A distinct owner-authorized discovery Doc is required; no old state re-pin or reset".into())}
+  if original["denied_production_docs"]!=serde_json::json!(denied){return Err("Prior discovery routes do not match exact production routes".into())}
+  let auth_dir=Path::new(original["auth_dir"].as_str().ok_or("Existing auth path missing")?);tunnel_discovery_state::private_dir(auth_dir).map_err(|_|"Existing private auth refused")?;
+  let cloudflared=Path::new(original["cloudflared"].as_str().ok_or("Prior cloudflared path missing")?);let hash=digest(cloudflared)?;
+  if original["cloudflared_sha256"].as_str()!=Some(&hash){return Err("Existing cloudflared pin differs; no reinstall or route change".into())}
+  let hours=a[7].parse().map_err(|_|"Transport hours invalid")?;let standing=a[8].parse().map_err(|_|"Renewal standing hours invalid")?;
+  if !(1..=168).contains(&hours)||!(1..=2160).contains(&standing){return Err("Exact transport/renewal duration refused".into())}
+  let clients=a[9..].chunks_exact(2).map(|v|(v[0].clone(),v[1].clone())).collect::<Vec<_>>();
+  let ingress_root=state.join("rust-https-ingress-owner");let discovery_state=state.join("discovery-state");let config=state.join("discovery.json");let public_path=state.join("public-setup.json");
+  if [&ingress_root,&discovery_state,&config,&public_path].iter().any(|p|p.exists()){return Err("Partial or existing restricted setup; no overwrite or new keys. Review exact setup locally.".into())}
+  println!("Separate REGISTERED-ONLY encrypted transport, new discovery identity, unchanged existing registered authority. Review the following exact local enrollment and transport-only renewal. No tunnel or live worker change.");
+  let setup=Ingress::enroll_registered_only(&ingress_root,&routes,&policy,&registry,profiles,&clients,hours).map_err(|e|format!("Registered-only enrollment refused: {e:?}"))?;
+  let ingress=Ingress::open(&ingress_root,&routes,&policy).map_err(|_|"Restricted ingress refused")?;
+  if setup!=ingress.registered_only_public_setup().map_err(|_|"Exact setup readback refused")?{return Err("Exact setup differs".into())}
+  let renewal=ingress.enable_transport_renewal(Path::new(&a[2]),Path::new(&a[3]),standing).map_err(|e|format!("Transport-only renewal refused: {e:?}"))?;
+  let cert=&renewal["transport_renewal"];let bound=https_ingress::bind_transport_renewal(&setup,cert).map_err(|_|"Public signed renewal binding refused")?;
+  let public=setup["server_public_key"].as_str().ok_or("Server pin missing")?;
+  let pin=PublisherState::initialize(&discovery_state,doc,public).map_err(|e|format!("New discovery state refused: {e:?}"))?;
+  let bytes=serde_json::to_vec(&serde_json::json!({"schema":1,"state_dir":discovery_state,"discovery_doc":doc,"denied_production_docs":denied,"auth_dir":auth_dir,"server_public_key":public,"cloudflared":cloudflared,"cloudflared_sha256":hash})).map_err(|_|"New discovery config refused")?;
+  let public_report=serde_json::to_vec(&serde_json::json!({"transport_mode":"registered-only","discovery_owner_public_key":pin,"setup":bound,"renewal_status":renewal})).map_err(|_|"Public setup encoding refused")?;
+  for(p,v)in [(&config,&bytes),(&public_path,&public_report)]{
+   let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p).map_err(|_|"Private setup file refused")?;
+   f.write_all(v).and_then(|_|f.sync_all()).map_err(|_|"Private setup write refused")?;
+  }
+  File::open(state).and_then(|f|f.sync_all()).map_err(|_|"Private state sync refused")?;
+  println!("REGISTERED_ONLY_SETUP=PASS\nPublic setup descriptor: {}\nOriginal registry expiry remains Unix {}. Existing worker and old discovery untouched.",std::str::from_utf8(&public_report).map_err(|_|"Public report refused")?,registry.https_expiry());
+  return Ok(())
+ }
+
  if !(a.len()==10||a.len()==12)||a[0]!="prepare"||!io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("prepare STATE ROUTES ROOT_POLICY PROFILE_PARENT AUTH_DIR DISCOVERY_DOC CLOUDFLARED PROVIDER CLIENT_PUBLIC_HEX [PROVIDER CLIENT_PUBLIC_HEX]".into())}
  let state=Path::new(&a[1]);tunnel_discovery_state::private_dir(state).map_err(|_|"Private setup state refused")?;
  let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Existing routes refused")?;
