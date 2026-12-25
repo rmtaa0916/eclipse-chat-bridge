@@ -150,6 +150,8 @@ impl RootPolicy{
   self.roots.iter().filter(|r|r.profile_digests.iter().any(|d|d==profile)&&r.verify().is_ok()).map(|r|r.alias.clone()).collect()
  }
  fn root(&self,alias:&str)->Result<&RootIdentity>{let r=self.roots.iter().find(|r|r.alias==alias).ok_or(Error::Root)?;r.verify()?;Ok(r)}
+ /// Local owner plan input only; no authorization or remote exposure.
+ pub fn owner_scope_root_metadata(&self,alias:&str)->Result<(PathBuf,u64,u64,Vec<String>)>{let root=self.root(alias)?;Ok((root.path.clone(),root.device,root.inode,root.profile_digests.clone()))}
  pub(crate) fn capability_native_root_identity(&self,alias:&str)->Result<(u64,u64)>{let root=self.root(alias)?;Ok((root.device,root.inode))}
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct RequestFile{schema_version:u32,provider:String,doc_id:String,grant_id:String,root_alias:String,profile_digest:Option<String>,issued_at:u64,expires_at:u64,request_json:String,#[serde(default)]registered_registry_digest:Option<String>}
