@@ -124,7 +124,9 @@ fn action(root:&NativeRoot,a:&Action)->Result<serde_json::Value,FsError>{
 #[derive(Debug,Default,Serialize)]
 pub struct DrainReport{pub scanned:usize,pub published:usize,pub existing:usize,pub refused:usize,pub held:usize,pub limit_reached:bool,pub acknowledged:usize,pub retired_records:usize,pub ack_held:usize}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
-pub struct ExpiredReadReview{pub request_id:String,pub envelope_sha256:String,pub grant_digest:String,pub expires_at:u64,pub checked_at:u64}
+pub struct ExpiredReadReview{pub request_id:String,pub envelope_sha256:String,pub grant_digest:String,pub expires_at:u64,pub checked_at:u64,pub link:Option<ExpiredLinkWitness>}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct ExpiredLinkWitness{pub device:u64,pub inode:u64,pub uid:u32,pub mode:u32,pub links:u64,pub size:u64,pub mtime:i64,pub mtime_nsec:i64,pub ctime:i64,pub ctime_nsec:i64,pub link_target_sha256:String}
 pub struct Adapter{policy:OwnerPolicy,policy_digest:String,journal:NativeRoot,ipc:NativeRoot,receipt_key:Ed25519KeyPair}
 impl Adapter{
     pub fn load(policy_path:&Path,expected_policy_digest:&str,key_path:&Path)->Result<Self,Error>{
@@ -195,10 +197,24 @@ impl Adapter{
     /// Read-only preview for the exact expired original NativeRead envelope.
     /// No action is issued. The caller is a separate owner-local maintenance
     /// executable holding the existing native-exclusive supervisor lock.
-    fn expired_read_candidate(&self,id:&str,envelope_sha:&str,at:u64)->Result<(SignedGrant,String,String,String),Error>{
+    fn expired_link_witness(&self,envelope_sha:&str)->Result<ExpiredLinkWitness,Error>{
+        use std::os::unix::ffi::OsStrExt;
+        if !wire::hex_valid(envelope_sha,32){return Err(Error::Scope)}
+        self.policy.ipc.open_private()?;
+        let p=self.policy.ipc.physical.join(format!("request-{envelope_sha}.json"));
+        let a=fs::symlink_metadata(&p).map_err(|_|Error::Held)?;
+        let fingerprint=|m:&fs::Metadata|(m.dev(),m.ino(),m.uid(),m.mode(),m.nlink(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+        if !a.file_type().is_symlink()||a.uid()!=self.policy.ipc.uid||a.dev()!=self.policy.ipc.dev||a.nlink()!=1||a.len()==0||a.len()>4096{return Err(Error::Held)}
+        // readlink reads only the symlink payload. Never open or resolve its target.
+        let t=fs::read_link(&p).map_err(|_|Error::Held)?;
+        if t.as_os_str().as_bytes().len() as u64!=a.len()||fingerprint(&a)!=fingerprint(&fs::symlink_metadata(&p).map_err(|_|Error::Held)?){return Err(Error::Held)}
+        self.policy.ipc.open_private()?;
+        Ok(ExpiredLinkWitness{device:a.dev(),inode:a.ino(),uid:a.uid(),mode:a.mode(),links:a.nlink(),size:a.len(),mtime:a.mtime(),mtime_nsec:a.mtime_nsec(),ctime:a.ctime(),ctime_nsec:a.ctime_nsec(),link_target_sha256:wire::hash(t.as_os_str().as_bytes())})
+    }
+    fn expired_read_candidate(&self,id:&str,envelope_sha:&str,at:u64,linked_raw:Option<&[u8]>)->Result<(SignedGrant,String,String,String),Error>{
         if !wire::valid_id(id,128)||!wire::hex_valid(envelope_sha,32){return Err(Error::Scope)}
         let entry=format!("request-{envelope_sha}.json");
-        let raw=self.ipc.read_text(&entry,wire::MAX_ENVELOPE).map_err(|_|Error::Held)?;
+        let raw=match linked_raw{Some(raw)=>{self.expired_link_witness(envelope_sha)?;if raw.len()>wire::MAX_ENVELOPE{return Err(Error::Scope)}raw.to_vec()},None=>self.ipc.read_text(&entry,wire::MAX_ENVELOPE).map_err(|_|Error::Held)?};
         if wire::hash(&raw)!=envelope_sha{return Err(Error::Signature)}
         let signed:SignedGrant=serde_json::from_slice(&raw).map_err(|_|Error::Scope)?;
         if serde_json::to_vec(&signed).map_err(|_|Error::Scope)?!=raw||!signed.verify(&self.policy.issuer_public_key){return Err(Error::Signature)}
@@ -217,16 +233,32 @@ impl Adapter{
         Ok((signed,req,grant,receipt))
     }
     pub fn preview_expired_read(&self,id:&str,envelope_sha:&str)->Result<ExpiredReadReview,Error>{
-        let at=now()?;let (signed,_,_,_)=self.expired_read_candidate(id,envelope_sha,at)?;
-        Ok(ExpiredReadReview{request_id:id.into(),envelope_sha256:envelope_sha.into(),grant_digest:signed.grant.digest().ok_or(Error::Scope)?,expires_at:signed.grant.expires_at,checked_at:at})
+        let at=now()?;let (signed,_,_,_)=self.expired_read_candidate(id,envelope_sha,at,None)?;
+        Ok(ExpiredReadReview{request_id:id.into(),envelope_sha256:envelope_sha.into(),grant_digest:signed.grant.digest().ok_or(Error::Scope)?,expires_at:signed.grant.expires_at,checked_at:at,link:None})
     }
     /// A single owner-reviewed exact terminal non-execution receipt. Never
     /// calls dispatch(), target-root opening, or action(). Existing claims,
     /// receipts, response or ACK cause refusal; partial dual-claim writes
     /// remain held, never removed/replayed. Normal signed ACK retirement applies.
     pub fn retire_expired_read_without_execution(&self,review:&ExpiredReadReview)->Result<SignedReceipt,Error>{
+        self.retire_reviewed_expired_read(review,None)
+    }
+    /// Only an exact authenticated original grant from the owner's durable
+    /// dispatcher record, not symlink target bytes. No action and no link mutation.
+    pub fn preview_expired_linked_read(&self,id:&str,envelope_sha:&str,raw:&[u8])->Result<ExpiredReadReview,Error>{
+        let at=now()?;let link=self.expired_link_witness(envelope_sha)?;
+        let (signed,_,_,_)=self.expired_read_candidate(id,envelope_sha,at,Some(raw))?;
+        if self.expired_link_witness(envelope_sha)?!=link{return Err(Error::Held)}
+        Ok(ExpiredReadReview{request_id:id.into(),envelope_sha256:envelope_sha.into(),grant_digest:signed.grant.digest().ok_or(Error::Scope)?,expires_at:signed.grant.expires_at,checked_at:at,link:Some(link)})
+    }
+    pub fn retire_expired_linked_read_without_execution(&self,review:&ExpiredReadReview,raw:&[u8])->Result<SignedReceipt,Error>{
+        self.retire_reviewed_expired_read(review,Some(raw))
+    }
+    fn retire_reviewed_expired_read(&self,review:&ExpiredReadReview,raw:Option<&[u8]>)->Result<SignedReceipt,Error>{
         let at=now()?;if at<review.checked_at{return Err(Error::Expired)}
-        let (signed,req,grant,receipt_name)=self.expired_read_candidate(&review.request_id,&review.envelope_sha256,at)?;
+        match (raw,&review.link){(Some(_),Some(link)) if self.expired_link_witness(&review.envelope_sha256)?==*link=>{},(None,None)=>{},_=>return Err(Error::Held)}
+        let (signed,req,grant,receipt_name)=self.expired_read_candidate(&review.request_id,&review.envelope_sha256,at,raw)?;
+        if let Some(link)=&review.link{if self.expired_link_witness(&review.envelope_sha256)?!=*link{return Err(Error::Held)}}
         let g=&signed.grant;let digest=g.digest().ok_or(Error::Scope)?;
         if digest!=review.grant_digest||g.expires_at!=review.expires_at{return Err(Error::Held)}
         let claim=claim_bytes(&digest,&g.request_id,&g.grant_id)?;
@@ -425,5 +457,20 @@ impl Adapter{
   let fresh=make("fresh-read",read(),false);let h4=post(&fresh);assert!(a.preview_expired_read("fresh-read",&h4).is_err());
   let content="no action";let write=make("expired-write",Action::NativeCreateNew{relative:"must-not-exist.txt".into(),text:content.into(),content_sha256:wire::hash(content.as_bytes())},true);let h5=post(&write);assert!(a.preview_expired_read("expired-write",&h5).is_err());
   assert_eq!(fs::read_dir(&target).unwrap().count(),0);
+  let linked=make("expired-linked",read(),true);let raw=serde_json::to_vec(&linked).unwrap();let h=wire::hash(&raw);
+  let path=ipc.join(format!("request-{h}.json"));
+  std::os::unix::fs::symlink("/nonexistent-never-follow", &path).unwrap();
+  assert!(a.preview_expired_read("expired-linked",&h).is_err());
+  assert!(a.preview_expired_linked_read("expired-linked",&h,b"tamper").is_err());
+  let review=a.preview_expired_linked_read("expired-linked",&h,&raw).unwrap();
+  assert!(a.retire_expired_read_without_execution(&review).is_err());
+  let result=a.retire_expired_linked_read_without_execution(&review,&raw).unwrap();
+  assert!(result.verify_for(&policy.receipt_public_key,&linked.grant));assert_eq!(result.receipt.code,"EXPIRED_BEFORE_EXECUTION");
+  assert!(fs::symlink_metadata(&path).unwrap().file_type().is_symlink());assert_eq!(fs::read_link(&path).unwrap(),PathBuf::from("/nonexistent-never-follow"));
+  assert!(a.retire_expired_linked_read_without_execution(&review,&raw).is_err());
+  let changed=make("expired-link-changed",read(),true);let raw=serde_json::to_vec(&changed).unwrap();let h=wire::hash(&raw);let path=ipc.join(format!("request-{h}.json"));
+  std::os::unix::fs::symlink("/not-followed-a",&path).unwrap();let review=a.preview_expired_linked_read("expired-link-changed",&h,&raw).unwrap();
+  fs::remove_file(&path).unwrap();std::os::unix::fs::symlink("/not-followed-b",&path).unwrap();
+  assert!(a.retire_expired_linked_read_without_execution(&review,&raw).is_err());
  }
 }
