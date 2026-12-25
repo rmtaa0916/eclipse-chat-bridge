@@ -706,6 +706,39 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51710017519",
       "result": "Separate signed renewal/discovery supervisor native CI green. Exact public HTTPS origin, fresh ingress challenge, independent local key, dedicated private Docs CAS publication, antirollback generation, bounded child/retry/trial. No live activation."
+    },
+    {
+      "id": "evidence:https-shared-adapter-native-combined",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51710939745",
+      "result": "Exact c17f169bd79538d471b8b7fb2292cdcf308dd204 core candidate. Both Ubuntu ARM64 and x86-64 native full Rust tests including 404 library tests passed (4 ignored), real TCP signed submit→existing exact registered queue/global one-use→actual Git→verified signed status; duplicate byte-identical receipt, Docs same-ID fallback existing publication only, uncertainty reconciliation and owner key revoke. Both worker, ingress, supervisor and owner setup builds. Synthetic private test authority, not actual production interlock/Docs/tunnel deployment."
+    },
+    {
+      "id": "evidence:https-shared-adapter-full-gate",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51710939855",
+      "result": "Exact combined c17f169b full production verification: six lanes and final gate pass, 404 library tests (4 ignored) and integration tests; bounded sanitizer fuzz 3,576,344 parser inputs, no failure, 120s fuzz within 326.73s total; Kani bounded model, Verus pure spec, Miri model, Proptest/Loom passed. No proof of exactly-once external execution."
+    },
+    {
+      "id": "evidence:https-adapter-owner-preparation",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51711426130",
+      "result": "Owner preparation helper 053766f2bfee7e8ad68fe81adc83e5694414075a source SHA256 c3ecd3f68d71d3e0160ec0768da6b2f671708f0a07e9f4964636dd2ce2136e48; pins 07b809dff0bcf1be482eac5f234f835bc93aad57 with only public-report owner setup improvement vs tested core. Both native helper architectures 2/2 and owner setup build passed. Owner reported HTTPS_ADAPTER_PREPARED on actual tablet with fresh exact client key and existing registry cap. No actual worker/transport activation or Docs write at preparation."
+    },
+    {
+      "id": "evidence:https-adapter-activation-helper",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51711565050",
+      "result": "Staged exact owner helper 313433fcee806f80dcce483684177779fdd57e30 SHA256 8028a457ff72745132d29e99757f8b121b59bd89507f9edb7e32b1f6249045ad, exact launcher transition 1/1 and build both arch. Explicit reconsent, exact prior/staged owner700 binary hashes, existing registry preflight, idle lock/drain/atomic backup, separate transport session with fresh supervisor consent. No automatic rollback or unrelated tunnel stop."
+    },
+    {
+      "id": "component:https-offline-client",
+      "type": "component",
+      "risk": "high",
+      "paths": [
+        "rust-experiment/src/bin/https_ingress_client.rs"
+      ],
+      "result": "Offline client helper: fresh exact scope signer, signed receipt verification, exact-ID fallback planner and pinned monotonic discovery verifier. No networking or egress authorization. Free CI artifact staged."
     }
   ],
   "edges": [
@@ -1348,6 +1381,31 @@
       "source": "evidence:tunnel-discovery-native",
       "target": "component:shared-https-adapter",
       "type": "supports"
+    },
+    {
+      "source": "evidence:https-shared-adapter-native-combined",
+      "target": "component:shared-https-adapter",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-shared-adapter-full-gate",
+      "target": "component:shared-https-adapter",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-adapter-owner-preparation",
+      "target": "component:shared-https-adapter",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-adapter-activation-helper",
+      "target": "component:shared-https-adapter",
+      "type": "supports"
+    },
+    {
+      "source": "component:https-offline-client",
+      "target": "component:shared-https-adapter",
+      "type": "affects"
     }
   ]
 }
