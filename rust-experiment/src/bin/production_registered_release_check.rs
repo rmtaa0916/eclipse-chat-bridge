@@ -155,6 +155,29 @@ if file.parent()!=Some(stage)||lock.parent()!=Some(stage)||bindings.len()!=6||ta
 #[cfg(target_os="linux")]
 const NATIVE_RECEIPT_FIELDS:&[&str]=&["old_deployment","new_deployment","old_config_path","old_config_sha256","new_config_path","new_config_sha256","candidate_binary_path","candidate_binary_sha256","activation_commit_path","native_pending_path","old_run_sha256","new_run_sha256","worker_lock_path","worker_lock_dev","worker_lock_ino","managed_old_launcher_sha256"];
 #[cfg(target_os="linux")]
+fn verify_prior_native_helper_proof(signed:&serde_json::Value,commit:&serde_json::Value,approval:&serde_json::Value,managed:&serde_json::Value,pin:&str)->Result<(),String>{
+ use ring::signature::{UnparsedPublicKey,ED25519};use sha2::{Digest,Sha256};
+ let hash=|v:&serde_json::Value|serde_json::to_vec(v).map(|b|format!("{:x}",Sha256::digest(b))).map_err(|_|"Prior proof encoding refused");
+ fn decode<const N:usize>(s:&str)->Result<[u8;N],String>{if s.len()!=2*N||!s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err("Prior proof hex refused".into())}let mut a=[0u8;N];for(i,x)in a.iter_mut().enumerate(){*x=u8::from_str_radix(&s[i*2..i*2+2],16).map_err(|_|"Prior proof hex refused")?;}Ok(a)}
+ const KEYS:&[&str]=&["schema_version","reason","original_commit_sha256","original_approval_sha256","original_review_sha256","generation_manifest_sha256","prior_scope_digest","new_scope_digest","server_public_key","v3_plan_sha256","native_plan_sha256","native_pending_sha256","native_deployment","new_run_sha256","original_helper_sha256","backup_helper_sha256","new_helper_sha256","managed_recovery_sha256","approved_at","expires_at","owner_review_sha256","committed_at"];
+ if signed.as_object().is_none_or(|v|v.len()!=2){return Err("Prior native helper repair envelope malformed".into())}
+ let b=&signed["body"];let mut plan=b.as_object().ok_or("Prior native helper repair body malformed")?.clone();
+ if plan.len()!=KEYS.len()||KEYS.iter().any(|k|!plan.contains_key(*k))||b["schema_version"]!=1||b["reason"]!="native_preflight_config_argument"{return Err("Prior native helper repair schema refused".into())}
+ eclipse_bridge_rust_experiment::https_ingress::verify_generation_activation_commit(commit,approval,pin).map_err(|_|"Prior activation signature refused")?;
+ eclipse_bridge_rust_experiment::https_ingress::verify_generation_artifact_repair(managed,commit,approval,pin).map_err(|_|"Prior managed repair signature refused")?;
+ let original=&commit["body"];
+ if b["original_commit_sha256"]!=hash(commit)?||b["original_approval_sha256"]!=hash(approval)?||b["managed_recovery_sha256"]!=hash(managed)?||b["server_public_key"]!=pin{return Err("Prior native helper repair signature binding differs".into())}
+ for(k,v)in [("original_review_sha256","review_sha256"),("generation_manifest_sha256","generation_manifest_sha256"),("prior_scope_digest","prior_scope_digest"),("new_scope_digest","new_scope_digest"),("v3_plan_sha256","v3_plan_sha256")]{if b[k]!=original[v]{return Err("Prior helper repair differs from original activation".into())}}
+ for k in KEYS.iter().filter(|k|!matches!(**k,"schema_version"|"reason"|"approved_at"|"expires_at"|"committed_at")){decode::<32>(b[*k].as_str().ok_or("Prior repair hex missing")?)?;}
+ if b["original_helper_sha256"]!=b["backup_helper_sha256"]||b["new_helper_sha256"]==b["original_helper_sha256"]{return Err("Prior helper repair identity differs".into())}
+ let a=b["approved_at"].as_u64().ok_or("Prior repair approved time missing")?;let e=b["expires_at"].as_u64().ok_or("Prior repair expiry missing")?;let t=b["committed_at"].as_u64().ok_or("Prior repair commit time missing")?;
+ let now=eclipse_bridge_rust_experiment::approved_runner::unix_now().map_err(|_|"Clock unavailable")?;
+ if a<managed["body"]["committed_at"].as_u64().ok_or("Prior managed repair commit missing")?||e<=a||e-a>300||t<a||t>e||t>now{return Err("Prior repair historical review window refused".into())}
+ plan.remove("owner_review_sha256");plan.remove("committed_at");if b["owner_review_sha256"]!=hash(&serde_json::Value::Object(plan))?{return Err("Prior repair owner-review digest differs".into())}
+ let raw=serde_json::to_string(b).map_err(|_|"Prior repair signature encoding refused")?;let msg=format!("ECLIPSE_NATIVE_HELPER_ARTIFACT_REPAIR_V1\n{raw}\n");
+ UnparsedPublicKey::new(&ED25519,decode::<32>(pin)?).verify(msg.as_bytes(),&decode::<64>(signed["signature"].as_str().ok_or("Prior proof signature missing")?)?).map_err(|_|"Prior native helper repair signature refused".into())
+}
+#[cfg(target_os="linux")]
 fn verify_renewal_hold_witness(plan:&serde_json::Value,prior_commit_sha:&str)->Result<(),String>{
  use sha2::{Digest,Sha256};
  let held=plan["retained_delivery_holds"].as_array().ok_or("Exact retained V3 HOLD inventory missing")?;
@@ -201,6 +224,23 @@ mod generation_preview_tests{
   let mut three=recipes.clone();for r in &mut three[2..5]{r.as_object_mut().unwrap().remove("checkpoint");}assert!(validate_successor_checkpoint_bindings(&three,stage).is_err());
   let mut bad=recipes.clone();bad[7]["checkpoint"]["manifest_sha256"]=serde_json::json!("b".repeat(64));assert!(validate_successor_checkpoint_bindings(&bad,stage).is_err());
   let mut dupe=recipes;dupe[7]["checkpoint"]["task"]=serde_json::json!("unit_tests");assert!(validate_successor_checkpoint_bindings(&dupe,stage).is_err());
+ }
+ #[test]fn prior_native_helper_repair_requires_exact_historic_owner_signature(){
+  use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};use sha2::{Digest,Sha256};use serde_json::json;
+  let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();let key=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();
+  let hex=|b:&[u8]|b.iter().map(|x|format!("{x:02x}")).collect::<String>();let pin=hex(key.public_key().as_ref());let n=eclipse_bridge_rust_experiment::approved_runner::unix_now().unwrap();
+  let hash=|v:&serde_json::Value|format!("{:x}",Sha256::digest(serde_json::to_vec(v).unwrap()));
+  let sign=|domain:&str,body:&serde_json::Value|json!({"body":body,"signature":hex(key.sign(format!("{domain}\n{}\n",serde_json::to_string(body).unwrap()).as_bytes()).as_ref())});
+  let old=json!({"schema_version":1,"review_sha256":"a".repeat(64),"generation_manifest_sha256":"b".repeat(64),"prior_scope_digest":"c".repeat(64),"new_scope_digest":"d".repeat(64),"server_public_key":pin,"v3_plan_sha256":"e".repeat(64),"launcher_sha256":"f".repeat(64),"candidate_binary_sha256":"1".repeat(64),"candidate_source_sha":"2".repeat(40),"approved_at":n-30,"expires_at":n+120});
+  let approval=sign("ECLIPSE_GENERATION_OWNER_REVIEW_V1",&old);let mut original=old.clone();for k in ["generation_setup_sha256","ingress_setup_sha256","v3_config_sha256","v3_marker_sha256"]{original[k]="3".repeat(64).into();}original["approval_sha256"]=hash(&approval).into();original["committed_at"]=(n-20).into();
+  let commit=sign("ECLIPSE_GENERATION_ACTIVATION_COMMIT_V1",&original);
+  let mut managed_body=json!({"schema_version":1,"reason":"activation_review_size_bound","original_commit_sha256":hash(&commit),"original_approval_sha256":hash(&approval),"original_review_sha256":old["review_sha256"],"generation_manifest_sha256":old["generation_manifest_sha256"],"ingress_setup_sha256":original["ingress_setup_sha256"],"prior_scope_digest":old["prior_scope_digest"],"new_scope_digest":old["new_scope_digest"],"server_public_key":pin,"original_launcher_sha256":old["launcher_sha256"],"original_binary_sha256":old["candidate_binary_sha256"],"original_source_sha":old["candidate_source_sha"],"new_launcher_sha256":"4".repeat(64),"new_binary_sha256":"5".repeat(64),"new_source_sha":"6".repeat(40),"review_bytes":45348,"approved_at":n-10,"expires_at":n+120});
+  managed_body["owner_review_sha256"]=hash(&managed_body).into();managed_body["committed_at"]=(n-9).into();let managed=sign("ECLIPSE_GENERATION_ARTIFACT_REPAIR_V1",&managed_body);
+  let plan=json!({"schema_version":1,"reason":"native_preflight_config_argument","original_commit_sha256":hash(&commit),"original_approval_sha256":hash(&approval),"original_review_sha256":old["review_sha256"],"generation_manifest_sha256":old["generation_manifest_sha256"],"prior_scope_digest":old["prior_scope_digest"],"new_scope_digest":old["new_scope_digest"],"server_public_key":pin,"v3_plan_sha256":old["v3_plan_sha256"],"native_plan_sha256":"7".repeat(64),"native_pending_sha256":"8".repeat(64),"native_deployment":"9".repeat(64),"new_run_sha256":"a".repeat(64),"original_helper_sha256":"b".repeat(64),"backup_helper_sha256":"b".repeat(64),"new_helper_sha256":"c".repeat(64),"managed_recovery_sha256":hash(&managed),"approved_at":n-8,"expires_at":n-1});
+  let finish=|mut body:serde_json::Value|{body["owner_review_sha256"]=hash(&body).into();body["committed_at"]=(n-2).into();sign("ECLIPSE_NATIVE_HELPER_ARTIFACT_REPAIR_V1",&body)};
+  let proof=finish(plan.clone());assert!(verify_prior_native_helper_proof(&proof,&commit,&approval,&managed,&pin).is_ok());
+  let mut tampered=proof;tampered["body"]["new_helper_sha256"]="0".repeat(64).into();assert!(verify_prior_native_helper_proof(&tampered,&commit,&approval,&managed,&pin).is_err());
+  let mut bad=plan;bad["backup_helper_sha256"]="0".repeat(64).into();assert!(verify_prior_native_helper_proof(&finish(bad),&commit,&approval,&managed,&pin).is_err());
  }
  #[test]fn renewal_hold_witness_binds_exact_inventory_and_prior_commit(){
   use sha2::{Digest,Sha256};let prior="a".repeat(64);let held=serde_json::json!([{"id":"synthetic-held","fingerprint":"b".repeat(64),"request_state":"HOLD"}]);let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&held).unwrap()));
@@ -434,8 +474,40 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
   if !generation_safe_path(ipc)||!im.is_dir()||im.mode()&0o777!=0o700||im.dev()!=v[9].parse::<u64>().map_err(|_|"IPC dev invalid")?||im.ino()!=v[10].parse::<u64>().map_err(|_|"IPC ino invalid")?||im.uid()!=unsafe{libc::geteuid()}||policy["ipc"]["physical"]!=v[8]||policy["ipc"]["dev"]!=im.dev()||policy["ipc"]["ino"]!=im.ino()||policy["ipc"]["uid"]!=v[11].parse::<u32>().map_err(|_|"Native IPC uid invalid")?{return Err("Native IPC identity differs from native owner policy".into())}
   Some(json!({"binding_sha256":hash(&binding),"adapter_binary_sha256":v[3],"native_policy_sha256":v[5],"native_owner_policy":policy,"ipc":{"path":v[8],"dev":im.dev(),"ino":im.ino(),"native_uid":v[11].parse::<u32>().map_err(|_|"Native IPC uid invalid")?}}))
  }else{None};
- if binary_hash(Path::new(field("candidate_binary_path")?))?!=field("candidate_binary_sha256")?||binary_hash(&native_release.join("github_v3_release"))?!=field("native_helper_sha256")?{return Err("Native candidate/helper artifact differs".into())}
+ if binary_hash(Path::new(field("candidate_binary_path")?))?!=field("candidate_binary_sha256")?{return Err("Native candidate artifact differs".into())}
+ let prior_native_helper_sha=if renewal_mode{
+  let old_stage=Path::new(&native_input.as_ref().ok_or("Renewal predecessor unavailable")?.current_args[13]).parent().ok_or("Prior helper stage unavailable")?;
+  let read_exact=|path:&Path,cap:usize|->Result<Value,String>{let raw=tunnel_discovery_state::read_private(path,cap).map_err(|_|"Prior signed helper evidence unavailable")?;let value:Value=serde_json::from_slice(&raw).map_err(|_|"Prior signed helper evidence malformed")?;if serde_json::to_vec(&value).map_err(|_|"Prior helper evidence encode refused")?!=raw{return Err("Prior helper evidence not canonical".into())}Ok(value)};
+  let prior_commit=read_exact(&old_stage.join("activation-commit.json"),32*1024)?;let prior_approval=read_exact(&old_stage.join("activation-review.approved.json"),32*1024)?;
+  let prior_review=read_exact(&old_stage.join("activation-review.unapproved.json"),64*1024)?;
+  let prior_v3=&prior_review["v3_plan"];let prior_helper=prior_v3["native_helper_sha256"].as_str().filter(|s|hex(s,64)).ok_or("Prior signed native helper digest unavailable")?;
+  if hash(&serde_json::to_vec(&prior_review).map_err(|_|"Prior review encoding refused")?)!=prior_commit["body"]["review_sha256"].as_str().ok_or("Prior review hash unavailable")?||prior_v3["new_deployment"]!=v3_plan["old_deployment"]||prior_v3["new_run_sha256"]!=v3_plan["old_run_sha256"]||prior_v3["new_config_sha256"]!=v3_plan["old_config_sha256"]{return Err("Prior signed V3 generation differs".into())}
+  let pin=prior_commit["body"]["server_public_key"].as_str().ok_or("Prior signed pin unavailable")?;
+  if pin!=server{return Err("Prior native helper server pin changed".into())}
+  eclipse_bridge_rust_experiment::https_ingress::verify_generation_activation_commit(&prior_commit,&prior_approval,pin).map_err(|_|"Prior native activation signature refused")?;
+  let backup=deployment.join("native-helper.previous-generation");let prior_hash=binary_hash(&backup)?;if native_plan["prior_native_helper_sha256"].as_str()!=Some(prior_hash.as_str()){return Err("Native plan prior helper digest differs from exact backup".into())}
+  let proof_path=old_stage.join("native-helper-artifact-repair.json");
+  if prior_hash!=prior_helper{
+   let proof=read_exact(&proof_path,8192)?;let managed=read_exact(&old_stage.join("generation-artifact-recovery.json"),8192)?;
+   verify_prior_native_helper_proof(&proof,&prior_commit,&prior_approval,&managed,pin)?;
+   let b=&proof["body"];let old_token=field("old_deployment")?;
+   if b["native_deployment"]!=old_token||b["new_run_sha256"]!=prior_v3["new_run_sha256"]||b["original_helper_sha256"]!=prior_helper||b["new_helper_sha256"]!=prior_hash||binary_hash(&native_release.join(format!("deployment-{old_token}/native-helper.prior")))?!=prior_helper{return Err("Prior signed native helper repair artifact mismatch".into())}
+  }else if fs::symlink_metadata(&proof_path).is_ok(){return Err("Prior repair proof exists but prior helper backup is original".into())}
+  let installed=native_release.join("github_v3_release");
+  if is_approve{if binary_hash(&installed)?!=prior_hash||binary_hash(&native_release.join("github_v3_release.next"))?!=field("native_helper_sha256")?{return Err("Renewal requires original installed helper and exact staged candidate".into())}}
+  else if is_commit{if binary_hash(&installed)?!=field("native_helper_sha256")?{return Err("Renewal native helper was not installed under signed approval".into())}}
+  else{return Err("Unexpected native helper renewal stage".into())}
+  Some(prior_hash)
+ }else{if binary_hash(&native_release.join("github_v3_release"))?!=field("native_helper_sha256")?{return Err("Native helper artifact differs".into())}None};
 
+
+ let native_helper_artifacts_unchanged=||->Result<(),String>{
+  let installed=native_release.join("github_v3_release");
+  if let Some(prior_hash)=&prior_native_helper_sha{
+   if binary_hash(&deployment.join("native-helper.previous-generation"))?!=*prior_hash||native_plan["prior_native_helper_sha256"].as_str()!=Some(prior_hash.as_str()){return Err("Prior native helper backup changed".into())}
+   if is_approve{if binary_hash(&installed)?!=*prior_hash||binary_hash(&native_release.join("github_v3_release.next"))?!=field("native_helper_sha256")?{return Err("Native helper changed before owner review".into())}}else if binary_hash(&installed)?!=field("native_helper_sha256")?{return Err("Installed renewal helper differs".into())}
+  }else if binary_hash(&installed)?!=field("native_helper_sha256")?{return Err("Native helper artifact changed".into())}Ok(())
+ };
  let native_ui_review=if cap_mode{
   let ui=Path::new("/data/data/com.termux/files/home/.local/bin/eclipse-rust-ui");
   let old_ui=b"#!/data/data/com.termux/files/usr/bin/bash\nexec proot-distro login debian -- bash /root/.local/state/rust-production-cutover-20261224-1934/bridge-launch.sh\n";
@@ -468,6 +540,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
   Ok(())
  };
  let mut activation_review=json!({"schema_version":1,"generation_review":review,"generation_review_sha256":hash(&rb),"exact_added_recipes":exact_added_recipes,"v3_plan":v3_plan,"v3_plan_sha256":v3_plan_sha});
+ if let Some(sha)=&prior_native_helper_sha{activation_review["prior_native_helper_sha256"]=json!(sha);}
  if let Some(p)=&profile_refresh{activation_review["profile_refresh_receipt_sha256"]=json!(p.receipt_sha256);activation_review["active_profile_parent"]=json!(p.active_parent);activation_review["profile_refresh_review"]=p.receipt.clone();}
  if let Some(chain_sha)=&archive_chain_sha{activation_review["archive_chain_sha256"]=json!(chain_sha);}if let Some(n)=&native_input{activation_review["capability_scope_preview"]=transport.clone();activation_review["capability_policy_sha256"]=json!(n.capability_policy_sha256);let cp=tunnel_discovery_state::read_private(Path::new(&n.capability_policy_path),128*1024).map_err(|_|"Exact owner capability policy unavailable")?;if hash(&cp)!=n.capability_policy_sha256{return Err("Capability file digest changed".into())}activation_review["exact_capability_policy"]=serde_json::from_slice(&cp).map_err(|_|"Capability policy review malformed")?;}
  if let Some(native_binding)=&native_binding_review{activation_review["native_adapter_binding"]=native_binding.clone();}
@@ -482,7 +555,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
   create(&ar_path,&ar,0o600)?;
   println!("Review exact candidate scope below. All listed recipes and any reusable native capability scope require owner approval. Prior expiry, authorizations, history and both existing transports retained. No arbitrary shell grants. Exact managed launcher, V3 plan, new signed scope and manifest are bound below. Successful deterministic guarded activation will switch both existing entry points; any incomplete transition remains blocked.\n{}",serde_json::to_string_pretty(&activation_review).map_err(|_|"Combined review display refused")?);
   if !owner_confirm(&format!("ACTIVATE COLDWATCH GENERATION {review_sha}"))?{return Err("Cancelled; no activation authority or ingress created".into())}
-  guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;recheck_profile()?;
+  guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;native_helper_artifacts_unchanged()?;recheck_profile()?;
   if hash(&owned_script(active_launcher)?)!=a[19]||binary_hash(&candidate_binary)?!=candidate_binary_sha||hash(&tunnel_discovery_state::read_private(v3_plan_path,128*1024).map_err(|_|"V3 plan unavailable")?)!=v3_plan_sha{return Err("Reviewed artifacts changed; no activation".into())}
   if let Some(selected)=&old_selection{production_controller::verify_generation_drained_release(paths,routes,scope,history,selected)}else{production_controller::verify_drained_release(paths,routes,scope,history,old_policy,false)}.map_err(|e|format!("Old state changed after review: {e:?}"))?;
   let approved_at=unix_now().map_err(|_|"Clock unavailable")?;let expires_at=approved_at.saturating_add(300).min(transport["scope"]["expires_at"].as_u64().ok_or("Scope expiry unavailable")?);
@@ -516,7 +589,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let receipt:Value=serde_json::from_slice(&receipt_raw).map_err(|_|"Native staged receipt malformed")?;
  if receipt["schema_version"]!=1||receipt["state"]!="v3-staged"||receipt["native_plan_sha256"]!=native_plan_sha||receipt["native_pending_sha256"]!=hash(&pending_raw)||receipt["v3_plan_path"]!=v3_plan_path.to_str().ok_or("V3 plan path refused")?||receipt["v3_plan_sha256"]!=v3_plan_sha||receipt["approval_path"]!=approval_path.to_str().ok_or("Approval path refused")?||receipt["approval_sha256"]!=hash(&approval_raw){return Err("Native staged receipt does not bind pending exact approval".into())}
  verify_native_receipt_fields(&receipt,&v3_plan)?;
- if renewal_mode{for k in ["same_rights_renewal","prior_activation_commit_sha256","retained_hold_count","retained_hold_witness_sha256"]{if !v3_plan.get(k).is_some_and(|v|receipt.get(k)==Some(v)){return Err(format!("Native staged receipt renewal witness differs at {k}"))}}}
+ if renewal_mode{for k in ["same_rights_renewal","prior_activation_commit_sha256","retained_hold_count","retained_hold_witness_sha256"]{if !v3_plan.get(k).is_some_and(|v|receipt.get(k)==Some(v)){return Err(format!("Native staged receipt renewal witness differs at {k}"))}}if receipt["prior_native_helper_sha256"].as_str()!=prior_native_helper_sha.as_deref(){return Err("Native staged receipt prior helper digest differs".into())}}
  let new_setup_raw=tunnel_discovery_state::read_private(Path::new(field("new_setup_path")?),128*1024).map_err(|_|"New V3 setup unavailable")?;
  let new_marker_raw=tunnel_discovery_state::read_private(Path::new(field("new_marker_path")?),32*1024).map_err(|_|"New V3 marker unavailable")?;
  let new_config_raw=tunnel_discovery_state::read_private(Path::new(field("new_config_path")?),32*1024).map_err(|_|"New V3 config unavailable")?;
@@ -537,7 +610,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let backup=stage.join("bridge-launch.prior.sh");create(&backup,&prior_launcher,0o700)?;
  let candidate_tmp=cut.join("bridge-launch.generation.pending");create(&candidate_tmp,&final_plan,0o700)?;
  let commit_tmp=stage.join("activation-commit.pending.json");create(&commit_tmp,&commit_raw,0o600)?;
- guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;recheck_profile()?;
+ guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;native_helper_artifacts_unchanged()?;recheck_profile()?;
  for (p,expected) in [(v3_plan_path,&v3_plan_raw),(receipt_path,&receipt_raw),(pending_path,&pending_raw),(&native_plan_path,&native_plan_raw),(Path::new(field("new_setup_path")?),&new_setup_raw),(Path::new(field("new_marker_path")?),&new_marker_raw),(Path::new(field("new_config_path")?),&new_config_raw),(&new_ingress.join("generation-public-setup.json"),&ingress_setup_raw)]{
   if tunnel_discovery_state::read_private(p,256*1024).map_err(|_|"Final staged artifact unavailable")?!=*expected{return Err("Final staged artifact changed; no launcher swap".into())}
  }
@@ -547,7 +620,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  // before the one final marker cannot permit generation startup.
  fs::rename(&candidate_tmp,active_launcher).map_err(|_|"Exact launcher swap refused; no commit")?;
  File::open(cut).and_then(|f|f.sync_all()).map_err(|_|"Launcher sync failed; no commit; startup must remain blocked")?;
- native_locks_unchanged()?;if owned_script(active_launcher)?!=final_plan||hash(&owned_script(active_run)?)!=field("new_run_sha256")?||unix_now().map_err(|_|"Clock unavailable")?>ap["expires_at"].as_u64().ok_or("Signed approval expiry missing")?{return Err("Launcher readback or approval expiry failed; no commit; do not start generation".into())}
+ native_locks_unchanged()?;native_helper_artifacts_unchanged()?;if owned_script(active_launcher)?!=final_plan||hash(&owned_script(active_run)?)!=field("new_run_sha256")?||unix_now().map_err(|_|"Clock unavailable")?>ap["expires_at"].as_u64().ok_or("Signed approval expiry missing")?{return Err("Launcher readback or approval expiry failed; no commit; do not start generation".into())}
  // create-new final marker via hard link; remove temporary link before
  // any startup can verify single-link private record. No overwrite.
  publish_activation_commit(&commit_tmp,&commit_path,&commit_raw)?;
