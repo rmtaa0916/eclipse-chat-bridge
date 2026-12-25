@@ -64,8 +64,6 @@ fn consent(expect:&str)->Result<(),String>{
  if line.trim_end_matches(['\r','\n'])!=expect{return Err("Cancelled; no setting changed".into())}Ok(())
 }
 pub fn owner_command(mode:&str,root:&Path,routes_path:&Path,policy_path:&Path)->Result<(),String>{
- let routes=LocalReviewRoutes::load_private(routes_path).map_err(|_|"Existing routes refused")?;
- let policy=RootPolicy::load_private(policy_path).map_err(|_|"Existing roots refused")?;
  let owner=root.parent().ok_or("Owner root missing")?;
  tunnel_discovery_state::private_dir(owner).map_err(|_|"Owner root refused")?;
  if root!=owner.join("rust-https-ingress-owner"){return Err("Exact owner ingress root refused".into())}
@@ -76,6 +74,10 @@ pub fn owner_command(mode:&str,root:&Path,routes_path:&Path,policy_path:&Path)->
   private_new(&owner.join(REVOKED),b"revoked\n")?;
   println!("Automatic registered HTTPS startup revoked. Running managed transport stops; ordinary Docs worker unchanged. This does not renew or revoke command permissions.");return Ok(())
  }
+ // Revocation above remains available even if the old enrollment expired or
+ // a route/config is corrupt. Enable and status still require exact scope.
+ let routes=LocalReviewRoutes::load_private(routes_path).map_err(|_|"Existing routes refused")?;
+ let policy=RootPolicy::load_private(policy_path).map_err(|_|"Existing roots refused")?;
  let(ingress,_cfg,b,owner)=context(root,&routes,&policy)?;
  if mode=="transport-autostart-status"{println!("Registered HTTPS autostart: {} | existing transport horizon Unix {}",if enabled(&owner,&b)?{"enabled"}else{"disabled"},b.standing_expires_at);return Ok(())}
  if mode!="transport-autostart-enable"{return Err("Unknown owner setting".into())}
