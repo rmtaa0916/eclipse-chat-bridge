@@ -37,7 +37,10 @@ impl IngressService{
    let message=match EncryptedMessage::parse_request(body){Ok(v)=>v,Err(_)=>return denied(400,"invalid_encrypted_request")};
    let now=match crate::approved_runner::unix_now(){Ok(v)=>v,Err(_)=>return denied(503,"clock_unavailable")};
    let(provider,client_pin,plain,sealer)=match self.sessions.accept(&message,operation,now){Ok(v)=>v,Err(_)=>return denied(403,"encrypted_request_refused")};
-   let e:Envelope=match serde_json::from_slice(&plain){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
+   let (e,delivery)=match serde_json::from_slice::<Envelope>(&plain){Ok(v)=>(v,None),Err(_)=>{
+    if op!=Operation::Status{return denied(403,"authorization_refused")}
+    let a:https_ingress::DeliveryAckEnvelope=match serde_json::from_slice(&plain){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};(a.envelope.clone(),Some(a))
+   }};
    // The signer in the encrypted payload must be the SAME provider as the
    // one-shot handshake. A valid signed inner request from another lane
    // cannot be injected into this session or enter the durable inbox.
@@ -61,11 +64,18 @@ impl IngressService{
      _=>return denied(403,"authorization_refused")
     }}
    }
-   let (code,mut state)=if let Some(f)=forced{f}else{
+   let (mut code,mut state)=if let Some(f)=forced{f}else{
     let retired=if op==Operation::Status{self.generation.as_ref().map(|g|g.retained_status(&self.paths,&self.scope,&self.history,&self.ingress,&v)).transpose()}else{Ok(None)};
     let value=match retired{Ok(Some(Some(state)))=>state,Err(_)=>state_value("review_required"),_=>production_controller::https_status(&self.paths,&self.routes,&self.scope,&self.history,&self.policy,&self.ingress,&v).unwrap_or_else(|_|state_value("review_required"))};
     let code=match value["status"].as_str(){Some("busy")=>503,Some("review_required")=>409,_=>200};(code,value)
    };
+   if let Some(ack)=delivery{
+    match self.ingress.record_client_delivery(&v,&ack,&state,&client_pin){
+     Ok(())=>{state["delivery_acknowledged"]=true.into();},
+     Err(https_ingress::Error::Storage|https_ingress::Error::Busy|https_ingress::Error::Capacity)=>{state=state_value("busy");code=503;},
+     Err(_)=>{state=state_value("review_required");code=409;}
+    }
+   }
    if let Some(obj)=state.as_object_mut(){obj.insert("scope_binding".into(),serde_json::json!(v.binding()));}
    let signed=match https_ingress::signed_parity_result(&self.key,&state){Ok(v)=>v,Err(_)=>return denied(503,"receipt_unavailable")};
    let bytes=match serde_json::to_vec(&signed){Ok(v)=>v,Err(_)=>return denied(503,"receipt_unavailable")};
