@@ -53,11 +53,15 @@ fn run()->Result<(),String>{
   let pairs=[("coldwatch-capture",Path::new("/root/projects/cw-vendor-action-diagnostics-20261223")),("coldwatch-spatial",Path::new("/root/projects/cw-stocked-spatial-source-20261224"))];
   for (_,root) in pairs{
    if stage.starts_with(root)||root.starts_with(stage){return Err("Stage must not overlap checkout".into())}
-   for p in [root.to_path_buf(),root.join(".git")]{
-    let m=fs::symlink_metadata(&p).map_err(|_|"Actual Coldwatch checkout or Git metadata unavailable")?;
-    if !m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o022!=0||p.canonicalize().map_err(|_|"Checkout canonical identity refused")?!=p{return Err("Require ordinary owner canonical checkout; linked worktree/external Git metadata requires separate review".into())}
-   }
-   for p in [root.join(".git/commondir"),root.join(".git/objects/info/alternates")]{match fs::symlink_metadata(p){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err("External Git object storage refused".into())}}
+   let m=fs::symlink_metadata(root).map_err(|_|"Actual Coldwatch checkout unavailable")?;
+   if !m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o022!=0||root.canonicalize().map_err(|_|"Checkout canonical identity refused")?!=root{return Err("Require canonical owner checkout".into())}
+   let git=root.join(".git");let gm=fs::symlink_metadata(&git).map_err(|_|"Actual Git metadata unavailable")?;
+   if root==pairs[0].1{
+    if !gm.is_dir()||gm.uid()!=unsafe{libc::geteuid()}||gm.mode()&0o022!=0||git.canonicalize().map_err(|_|"Capture Git metadata refused")?!=git{return Err("Capture requires ordinary canonical owner Git checkout".into())}
+    for p in [git.join("commondir"),git.join("objects/info/alternates")]{match fs::symlink_metadata(p){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err("External capture Git object storage refused".into())}}
+   }else if !gm.is_file()||gm.uid()!=unsafe{libc::geteuid()}||gm.mode()&0o022!=0{return Err("Exact spatial linked Git pointer unavailable".into())}
+   // The fixed linked spatial metadata root, pointer/backpointer, commit,
+   // config/index and no alternates are independently captured below.
   }
   let prior_path=profile_parent.join("registered-recipes.json");
   let prior=RegisteredRegistry::load(&prior_path,routes,old_policy).map_err(|e|format!("Existing registry refused: {e:?}"))?;
@@ -69,7 +73,7 @@ fn run()->Result<(),String>{
   runner.verify_reviewed_tool_hash("git").map_err(|e|format!("Reviewed existing Git unavailable: {e:?}"))?;
   runner.verify_reviewed_tool_hash("node").map_err(|e|format!("Reviewed existing Node unavailable: {e:?}; requires separate explicit owner profile generation, never replace old profile"))?;
   let digest=runner.profile_digest().to_owned();drop(runner);
-  let manifest=CheckpointManifest::capture(pairs[1].1,commit,&digest,guard_artifact,guard_hash,BTreeSet::from([FixedTask::UnitTests,FixedTask::ModelTests,FixedTask::ViteBundle]))?;
+  let manifest=CheckpointManifest::capture(pairs[1].1,commit,&digest,guard_artifact,guard_hash,BTreeSet::from([FixedTask::UnitTests,FixedTask::ModelTests,FixedTask::ViteBundle,FixedTask::GitHead,FixedTask::GitStatus,FixedTask::GitFiles]))?;
   let manifest_digest=manifest.digest()?;
   let manifest_file=stage.join("spatial-checkpoint.json");let lock_file=stage.join("spatial-checkpoint.lock");
   let mut roots_json=read(root_file)?;let roots=roots_json["roots"].as_array_mut().ok_or("Old roots unavailable")?;
