@@ -28,7 +28,7 @@ jobs:
           NOW=$(date +%s)
           D=$(printf 'a%.0s' {1..64})
           jq -cn --arg k "$K" --arg d "$D" --argjson e "$((NOW+900))" '{server_public_key:$d,discovery_owner_public_key:$d,scope:{schema_version:1,route_digest:$d,root_policy_digest:$d,registry_digest:$d,expires_at:$e,rules:[{provider:"chatgpt",client_public_key:$k,recipe_digest:$d,root_alias:"fixture-root",profile_digest:$d}]}}' > setup.json
-          "$GITHUB_WORKSPACE/rust-experiment/target/debug/https_ingress_client" sign setup.json key.der chatgpt auto-https-artifact-test submit request.json
+          "$GITHUB_WORKSPACE/rust-experiment/target/debug/https_ingress_client" sign "$PWD/setup.json" "$PWD/key.der" chatgpt auto-https-artifact-test submit "$PWD/request.json"
           payload=$(jq -r '.payload_json' request.json)
           printf 'ECLIPSE_HTTPS_INGRESS_V1\nsubmit\n%s\n' "$payload" > message
           jq -r '.signature' request.json | xxd -r -p > signature

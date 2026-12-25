@@ -739,6 +739,12 @@
         "rust-experiment/src/bin/https_ingress_client.rs"
       ],
       "result": "Offline client helper: fresh exact scope signer, signed receipt verification, exact-ID fallback planner and pinned monotonic discovery verifier. No networking or egress authorization. Free CI artifact staged."
+    },
+    {
+      "id": "evidence:https-offline-client-artifact",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51712254459",
+      "result": "Corrected exact client CI d193727e7b0e1d0606d71cf37c44b61484e49e5f: actual OpenSSL v1 DER client key, Rust generated exact signed request, OpenSSL independently verified, client fallback test pass. X86 Linux artifact ID 17819354131; ZIP SHA256 a9397e6e9ac14c1a6d9e03fedc8c1df5cdcd6beada640431293a722a0b0e33c8; binary SHA256 db8589cd7443b720eda285577a3d811ae18ed79ba57062b2fb041a81e7ee93fc. Relative private inputs correctly refused; test corrected to absolute paths. No network or secret-bearing artifact."
     }
   ],
   "edges": [
@@ -1406,6 +1412,11 @@
       "source": "component:https-offline-client",
       "target": "component:shared-https-adapter",
       "type": "affects"
+    },
+    {
+      "source": "evidence:https-offline-client-artifact",
+      "target": "component:https-offline-client",
+      "type": "supports"
     }
   ]
 }
