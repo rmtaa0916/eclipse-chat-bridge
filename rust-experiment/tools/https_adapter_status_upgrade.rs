@@ -301,22 +301,29 @@ fn registry_bytes()->Result<ConfigWitness,String>{
 // Acquire the existing discovery-state lock without changing the private DB.
 // A loopback bind guard independently proves the old ingress has stopped and
 // prevents a concurrent old transport launch until the launcher is switched.
+fn try_transport_idle(file:&File,path:&Path,address:std::net::SocketAddr)->Result<Option<std::net::TcpListener>,String>{
+ if unsafe{flock(file.as_raw_fd(),2|4)}!=0{
+  return if io::Error::last_os_error().kind()==io::ErrorKind::WouldBlock{Ok(None)}else{Err("Discovery lock refused".into())}
+ }
+ let fd=file.metadata().map_err(|_|"Discovery lock descriptor unavailable")?;
+ let live=private_file(path,4096)?;if (live.dev(),live.ino())!=(fd.dev(),fd.ino()){return Err("Discovery lock replaced".into())}
+ match std::net::TcpListener::bind(address){
+  Ok(listener)=>Ok(Some(listener)),
+  Err(e) if e.kind()==io::ErrorKind::AddrInUse=>{
+   if unsafe{flock(file.as_raw_fd(),8)}!=0{return Err("Discovery unlock refused".into())}Ok(None)
+  },
+  Err(_)=>Err("Ingress port guard refused".into())
+ }
+}
 fn acquire_transport_idle()->Result<(File,std::net::TcpListener),String>{
  let path=owner().join("discovery-state/lock");let m=private_file(&path,4096)?;
  let file=OpenOptions::new().read(true).write(true).custom_flags(SAFE_OPEN).open(&path).map_err(|_|"Discovery lock unavailable")?;
  let fd=file.metadata().map_err(|_|"Discovery lock descriptor unavailable")?;
  if (m.dev(),m.ino())!=(fd.dev(),fd.ino()){return Err("Discovery lock identity changed".into())}
  println!("Stop ONLY the original HTTPS transport session first (Ctrl+C). Waiting up to 120 seconds for its discovery lock and ingress port. Do not revoke or re-enroll any keys.");
- let until=Instant::now()+Duration::from_secs(120);
+ let until=Instant::now()+Duration::from_secs(120);let address="127.0.0.1:8767".parse().map_err(|_|"Ingress lock address refused")?;
  loop{
-  if unsafe{flock(file.as_raw_fd(),2|4)}==0{
-   let live=private_file(&path,4096)?;if (live.dev(),live.ino())!=(fd.dev(),fd.ino()){return Err("Discovery lock replaced".into())}
-   match std::net::TcpListener::bind("127.0.0.1:8767"){
-    Ok(listener)=>return Ok((file,listener)),
-    Err(e) if e.kind()==io::ErrorKind::AddrInUse=>{if unsafe{flock(file.as_raw_fd(),8)}!=0{return Err("Discovery unlock refused".into())}},
-    Err(_)=>return Err("Ingress port guard refused".into())
-   }
-  }else if io::Error::last_os_error().kind()!=io::ErrorKind::WouldBlock{return Err("Discovery lock refused".into())}
+  if let Some(listener)=try_transport_idle(&file,&path,address)?{return Ok((file,listener))}
   if Instant::now()>until{return Err("Prior HTTPS transport still active; launcher unchanged".into())}
   std::thread::sleep(Duration::from_millis(400));
  }
@@ -422,4 +429,21 @@ fn main(){if let Err(e)=go(){let report=format!("HTTPS_STATUS_REPAIR_STOPPED\n{e
   let source=root.join("source");let dest=root.join("dest");write_new(&source,b"abc",0o755).unwrap();stage_binary(&source,&dest).unwrap();assert_eq!(verified_exec_digest(&dest).unwrap(),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   assert_eq!(fs::metadata(&dest).unwrap().mode()&0o777,0o700);fs::write(&dest,b"changed").unwrap();assert!(stage_binary(&source,&dest).is_err());fs::remove_dir_all(root).unwrap();
  }
+ #[test]fn transport_guard_refuses_live_discovery_or_live_ingress(){
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("https-status-guard-test-{}",std::process::id()));fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  let path=root.join("lock");write_new(&path,b"",0o600).unwrap();
+  let open=||OpenOptions::new().read(true).write(true).custom_flags(SAFE_OPEN).open(&path).unwrap();
+  let old=open();let new=open();assert_eq!(unsafe{flock(old.as_raw_fd(),2|4)},0);
+  let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
+  assert!(try_transport_idle(&new,&path,addr).unwrap().is_none());
+  drop(old);
+  assert!(try_transport_idle(&new,&path,addr).unwrap().is_none());
+  // Port conflict must release the discovery lock, not block the old owner.
+  let another=open();assert_eq!(unsafe{flock(another.as_raw_fd(),2|4)},0);drop(another);drop(listener);
+  let guard=try_transport_idle(&new,&path,addr).unwrap().expect("Both resources drained");
+  let another=open();assert_ne!(unsafe{flock(another.as_raw_fd(),2|4)},0);
+  assert!(std::net::TcpListener::bind(addr).is_err());drop(guard);drop(new);
+  assert_eq!(unsafe{flock(another.as_raw_fd(),2|4)},0);drop(another);fs::remove_dir_all(root).unwrap();
+ }
+
 }
