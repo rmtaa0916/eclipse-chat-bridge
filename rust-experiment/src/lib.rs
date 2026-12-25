@@ -185,3 +185,9 @@ pub mod checkpoint_guard;
 pub mod capability_tool_adapters;
 
 pub mod provider_credential_scope;
+
+pub mod capability_tool_adapters;
+pub mod provider_credential_scope;
+pub(crate) mod reviewed_tool_execution;
+
+pub(crate) mod trusted_git_index;
