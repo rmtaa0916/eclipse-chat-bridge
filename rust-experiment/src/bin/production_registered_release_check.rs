@@ -155,6 +155,13 @@ if file.parent()!=Some(stage)||lock.parent()!=Some(stage)||bindings.len()!=6||ta
 #[cfg(target_os="linux")]
 const NATIVE_RECEIPT_FIELDS:&[&str]=&["old_deployment","new_deployment","old_config_path","old_config_sha256","new_config_path","new_config_sha256","candidate_binary_path","candidate_binary_sha256","activation_commit_path","native_pending_path","old_run_sha256","new_run_sha256","worker_lock_path","worker_lock_dev","worker_lock_ino","managed_old_launcher_sha256"];
 #[cfg(target_os="linux")]
+fn verify_renewal_hold_witness(plan:&serde_json::Value,prior_commit_sha:&str)->Result<(),String>{
+ use sha2::{Digest,Sha256};
+ let held=plan["retained_delivery_holds"].as_array().ok_or("Exact retained V3 HOLD inventory missing")?;
+ let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(held).map_err(|_|"V3 HOLD inventory encoding refused")?));
+ if plan["same_rights_renewal"]!=true||plan["prior_activation_commit_sha256"].as_str()!=Some(prior_commit_sha)||prior_commit_sha.len()!=64||!prior_commit_sha.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||held.len()>4||plan["retained_hold_count"].as_u64()!=Some(held.len()as u64)||plan["retained_hold_witness_sha256"].as_str()!=Some(digest.as_str()){return Err("V3 same-rights renewal does not bind exact prior activation and retained HOLD inventory".into())}Ok(())
+}
+#[cfg(target_os="linux")]
 fn verify_native_receipt_fields(receipt:&serde_json::Value,plan:&serde_json::Value)->Result<(),String>{
  for key in NATIVE_RECEIPT_FIELDS{if !plan.get(*key).is_some_and(|v|receipt.get(*key)==Some(v)){return Err(format!("Native staged receipt differs at {key}"))}}Ok(())
 }
@@ -194,6 +201,14 @@ mod generation_preview_tests{
   let mut three=recipes.clone();for r in &mut three[2..5]{r.as_object_mut().unwrap().remove("checkpoint");}assert!(validate_successor_checkpoint_bindings(&three,stage).is_err());
   let mut bad=recipes.clone();bad[7]["checkpoint"]["manifest_sha256"]=serde_json::json!("b".repeat(64));assert!(validate_successor_checkpoint_bindings(&bad,stage).is_err());
   let mut dupe=recipes;dupe[7]["checkpoint"]["task"]=serde_json::json!("unit_tests");assert!(validate_successor_checkpoint_bindings(&dupe,stage).is_err());
+ }
+ #[test]fn renewal_hold_witness_binds_exact_inventory_and_prior_commit(){
+  use sha2::{Digest,Sha256};let prior="a".repeat(64);let held=serde_json::json!([{"id":"synthetic-held","fingerprint":"b".repeat(64),"request_state":"HOLD"}]);let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&held).unwrap()));
+  let plan=serde_json::json!({"same_rights_renewal":true,"prior_activation_commit_sha256":prior,"retained_delivery_holds":held,"retained_hold_count":1,"retained_hold_witness_sha256":digest});
+  assert!(verify_renewal_hold_witness(&plan,&prior).is_ok());
+  let mut bad=plan.clone();bad["retained_hold_count"]=0.into();assert!(verify_renewal_hold_witness(&bad,&prior).is_err());
+  let mut bad=plan.clone();bad["retained_delivery_holds"][0]["request_state"]="COMPLETED".into();assert!(verify_renewal_hold_witness(&bad,&prior).is_err());
+  assert!(verify_renewal_hold_witness(&plan,&"c".repeat(64)).is_err());
  }
  #[test]fn native_receipt_critical_fields_exact(){
   let mut p=serde_json::Map::new();for k in NATIVE_RECEIPT_FIELDS{p.insert((*k).into(),serde_json::json!(k));}
@@ -360,8 +375,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  if renewal_mode{
   let n=native_input.as_ref().ok_or("Renewal predecessor unavailable")?;let prior_stage=Path::new(&n.current_args[13]).parent().ok_or("Prior activation stage missing")?;
   let prior_commit=tunnel_discovery_state::read_private(&prior_stage.join("activation-commit.json"),32*1024).map_err(|_|"Prior signed activation commit unavailable")?;
-  let held=v3_plan["retained_delivery_holds"].as_array().ok_or("Exact retained V3 HOLD inventory missing")?;
-  if transport["same_rights_renewal"]!=true||v3_plan["same_rights_renewal"]!=true||field("prior_activation_commit_sha256")?!=hash(&prior_commit)||held.len()>4||v3_plan["retained_hold_count"].as_u64()!=Some(held.len()as u64)||field("retained_hold_witness_sha256")?!=hash(&serde_json::to_vec(held).map_err(|_|"V3 HOLD inventory encoding refused")?){return Err("V3 same-rights renewal does not bind exact prior activation and retained HOLD inventory".into())}
+  if transport["same_rights_renewal"]!=true{return Err("Transport renewal preview missing".into())}verify_renewal_hold_witness(&v3_plan,&hash(&prior_commit))?;
  }else if v3_plan["same_rights_renewal"]==true{return Err("Renewal V3 witness belongs only to explicit renewal mode".into())}
 
  let commit_path=stage.join("activation-commit.json");
