@@ -1,0 +1,24 @@
+name: Managed Coldwatch guarded preview checks
+on:
+  push:
+    branches: [experiment/coldwatch-managed-preview-20261225]
+    paths:
+      - rust-experiment/src/bin/production_registered_release_check.rs
+      - .github/workflows/coldwatch-managed-preview.yml
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --bin production_registered_release_check generation_preview_tests
+      - run: cargo build --locked --bin production_registered_release_check --bin production_registered_enroll
