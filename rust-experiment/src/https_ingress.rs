@@ -1,7 +1,7 @@
 //! Authenticated HTTPS ingress proposals. No subprocess, dispatch permit,
 //! execution receipt state, or remote approval is stored here.
 #![cfg(target_os="linux")]
-use crate::{installed_recipes::RegisteredRegistry, production_review::{ApprovalQueue,BackgroundProof,LocalReviewRoutes,RootPolicy},protocol::{Protocol,extended::{self,ExtendedRequest}},approved_runner::unix_now};
+use crate::{installed_recipes::RegisteredRegistry, production_review::{ApprovalQueue,BackgroundProof,LocalReviewRoutes,RootPolicy,StandingAuthorization},protocol::{Protocol,extended::{self,ExtendedRequest}},approved_runner::unix_now};
 use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair,UnparsedPublicKey,ED25519}};
 use rusqlite::{Connection,OptionalExtension,TransactionBehavior,params,OpenFlags};
 use serde::{Deserialize,Serialize};
@@ -12,6 +12,9 @@ const DOMAIN:&str="ECLIPSE_HTTPS_INGRESS_V1";
 const DB:&str="proposals.sqlite";
 const APP:i64=0x45484931;
 const MAX_PAYLOAD:usize=8192;
+const MAX_PARITY_PAYLOAD:usize=64*1024;
+const MAX_PARITY_RECEIPT:usize=1024*1024;
+const PARITY_DOMAIN:&str="ECLIPSE_HTTPS_INGRESS_V2";
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Authentication,Expired,Malformed,Storage,Conflict,Capacity,Busy}
 type R<T>=Result<T,Error>;
 fn db(e:rusqlite::Error)->Error{match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::Busy,_=>Error::Storage}}
@@ -45,7 +48,7 @@ pub struct Envelope{pub payload_json:String,pub signature:String}
 #[derive(Clone,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
 struct Payload{schema_version:u8,provider:String,route_digest:String,root_policy_digest:String,registry_digest:String,profile_digest:String,root_alias:String,issued_at:u64,expires_at:u64,request:serde_json::Value}
 #[derive(Clone,Copy,Eq,PartialEq)]pub enum Operation{Submit,Status}
-impl Operation{fn name(self)->&'static str{match self{Self::Submit=>"submit",Self::Status=>"status"}}}
+impl Operation{pub fn name(self)->&'static str{match self{Self::Submit=>"submit",Self::Status=>"status"}}}
 fn signature_bytes(op:Operation,payload:&str)->String{format!("{DOMAIN}\n{}\n{payload}\n",op.name())}
 fn canonical(raw:&str)->R<Payload>{
  if raw.len()>MAX_PAYLOAD{return Err(Error::Malformed)}
@@ -53,14 +56,49 @@ fn canonical(raw:&str)->R<Payload>{
  if serde_json::to_string(&v).map_err(|_|Error::Malformed)?!=raw{return Err(Error::Malformed)}
  serde_json::from_value(v).map_err(|_|Error::Malformed)
 }
+
+#[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
+struct ParityRule{provider:String,client_public_key:String,root_alias:String,profile_digest:Option<String>,actions:Vec<String>}
+#[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
+struct ParityPolicy{schema_version:u8,route_digest:String,root_policy_digest:String,issued_at:u64,expires_at:u64,rules:Vec<ParityRule>}
+#[derive(Clone,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
+struct ParityPayload{schema_version:u8,provider:String,route_digest:String,root_policy_digest:String,transport_scope_digest:String,registry_digest:Option<String>,profile_digest:Option<String>,root_alias:String,issued_at:u64,expires_at:u64,request:serde_json::Value}
+fn parity_signature_bytes(op:Operation,payload:&str)->String{format!("{PARITY_DOMAIN}\n{}\n{payload}\n",op.name())}
+fn canonical_parity(raw:&str)->R<ParityPayload>{
+ if raw.len()>MAX_PARITY_PAYLOAD{return Err(Error::Malformed)}
+ let v:serde_json::Value=serde_json::from_str(raw).map_err(|_|Error::Malformed)?;
+ if serde_json::to_string(&v).map_err(|_|Error::Malformed)?!=raw{return Err(Error::Malformed)}
+ let p:ParityPayload=serde_json::from_value(v).map_err(|_|Error::Malformed)?;
+ if p.schema_version!=2{return Err(Error::Malformed)}Ok(p)
+}
+fn parity_binding(p:&ParityPayload,r:&ExtendedRequest)->String{
+ sha(format!("ECLIPSE_HTTPS_SCOPE_V2\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",p.provider,p.route_digest,p.root_policy_digest,p.transport_scope_digest,p.registry_digest.as_deref().unwrap_or("-"),p.profile_digest.as_deref().unwrap_or("-"),p.root_alias,r.id,r.fingerprint).as_bytes())
+}
+fn parity_action(r:&ExtendedRequest)->R<&str>{
+ match r.payload.get("action").and_then(serde_json::Value::as_str){
+  Some(a@("read_file"|"list_files"|"run"|"run_rust"|"run_registered"))=>Ok(a),_=>Err(Error::Scope)
+ }
+}
+fn request_version(e:&Envelope)->R<u64>{
+ let v:serde_json::Value=serde_json::from_str(&e.payload_json).map_err(|_|Error::Malformed)?;
+ v["schema_version"].as_u64().ok_or(Error::Malformed)
+}
 #[derive(Clone)]
-pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64,binding:String}
+pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64,binding:String,parity:bool}
 impl ValidatedRequest{
  pub fn request(&self)->&ExtendedRequest{&self.request}
  pub fn binding(&self)->&str{&self.binding}
+ pub fn is_parity(&self)->bool{self.parity}
+ pub fn root_alias(&self)->R<String>{if self.parity{Ok(canonical_parity(&self.envelope.payload_json)?.root_alias)}else{Ok(canonical(&self.envelope.payload_json)?.root_alias)}}
+ pub fn profile_digest(&self)->R<Option<String>>{if self.parity{Ok(canonical_parity(&self.envelope.payload_json)?.profile_digest)}else{Ok(Some(canonical(&self.envelope.payload_json)?.profile_digest))}}
  pub(crate) fn matches_proof(&self,proof:&BackgroundProof)->bool{
-  canonical(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.registered_registry_digest()==Some(p.registry_digest.as_str())&&proof.profile_digest()==Some(p.profile_digest.as_str())&&proof.root_alias()==p.root_alias)
+  if self.parity{
+   canonical_parity(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.profile_digest()==p.profile_digest.as_deref()&&proof.root_alias()==p.root_alias&&proof.registered_registry_digest().is_none_or(|d|Some(d)==p.registry_digest.as_deref()))
+  }else{
+   canonical(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.registered_registry_digest()==Some(p.registry_digest.as_str())&&proof.profile_digest()==Some(p.profile_digest.as_str())&&proof.root_alias()==p.root_alias)
+  }
  }
+
 }
 fn binding(p:&Payload,r:&ExtendedRequest)->String{
  sha(format!("ECLIPSE_HTTPS_SCOPE_V1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",p.provider,p.route_digest,p.root_policy_digest,p.registry_digest,p.profile_digest,p.root_alias,r.id,r.fingerprint).as_bytes())
@@ -112,7 +150,118 @@ impl Ingress{
   let request=extended::parse_review_transport_request(provider,&p.request.to_string()).map_err(|_|Error::Malformed)?;
   let actual=registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
   if actual.profile_digest!=rule.profile_digest||actual.root_alias!=rule.root_alias||actual.recipe_digest!=rule.recipe_digest{return Err(Error::Scope)}
-  let bind=binding(&p,&request);Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding:bind})
+  let bind=binding(&p,&request);Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding:bind,parity:false})
+ }
+
+ /// Current owner-local transport policy is separate from authority to execute.
+ /// All keys/actions/root/profile combinations are explicitly displayed at
+ /// enrollment. This does not modify or extend standing/recipe grants.
+ fn parity_owner(&self)->R<(ParityPolicy,String)>{
+  let raw=crate::runtime_profile::read_owner_recipe(&self.root.join("owner-v2.json")).map_err(|_|Error::Scope)?;
+  let p:ParityPolicy=serde_json::from_slice(&raw).map_err(|_|Error::Malformed)?;
+  let n=now()?;
+  if p.schema_version!=2||p.route_digest!=self.routes.route_digest()||p.root_policy_digest!=self.policy.digest()||p.issued_at>n||
+   p.expires_at<=n||p.expires_at.saturating_sub(p.issued_at)>7*86400||p.rules.is_empty()||p.rules.len()>512{return Err(Error::Scope)}
+  let roots=self.policy.direct_transport_roots().map_err(|_|Error::Scope)?;
+  let mut keys=std::collections::BTreeMap::new();let mut seen=std::collections::BTreeSet::new();
+  for r in &p.rules{
+   protocol(&r.provider)?;if decode::<32>(&r.client_public_key)?.iter().all(|v|*v==0){return Err(Error::Scope)}
+   if keys.insert(r.provider.clone(),r.client_public_key.clone()).is_some_and(|v|v!=r.client_public_key){return Err(Error::Scope)}
+   if !seen.insert((r.provider.clone(),r.root_alias.clone(),r.profile_digest.clone())){return Err(Error::Scope)}
+   let (_,profiles)=roots.iter().find(|(a,_)|a==&r.root_alias).ok_or(Error::Scope)?;
+   let expected=if let Some(d)=&r.profile_digest{
+    if !profiles.contains(d){return Err(Error::Scope)}vec!["run","run_rust","run_registered"]
+   }else{vec!["read_file","list_files"]};
+   if r.actions.iter().map(String::as_str).collect::<Vec<_>>()!=expected{return Err(Error::Scope)}
+  }
+  Ok((p,sha(&raw)))
+ }
+ /// Public key is the sole handshake authentication input; no action grant is
+ /// issued. Only a current transport enrollment can begin a v2 session.
+ pub fn parity_enrolled(&self)->bool{self.parity_owner().is_ok()}
+ pub fn parity_client_pin(&self,provider:&str)->R<String>{
+  protocol(provider)?;let(p,_)=self.parity_owner()?;
+  p.rules.iter().find(|r|r.provider==provider).map(|r|r.client_public_key.clone()).ok_or(Error::Scope)
+ }
+ pub fn authenticate_parity(&self,registry:Option<&RegisteredRegistry>,op:Operation,e:&Envelope)->R<ValidatedRequest>{
+  let(owner,digest)=self.parity_owner()?;let p=canonical_parity(&e.payload_json)?;let n=now()?;
+  if p.route_digest!=owner.route_digest||p.root_policy_digest!=owner.root_policy_digest||p.transport_scope_digest!=digest||
+   p.issued_at>n.saturating_add(5)||n.saturating_sub(p.issued_at)>60||p.expires_at<=n||p.expires_at<=p.issued_at||p.expires_at-p.issued_at>60||p.expires_at>owner.expires_at{return Err(Error::Expired)}
+  let provider=protocol(&p.provider)?;
+  let rule=owner.rules.iter().find(|r|r.provider==p.provider&&r.root_alias==p.root_alias&&r.profile_digest==p.profile_digest).ok_or(Error::Scope)?;
+  UnparsedPublicKey::new(&ED25519,decode::<32>(&rule.client_public_key)?).verify(parity_signature_bytes(op,&e.payload_json).as_bytes(),&decode::<64>(&e.signature)?).map_err(|_|Error::Authentication)?;
+  let request=extended::parse_review_transport_request(provider,&p.request.to_string()).map_err(|_|Error::Malformed)?;
+  let action=parity_action(&request)?;
+  if !rule.actions.iter().any(|a|a==action){return Err(Error::Scope)}
+  // Before owner approval, validate the lexical/transport shape only. Never
+  // probe or disclose whether an unapproved target exists. The actual local
+  // review and dispatch repeat exact physical path/profile validation.
+  self.policy.validate_direct_status_scope(&request,&p.root_alias,p.profile_digest.as_deref()).map_err(|_|Error::Scope)?;
+  if action=="run_registered"{
+   let registry=registry.ok_or(Error::Scope)?;
+   if p.registry_digest.as_deref()!=Some(registry.digest()){return Err(Error::Scope)}
+   let enrolled=registry.direct_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?.ok_or(Error::Scope)?;
+   if enrolled.root_alias!=p.root_alias||Some(enrolled.profile_digest.as_str())!=p.profile_digest.as_deref(){return Err(Error::Scope)}
+  }else if p.registry_digest.is_some(){return Err(Error::Scope)}
+  let binding=parity_binding(&p,&request);
+  Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding,parity:true})
+ }
+ /// This file is owner-private, create-new, and cannot alter an existing
+ /// signing key, root policy, standing authorization or registered recipe.
+ pub fn enroll_parity(&self,clients:&[(String,String)],duration_hours:u64)->R<serde_json::Value>{
+  if !io::stdin().is_terminal()||!io::stdout().is_terminal()||!(1..=2).contains(&clients.len())||!(1..=168).contains(&duration_hours){return Err(Error::Scope)}
+  let roots=self.policy.direct_transport_roots().map_err(|_|Error::Scope)?;
+  let mut rules=vec![];let mut seen=std::collections::BTreeSet::new();
+  for(provider,key)in clients{
+   protocol(provider)?;if !seen.insert(provider.clone())||decode::<32>(key)?.iter().all(|v|*v==0){return Err(Error::Scope)}
+   for(alias,profiles)in &roots{
+    rules.push(ParityRule{provider:provider.clone(),client_public_key:key.clone(),root_alias:alias.clone(),profile_digest:None,actions:vec!["read_file".into(),"list_files".into()]});
+    for profile in profiles{rules.push(ParityRule{provider:provider.clone(),client_public_key:key.clone(),root_alias:alias.clone(),profile_digest:Some(profile.clone()),actions:vec!["run".into(),"run_rust".into(),"run_registered".into()]});}
+   }
+  }
+  if rules.is_empty()||rules.len()>512{return Err(Error::Capacity)}
+  let n=now()?;let owner=ParityPolicy{schema_version:2,route_digest:self.routes.route_digest().into(),root_policy_digest:self.policy.digest().into(),issued_at:n,expires_at:n+duration_hours*3600,rules};
+  let raw=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;if raw.len()>24_000{return Err(Error::Capacity)}let approval=sha(&raw);
+  println!("Encrypted transport enrollment only; EACH execution still requires the existing exact standing or local TTY approval. No new root, profile, device, native-artifact or tool rights.\n{}\nExpires at Unix {}. Type ENABLE {approval} to enroll this transport scope; Enter cancels.",serde_json::to_string_pretty(&owner).map_err(|_|Error::Malformed)?,owner.expires_at);
+  io::stdout().flush().map_err(|_|Error::Storage)?;let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|Error::Storage)?;
+  if line.trim_end_matches(['\r','\n'])!=format!("ENABLE {approval}"){return Err(Error::Authentication)}
+  if self.policy.direct_transport_roots().map_err(|_|Error::Scope)?!=roots{return Err(Error::Scope)}
+  write_private(&self.root.join("owner-v2.json"),&raw)?;File::open(&self.root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  let(_,digest)=self.parity_owner()?;
+  Ok(serde_json::json!({"scope":owner,"transport_scope_digest":digest,"server_public_key":public_key(&self.server_key()?)}))
+ }
+ /// Same durable proposal inbox; refresh only the exact original scope after
+ /// its previous authenticated request expires. Approval, permits and receipt
+ /// state are never touched. Different scope/ID payload is a conflict.
+ pub fn submit_parity(&self,registry:Option<&RegisteredRegistry>,e:&Envelope)->R<ValidatedRequest>{
+  let v=self.authenticate_parity(registry,Operation::Submit,e)?;let raw=serde_json::to_string(e).map_err(|_|Error::Malformed)?;
+  let mut c=self.db()?;let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+  let old:Option<(String,String,String,u64)>=tx.query_row("SELECT provider,fingerprint,envelope,expires_at FROM proposals WHERE id=?1",[&v.request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(db)?;
+  if let Some((provider,fp,previous,expiry))=old{
+   let old_e:Envelope=serde_json::from_str(&previous).map_err(|_|Error::Conflict)?;
+   let before=canonical_parity(&old_e.payload_json).map_err(|_|Error::Conflict)?;
+   let next=canonical_parity(&e.payload_json)?;
+   if provider!=code(v.request.protocol)||fp!=v.request.fingerprint||parity_binding(&before,&v.request)!=v.binding||before.expires_at!=expiry{return Err(Error::Conflict)}
+   if expiry<=now()?&&next.issued_at>=before.issued_at&&v.expires>expiry{
+    tx.execute("UPDATE proposals SET envelope=?1,expires_at=?2 WHERE id=?3 AND expires_at=?4",params![raw,v.expires,v.request.id,expiry]).map_err(db)?;
+   }
+  }else{
+   let count:u64=tx.query_row("SELECT count(*) FROM proposals",[],|r|r.get(0)).map_err(db)?;
+   if count>=MAX_PROPOSALS{return Err(Error::Capacity)}
+   tx.execute("INSERT INTO proposals(id,provider,fingerprint,envelope,expires_at) VALUES(?1,?2,?3,?4,?5)",params![v.request.id,code(v.request.protocol),v.request.fingerprint,raw,v.expires]).map_err(db)?;
+  }
+  tx.commit().map_err(db)?;Ok(v)
+ }
+ pub fn parity_lookup(&self,registry:Option<&RegisteredRegistry>,provider:Protocol,id:&str)->R<ValidatedRequest>{
+  if !crate::protocol::valid_id(id){return Err(Error::Malformed)}
+  let c=self.db_mode(true)?;
+  let raw:Option<String>=c.query_row("SELECT envelope FROM proposals WHERE id=?1 AND provider=?2",params![id,code(provider)],|r|r.get(0)).optional().map_err(db)?;
+  let e:Envelope=serde_json::from_str(&raw.ok_or(Error::Scope)?).map_err(|_|Error::Malformed)?;
+  let v=self.authenticate_parity(registry,Operation::Submit,&e)?;
+  if v.request.id!=id||v.request.protocol!=provider||!self.contains(&v.request)?{return Err(Error::Conflict)}Ok(v)
+ }
+ fn authenticate_any(&self,registry:Option<&RegisteredRegistry>,e:&Envelope)->R<ValidatedRequest>{
+  match request_version(e)?{1=>self.authenticate(registry.ok_or(Error::Scope)?,Operation::Submit,e),2=>self.authenticate_parity(registry,Operation::Submit,e),_=>Err(Error::Malformed)}
  }
  /// A verified proposal can only enter the existing approval path. No claim,
  /// permit, execution status, or receipt lives in this bounded inbox.
@@ -145,37 +294,59 @@ impl Ingress{
  }
  pub fn generation(&self)->R<u64>{self.db()?.query_row("SELECT COALESCE(max(seq),0) FROM proposals",[],|r|r.get(0)).map_err(db)}
  pub fn pending(&self,registry:&RegisteredRegistry)->R<Vec<ValidatedRequest>>{
-  let c=self.db()?;let mut st=c.prepare("SELECT id,provider,fingerprint,envelope FROM proposals WHERE expires_at>?1 ORDER BY seq LIMIT 129").map_err(db)?;
+  self.pending_all(Some(registry)).map(|v|v.into_iter().filter(|v|!v.parity).collect())
+ }
+ pub fn pending_all(&self,registry:Option<&RegisteredRegistry>)->R<Vec<ValidatedRequest>>{
+  let c=self.db_mode(true)?;let mut st=c.prepare("SELECT id,provider,fingerprint,envelope FROM proposals WHERE expires_at>?1 ORDER BY seq LIMIT 129").map_err(db)?;
   let rows=st.query_map([now()?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).map_err(db)?;
   let mut result=vec![];let mut count=0;
   for row in rows{count+=1;if count>MAX_PROPOSALS{return Err(Error::Capacity)}
    let(id,p,fp,raw)=row.map_err(db)?;let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
-   if let Ok(v)=self.authenticate(registry,Operation::Submit,&e){
+   if let Ok(v)=self.authenticate_any(registry,&e){
     if v.request.id!=id||code(v.request.protocol)!=p||v.request.fingerprint!=fp{return Err(Error::Conflict)}result.push(v)
    }
   }Ok(result)
  }
- /// Worker-local admission. At most one existing standing grant, only if no
- /// grant is already waiting. Never claims or dispatches.
+ /// Compatibility v1 fixture still admits only exact registered Git.
  pub fn admit_one(&self,registry:&RegisteredRegistry,queue:&mut ApprovalQueue)->R<bool>{
   if !queue.list_approved().map_err(|_|Error::Busy)?.is_empty(){return Ok(false)}
   for v in self.pending(registry)?{
    if queue.approve_registered_standing(registry,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
   }Ok(false)
  }
- /// Exact signed inbox read after ordinary independent owner review, before
- /// the global claim/permit. Freshness will also be rechecked in dispatch.
- pub(crate) fn observe(&self,registry:&RegisteredRegistry,proof:&BackgroundProof)->R<Option<HttpsObservation>>{
-  if !matches!(proof.request().action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){return Ok(None)}
-  let c=self.db()?;let raw:Option<String>=c.query_row("SELECT envelope FROM proposals WHERE id=?1",[&proof.request().id],|r|r.get(0)).optional().map_err(db)?;
+ /// At most one existing standing grant, and never an implicit manual grant.
+ /// The parity owner transport policy alone cannot authorize execution.
+ pub fn admit_any(&self,registry:Option<&RegisteredRegistry>,standing:Option<&StandingAuthorization>,queue:&mut ApprovalQueue)->R<bool>{
+  if !queue.list_approved().map_err(|_|Error::Busy)?.is_empty(){return Ok(false)}
+  for v in self.pending_all(registry)?{
+   if v.parity{
+    let root=v.root_alias()?;let profile=v.profile_digest()?;
+    match queue.approve_direct_standing(standing,registry,&v.request,&root,profile.as_deref()){
+     Ok(true)=>return Ok(true),Ok(false)=>(),
+     Err(crate::production_review::Error::Root|crate::production_review::Error::Unsupported|crate::production_review::Error::InvalidRequest|crate::production_review::Error::Confirmation|crate::production_review::Error::Expired)=>continue,
+     Err(_)=>return Err(Error::Scope)
+    }
+   }else if let Some(registry)=registry{
+    if queue.approve_registered_standing(registry,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
+   }
+  }Ok(false)
+ }
+ /// Exact authenticated local observation. Worker independently verifies
+ /// existing local approval, fresh proposal, transport scope and registry.
+ pub(crate) fn observe_any(&self,registry:Option<&RegisteredRegistry>,proof:&BackgroundProof)->R<Option<HttpsObservation>>{
+  let c=self.db_mode(true)?;let raw:Option<String>=c.query_row("SELECT envelope FROM proposals WHERE id=?1",[&proof.request().id],|r|r.get(0)).optional().map_err(db)?;
   let Some(raw)=raw else{return Ok(None)};
   if !self.contains(proof.request())?{return Err(Error::Conflict)}
   let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
-  let v=match self.authenticate(registry,Operation::Submit,&e){Ok(v)=>v,Err(Error::Expired|Error::Scope|Error::Authentication)=>return Ok(None),Err(e)=>return Err(e)};
+  let v=match self.authenticate_any(registry,&e){Ok(v)=>v,Err(Error::Expired|Error::Scope|Error::Authentication)=>return Ok(None),Err(e)=>return Err(e)};
   if !v.matches_proof(proof)||self.routes.doc_for(v.request.protocol)!=proof.doc_id(){return Err(Error::Conflict)}
-  let p=canonical(&e.payload_json)?;
-  if proof.profile_digest()!=Some(p.profile_digest.as_str())||proof.root_alias()!=p.root_alias{return Err(Error::Scope)}
-  Ok(Some(HttpsObservation{ingress:self.clone(),registry:registry.clone(),proposal:v,approval:proof.proof_digest().into(),document:proof.doc_id().into(),observed:Instant::now(),revision:sha(raw.as_bytes())}))
+  if v.profile_digest()?.as_deref()!=proof.profile_digest()||v.root_alias()?!=proof.root_alias(){return Err(Error::Scope)}
+  // A transport assertion is never the path validation. The ordinary
+  // approval/dispatch still checks the live root and exact physical target.
+  Ok(Some(HttpsObservation{ingress:self.clone(),registry:registry.cloned(),proposal:v,approval:proof.proof_digest().into(),document:proof.doc_id().into(),observed:Instant::now(),revision:sha(raw.as_bytes())}))
+ }
+ pub(crate) fn observe(&self,registry:&RegisteredRegistry,proof:&BackgroundProof)->R<Option<HttpsObservation>>{
+  self.observe_any(Some(registry),proof)
  }
  pub fn server_key(&self)->R<Ed25519KeyPair>{
   let b=crate::runtime_profile::read_owner_recipe(&self.root.join("server-key.pk8")).map_err(|_|Error::Scope)?;
@@ -220,9 +391,10 @@ impl Ingress{
 }
 /// Sealed authenticated local observation. No ability to execute. Rechecks
 /// live enrolled public key, registry, exact proposal and independent proof.
-pub(crate) struct HttpsObservation{ingress:Ingress,registry:RegisteredRegistry,proposal:ValidatedRequest,approval:String,document:String,observed:Instant,revision:String}
+pub(crate) struct HttpsObservation{ingress:Ingress,registry:Option<RegisteredRegistry>,proposal:ValidatedRequest,approval:String,document:String,observed:Instant,revision:String}
 impl HttpsObservation{
  pub(crate) fn request(&self)->&ExtendedRequest{&self.proposal.request}
+ pub(crate) fn is_parity(&self)->bool{self.proposal.parity}
  pub(crate) fn doc(&self)->&str{&self.document}
  pub(crate) fn route(&self)->&str{self.ingress.routes.route_digest()}
  pub(crate) fn approval(&self)->&str{&self.approval}
@@ -230,7 +402,7 @@ impl HttpsObservation{
  pub(crate) fn fresh(&self,proof:&BackgroundProof)->bool{
   self.observed.elapsed()<=Duration::from_secs(5)&&now().is_ok_and(|n|n<self.proposal.expires&&n<proof.expires_at())&&
   self.approval==proof.proof_digest()&&self.document==proof.doc_id()&&self.proposal.matches_proof(proof)&&
-  self.ingress.exact_proposal(&proof.request().id,&self.proposal.envelope)&&self.ingress.authenticate(&self.registry,Operation::Submit,&self.proposal.envelope).is_ok_and(|v|v.request==*proof.request())
+  self.ingress.exact_proposal(&proof.request().id,&self.proposal.envelope)&&self.ingress.authenticate_any(self.registry.as_ref(),&self.proposal.envelope).is_ok_and(|v|v.request==*proof.request()&&v.binding==self.proposal.binding)
  }
 }
 pub fn public_key(key:&Ed25519KeyPair)->String{hex(key.public_key().as_ref())}
@@ -263,6 +435,17 @@ pub(crate) fn test_sign(ingress:&Ingress,registry:&RegisteredRegistry,key:&Ed255
  let raw=serde_json::to_string(&value).unwrap();let sig=hex(key.sign(signature_bytes(op,&raw).as_bytes()).as_ref());Envelope{payload_json:raw,signature:sig}
 }
 
+
+#[cfg(test)]pub(crate) fn test_parity_setup(ingress:&Ingress,key:&Ed25519KeyPair,provider:Protocol)->serde_json::Value{
+ let mut rules=vec![];let name=code(provider).to_owned();let pin=public_key(key);
+ for(alias,profiles)in ingress.policy.direct_transport_roots().unwrap(){
+  rules.push(ParityRule{provider:name.clone(),client_public_key:pin.clone(),root_alias:alias.clone(),profile_digest:None,actions:vec!["read_file".into(),"list_files".into()]});
+  for profile in profiles{rules.push(ParityRule{provider:name.clone(),client_public_key:pin.clone(),root_alias:alias.clone(),profile_digest:Some(profile),actions:vec!["run".into(),"run_rust".into(),"run_registered".into()]});}
+ }
+ let n=now().unwrap();let owner=ParityPolicy{schema_version:2,route_digest:ingress.routes.route_digest().into(),root_policy_digest:ingress.policy.digest().into(),issued_at:n,expires_at:n+600,rules};
+ let raw=serde_json::to_vec(&owner).unwrap();write_private(&ingress.root.join("owner-v2.json"),&raw).unwrap();
+ serde_json::json!({"scope":owner,"transport_scope_digest":sha(&raw),"server_public_key":public_key(&ingress.server_key().unwrap())})
+}
 /// Verified response at the caller side, bound to the exact signed request
 /// scope. This is not an execution permit and never changes an ID.
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]
@@ -294,6 +477,57 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
  }
  Ok(VerifiedStatus{state,request,value})
 }
+
+ /// Inner signed result only for an authenticated encrypted v2 exchange.
+ /// Ordinary v1 remains constrained to harmless Git projection.
+ pub fn signed_parity_result(key:&Ed25519KeyPair,value:&serde_json::Value)->R<serde_json::Value>{
+  let raw=serde_json::to_string(value).map_err(|_|Error::Malformed)?;
+  if raw.len()>MAX_PARITY_RECEIPT+8192{return Err(Error::Capacity)}
+  let signature=hex(key.sign(format!("ECLIPSE_HTTPS_INGRESS_RECEIPT_V2\n{raw}\n").as_bytes()).as_ref());
+  Ok(serde_json::json!({"receipt_json":raw,"signature":signature}))
+ }
+ pub fn verify_parity_response(server_public:&str,expected_payload_json:&str,response:&[u8])->R<VerifiedStatus>{
+  if response.len()>4*1024*1024+8192{return Err(Error::Malformed)}
+  let expected=canonical_parity(expected_payload_json)?;
+  let request=extended::parse_review_transport_request(protocol(&expected.provider)?,&expected.request.to_string()).map_err(|_|Error::Malformed)?;
+  let action=parity_action(&request)?;
+  let signed:SignedResponse=serde_json::from_slice(response).map_err(|_|Error::Malformed)?;
+  if signed.receipt_json.len()>MAX_PARITY_RECEIPT+8192{return Err(Error::Malformed)}
+  UnparsedPublicKey::new(&ED25519,decode::<32>(server_public)?).verify(format!("ECLIPSE_HTTPS_INGRESS_RECEIPT_V2\n{}\n",signed.receipt_json).as_bytes(),&decode::<64>(&signed.signature)?).map_err(|_|Error::Authentication)?;
+  let value:serde_json::Value=serde_json::from_str(&signed.receipt_json).map_err(|_|Error::Malformed)?;
+  if value["id"].as_str()!=Some(request.id.as_str())||value["fingerprint"].as_str()!=Some(request.fingerprint.as_str())||value["scope_binding"].as_str()!=Some(parity_binding(&expected,&request).as_str()){return Err(Error::Scope)}
+  let state=match value["status"].as_str(){
+   Some("completed")=>RemoteState::Completed,Some("failed")=>RemoteState::Failed,Some("accepted")=>RemoteState::Accepted,
+   Some("approved")=>RemoteState::Approved,Some("queued")=>RemoteState::Queued,Some("running")=>RemoteState::Running,
+   Some("busy")=>RemoteState::Busy,Some("hold")=>RemoteState::Hold,Some("unknown")=>RemoteState::Unknown,Some("review_required")=>RemoteState::ReviewRequired,_=>return Err(Error::Malformed)
+  };
+  if matches!(state,RemoteState::Completed|RemoteState::Failed){
+   let digest=value["receipt_digest"].as_str().ok_or(Error::Malformed)?;decode::<32>(digest)?;
+   let rec:crate::action_dispatch::DispatchReceipt=serde_json::from_value(value["receipt"].clone()).map_err(|_|Error::Malformed)?;
+   let bytes=serde_json::to_vec(&rec).map_err(|_|Error::Malformed)?;
+   if bytes.len()>MAX_PARITY_RECEIPT||sha(&bytes)!=digest||rec.request_id!=request.id||rec.fingerprint!=request.fingerprint||rec.action!=action||
+     Some(rec.status.as_str())!=value["status"].as_str(){return Err(Error::Authentication)}
+  }else if value.get("receipt").is_some()||value.get("receipt_digest").is_some(){return Err(Error::Malformed)}
+  Ok(VerifiedStatus{state,request,value})
+ }
+ /// Offline signer uses only the existing public owner policy descriptor and
+ /// matched local client key. A signed proposal is not an execution approval.
+ pub fn sign_parity(setup:&serde_json::Value,key:&Ed25519KeyPair,provider:&str,root_alias:&str,profile:Option<&str>,registry_digest:Option<&str>,request:&serde_json::Value,op:Operation)->R<Envelope>{
+  let owner:ParityPolicy=serde_json::from_value(setup["scope"].clone()).map_err(|_|Error::Malformed)?;
+  let scope=setup["transport_scope_digest"].as_str().ok_or(Error::Malformed)?;
+  decode::<32>(scope)?;
+  if owner.schema_version!=2||sha(&serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?)!=scope{return Err(Error::Scope)}
+  let rule=owner.rules.iter().find(|r|r.provider==provider&&r.root_alias==root_alias&&r.profile_digest.as_deref()==profile).ok_or(Error::Scope)?;
+  if hex(key.public_key().as_ref())!=rule.client_public_key{return Err(Error::Authentication)}
+  let r=extended::parse_review_transport_request(protocol(provider)?,&request.to_string()).map_err(|_|Error::Malformed)?;
+  let action=parity_action(&r)?;if !rule.actions.iter().any(|a|a==action){return Err(Error::Scope)}
+  if action=="run_registered"{decode::<32>(registry_digest.ok_or(Error::Scope)?)?;}else if registry_digest.is_some(){return Err(Error::Scope)}
+  let n=now()?;if n>=owner.expires_at||n<owner.issued_at{return Err(Error::Expired)}
+  let p=serde_json::json!({"schema_version":2,"provider":provider,"route_digest":owner.route_digest,"root_policy_digest":owner.root_policy_digest,
+   "transport_scope_digest":scope,"registry_digest":registry_digest,"profile_digest":profile,"root_alias":root_alias,"issued_at":n,"expires_at":owner.expires_at.min(n+55),"request":request});
+  let raw=serde_json::to_string(&p).map_err(|_|Error::Malformed)?;canonical_parity(&raw)?;
+  Ok(Envelope{signature:hex(key.sign(parity_signature_bytes(op,&raw).as_bytes()).as_ref()),payload_json:raw})
+ }
 /// Caller must supply a freshly verified exact Docs state. The planner cannot
 /// query Docs or send anything, and never treats a timeout as nonexecution.
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum DocsState{VerifiedAbsent,ExactPending,ExactReceipt,ConflictOrUnknown}

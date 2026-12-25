@@ -51,6 +51,27 @@ fn inspect_snapshot(route:&Route,route_digest:&str,provider:Protocol,doc:&Snapsh
         snapshot_sha:format!("{:x}",hash.finalize()),summary})
 }
 
+/// Separate the two read-only views of the same authenticated Docs
+/// revision. The receipt-only vector may contain manually selected IDs and
+/// native Rust jobs; it MUST NOT be fed to standing authorization.
+pub struct CandidateInventories{
+    standing:Vec<crate::protocol::extended::ExtendedRequest>,
+    receipts:Vec<crate::protocol::extended::ExtendedRequest>,
+}
+impl CandidateInventories{
+    pub fn receipt_candidates(&self)->&[crate::protocol::extended::ExtendedRequest]{&self.receipts}
+    pub fn into_standing_candidates(self)->Vec<crate::protocol::extended::ExtendedRequest>{self.standing}
+}
+fn receipt_candidate_inventories(route:&Route,doc:&Snapshot)->Result<CandidateInventories>{
+    let receipts=compat::pending_receipt_candidates(route,doc).map_err(|_|ReadError::UnsafeLayout)?;
+    // Match the existing standing filter exactly: auto-ID, same provider,
+    // supported schema, read/list, legacy reviewed run, or registered
+    // selector. No run_rust or manual-ID request can enter this vector.
+    let standing=receipts.iter().filter(|r|r.id.starts_with("auto-")&&
+        matches!(r.payload.get("action").and_then(serde_json::Value::as_str),
+            Some("read_file"|"list_files"|"run"|"run_registered"))).cloned().collect();
+    Ok(CandidateInventories{standing,receipts})
+}
 pub struct ProductionReadSession{route_digest:String,provider:Protocol,route:Route,wire:ProductionReadWire}
 impl ProductionReadSession{
     /// Explicit runtime token only; no default route, token discovery or test marker.
@@ -95,6 +116,18 @@ impl ProductionReadSession{
             if out.len()>128{return Err(ReadError::Policy)}
         }
         Ok(out)
+    }
+    /// One authenticated full GET. Both views come from the same revision,
+    /// so enabling direct receipt fallback performs no extra Docs read.
+    pub fn candidate_inventories(&mut self)->Result<CandidateInventories>{
+        let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
+        receipt_candidate_inventories(&self.route,&doc)
+    }
+    /// Full pending receipt candidates (all five existing background
+    /// operations), not an authorization inventory.
+    pub fn receipt_candidates(&mut self)->Result<Vec<crate::protocol::extended::ExtendedRequest>>{
+        let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
+        compat::pending_receipt_candidates(&self.route,&doc).map_err(|_|ReadError::UnsafeLayout)
     }
     pub fn last_diagnostic(&self)->Option<HttpDiagnostic>{self.wire.diagnostic()}
 }
@@ -229,6 +262,79 @@ mod tests{
             assert!(matches!(inspect_snapshot(&route(&r,p),r.route_digest(),p,&invalid),Err(ReadError::UnsafeLayout)));
         }
     }
+    fn candidate_snap(r:&ProductionRoutes,p:Protocol,rows:&[serde_json::Value],history:Option<&str>)->Snapshot{
+        use crate::docs_sync::{GEM_START,GEM_END};
+        let provider=if p==Protocol::Chatgpt{"chatgpt"}else{"gemini"};
+        let mut body=format!("{MANAGED_START}\nProvider: {provider}\n{MANAGED_END}\n");
+        if p==Protocol::Chatgpt{body.push_str(&format!("{CHAT_START}\n{{}}\n{CHAT_END}\n"));}
+        else{body.push_str(&format!("{GEM_START}\nLATEST DIAGNOSTIC RESULT\n{GEM_END}\n"));}
+        let(a,b)=p.markers();for row in rows{body.push_str(&format!("{a}\n{row}\n{b}\n"));}
+        if let Some(id)=history{
+            let (start,end)=if p==Protocol::Chatgpt{("<<<ECLIPSE_BRIDGE_RESPONSE_V1>>>","<<<END_ECLIPSE_BRIDGE_RESPONSE_V1>>>")}else{("<<<ECLIPSE_GEMINI_RESPONSE_V1>>>","<<<END_ECLIPSE_GEMINI_RESPONSE_V1>>>")};
+            body.push_str(&format!("{start}\n{}\n{end}\n",serde_json::json!({"id":id,"result":{"status":"completed"}})));
+        }
+        Snapshot{id:r.doc_for(p).into(),title:route(r,p).expected_title().into(),revision:"fixture-inventory-1".into(),runs:vec![TextRun{start:1,end:1+body.encode_utf16().count(),text:body}]}
+    }
+    #[test]fn direct_receipt_inventory_all_live_actions_but_no_manual_or_native_auto_approval(){
+        use serde_json::json;
+        let rows=vec![
+            json!({"id":"manual-read-01","action":"read_file","path":"fixture.txt"}),
+            json!({"id":"auto-list-01","action":"list_files","path":"fixture"}),
+            json!({"id":"manual-run-01","action":"run","script":"printf fixed","cwd":"/root/projects/fixture-root","timeout_seconds":5}),
+            json!({"id":"auto-native-01","action":"run_rust","artifact":"reviewed-native","artifact_sha256":"a".repeat(64),"argv_json":"[]","cwd":"/root/projects/fixture-root","timeout_seconds":5,"device_requirement":"background"}),
+            json!({"id":"manual-native-01","action":"run_rust","artifact":"reviewed-native","artifact_sha256":"b".repeat(64),"argv_json":"[]","cwd":"/root/projects/fixture-root","timeout_seconds":5,"device_requirement":"background"}),
+            json!({"id":"auto-recipe-01","action":"run_registered","recipe_id":"reviewed-recipe-01","recipe_digest":"c".repeat(64),"device_requirement":"background"}),
+            json!({"id":"manual-recipe-01","action":"run_registered","recipe_id":"reviewed-recipe-01","recipe_digest":"c".repeat(64),"device_requirement":"background"}),
+            json!({"id":"auto-run-01","action":"run","script":"printf fixed","cwd":"/root/projects/fixture-root","timeout_seconds":5}),
+            json!({"id":"auto-read-01","action":"read_file","path":"fixture.txt"}),
+            json!({"id":"manual-list-01","action":"list_files","path":"fixture"}),
+            json!({"id":"auto-historical-01","action":"read_file","path":"fixture.txt"}),
+            json!({"id":"auto-context-01","action":"context_snapshot","project":"fixture","goal":"inspect"}),
+            json!({"id":"auto-awake-01","action":"run","script":"printf fixed","cwd":"/root/projects/fixture-root","timeout_seconds":5,"device_requirement":"awake"}),
+            json!({"id":"auto-too-long-01","action":"run","script":"printf fixed","cwd":"/root/projects/fixture-root","timeout_seconds":61})
+        ];
+        let r=routes();
+        for p in [Protocol::Chatgpt,Protocol::Gemini]{
+            let rt=route(&r,p);let mut d=candidate_snap(&r,p,&rows,Some("auto-historical-01"));
+            let other=if p==Protocol::Chatgpt{Protocol::Gemini}else{Protocol::Chatgpt};
+            let(a,b)=other.markers();
+            d.runs[0].text.push_str(&format!("{a}\n{}\n{b}\n",json!({"id":"auto-foreign-01","action":"list_files","path":"fixture"})));
+            d.runs[0].end=1+d.runs[0].text.encode_utf16().count();
+            let inv=receipt_candidate_inventories(&rt,&d).unwrap();
+            let expected_receipt_ids=["manual-read-01","auto-list-01","manual-run-01","auto-native-01","manual-native-01","auto-recipe-01","manual-recipe-01","auto-run-01","auto-read-01","manual-list-01"];
+            assert_eq!(inv.receipt_candidates().iter().map(|v|v.id.as_str()).collect::<Vec<_>>(),expected_receipt_ids);
+            // Full receipt-only selectors agree bit-for-bit with the old exact
+            // per-ID review selector, but are never returned to auto intake.
+            for v in inv.receipt_candidates(){
+                assert_eq!(compat::select_pending_review(&rt,&d,&[v.id.clone()]).unwrap(),vec![v.clone()]);
+            }
+            let standing=inv.into_standing_candidates();
+            assert_eq!(standing.iter().map(|v|v.id.as_str()).collect::<Vec<_>>(),["auto-list-01","auto-recipe-01","auto-run-01","auto-read-01"]);
+            // The former standing algorithm on the same authenticated body
+            // returns identical exact requests; broad receipt discovery is
+            // not an expansion of standing authorization.
+            let mut previous=Vec::new();
+            for item in compat::inspect(&rt,&d).unwrap().requests.iter().filter(|v|v.id.starts_with("auto-")&&v.protocol==p&&v.support==Support::InertCompatible&&matches!(v.action.as_str(),"read_file"|"list_files"|"run"|"run_registered")){
+                if let Ok(mut found)=compat::select_pending_review(&rt,&d,&[item.id.clone()]){previous.append(&mut found);}
+            }
+            assert_eq!(standing,previous);
+        }
+    }
+    #[test]fn direct_receipt_inventory_is_bounded_and_route_or_duplicate_refused(){
+        use serde_json::json;
+        let r=routes();let p=Protocol::Chatgpt;let rt=route(&r,p);
+        let mut rows=(0..128).map(|i|json!({"id":format!("manual-fixture-{i:03}"),"action":"list_files","path":"fixture"})).collect::<Vec<_>>();
+        let d=candidate_snap(&r,p,&rows,None);
+        let inv=receipt_candidate_inventories(&rt,&d).unwrap();
+        assert_eq!(inv.receipt_candidates().len(),128);assert!(inv.into_standing_candidates().is_empty());
+        rows.push(json!({"id":"manual-fixture-over-limit","action":"list_files","path":"fixture"}));
+        assert!(matches!(receipt_candidate_inventories(&rt,&candidate_snap(&r,p,&rows,None)),Err(ReadError::UnsafeLayout)));
+        let mut duplicate=candidate_snap(&r,p,&[rows[0].clone(),rows[0].clone()],None);
+        assert!(receipt_candidate_inventories(&rt,&duplicate).is_err());
+        duplicate=candidate_snap(&r,p,&[rows[0].clone()],None);
+        duplicate.id=r.doc_for(Protocol::Gemini).into();
+        assert!(receipt_candidate_inventories(&rt,&duplicate).is_err());
+    }
     struct Mock{r:ProductionRoutes,p:Protocol,metadata:VecDeque<Result<String>>,bodies:VecDeque<Result<ObservedInspection>>,diag:Option<HttpDiagnostic>,reads:usize,invalidated:usize}
     impl Source for Mock{
         fn scope(&self)->(&str,Protocol){(self.r.route_digest(),self.p)}
@@ -315,6 +421,7 @@ impl ProductionReviewedObservation{
     pub fn approval_digest(&self)->&str{&self.approval_digest}
     pub fn is_native(&self)->bool{self.native}
     pub fn is_https(&self)->bool{matches!(&self.inner,ObservedTransport::Https(_))}
+    pub(crate) fn is_parity_https(&self)->bool{matches!(&self.inner,ObservedTransport::Https(v) if v.is_parity())}
     pub(crate) fn is_private_fixture(&self)->bool{self.fixture}
     fn matches_approval(&self,approved:&BackgroundProof)->bool{
         self.route_digest()==approved.route_digest()&&self.document_id()==approved.doc_id()&&

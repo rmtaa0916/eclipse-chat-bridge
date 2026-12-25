@@ -370,6 +370,47 @@ fn receipt_occurrences(l:&Layout,id:&str)->std::result::Result<Vec<(Protocol,Rec
     if let Some(v)=l.recovery.get(id){found.push((Protocol::Chatgpt,ReceiptKind::Recovery,v.clone()));}
     Ok(found)
 }
+/// Inventory exact pending background selectors for receipt matching. This
+/// only reads one independently checked snapshot; it cannot authorize work.
+/// The original per-ID selector below remains the manual review authority.
+/// Build receipt and request indexes once, avoiding repeated full-document
+/// parsing when the worker checks several direct-origin receipts.
+#[cfg(target_os="linux")]
+pub(crate) fn pending_receipt_candidates(route:&Route,doc:&Snapshot)->std::result::Result<Vec<extended::ExtendedRequest>,ObservationError>{
+    const MAX_PENDING:usize=128;
+    let l=observation_layout(route,doc)?;
+    let items:BTreeMap<_,_>=l.requests.iter().map(|r|(r.id.as_str(),r)).collect();
+    // The same terminal frame kinds used by receipt_occurrences. Exclude
+    // receipts from either provider, including recovery, before projecting a
+    // pending candidate. Only the configured provider's request can enter.
+    let mut terminal:BTreeSet<String>=l.recovery.keys().cloned().collect();
+    for span in l.spans.iter().filter(|s|matches!(s.kind,Kind::ChatLatest|Kind::ChatResponse|Kind::GemResponse)){
+        let raw=interior(&l.body,span).trim();
+        if raw.is_empty()||raw=="{}"{continue}
+        let v=response(raw).map_err(|_|ObservationError::InvalidLayout)?;
+        let id=v.get("id").and_then(Value::as_str).ok_or(ObservationError::InvalidLayout)?;
+        terminal.insert(id.to_owned());
+    }
+    let mut result=Vec::new();let mut seen=BTreeSet::new();
+    for span in l.spans.iter().filter(|s|matches!(s.kind,Kind::ChatRequest|Kind::GemRequest)){
+        let p=if span.kind==Kind::ChatRequest{Protocol::Chatgpt}else{Protocol::Gemini};
+        if p!=route.protocol{continue}
+        let raw=de_fence(interior(&l.body,span)).map_err(|_|ObservationError::InvalidLayout)?;
+        let Ok(r)=extended::parse_review_transport_request(p,&raw)else{continue};
+        if !seen.insert(r.id.clone()){return Err(ObservationError::Ambiguous)}
+        let item=items.get(r.id.as_str()).ok_or(ObservationError::Missing)?;
+        if item.protocol!=route.protocol||item.support!=Support::InertCompatible||terminal.contains(&r.id){continue}
+        if item.python_fingerprint.as_deref()!=Some(r.fingerprint.as_str())||item.action!=r.payload.get("action").and_then(Value::as_str).unwrap_or(""){continue}
+        if exact_local(route,&r).is_err()||!production_background_action(&r){continue}
+        if result.len()>=MAX_PENDING{return Err(ObservationError::InvalidLayout)}
+        result.push(r);
+    }
+    Ok(result)
+}
+#[cfg(target_os="linux")]
+fn production_background_action(r:&extended::ExtendedRequest)->bool{
+    matches!(&r.action,extended::ExtendedAction::Existing(protocol::Action::ReadFile{..}|protocol::Action::ListFiles{..})|extended::ExtendedAction::Run{timeout_seconds:1..=60,..}|extended::ExtendedAction::RunRust{timeout_seconds:1..=60,..}|extended::ExtendedAction::RunRegistered{..})
+}
 /// Read-only selector for manual owner review. Results are untrusted proposals,
 /// not approvals: exact user-selected IDs only, no terminal/history reuse.
 #[cfg(target_os="linux")]
@@ -389,7 +430,7 @@ pub(crate) fn select_pending_review(route:&Route,doc:&Snapshot,ids:&[String])->s
             if let Ok(r)=extended::parse_review_transport_request(p,&raw){if &r.id==id{if exact.is_some(){return Err(ObservationError::Ambiguous)}exact=Some(r)}}
         }
         let r=exact.ok_or(ObservationError::Unsupported)?;exact_local(route,&r)?;check_remote_request(route,&l,&r,true)?;
-        if !matches!(&r.action,extended::ExtendedAction::Existing(protocol::Action::ReadFile{..}|protocol::Action::ListFiles{..})|extended::ExtendedAction::Run{timeout_seconds:1..=60,..}|extended::ExtendedAction::RunRust{timeout_seconds:1..=60,..}|extended::ExtendedAction::RunRegistered{..}){return Err(ObservationError::Unsupported)}
+        if !production_background_action(&r){return Err(ObservationError::Unsupported)}
         selected.push(r);
     }
     Ok(selected)

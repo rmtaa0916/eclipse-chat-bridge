@@ -7,6 +7,7 @@
 //! client's TLS session from being reused at the HTTPS frontend.
 
 use serde_json::{json, Value};
+use crate::https_ingress_crypto::{MAX_HELLO_BYTES,MAX_REQUEST_WIRE,MAX_RESPONSE_WIRE};
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
@@ -103,7 +104,7 @@ fn serve_with_limits(
                 if stream.set_nonblocking(false).is_err() { continue; }
                 if !rate.take(Instant::now()) {
                     // One small bounded response; do not parse or call service.
-                    let _ = respond(&mut stream, 429, &json!({"status":"rate_limited"}), stop, DENIED_WRITE);
+                    let _ = respond(&mut stream, 429, &json!({"status":"rate_limited"}), stop, DENIED_WRITE, MAX_RESPONSE_BYTES);
                     // Prevent flood traffic from consuming unlimited CPU.
                     thread::sleep(POLL);
                     continue;
@@ -112,11 +113,11 @@ fn serve_with_limits(
                 match read_request(&mut stream, stop, limits.read) {
                     Ok(request) if !stop.load(Ordering::Acquire) => {
                         let (status, value) = handler(&request.method, &request.path, &request.body);
-                        let _ = respond(&mut stream, status, &value, stop, limits.write);
+                        let _ = respond(&mut stream, status, &value, stop, limits.write, response_cap(&request.path));
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        let _ = respond(&mut stream, error.code, &json!({"status":error.label}), stop, limits.write);
+                        let _ = respond(&mut stream, error.code, &json!({"status":error.label}), stop, limits.write, MAX_RESPONSE_BYTES);
                     }
                 }
                 // Drop closes the socket; never parse a second request.
@@ -140,6 +141,8 @@ const TYPE_REFUSED: WireError = WireError { code: 415, label: "content_type_refu
 const TIMEOUT: WireError = WireError { code: 408, label: "request_timeout" };
 struct Request { method: String, path: String, body: Vec<u8> }
 struct Head { method: String, path: String, length: usize, end: usize }
+fn request_cap(path:&str)->usize{match path{"/v2/hello"=>MAX_HELLO_BYTES,"/v2/submit"|"/v2/status"=>MAX_REQUEST_WIRE,_=>MAX_BODY_BYTES}}
+fn response_cap(path:&str)->usize{match path{"/v2/hello"=>MAX_HELLO_BYTES,"/v2/submit"|"/v2/status"=>MAX_RESPONSE_WIRE,_=>MAX_RESPONSE_BYTES}}
 
 // httparse determines request line/header boundaries. Deliberately stricter
 // local policy then limits HTTP syntax and routing to the exact known endpoints.
@@ -167,7 +170,7 @@ fn parse_head(raw: &[u8]) -> Result<Option<Head>, WireError> {
     let path = parsed.path.ok_or(BAD)?;
     let post = match (method, path) {
         ("GET", "/health") => false,
-        ("POST", "/v1/challenge" | "/v1/submit" | "/v1/status") => true,
+        ("POST", "/v1/challenge" | "/v1/submit" | "/v1/status" | "/v2/hello" | "/v2/submit" | "/v2/status") => true,
         _ => return Err(NOT_FOUND),
     };
     let mut host = false;
@@ -186,7 +189,7 @@ fn parse_head(raw: &[u8]) -> Result<Option<Head>, WireError> {
         } else if name.eq_ignore_ascii_case("content-length") {
             if length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) { return Err(BAD); }
             let size = value.parse::<usize>().map_err(|_| TOO_LARGE)?;
-            if size > MAX_BODY_BYTES { return Err(TOO_LARGE); }
+            if size > request_cap(path) { return Err(TOO_LARGE); }
             length = Some(size);
         } else if name.eq_ignore_ascii_case("content-type") {
             if content_type_seen { return Err(BAD); }
@@ -260,10 +263,10 @@ fn read_request(stream: &mut TcpStream, stop: &AtomicBool, deadline: Duration) -
     Ok(Request { method: head.method, path: head.path, body })
 }
 
-struct Bounded(Vec<u8>);
+struct Bounded(Vec<u8>,usize);
 impl Write for Bounded {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        if input.len() > MAX_RESPONSE_BYTES - self.0.len() {
+        if input.len() > self.1.saturating_sub(self.0.len()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "response too large"));
         }
         self.0.extend_from_slice(input);
@@ -298,8 +301,8 @@ fn write_until(stream: &mut TcpStream, mut bytes: &[u8], stop: &AtomicBool, end:
     }
     Ok(())
 }
-fn respond(stream: &mut TcpStream, code: u16, value: &Value, stop: &AtomicBool, deadline: Duration) -> io::Result<()> {
-    let mut body = Bounded(Vec::new());
+fn respond(stream: &mut TcpStream, code: u16, value: &Value, stop: &AtomicBool, deadline: Duration, cap:usize) -> io::Result<()> {
+    let mut body = Bounded(Vec::new(),cap);
     let code = if status_text(code).is_some() && serde_json::to_writer(&mut body, value).is_ok() { code } else {
         body.0 = br#"{"status":"response_refused"}"#.to_vec();
         500
@@ -455,6 +458,21 @@ mod tests {
         code(&f.request(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"), 200);
         code(&read_response(f.socket()), 429);
         assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn v2_wire_caps_are_separate_and_exact_routes_only(){
+        let f=Fixture::start(Limits::normal());
+        for (p,limit) in [("/v2/hello",MAX_HELLO_BYTES),("/v2/submit",MAX_REQUEST_WIRE),("/v2/status",MAX_REQUEST_WIRE)]{
+            let raw=format!("POST {p} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}");
+            code(&f.request(raw.as_bytes()),200);
+            let raw=format!("POST {p} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",limit+1);
+            code(&f.request(raw.as_bytes()),413);
+        }
+        let body="x".repeat(MAX_BODY_BYTES+1);
+        let raw=format!("POST /v2/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        code(&f.request(raw.as_bytes()),200);
+        assert_eq!(f.calls.load(Ordering::SeqCst),4);
     }
 
     #[test]

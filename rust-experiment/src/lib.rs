@@ -160,3 +160,9 @@ pub mod tunnel_discovery_state;
 
 #[cfg(target_os="linux")]
 pub mod tunnel_supervisor;
+
+#[cfg(target_os="linux")]
+pub mod https_ingress_crypto;
+
+#[cfg(target_os="linux")]
+pub mod https_encrypted_client;

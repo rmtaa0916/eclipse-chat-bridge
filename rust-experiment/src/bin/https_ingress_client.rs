@@ -1,6 +1,6 @@
-//! Offline client for exact signed HTTPS envelopes and dedicated discovery.
-//! No network, browser, credentials disclosure, or external action. The caller
-//! obtains any necessary egress approval separately.
+//! Exact signed HTTPS envelopes and dedicated discovery. Only the explicit
+//! send-parity command invokes the encrypted network client; no automatic
+//! fallback, retries, browser use, or plaintext request/receipt display.
 #[cfg(target_os="linux")]
 fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{https_ingress::{self,DocsState,Fallback},tunnel_discovery::{self,SignedRecord},tunnel_discovery_state::{self,VerifierState}};
@@ -19,6 +19,42 @@ fn run()->Result<(),String>{
  }
  let a:Vec<String>=std::env::args().skip(1).collect();let args=a.iter().map(String::as_str).collect::<Vec<_>>();
  match args.as_slice(){
+  ["sign-parity",setup,key_file,provider,root_alias,profile,registry,request,operation,output]=>{
+   let op=match *operation{"submit"=>https_ingress::Operation::Submit,"status"=>https_ingress::Operation::Status,_=>return Err("Specify submit or status".into())};
+   let setup=json(setup,64*1024)?;let request=json(request,48*1024)?;
+   let key=Ed25519KeyPair::from_pkcs8_maybe_unchecked(&read(key_file,1024)?).map_err(|_|"Private signing key refused")?;
+   let profile=if *profile=="-"{None}else{Some(*profile)};let registry=if *registry=="-"{None}else{Some(*registry)};
+   let e=https_ingress::sign_parity(&setup,&key,provider,root_alias,profile,registry,&request,op).map_err(|e|format!("Exact signed scope refused: {e:?}"))?;
+   let raw=serde_json::to_vec(&e).map_err(|_|"Envelope encoding refused")?;
+   if raw.len()>64*1024{return Err("Signed encrypted-transport input exceeds bound".into())}
+   write_private(output,&raw)?;println!("Exact v2 signed request saved privately; no network action.");Ok(())
+  },
+  ["send-parity",setup,key_file,request,operation,state,record,output]=>{
+   let op=match *operation{"submit"=>eclipse_bridge_rust_experiment::https_ingress_crypto::SecureOperation::Submit,"status"=>eclipse_bridge_rust_experiment::https_ingress_crypto::SecureOperation::Status,_=>return Err("Specify submit or status".into())};
+   // The caller explicitly invokes the network operation. A timeout gives no
+   // execution evidence and must never cause a new logical ID.
+   let exchange=eclipse_bridge_rust_experiment::https_encrypted_client::exchange(Path::new(setup),Path::new(key_file),Path::new(request),op,Path::new(state),Path::new(record))?;
+   let v=https_ingress::verify_parity_response(&exchange.server_public,&exchange.payload_json,&exchange.signed_body).map_err(|e|format!("Signed encrypted response refused: {e:?}; do not choose a replacement ID"))?;
+   write_private(output,&exchange.signed_body)?;
+   println!("Verified encrypted status: {:?}. Signed response saved privately.",v.state());Ok(())
+  },
+  ["verify-parity",setup,request,response,output]=>{
+   let setup=json(setup,64*1024)?;let request=json(request,64*1024)?;
+   let v=https_ingress::verify_parity_response(str_field(&setup,"server_public_key")?,str_field(&request,"payload_json")?,&read(response,4*1024*1024+8192)?).map_err(|e|format!("Exact response refused: {e:?}"))?;
+   write_private(output,&serde_json::to_vec(v.value()).map_err(|_|"Verified result encoding refused")?)?;
+   println!("Verified encrypted status: {:?}. Result saved privately.",v.state());Ok(())
+  },
+  ["fallback-parity",setup,request,response,verified_docs_state,output]=>{
+   let setup=json(setup,64*1024)?;let request=json(request,64*1024)?;
+   let v=https_ingress::verify_parity_response(str_field(&setup,"server_public_key")?,str_field(&request,"payload_json")?,&read(response,4*1024*1024+8192)?).map_err(|_|"Exact response refused")?;
+   let docs=match *verified_docs_state{"verified-absent"=>DocsState::VerifiedAbsent,"exact-pending"=>DocsState::ExactPending,"exact-receipt"=>DocsState::ExactReceipt,_=>DocsState::ConflictOrUnknown};
+   match https_ingress::fallback(&v,docs){
+    Fallback::SameIdDocsProposal(payload)=>{write_private(output,&serde_json::to_vec(&payload).map_err(|_|"Same ID encoding refused")?)?;println!("Same-ID Docs proposal saved privately. No send.");},
+    Fallback::UseTerminalReceipt=>println!("Use the verified terminal receipt; no new action."),
+    Fallback::Wait=>println!("Wait for exact result."),
+    Fallback::Review=>println!("Review required; no replacement request.")
+   }Ok(())
+  },
   ["sign",setup,key_file,provider,id,operation,output]=>{
    if !matches!(*provider,"chatgpt"|"gemini")||!valid_id(id)||!matches!(*operation,"submit"|"status"){return Err("Invalid exact selector or operation".into())}
    let setup=json(setup,8192)?;let owner=&setup["scope"];
@@ -51,7 +87,7 @@ fn run()->Result<(),String>{
    }Ok(())
   },
   ["pin-discovery",setup,state]=>{
-   let setup=json(setup,8192)?;
+   let setup=json(setup,64*1024)?;
    VerifierState::initialize(Path::new(state),str_field(&setup,"discovery_owner_public_key")?,str_field(&setup,"server_public_key")?).map_err(|e|format!("Discovery pins refused: {e:?}"))?;
    println!("Discovery trust pins saved privately. No network action.");Ok(())
   },
@@ -62,7 +98,7 @@ fn run()->Result<(),String>{
    let origin=v.verify_and_persist(&signed,now()?).map_err(|e|format!("Discovery verification refused: {e:?}"))?;
    println!("{}",serde_json::json!({"origin":origin,"generation":signed.record.generation,"expires_at":signed.record.expires_at,"revoked":signed.record.revoked}));Ok(())
   },
-  _=>Err("sign SETUP_JSON PRIVATE_KEY_DER PROVIDER ID submit|status OUTPUT | verify SETUP_JSON REQUEST RESPONSE | fallback SETUP_JSON REQUEST RESPONSE VERIFIED_DOCS_STATE | pin-discovery SETUP_JSON PRIVATE_STATE | discover PRIVATE_STATE RECORD_FILE".into())
+  _=>Err("sign-parity SETUP KEY PROVIDER ROOT PROFILE|- REGISTRY|- REQUEST_JSON submit|status OUTPUT | send-parity SETUP KEY SIGNED submit|status DISCOVERY_STATE RECORD OUTPUT | verify-parity SETUP SIGNED RESPONSE OUTPUT | fallback-parity SETUP SIGNED RESPONSE VERIFIED_DOCS_STATE OUTPUT | sign SETUP_JSON PRIVATE_KEY_DER PROVIDER ID submit|status OUTPUT | verify SETUP_JSON REQUEST RESPONSE | fallback SETUP_JSON REQUEST RESPONSE VERIFIED_DOCS_STATE | pin-discovery SETUP_JSON PRIVATE_STATE | discover PRIVATE_STATE RECORD_FILE".into())
  }
 }
 #[cfg(not(target_os="linux"))]fn run()->Result<(),String>{Err("Linux only".into())}

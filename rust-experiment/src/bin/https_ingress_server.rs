@@ -22,14 +22,14 @@ fn run()->Result<(),String>{
  let profile_parent=Path::new(&a[8]);let registry_path=profile_parent.join("registered-recipes.json");
  // Require an existing exact owner-local configuration. This server can
  // persist only signed proposals; the worker must separately opt in.
- let _registry=RegisteredRegistry::load(&registry_path,&routes,&policy).map_err(|_|"Registry unavailable")?;
  let ingress=Ingress::open(Path::new(&a[1]),&routes,&policy).map_err(|_|"Ingress root refused")?;
+ if RegisteredRegistry::load(&registry_path,&routes,&policy).is_err()&&!ingress.parity_enrolled(){return Err("No current registered or encrypted transport enrollment".into())}
  let mut service=IngressService::new(ingress,routes,policy,paths,scope,history,registry_path)?;
  let listener=wire::bind().map_err(|_|"Loopback ingress bind refused")?;
  static STOP:AtomicBool=AtomicBool::new(false);
  extern "C" fn stop(_:libc::c_int){STOP.store(true,Ordering::Release);}
  unsafe{libc::signal(libc::SIGINT,stop as *const () as libc::sighandler_t);libc::signal(libc::SIGTERM,stop as *const () as libc::sighandler_t);}
- println!("Staged HTTPS ingress listening on loopback {}. Server PUBLIC key {}. Only existing enrolled Git-version recipe; no execution in this process.",wire::PORT,service.public_key());
+ println!("Staged HTTPS ingress listening on loopback {}. Server PUBLIC key {}. Only existing owner-local enrolled transport scopes; no execution or implicit approval in this process.",wire::PORT,service.public_key());
  wire::serve(listener,&STOP,|method,path,body|service.handle(method,path,body)).map_err(|_|"Ingress transport stopped".into())
 
 }

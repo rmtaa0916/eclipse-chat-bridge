@@ -2,15 +2,17 @@
 #![cfg(target_os="linux")]
 use crate::{https_ingress::{self,Ingress,Envelope,Operation},production_review::{LocalReviewRoutes,RootPolicy},installed_recipes::RegisteredRegistry,production_controller::{self,WorkerPaths},global_admission::{HistoryBinding,Scope}};
 use ring::signature::Ed25519KeyPair;
+use crate::https_ingress_crypto::{ClientHello,ServerSessions,EncryptedMessage,SecureOperation};
 use serde::Deserialize;
 use std::path::PathBuf;
 
-pub struct IngressService{ingress:Ingress,routes:LocalReviewRoutes,policy:RootPolicy,paths:WorkerPaths,scope:Scope,history:HistoryBinding,registry_path:PathBuf,key:Ed25519KeyPair}
+pub struct IngressService{ingress:Ingress,routes:LocalReviewRoutes,policy:RootPolicy,paths:WorkerPaths,scope:Scope,history:HistoryBinding,registry_path:PathBuf,key:Ed25519KeyPair,sessions:ServerSessions}
 impl IngressService{
  pub fn new(ingress:Ingress,routes:LocalReviewRoutes,policy:RootPolicy,paths:WorkerPaths,scope:Scope,history:HistoryBinding,registry_path:PathBuf)->Result<Self,String>{
-  RegisteredRegistry::load(&registry_path,&routes,&policy).map_err(|_|"Registry unavailable")?;
+  // Registry is required per registered request, not to start an ingress
+  // serving independently enrolled manual/standing read/list/run scopes.
   let key=ingress.server_key().map_err(|_|"Server identity refused")?;
-  Ok(Self{ingress,routes,policy,paths,scope,history,registry_path,key})
+  Ok(Self{ingress,routes,policy,paths,scope,history,registry_path,key,sessions:ServerSessions::new()})
  }
  pub fn public_key(&self)->String{https_ingress::public_key(&self.key)}
  pub fn handle(&mut self,method:&str,path:&str,body:&[u8])->(u16,serde_json::Value){
@@ -20,6 +22,46 @@ impl IngressService{
   if method=="POST"&&path=="/v1/challenge"{
    let c:Challenge=match serde_json::from_slice(body){Ok(v)=>v,Err(_)=>return denied(400,"invalid_challenge")};
    return match https_ingress::challenge(&self.key,&c.nonce){Ok(v)=>(200,v),Err(_)=>denied(400,"invalid_challenge")}
+  }
+  if method=="POST"&&path=="/v2/hello"{
+   let hello=match ClientHello::parse(body){Ok(v)=>v,Err(_)=>return denied(400,"invalid_handshake")};
+   let pin=match self.ingress.parity_client_pin(&hello.provider){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
+   let now=match crate::approved_runner::unix_now(){Ok(v)=>v,Err(_)=>return denied(503,"clock_unavailable")};
+   return match self.sessions.begin(&hello,&pin,&self.key,now){
+    Ok(v)=>(200,serde_json::to_value(v).unwrap_or(serde_json::Value::Null)),Err(_)=>denied(403,"handshake_refused")
+   }
+  }
+  if method=="POST"&&matches!(path,"/v2/submit"|"/v2/status"){
+   let(operation,op)=if path=="/v2/submit"{(SecureOperation::Submit,Operation::Submit)}else{(SecureOperation::Status,Operation::Status)};
+   let message=match EncryptedMessage::parse_request(body){Ok(v)=>v,Err(_)=>return denied(400,"invalid_encrypted_request")};
+   let now=match crate::approved_runner::unix_now(){Ok(v)=>v,Err(_)=>return denied(503,"clock_unavailable")};
+   let(provider,client_pin,plain,sealer)=match self.sessions.accept(&message,operation,now){Ok(v)=>v,Err(_)=>return denied(403,"encrypted_request_refused")};
+   let e:Envelope=match serde_json::from_slice(&plain){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
+   // The signer in the encrypted payload must be the SAME provider as the
+   // one-shot handshake. A valid signed inner request from another lane
+   // cannot be injected into this session or enter the durable inbox.
+   let parsed:serde_json::Value=match serde_json::from_str(&e.payload_json){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
+   if parsed["provider"].as_str()!=Some(provider.as_str())||self.ingress.parity_client_pin(&provider).ok().as_deref()!=Some(client_pin.as_str()){return denied(403,"authorization_refused")}
+   let registry=RegisteredRegistry::load(&self.registry_path,&self.routes,&self.policy).ok();
+   let v=match self.ingress.authenticate_parity(registry.as_ref(),op,&e){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
+   let state_value=|name:&str|serde_json::json!({"status":name,"id":v.request().id,"fingerprint":v.request().fingerprint});
+   let mut forced=None;
+   if op==Operation::Submit{
+    match self.ingress.submit_parity(registry.as_ref(),&e){
+     Ok(exact) if exact.binding()==v.binding()=>(),
+     Err(https_ingress::Error::Conflict)=>forced=Some((409,state_value("review_required"))),
+     Err(https_ingress::Error::Storage|https_ingress::Error::Busy|https_ingress::Error::Capacity)=>forced=Some((503,state_value("busy"))),
+     _=>return denied(403,"authorization_refused")
+    }
+   }
+   let (code,mut state)=if let Some(f)=forced{f}else{
+    let value=production_controller::https_status(&self.paths,&self.routes,&self.scope,&self.history,&self.policy,&self.ingress,&v).unwrap_or_else(|_|state_value("review_required"));
+    let code=match value["status"].as_str(){Some("busy")=>503,Some("review_required")=>409,_=>200};(code,value)
+   };
+   if let Some(obj)=state.as_object_mut(){obj.insert("scope_binding".into(),serde_json::json!(v.binding()));}
+   let signed=match https_ingress::signed_parity_result(&self.key,&state){Ok(v)=>v,Err(_)=>return denied(503,"receipt_unavailable")};
+   let bytes=match serde_json::to_vec(&signed){Ok(v)=>v,Err(_)=>return denied(503,"receipt_unavailable")};
+   return match sealer.seal(&bytes){Ok(v)=>(code,serde_json::to_value(v).unwrap_or(serde_json::Value::Null)),Err(_)=>denied(503,"receipt_unavailable")}
   }
   let op=match(method,path){("POST","/v1/submit")=>Operation::Submit,("POST","/v1/status")=>Operation::Status,_=>return denied(404,"not_found")};
   let envelope:Envelope=match serde_json::from_slice(body){Ok(v)=>v,Err(_)=>return denied(400,"invalid_request")};
