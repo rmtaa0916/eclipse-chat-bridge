@@ -666,6 +666,16 @@ impl GenerationReviewSelection{
   let _=self.retired_identities()?;
   ApprovalQueue::open(&self.manifest.prior_review_root,&self.routes,&self.old_policy).map_err(|_|Error::Approval)
  }
+
+ /// Read-only service projection: select the active policy-bound review
+ /// snapshot without granting an execution queue or dispatch permit.
+ pub(crate) fn active_status_paths(&self,base:&WorkerPaths)->Result<WorkerPaths>{
+  if base.review!=self.manifest.prior_review_root{return Err(Error::Scope)}
+  self.retired_identities()?;
+  let active=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.active_review_root,&self.routes,&self.new_policy).map_err(|_|Error::Approval)?;
+  if active.generation_identity_digest().map_err(|_|Error::Approval)?!=self.manifest.active_queue_identity_digest{return Err(Error::Scope)}
+  Ok(WorkerPaths{review:self.manifest.active_review_root.clone(),gate:base.gate.clone(),dispatcher:base.dispatcher.clone(),receipts:base.receipts.clone()})
+ }
  pub(crate) fn is_retired_id(&self,id:&str)->Result<bool>{Ok(self.retired_identities()?.request_ids.contains(id))}
  pub fn resume_witness(&self,paths:&WorkerPaths,scope:&Scope,history:&HistoryBinding)->Result<ResumeWitness>{
   if self.manifest.prior_review_root!=paths.review{return Err(Error::Scope)}
