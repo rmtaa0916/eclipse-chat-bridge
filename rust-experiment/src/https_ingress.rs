@@ -802,6 +802,12 @@ pub(crate) fn test_sign(ingress:&Ingress,registry:&RegisteredRegistry,key:&Ed255
  Ingress::init(root,routes,policy,&disabled).unwrap();let bytes=serde_json::to_vec(&owner).unwrap();write_private(&root.join("owner-v2.json"),&bytes).unwrap();
  let ingress=Ingress::open(root,routes,policy).unwrap();let setup=ingress.registered_only_public_setup().unwrap();(ingress,setup)
 }
+#[cfg(test)]pub(crate) fn test_capability_scope(root:&Path,prior:&Ingress,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->(Ingress,serde_json::Value){
+ let preview=prior.preview_capability_scope(registry,capabilities,issuer).unwrap();let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).unwrap();
+ let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
+ let pkcs8=crate::runtime_profile::read_owner_recipe(&prior.root.join("server-key.pk8")).unwrap();Ingress::init_with_key(root,routes,policy,&disabled,&pkcs8).unwrap();let raw=serde_json::to_vec(&owner).unwrap();write_private(&root.join("owner-v2.json"),&raw).unwrap();
+ let active=Ingress::open(root,routes,policy).unwrap();let setup=active.registered_only_public_setup().unwrap();(active,setup)
+}
 #[cfg(test)]pub(crate) fn test_enable_registered_renewal(ingress:&Ingress,routes_path:&Path,roots_path:&Path)->serde_json::Value{renewal::test_enable(ingress,routes_path,roots_path)}
 /// Verified response at the caller side, bound to the exact signed request
 /// scope. This is not an execution permit and never changes an ID.
