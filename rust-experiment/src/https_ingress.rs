@@ -313,7 +313,9 @@ impl Ingress{
  /// Nonactive dynamic capability transport scope preview: retain all
  /// existing registered selector bindings and client identities; add only
  /// already owner-enrolled native capability IDs/root pairs and exact policy SHA.
- pub fn preview_capability_scope(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{
+ pub fn preview_capability_scope(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{self.preview_capability_scope_at(registry,capabilities,issuer,now()?)}
+ fn preview_capability_scope_at(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,n:u64)->R<serde_json::Value>{
+  if n>now()?||now()?.saturating_sub(n)>600{return Err(Error::Expired)}
   capabilities.verify_native_transport(issuer,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
   let(old,old_digest)=self.parity_anchor()?;let restricted=old.registered_only.as_ref().ok_or(Error::Scope)?;
   if restricted.registry_digest!=registry.digest()||restricted.capability_scope.is_some(){return Err(Error::Scope)}
@@ -324,9 +326,31 @@ impl Ingress{
    if !owner.rules.contains(&rule){owner.rules.push(rule)}bindings.push(CapabilityTransportBinding{provider,root_alias,capability_id});
   }
   if bindings.is_empty()||owner.rules.len()>16{return Err(Error::Capacity)}
-  owner.issued_at=now()?;owner.expires_at=owner.expires_at.min(capabilities.expires_at()).min(registry.https_expiry()).min(issuer.capability_expiry().map_err(|_|Error::Scope)?);if owner.expires_at<=owner.issued_at{return Err(Error::Expired)}
+  let renewal=self.transport_renewal_status()?;let(lease,horizon)=if renewal["opt_in"].as_bool()==Some(false){(old.expires_at,0)}else{if renewal["enabled"]!=true||renewal["revoked"]!=false||renewal["transport_scope_digest"]!=old_digest{return Err(Error::Scope)}(renewal["lease_expires_at"].as_u64().ok_or(Error::Scope)?,renewal["standing_expires_at"].as_u64().ok_or(Error::Scope)?)};
+  let authority=capabilities.expires_at().min(registry.https_expiry()).min(issuer.capability_expiry().map_err(|_|Error::Scope)?);owner.issued_at=n;owner.expires_at=lease.min(authority);if owner.expires_at<=now()?||owner.expires_at<=n{return Err(Error::Expired)}
   owner.registered_only.as_mut().ok_or(Error::Scope)?.capability_scope=Some(CapabilityTransportScope{policy_digest:capabilities.digest().into(),bindings});
-  let raw=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&raw),"prior_scope_digest":old_digest,"server_public_key":public_key(&self.server_key()?),"candidate_only":true}))
+  let raw=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&raw),"prior_scope_digest":old_digest,"server_public_key":public_key(&self.server_key()?),"candidate_only":true,"renewal_horizon":horizon.min(authority)}))
+ }
+ /// Future guarded release materialization. Exact owner signed combined
+ /// review binds both the reusable class scope and complete archive chain.
+ /// No current launcher or existing registry changes in this API.
+ pub fn materialize_capability_scope_generation(&self,new_root:&Path,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,routes_path:&Path,roots_path:&Path,manifest_sha:&str,chain_sha:&str,preview:&serde_json::Value,review:&serde_json::Value,approval:&serde_json::Value)->R<serde_json::Value>{
+  if new_root==self.root||new_root.exists()||new_root.parent()!=self.root.parent()||!new_root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-")){return Err(Error::Scope)}
+  decode::<32>(manifest_sha)?;decode::<32>(chain_sha)?;
+  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+  if self.preview_capability_scope_at(registry,capabilities,issuer,owner.issued_at)?!=*preview{return Err(Error::Conflict)}
+  let pin=public_key(&self.server_key()?);verify_generation_owner_review(approval,&pin,now()?,true)?;
+  if approval["body"]["review_sha256"]!=sha(&serde_json::to_vec(review).map_err(|_|Error::Malformed)?)||approval["body"]["generation_manifest_sha256"]!=manifest_sha||
+     approval["body"]["prior_scope_digest"]!=preview["prior_scope_digest"]||approval["body"]["new_scope_digest"]!=preview["transport_scope_digest"]||review["archive_chain_sha256"]!=chain_sha||review["capability_scope_preview"]!=*preview{return Err(Error::Authentication)}
+  let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
+  let key=crate::runtime_profile::read_owner_recipe(&self.root.join("server-key.pk8")).map_err(|_|Error::Scope)?;
+  Self::init_with_key(new_root,&self.routes,&self.policy,&disabled,&key)?;
+  write_private(&new_root.join("owner-v2.json"),&serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?)?;
+  let active=Self::open(new_root,&self.routes,&self.policy)?;let mut setup=active.registered_only_public_setup()?;
+  let horizon=preview["renewal_horizon"].as_u64().ok_or(Error::Malformed)?;if horizon>now()?{let renewal=renewal::install_generation_renewal(&active,routes_path,roots_path,horizon)?;setup["transport_renewal"]=renewal["transport_renewal"].clone();}
+  let body=serde_json::json!({"schema_version":1,"prior_scope_digest":preview["prior_scope_digest"],"new_scope_digest":setup["transport_scope_digest"],"generation_manifest_sha":manifest_sha,"server_public_key":setup["server_public_key"]});
+  let raw=serde_json::to_string(&body).map_err(|_|Error::Malformed)?;let sig=hex(active.server_key()?.sign(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{raw}\n").as_bytes()).as_ref());
+  setup["generation_rebind"]=serde_json::json!({"body":body,"signature":sig});write_private(&new_root.join("generation-public-setup.json"),&serde_json::to_vec(&setup).map_err(|_|Error::Malformed)?)?;File::open(new_root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(setup)
  }
  pub fn preview_native_selector_scope(&self,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profile_parent:&Path,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{
   let ids=prior.verify_additive_native_selectors(candidate,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
