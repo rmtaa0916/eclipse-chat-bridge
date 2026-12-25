@@ -50,7 +50,7 @@ fn workspace_script_snapshot(admission:&CapabilityAdmission,plan:&ToolPlan,polic
 }
 fn ready(admission:&CapabilityAdmission,runner:&ProfileRunner,policy:&RootPolicy)->R<LocalReady>{
  if !supports(admission){return Err(Error::Unsupported)}let p=admission.tool_plan().ok_or(Error::Unsupported)?;let plan_digest=p.fingerprint().map_err(|_|Error::Approval)?;let mut req=p.profile_request().map_err(|_|Error::Approval)?;
- runner.verify_reviewed_tool_hash(&p.tool).map_err(|_|Error::Profile)?;
+ if p.tool==crate::runtime_profile::FIXED_GITHUB_ARTIFACT_ALIAS{admission.verify_fixed_github_artifact(runner).map_err(|_|Error::Approval)?;}else{runner.verify_reviewed_tool_hash(&p.tool).map_err(|_|Error::Profile)?;}
  let (scope,cwd)=runner.production_recipe_scope(policy,&p.root_alias,&req).map_err(|_|Error::Profile)?;
  let mut env=if p.tool=="git"{git_env()}else{BTreeMap::new()};let mut credentials=None;
  if let Some(reference)=admission.credential_ref(){let c=OwnerCredentialScope::load(&reference.path,&reference.sha256).map_err(|_|Error::Approval)?;let inv=c.prepare_admission(admission,runner).map_err(|_|Error::Approval)?;req.args=inv.args().to_vec();req.fingerprint().map_err(|_|Error::Profile)?;env.extend(inv.env().clone());credentials=Some((c,inv))}
@@ -75,7 +75,7 @@ fn parse_remote_head(raw:&str,branch:&str)->R<Option<String>>{if raw.is_empty(){
 fn remote_head(runner:&ProfileRunner,cwd:&File,env:&BTreeMap<String,String>,repository:&str,branch:&str,prefix:&[String])->R<Option<String>>{let raw=runner.reviewed_tool_preflight(cwd,PreflightKind::GitRemoteHead{repository:repository.into(),branch:branch.into(),credential_prefix:prefix.to_vec()},env).map_err(|_|Error::Profile)?;parse_remote_head(&raw,branch)}
 fn verify_checks(admission:&CapabilityAdmission,plan:&ToolPlan,runner:&ProfileRunner,cwd:&File,env:&BTreeMap<String,String>,credentials:Option<&(OwnerCredentialScope,CredentialInvocation)>,checkpoint:Option<&crate::checkpoint_guard::CheckedCheckpoint>,script:Option<&(crate::trusted_workspace_script::Snapshot,String,crate::trusted_workspace_script::Limits)>,initial:bool)->R<String>{
  let mut config=if plan.tool=="git"{ordinary_git(cwd)?}else{String::new()};for check in &plan.checks{match check{
- RequiredCheck::ProfileToolIdentity=>runner.verify_reviewed_tool_hash(&plan.tool).map_err(|_|Error::Profile)?,
+ RequiredCheck::ProfileToolIdentity=>{if plan.tool==crate::runtime_profile::FIXED_GITHUB_ARTIFACT_ALIAS{admission.verify_fixed_github_artifact(runner).map_err(|_|Error::Approval)?;}else{runner.verify_reviewed_tool_hash(&plan.tool).map_err(|_|Error::Profile)?;}},
  RequiredCheck::RootIdentity|RequiredCheck::OwnerGrantAndExpiry|RequiredCheck::TrustedUserLevelBoundary=>{},
  RequiredCheck::OrdinaryGitConfigAndNoExternalHooks=>{if config.is_empty(){return Err(Error::Root)}},
  RequiredCheck::ExactHead{oid:want}=>if runner.reviewed_tool_preflight(cwd,PreflightKind::GitHead,env).map_err(|_|Error::Profile)?!=*want{return Err(Error::Conflict)},
@@ -85,7 +85,7 @@ fn verify_checks(admission:&CapabilityAdmission,plan:&ToolPlan,runner:&ProfileRu
  RequiredCheck::ApprovedGitHttpsDestination{..}=>{let(_,inv)=credentials.ok_or(Error::Approval)?;let account=inv.account_check().ok_or(Error::Approval)?;if initial{let who=runner.reviewed_tool_preflight(cwd,PreflightKind::GitHubAccount,env).map_err(|_|Error::Profile)?;if !account.matches_login(&who){return Err(Error::Approval)}}},
  RequiredCheck::ReviewedCheckpointBuild{manifest_sha256,..}=>{let checked=checkpoint.ok_or(Error::Approval)?;checked.verify_pinned_cwd(cwd).map_err(|_|Error::Root)?;config=manifest_sha256.clone();},
  RequiredCheck::TrustedWorkspaceScriptInput{script_sha256,limits,..}=>{let(snapshot,digest,bound)=script.ok_or(Error::Approval)?;if digest!=script_sha256||bound!=limits||!env.is_empty()||credentials.is_some(){return Err(Error::Approval)}snapshot.verify(script_sha256).map_err(|_|Error::Root)?;config=sha(&serde_json::to_vec(check).map_err(|_|Error::Approval)?);},
- RequiredCheck::TrustedRustArtifactIdentity{artifact_path,artifact_sha256,source_sha256}=>{runner.verify_trusted_rust_artifact(&plan.tool,artifact_path,artifact_sha256).map_err(|_|Error::Profile)?;config=sha(format!("{artifact_sha256}\n{source_sha256}").as_bytes());},
+ RequiredCheck::TrustedRustArtifactIdentity{artifact_path,artifact_sha256,source_sha256}=>{if plan.tool==crate::runtime_profile::FIXED_GITHUB_ARTIFACT_ALIAS{admission.verify_fixed_github_artifact(runner).map_err(|_|Error::Approval)?;}else{runner.verify_trusted_rust_artifact(&plan.tool,artifact_path,artifact_sha256).map_err(|_|Error::Profile)?;}config=sha(format!("{artifact_sha256}\n{source_sha256}").as_bytes());},
  RequiredCheck::SafeArtifactPaths{paths}=>safe_stage(cwd,paths)?,
  RequiredCheck::StagingRemoteHead{oid:expected}=>{if plan.category!=crate::capability_tool_adapters::ToolCategory::GitStagingPush{return Err(Error::Unsupported)}if initial{let(repository,branch)=git_destination(plan)?;let(_,inv)=credentials.ok_or(Error::Approval)?;if remote_head(runner,cwd,env,&repository,&branch,&credential_prefix(inv)?)?!=*expected{return Err(Error::Conflict)}}},
  RequiredCheck::ExternalReceiptNoReplay if plan.category==crate::capability_tool_adapters::ToolCategory::GitStagingPush=>{}, // actual shared post-claim one-use permit is mandatory below
@@ -103,7 +103,7 @@ impl PreparedReviewedTool{
  pub(crate) fn prepare(proof:&BackgroundProof,routes:&LocalReviewRoutes,policy:&RootPolicy,capabilities:&CapabilityPolicy,mut runner:ProfileRunner)->R<Self>{
   let admission=capabilities.authorize_tool_extended(proof.request(),routes,policy).map_err(|_|Error::Approval)?;
   if proof.root_alias()!=admission.request().root_alias||proof.expires_at()!=admission.request().expires_at{return Err(Error::Conflict)}
-  let local=ready(&admission,&runner,policy)?;let grant=proof.grant_id().to_owned();let expires=proof.expires_at();let doc=proof.doc_id().to_owned();
+  let local=ready(&admission,&runner,policy)?;if local.request.tool==crate::runtime_profile::FIXED_GITHUB_ARTIFACT_ALIAS{runner.bind_fixed_github_artifact(&admission).map_err(|_|Error::Approval)?;}let grant=proof.grant_id().to_owned();let expires=proof.expires_at();let doc=proof.doc_id().to_owned();
   let cwd=local.cwd.try_clone().map_err(|_|Error::Root)?;
   if runner.approve_production_recipe(&grant,&local.request,expires,&local.binding,&local.scope,cwd).is_err(){runner.verify_scoped_recipe_approved(&doc,&grant,&local.request,&local.binding,&local.scope,expires).map_err(|_|Error::Approval)?}
   Ok(Self{runner,local,policy:policy.clone(),capabilities:capabilities.clone(),grant,expires,doc})
