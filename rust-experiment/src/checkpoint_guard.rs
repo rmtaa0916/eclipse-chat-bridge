@@ -111,6 +111,18 @@ impl CheckpointManifest{
   Ok(Self{schema_version:1,workspace:workspace.into(),declared_source_commit:declared_source_commit.into(),profile_digest:profile_digest.into(),guard_source_sha256:guard_version(),reviewed_guard_artifact:guard_artifact.into(),reviewed_guard_artifact_sha256:artifact_sha.into(),package_lock_sha256:lock,tasks,source,dependencies})
  }
  pub fn profile_digest(&self)->&str{&self.profile_digest}
+ pub fn task_request(&self,id:&str,task:&FixedTask)->R<crate::runtime_profile::ToolRequest>{
+  if !crate::protocol::valid_id(id)||!self.tasks.contains(task){return fail("Task not in exact checkpoint scope")}
+  let request=crate::runtime_profile::ToolRequest{id:id.into(),profile_digest:self.profile_digest.clone(),tool:"node".into(),args:task.literal_argv(),cwd:SPATIAL.into(),timeout_seconds:task.timeout_secs()};
+  request.fingerprint().map_err(|_|"Fixed reviewed request refused")?;Ok(request)
+ }
+ pub fn read_owner_manifest(path:&Path,digest:&str)->R<Self>{
+  let (len,actual)=read_digest(path,8*1024*1024,Some(0o600))?;if actual!=digest{return fail("Checkpoint digest refused")}
+  let mut f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|_|"Checkpoint open refused")?;
+  let a=f.metadata().map_err(|_|"Checkpoint metadata refused")?;let mut raw=Vec::new();(&mut f).take(len+1).read_to_end(&mut raw).map_err(|_|"Checkpoint read refused")?;
+  if !identity(&a,&f.metadata().map_err(|_|"Checkpoint changed")?)||!identity(&a,&fs::symlink_metadata(path).map_err(|_|"Checkpoint changed")?){return fail("Checkpoint changed")}
+  Self::from_exact_bytes(&raw,digest)
+ }
  pub fn workspace(&self)->&Path{&self.workspace}
  pub fn digest(&self)->R<String>{Ok(sha(&serde_json::to_vec(self).map_err(|_|"Checkpoint serialization refused")?))}
  pub fn canonical_bytes(&self)->R<Vec<u8>>{serde_json::to_vec(self).map_err(|_|"Checkpoint serialization refused".into())}
@@ -148,6 +160,11 @@ impl CheckedCheckpoint{
   if !crate::protocol::valid_id(id)||!self.manifest.tasks.contains(&task){return fail("Task not in exact checkpoint scope")}
   let request=crate::runtime_profile::ToolRequest{id:id.into(),profile_digest:self.manifest.profile_digest.clone(),tool:"node".into(),args:task.literal_argv(),cwd:SPATIAL.into(),timeout_seconds:task.timeout_secs()};
   request.fingerprint().map_err(|_|"Fixed reviewed request refused")?;Ok(request)
+ }
+ pub(crate) fn verify_pinned_cwd(&self,cwd:&File)->R<()>{
+  let expected=clean_dir(&spatial(&self.manifest.workspace)?)?;let actual=cwd.metadata().map_err(|_|"Checkpoint working directory refused")?;
+  if !actual.is_dir()||actual.dev()!=expected.dev()||actual.ino()!=expected.ino()||actual.uid()!=expected.uid(){return fail("Checkpoint working directory differs")}
+  Ok(())
  }
  pub fn verify_after(&self)->R<()>{
   if !identity(&self.identity,&fs::symlink_metadata(&self.lock).map_err(|_|"Checkpoint lock changed")?)||!identity(&self.identity,&self.file.metadata().map_err(|_|"Checkpoint lock descriptor changed")?){return fail("Checkpoint lock changed")}
