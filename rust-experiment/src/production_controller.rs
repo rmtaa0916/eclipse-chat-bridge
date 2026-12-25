@@ -810,6 +810,20 @@ pub fn generation_from_launch_args(paths:&WorkerPaths,routes:&LocalReviewRoutes,
  let (approval,_)=exact_private_json(&stage.join("activation-review.approved.json"))?;
  let review_path=stage.join("activation-review.unapproved.json");
  let review=if review_path.exists(){let (review,review_sha)=exact_private_json(&review_path)?;if approval["body"]["review_sha256"].as_str()!=Some(review_sha.as_str()){return Err(Error::Scope)}review}else{serde_json::Value::Null};
+ if let Some(expected)=review.get("profile_refresh_receipt_sha256").and_then(serde_json::Value::as_str){
+  let (receipt,digest)=exact_private_json(&stage.join("profile-refresh-review.json"))?;
+  let parent=stage.join("rust-production-profiles-generation");
+  if digest!=expected||receipt!=review["profile_refresh_review"]||review["active_profile_parent"].as_str()!=Some(args[10].as_str())||Path::new(&args[10])!=parent||receipt["review"]["candidate_parent"].as_str()!=Some(args[10].as_str())||receipt["review"]["old_grants_reused"]!=false{return Err(Error::Scope)}
+  let rows=receipt["review"]["profiles"].as_array().ok_or(Error::Scope)?;
+  if rows.len()!=2{return Err(Error::Scope)}
+  for(name,p)in [("chatgpt",Protocol::Chatgpt),("gemini",Protocol::Gemini)]{
+   let row=rows.iter().find(|r|r["provider"]==name).ok_or(Error::Scope)?;
+   let d=row["review"]["candidate_profile_digest"].as_str().ok_or(Error::Scope)?;
+   let runner=crate::runtime_profile::ProfileRunner::open(&parent.join(format!("rust-runtime-{name}")),routes.doc_for(p),d).map_err(|_|Error::Scope)?;
+   runner.verify_reviewed_tool_hash("git").map_err(|_|Error::Scope)?;
+   if name=="chatgpt"{runner.verify_reviewed_tool_hash("node").map_err(|_|Error::Scope)?;}
+  }
+ }
  let active=crate::https_ingress::Ingress::open(Path::new(&args[12]),routes,current_policy).map_err(|_|Error::Scope)?;
  let mut selected=if let Some(chain_sha)=review.get("archive_chain_sha256").and_then(serde_json::Value::as_str){
   let chain_path=stage.join("archive-chain.json");
