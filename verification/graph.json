@@ -1714,6 +1714,30 @@
       "source_commit": "937afac291b9520e507db8ceb11a09a5844e42c9",
       "workflow_run": 51820872302,
       "result": "Final focused same-rights review checker passed. Staged successor preserves existing capability scope, historical status-only evidence and separately reviewed artifact chain. Renewal must not expand action authority; local build, exact runtime test and combined owner activation pending. Separate dashboard workflow reported failure with no job details; full release gate not established."
+    },
+    {
+      "id": "evidence:same-rights-manifest-typed-encoding",
+      "type": "evidence",
+      "source_commit": "5a7bbd5e6ac4d99c92e7e0dd13f3749f852563bb",
+      "result": "Actual device helper test confirms canonical typed manifest serialization, not sorted Value-map normalization; exact signed bytes and digest preserved. No bypass."
+    },
+    {
+      "id": "evidence:same-rights-optin-status-fix",
+      "type": "evidence",
+      "source_commit": "cf06b42d0cd7b99bc39a1b98353079792dc4e004",
+      "result": "Authenticated opt-in status explicitly true only after marker/lease validation. Renewed scope comparison and actual owner-reviewed successor activation passed, no rights added."
+    },
+    {
+      "id": "evidence:renewed-scope-client-focused",
+      "type": "evidence",
+      "source_commit": "4a99e9b08e788269bec0b7398bd36eccf4050ff9",
+      "workflow_run": 51832431461,
+      "result": "Client rebuilt against renewed history schema with exact previously verified proxy/TLS implementation. Focused signing/proxy checks, x86 binary build and artifact digest verified. Distinct historical capability scope remains status-only."
+    },
+    {
+      "id": "evidence:renewed-scope-https-live",
+      "type": "evidence",
+      "result": "Actual renewed generation signed rebind and activation certificate verified. Rights unchanged, renewed registered command and native fixture read both completed and delivery ACK exact. No manual execution for those live commands. General scripts not yet enrolled."
     }
   ],
   "edges": [
@@ -3591,6 +3615,31 @@
       "source": "evidence:same-rights-owner-renewal-focused",
       "target": "evidence:native-same-rights-renewal-focused",
       "type": "depends_on"
+    },
+    {
+      "source": "evidence:same-rights-manifest-typed-encoding",
+      "target": "evidence:same-rights-owner-renewal-focused",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:same-rights-optin-status-fix",
+      "target": "evidence:same-rights-owner-renewal-focused",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:renewed-scope-client-focused",
+      "target": "evidence:same-rights-optin-status-fix",
+      "type": "depends_on"
+    },
+    {
+      "source": "evidence:renewed-scope-https-live",
+      "target": "evidence:renewed-scope-client-focused",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:renewed-scope-https-live",
+      "target": "evidence:same-rights-owner-renewal-focused",
+      "type": "supports"
     }
   ]
 }
