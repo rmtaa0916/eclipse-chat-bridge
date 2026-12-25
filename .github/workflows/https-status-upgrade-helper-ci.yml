@@ -1,0 +1,25 @@
+name: Owner HTTPS status repair installer staging
+on:
+  push:
+    branches: [experiment/https-status-upgrade-helper-20261225]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Owner guarded installer tests
+        run: |
+          rustc --version
+          rustc --edition=2024 --test rust-experiment/tools/https_adapter_status_upgrade.rs -o /tmp/https-status-upgrade-test
+          /tmp/https-status-upgrade-test
+          rustc --edition=2024 -O rust-experiment/tools/https_adapter_status_upgrade.rs -o /tmp/https-status-upgrade
+          sha256sum rust-experiment/tools/https_adapter_status_upgrade.rs
