@@ -295,13 +295,22 @@ impl NativeRoot {
     /// the shared publication gate. No arbitrary path, traversal, wildcard,
     /// symlink, hardlink or mismatch accepted; absence is idempotent. Keep the
     /// adapter's owner-private journal/IPC topology trusted.
+    pub fn internal_record_absent(&self,relative:&str)->Result<bool>{
+        if !internal_record_name(relative){return Err(Error::UnsafePath)}
+        let parent=self.dir(&[])?;
+        let name=cstr(relative.as_bytes())?;
+        let raw=unsafe{libc::openat(parent.as_raw_fd(),name.as_ptr(),libc::O_PATH|libc::O_NOFOLLOW|libc::O_CLOEXEC,0)};
+        if raw<0{
+            if std::io::Error::last_os_error().raw_os_error()==Some(libc::ENOENT){
+                self.parent_current(&[],&parent)?;return Ok(true)
+            }
+            return Err(call_error())
+        }
+        let _file=unsafe{File::from_raw_fd(raw)};
+        self.parent_current(&[],&parent)?;Ok(false)
+    }
     pub fn retire_internal_exact(&self,relative:&str,expected:&[u8])->Result<bool>{
-        let valid=["request-","response-","grant-","receipt-","ack-"].iter().any(|p|{
-            relative.strip_prefix(p).and_then(|s|s.strip_suffix(".json")).is_some_and(|s|{
-                s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
-            })
-        });
-        if !valid||expected.len()>MAX_BYTES{return Err(Error::UnsafePath)}
+        if !internal_record_name(relative)||expected.len()>MAX_BYTES{return Err(Error::UnsafePath)}
         let parent=self.dir(&[])?;
         let name=cstr(relative.as_bytes())?;
         let raw=unsafe{libc::openat(parent.as_raw_fd(),name.as_ptr(),libc::O_PATH|libc::O_NOFOLLOW|libc::O_CLOEXEC,0)};
@@ -325,6 +334,13 @@ impl NativeRoot {
         self.parent_current(&[],&parent).map_err(|_|Error::PublishedUncertain)?;
         Ok(true)
     }
+}
+fn internal_record_name(relative:&str)->bool{
+    ["request-","response-","grant-","receipt-","ack-"].iter().any(|p|{
+        relative.strip_prefix(p).and_then(|s|s.strip_suffix(".json")).is_some_and(|s|{
+            s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+        })
+    })
 }
 struct DirStream(*mut libc::DIR);
 impl Drop for DirStream {fn drop(&mut self){unsafe{libc::closedir(self.0);}} }
