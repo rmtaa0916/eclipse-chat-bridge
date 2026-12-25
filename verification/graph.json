@@ -953,6 +953,47 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51719528831",
       "result": "Exact f963f3c5 full production verification: all six lanes and aggregate pass; actual 426 library tests (4 ignored), integration, property/Loom, bounded Kani, Miri, Verus, sanitizer parser fuzz 5,582,615 executions with no failure (522 MB peak fuzz RSS; 300.99s including build). Scoped verification, not complete cryptographic correctness or exactly-once external proof. Actual PRoot tests and live encrypted trial pending."
+    },
+    {
+      "id": "component:android-proot-capability",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/runtime_profile.rs",
+        "rust-experiment/src/read_actions.rs",
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/production_dispatch.rs"
+      ],
+      "result": "Actual tablet kernel/PRoot capability must preserve exact descriptor metadata identity, scoped no-link root lookup, existing reviewed profile and immutable sealed artifact execution. Linux ARM64 CI is not Android/PRoot evidence."
+    },
+    {
+      "id": "evidence:proot-parity-preflight-failure",
+      "type": "evidence",
+      "result": "Actual owner-local required encrypted all-five fixture refused before any request or approval: production_dispatch.rs:268:1388 RuntimeProfile::review_local unwrap Changed, exact reopen ctime_ns mismatch, 0 passed/1 failed/429 filtered. Synthetic copied ELF mode0500 and ordinary script0700; role not identified by original exact failure. No new broad activation."
+    },
+    {
+      "id": "evidence:proot-upstream-permission-override",
+      "type": "evidence",
+      "url": "https://github.com/termux/proot/blob/v5.1.107.105/src/extension/fake_id0/fake_id0.c#L404-L512",
+      "result": "Tagged upstream fake-ID temporary permission chmod/restoration can alter ctime during path translation. Plausible mechanism for synthetic reviewed profile mismatch, installed tablet version/options require actual probe. No ctime normalization."
+    },
+    {
+      "id": "evidence:proot-upstream-scoped-lookup",
+      "type": "evidence",
+      "url": "https://github.com/termux/proot/blob/v5.1.107.105/src/syscall/enter.c#L3355-L3384",
+      "result": "Tagged PRoot converts openat2 to openat discarding resolve flags except emulated IN_ROOT; reconstructs dirfd pathname with procfs in path.c. Prior reported openat2 symlink refusal failure consistent; ordinary final-component ELOOP does not establish atomic scoped lookup. No unsafe replacement."
+    },
+    {
+      "id": "evidence:proot-kernel-native-alternatives",
+      "type": "evidence",
+      "url": "https://docs.kernel.org/filesystems/path-lookup.html",
+      "result": "Kernel scoped lookup checks ancestry at resolution; multi-step user-space openat chain can cross reparent race, mount-ID does not prove ancestry. Native Android seccomp/memfd policy and Landlock/fs-verity support remain capability-specific. No root, permission or policy changes."
+    },
+    {
+      "id": "evidence:proot-narrow-probe-native-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51721389115",
+      "result": "Exact standalone probe 8695fc53e8cd4b7ed10f77be45512db622bde1c3 SHA256 5515596358617f7be7fc3a84c92e75aed9339e255b3d4289547d0957e8107c0b passed synthetic metadata and baseline seal on both native Linux architectures. Separate actual owner PRoot execution still required; diagnostics only."
     }
   ],
   "edges": [
@@ -1829,6 +1870,41 @@
     {
       "source": "evidence:https-full-parity-release-gate",
       "target": "component:shared-oauth-refresh",
+      "type": "supports"
+    },
+    {
+      "source": "component:android-proot-capability",
+      "target": "component:https-direct-authorization",
+      "type": "requires"
+    },
+    {
+      "source": "component:android-proot-capability",
+      "target": "component:continuous-discovery-lifecycle",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:proot-parity-preflight-failure",
+      "target": "component:android-proot-capability",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:proot-upstream-permission-override",
+      "target": "component:android-proot-capability",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:proot-upstream-scoped-lookup",
+      "target": "component:android-proot-capability",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:proot-kernel-native-alternatives",
+      "target": "component:android-proot-capability",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:proot-narrow-probe-native-ci",
+      "target": "component:android-proot-capability",
       "type": "supports"
     }
   ]
