@@ -8,7 +8,7 @@ mod linux{
  use serde::{Serialize,Deserialize};
  use serde_json::{Value,json};
  use sha2::{Digest,Sha256};
- use std::{fs::{self,File,OpenOptions},io::{self,BufRead,Read,Write,IsTerminal,BufReader},os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},process::{Child,Command,Stdio},sync::mpsc,time::{Duration,Instant},thread};
+ use std::{fs::{self,File,OpenOptions},io::{self,BufRead,Read,Write,IsTerminal,BufReader},os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},process::Child,sync::mpsc,time::{Duration,Instant},thread};
  fn sha(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
  fn hex(v:&str,n:usize)->bool{v.len()==n*2&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
  fn id(v:&str)->bool{(8..=128).contains(&v.len())&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
@@ -53,9 +53,9 @@ mod linux{
  }
  struct HeldChild(Child);
  impl Drop for HeldChild{fn drop(&mut self){if self.0.try_wait().ok().flatten().is_none(){let _=self.0.kill();let _=self.0.wait();}}}
- fn callback(binary:&Path,config:&Path,outer:&str,comment:&str,witness:&Path,evidence_sha:&str,witness_sha:&str,review_sha:&str,key:&Ed25519KeyPair,expires:u64,
+ fn callback(drain:&DrainGuard,interlock:&Interlock,binary:&Path,binary_sha:&str,config:&Path,outer:&str,comment:&str,witness:&Path,evidence_sha:&str,witness_sha:&str,review_sha:&str,key:&Ed25519KeyPair,expires:u64,
   recheck:impl Fn()->Result<(),String>)->Result<String,String>{
-  let mut child=HeldChild(Command::new(binary).arg("retire-outer-under-core-guard").arg(config).arg(outer).arg(comment).arg(witness).arg(evidence_sha).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"Exact V3 callback launch refused")?);
+  let mut child=HeldChild(production_controller::spawn_v3_retirement_callback(drain,interlock,binary,binary_sha,config,outer,comment,witness,evidence_sha).map_err(|_|"Exact V3 callback/retained interlock launch refused")?);
   let output=child.0.stdout.take().ok_or("V3 callback stdout refused")?;
   let(tx,rx)=mpsc::sync_channel::<Result<String,String>>(3);
   let reader=thread::spawn(move||{
@@ -147,7 +147,7 @@ mod linux{
   if now()?>=expiry{return Err("Owner review expired; no retirement written".into())}recheck()?;
   private_new(&witness_path.with_extension("owner-review.json"),&serde_json::to_vec(&plan).map_err(|_|"Owner review archive encoding refused")?)?;
   private_new(&witness_path,&witness_raw)?;
-  let checkpoint=callback(binary,config,&evidence.outer_id,comment,&witness_path,expected_evidence,&witness_sha,&review_sha,&key,expiry,recheck)?;
+  let checkpoint=callback(&drain,&interlock,binary,expected_binary,config,&evidence.outer_id,comment,&witness_path,expected_evidence,&witness_sha,&review_sha,&key,expiry,recheck)?;
   println!("V3_OUTER_RETIREMENT_VERIFIED {checkpoint}\nOutcome remains unknown; no replay performed; core worker unchanged.");
   Ok(())
  }
