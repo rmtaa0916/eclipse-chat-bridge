@@ -21,7 +21,17 @@ fn pinned(path:&Path,cap:u64,keep:bool)->R<(String,Vec<u8>)>{
 }
 fn private(path:&Path,cap:u64)->R<Vec<u8>>{tunnel_discovery_state::read_private(path,cap.try_into().map_err(|_|"Private bound refused")?).map_err(|_|format!("Private evidence unavailable: {}",path.file_name().and_then(|v|v.to_str()).unwrap_or("record")))}
 fn canonical(path:&Path,cap:u64)->R<(Value,String,usize)>{
- let raw=private(path,cap)?;let v:Value=serde_json::from_slice(&raw).map_err(|_|"Evidence JSON invalid")?;if serde_json::to_vec(&v).map_err(|_|"Evidence encoding refused")?!=raw{return Err("Evidence not canonical".into())}Ok((v,hash(&raw),raw.len()))
+ let raw=private(path,cap)?;let name=path.file_name().and_then(|s|s.to_str()).unwrap_or("record");
+ let v:Value=serde_json::from_slice(&raw).map_err(|_|format!("Evidence JSON invalid: {name}"))?;
+ if serde_json::to_vec(&v).map_err(|_|"Evidence encoding refused")?!=raw{return Err(format!("Evidence not canonical: {name}"))}Ok((v,hash(&raw),raw.len()))
+}
+/// The generation manifest is serialized from its deny-unknown-fields Rust
+/// type, not from a sorted JSON Value map. Enforce that original typed byte
+/// encoding and retain the raw digest for the signed launcher/activation check.
+fn typed_manifest(raw:&[u8])->R<production_controller::ScopeGenerationManifest>{
+ let manifest:production_controller::ScopeGenerationManifest=serde_json::from_slice(raw).map_err(|_|"Generation manifest JSON invalid")?;
+ if serde_json::to_vec(&manifest).map_err(|_|"Generation manifest encoding refused")?!=raw{return Err("Generation manifest not canonical".into())}
+ Ok(manifest)
 }
 fn field<'a>(v:&'a Value,k:&str)->R<&'a str>{v[k].as_str().ok_or_else(||format!("Missing exact evidence field {k}"))}
 fn path_field(v:&Value,k:&str)->R<PathBuf>{let p=PathBuf::from(field(v,k)?);if !safe_path(&p){return Err(format!("Evidence path refused: {k}"))}Ok(p)}
@@ -61,8 +71,8 @@ fn run()->R<()>{
  if approval["body"]["review_sha256"]!=rsha{return Err("Current review differs from signed approval".into())}
  let active=path_field(&review["generation_review"],"active_launcher")?;let(_,raw)=pinned(&active,32768,true)?;let text=std::str::from_utf8(&raw).map_err(|_|"Launcher invalid")?;
  let c=assignment(text,"C")?;let h=PathBuf::from(assignment(text,"H")?);
- let mf=current.join("generation-manifest.json");let (manifest,msha,_)=canonical(&mf,128*1024)?;
- let hsha=field(&manifest["preview"],"history_digest")?;let fsha=hash(&private(&Path::new(&c).join("fence-manifest.json"),128*1024)?);
+ let mf=current.join("generation-manifest.json");let manifest_raw=private(&mf,128*1024)?;let manifest=typed_manifest(&manifest_raw)?;let msha=hash(&manifest_raw);
+ let hsha=manifest.preview.history_digest.as_str();let fsha=hash(&private(&Path::new(&c).join("fence-manifest.json"),128*1024)?);
  let mut args=review_args(&raw,hsha,&fsha)?;args[0]="resume-generation".into();
  if Path::new(&args[13])!=mf||args[14]!=msha||active!=Path::new(&c).join("bridge-launch.sh"){return Err("Active launcher points to different signed generation".into())}
  let paths=WorkerPaths::under(Path::new(&args[1])).map_err(|e|format!("Worker paths refused: {e:?}"))?;
@@ -98,3 +108,29 @@ fn run()->R<()>{
  println!("SAME_RIGHTS_RENEWAL_STAGED\nRegistry/capability candidate digests: {reg_sha} {cap_sha}\nExpiry: {expiry}\nNo owner approval, no execution, no live changes.");Ok(())
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
+
+#[cfg(test)]
+mod renewal_manifest_tests{
+ use super::*;
+ use production_controller::{ScopeGenerationManifest,ScopeGenerationPreview};
+ fn example()->ScopeGenerationManifest{
+  let digest="a".repeat(64);
+  ScopeGenerationManifest{schema_version:1,preview:ScopeGenerationPreview{
+   schema_version:1,prior_policy_digest:digest.clone(),candidate_policy_digest:digest.clone(),
+   prior_registry_digest:digest.clone(),candidate_registry_digest:digest.clone(),new_root_digest:digest.clone(),
+   prior_queue_identity_digest:digest.clone(),prior_queue_inventory_digest:digest.clone(),
+   expired_approvals:0,reserved_approvals:0,verified_terminal:1,verified_abandoned:0,
+   route_digest:digest.clone(),epoch:"test".into(),history_digest:digest.clone(),owner_review_and_drain_required:true
+  },preview_digest:digest.clone(),prior_review_root:"/tmp/prior".into(),active_review_root:"/tmp/active".into(),
+  active_queue_identity_digest:digest.clone(),prior_inbox_inventory_digest:digest,retired_id_count:1}
+ }
+ #[test]fn manifest_original_typed_bytes_only(){
+  let original=example();let bytes=serde_json::to_vec(&original).unwrap();
+  assert_eq!(typed_manifest(&bytes).unwrap(),original);
+  let sorted=serde_json::to_vec(&serde_json::from_slice::<Value>(&bytes).unwrap()).unwrap();
+  assert_ne!(bytes,sorted);assert!(typed_manifest(&sorted).is_err());
+  let mut extra=bytes.clone();extra.push(b'\n');assert!(typed_manifest(&extra).is_err());
+  let mut changed=serde_json::from_slice::<Value>(&bytes).unwrap();changed["extra"]=json!(1);
+  assert!(typed_manifest(&serde_json::to_vec(&changed).unwrap()).is_err());
+ }
+}
