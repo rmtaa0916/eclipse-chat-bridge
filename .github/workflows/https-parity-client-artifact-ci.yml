@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      CORE_SHA: '26bf3ffe12eebd7a914bcb920e6a7e5a722302b3'
+      CORE_SHA: 'f963f3c5950b487620091a8d82bfd397af4555ea'
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
     steps:
@@ -98,6 +98,17 @@ jobs:
           jq -c '.receipt_json = (.receipt_json + " ")' "$D/terminal.json" > "$D/tampered.json"
           if "$BIN" verify-parity "$D/setup.json" "$D/status.json" "$D/tampered.json" "$D/tampered-output.json"; then exit 1; fi
           test ! -e "$D/tampered-output.json"
+          # Destination checks must fail before even opening signed inputs, and
+          # therefore before discovery, handshake or network. Existing bytes
+          # are protected and a non-private parent cannot receive a receipt.
+          printf '%s' 'existing-test-output' > "$D/existing.json"
+          if "$BIN" send-parity "$D/missing-setup" "$D/missing-key" "$D/missing-request" submit "$D/missing-state" "$D/missing-record" "$D/existing.json" > "$D/existing.log" 2>&1; then exit 1; fi
+          grep -q 'Output already exists; no network action' "$D/existing.log"
+          test "$(cat "$D/existing.json")" = 'existing-test-output'
+          mkdir "$D/nonprivate"; chmod 755 "$D/nonprivate"
+          if "$BIN" send-parity "$D/missing-setup" "$D/missing-key" "$D/missing-request" submit "$D/missing-state" "$D/missing-record" "$D/nonprivate/result.json" > "$D/nonprivate.log" 2>&1; then exit 1; fi
+          grep -q 'Private output parent refused' "$D/nonprivate.log"
+          test ! -e "$D/nonprivate/result.json"
           # Exercise the actual send-parity entry point only on a deterministically
           # expired signed discovery record, guaranteed to refuse BEFORE HTTP.
           # The synthetic hostname is never contacted.
@@ -118,6 +129,8 @@ jobs:
           sha256sum https_ingress_client > SHA256SUMS
           printf '%s\n' "$CORE_SHA" > SOURCE_COMMIT
           cat SHA256SUMS
+          ldd --version | head -1
+          readelf --version-info https_ingress_client | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
       - uses: actions/upload-artifact@v4
         with:
           name: eclipse-https-parity-client-linux-x86_64
