@@ -4,6 +4,7 @@
 use std::{ffi::{CStr,CString,c_void,c_char,c_int},fs::{self,OpenOptions},io::{Read,Write},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}},path::Path,process::{Command,Stdio},time::{SystemTime,UNIX_EPOCH}};
 const WORK:&str="/root/.local/state/rust-background-worker-production-62aad0f";
 const INGRESS:&str="/root/.local/state/eclipse-https-adapter-staging-20261225/registered-only-owner-config/rust-https-ingress-owner";
+const PROFILE_DB:&str="/root/.local/state/rust-production-cutover-20261224-1934/rust-production-profiles-main/rust-runtime-chatgpt/runtime-grants.sqlite";
 const REGISTRY:&str="/root/.local/state/rust-production-cutover-20261224-1934/rust-production-profiles-main/registered-recipes.json";
 const LEGACY_LOCK:&str="/root/.local/state/eclipse-chat-bridge/legacy-launch.lock";
 #[cfg(target_arch="aarch64")]const NOFOLLOW:i32=1<<15;
@@ -68,12 +69,23 @@ fn inspect(api:&Api,out:&mut String,id:&str,fp:&str,registry_sha:&str){
   query_out(out,"global_exact_state",db.q("SELECT state FROM requests WHERE id=?1",&[id]),&[0]);
   query_out(out,"exact_dispatch_permits",db.q("SELECT count(*) FROM dispatch_permits WHERE id=?1",&[id]),&[]);
   query_out(out,"exact_global_events",db.q("SELECT count(*) FROM events WHERE id=?1",&[id]),&[]);
+  query_out(out,"exact_consumed_permit_root_match",db.q("SELECT count(*) FROM dispatch_permits p JOIN production_grants g ON p.id=g.id AND p.root_digest=g.dispatcher_root_digest WHERE p.id=?1",&[id]),&[]);
+  query_out(out,"exact_expected_five_event_chain",db.q("SELECT (SELECT group_concat(kind,'>') FROM (SELECT kind FROM events WHERE id=?1 ORDER BY seq))='LOCAL_APPROVED>QUEUED>CLAIMED>DISPATCH_PERMIT_CONSUMED>UNCERTAIN_HOLD'",&[id]),&[]);
  }else{out.push_str("global_db=unavailable\n")}
+ let mut dispatch_grant=None;
  if let Ok(db)=Db::open(api,&root.join("rust-prod-dispatch-main/production-dispatch.sqlite")){
   query_out(out,"exact_dispatch_state_and_receipt_presence",db.q("SELECT state,receipt IS NOT NULL FROM grants WHERE id=?1",&[id]),&[0]);
+  query_out(out,"registered_binding_exact_grant_match",db.q("SELECT count(*) FROM registered_bindings b JOIN grants g ON b.id=g.id AND b.grant_id=g.grant_id AND b.profile_digest=g.profile_digest WHERE b.id=?1",&[id]),&[]);
+  dispatch_grant=db.q("SELECT grant_id FROM grants WHERE id=?1 AND fingerprint=?2",&[id,fp]).ok().flatten().and_then(|v|v.into_iter().next());
  }else{out.push_str("dispatch_db=unavailable\n")}
+ if let Ok(db)=Db::open(api,Path::new(PROFILE_DB)){
+  query_out(out,"runtime_profile_state_receipt_expiry",db.q("SELECT state,receipt IS NOT NULL,expires FROM grants WHERE id=?1",&[id]),&[0]);
+  if let Some(grant)=dispatch_grant.as_deref(){query_out(out,"runtime_exact_dispatch_grant_match",db.q("SELECT count(*) FROM grants WHERE id=?1 AND grant_id=?2",&[id,grant]),&[]);}
+ }else{out.push_str("runtime_profile_db=unavailable\n")}
  if let Ok(db)=Db::open(api,&root.join("rust-prod-receipts-main/production-receipts.sqlite")){
   query_out(out,"exact_receipt_state",db.q("SELECT state FROM receipts WHERE id=?1",&[id]),&[0]);
+  query_out(out,"exact_publication_intents",db.q("SELECT count(*) FROM intents WHERE id=?1",&[id]),&[]);
+  query_out(out,"exact_https_origin_metadata",db.q("SELECT count(*) FROM https_transport WHERE id=?1 AND fingerprint=?2",&[id,fp]),&[]);
   query_out(out,"chatgpt_pending_receipts",db.q("SELECT count(*) FROM receipts WHERE provider='chatgpt' AND state='PENDING'",&[]),&[]);
  }else{out.push_str("receipt_db=unavailable\n")}
  let mut worker=0u32;let mut child=0u32;let mut linked=0u32;
