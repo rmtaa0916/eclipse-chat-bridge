@@ -662,7 +662,12 @@ impl ProfileRunner{
     pub(crate) fn execute_production_recipe(&mut self,doc:&str,grant:&str,request:&ToolRequest,digest:&str,scope:&str,cwd:File)->Result<ToolReceipt>{
         let expected:String=self.conn.query_row("SELECT grant_id FROM grants WHERE id=?1",[&request.id],|r|r.get(0)).optional()?.ok_or(Error::MissingApproval)?;
         if expected!=grant{return Err(Error::GrantMismatch)}
-        self.execute_bound_cwd(doc,request,None,Some(digest),Some(scope),Some(cwd))
+        self.execute_bound_cwd(doc,request,None,Some(digest),Some(scope),Some(cwd),None)
+    }
+    pub(crate) fn execute_checkpoint_production_recipe(&mut self,doc:&str,grant:&str,request:&ToolRequest,digest:&str,scope:&str,cwd:File,checkpoint:&crate::checkpoint_guard::CheckedCheckpoint)->Result<ToolReceipt>{
+        let expected:String=self.conn.query_row("SELECT grant_id FROM grants WHERE id=?1",[&request.id],|r|r.get(0)).optional()?.ok_or(Error::MissingApproval)?;
+        if expected!=grant{return Err(Error::GrantMismatch)}
+        self.execute_bound_cwd(doc,request,None,Some(digest),Some(scope),Some(cwd),Some(checkpoint))
     }
     pub(crate) fn approve_scoped_recipe(&mut self,grant:&str,request:&ToolRequest,expires:u64,digest:&str,scope:&str)->Result<()>{
         self.approve_bound(grant,request,expires,None,Some(digest),Some(scope))
@@ -707,9 +712,9 @@ impl ProfileRunner{
         self.execute_bound(doc,request,None,None,None)
     }
     fn execute_bound(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>)->Result<ToolReceipt>{
-        self.execute_bound_cwd(doc,request,native_hash,recipe_digest,scope,None)
+        self.execute_bound_cwd(doc,request,native_hash,recipe_digest,scope,None,None)
     }
-    fn execute_bound_cwd(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>)->Result<ToolReceipt>{
+    fn execute_bound_cwd(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>,checkpoint:Option<&crate::checkpoint_guard::CheckedCheckpoint>)->Result<ToolReceipt>{
         if doc!=self.doc{return Err(Error::WrongDocument)}
         let fp=bound_fingerprint(request,native_hash,recipe_digest,scope)?;
         if request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
@@ -718,6 +723,7 @@ impl ProfileRunner{
         let sealed=native_hash.map(|expected|seal_native_image(tool,&pin,expected)).transpose()?;
         let exec=sealed.as_ref().unwrap_or(&pin);
         let cwd=match external{Some(c)=>{exact_cwd(&c,&c)?;c},None=>self.cwd_pin(&request.cwd)?};
+        if let Some(c)=checkpoint{c.verify_pinned_cwd(&cwd).map_err(|_|Error::Changed)?;c.verify_after().map_err(|_|Error::Changed)?;}
         let now=unix_now()?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous:Option<(String,String,String,u64,String)>=tx.query_row("SELECT grant_id,fingerprint,request,expires,state FROM grants WHERE id=?1",[&request.id],
@@ -731,6 +737,8 @@ impl ProfileRunner{
         tx.commit()?;
         // Actual command arguments are loaded from the local stored approval.
         let mut receipt=supervise(&self.profile,tool,exec,&cwd,&local,&fp);
+        // A changed checkpoint after launch is uncertain, never a successful terminal receipt or replay.
+        if let Some(c)=checkpoint{c.verify_after().map_err(|_|Error::Uncertain)?;c.verify_pinned_cwd(&cwd).map_err(|_|Error::Uncertain)?;}
         receipt.native_artifact_sha256=native_hash.map(str::to_owned);
         receipt.recipe_digest=recipe_digest.map(str::to_owned);
         receipt.recipe_scope_digest=scope.map(str::to_owned);
