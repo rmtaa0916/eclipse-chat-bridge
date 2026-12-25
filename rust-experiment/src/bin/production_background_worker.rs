@@ -41,6 +41,7 @@ fn run()->Result<(),String>{
  if a[0]=="init-after-review"{WorkerPaths::initialize_after_review(root,&routes,&scope,&history,&policy).map_err(|e|format!("Post-drain initialization refused: {e:?}"))?;println!("Final history and reviewed worker state initialized. No jobs executed.");return Ok(())}
  let paths=WorkerPaths::under(root).map_err(|_|"Worker state unavailable")?;
  let generation=if generation_mode{Some(production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&policy,&a[..19]).map_err(|e|format!("Owner-pinned generation refused: {e:?}"))?)}else{None};
+ if native_fs.is_some()&&generation.as_ref().is_some_and(|g|!g.is_chained()){return Err("Native scope requires separately owner-committed chained generation".into())}
  // Explicit owner-local review for the selected generation. The guarded
  // queue is released while the owner reviews and reopened with the same
  // manifest/retired IDs before persisting one exact registered approval.
@@ -194,7 +195,7 @@ fn run()->Result<(),String>{
    let (Some(registry),Some(ingress),Some(generation),Some(issuer))=(registry.as_ref(),ingress.as_ref(),generation.as_ref(),native_fs.as_ref())else{return Err("Exact signed capability generation/registry/native issuer missing".into())};
    production_controller::cycle_with_native_capabilities_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry,profile_parent,ingress,generation,issuer,c,load_profile)
   }else if let Some(issuer)=native_fs.as_ref(){
-   production_controller::cycle_with_native_fs_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),None,issuer,load_profile)
+   production_controller::cycle_with_native_fs_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),generation.as_ref(),issuer,load_profile)
   }else if let Some(selected)=generation.as_ref(){
    production_controller::cycle_with_generation_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),selected,load_profile)
   }else{production_controller::cycle_with_https_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),load_profile)};
