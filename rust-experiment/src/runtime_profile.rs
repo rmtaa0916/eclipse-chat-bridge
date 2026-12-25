@@ -612,6 +612,27 @@ impl ProfileRunner{
         self.profile.tool_pin(alias)?;
         Ok(())
     }
+    /// Owner-local harmless compatibility probe: no grant writes, arbitrary
+    /// source/argv or remote operation. It proves this exact reviewed compiler
+    /// can compile and launch the fixed program under the same PRoot path,
+    /// data seals, empty credential environment and resource bounds as a
+    /// future trusted-inline capability. No activation or authority implied.
+    pub fn verify_reviewed_rustc_fixture(&self)->Result<()>{
+      self.checked_profile()?;
+      let (compiler,pin)=self.profile.tool_pin("rustc")?;
+      if compiler.file.canonical.file_name().and_then(|x|x.to_str())!=Some("rustc"){return Err(Error::InvalidProfile)}
+      let limits=crate::trusted_workspace_script::Limits{address_space_mib:4096,file_size_mib:64};
+      let source="fn main(){assert!(std::env::var_os(\"HOME\").is_none());print!(\"eclipse-inline-rust-fixture\");}";
+      let digest=crate::trusted_workspace_script::source_digest(source.as_bytes());
+      let input=crate::trusted_workspace_script::Snapshot::from_text(source,&digest,2048).and_then(|x|x.into_stdin(&digest)).map_err(|_|Error::UnsupportedKernel)?;
+      let cwd=pin_absolute(&self.root,true)?;
+      let local=ToolRequest{id:"owner-rustc-compatibility-fixture".into(),profile_digest:self.digest.clone(),tool:"rustc".into(),args:vec![],cwd:".".into(),timeout_seconds:10};
+      let fp=local.fingerprint()?;
+      let got=supervise_inline_rust(&self.root,&self.profile,compiler,&pin,&cwd,&local,&fp,None,input,limits)?;
+      let proof=got.rust_compile.as_ref().ok_or(Error::UnsupportedKernel)?;
+      if got.stop!=Stop::Completed||got.exit_code!=Some(0)||got.stdout!="eclipse-inline-rust-fixture"||got.cleanup_incomplete||proof.stop!=Stop::Completed||proof.exit_code!=Some(0)||!proof.run_started||proof.compiler_sha256!=compiler.sha256||!proof.artifact_sha256.as_deref().is_some_and(valid_hash){return Err(Error::UnsupportedKernel)}
+      Ok(())
+    }
     /// Local-only canonical location of an independently reverified tool.
     pub(crate) fn verify_trusted_rust_artifact(&self,alias:&str,expected_path:&Path,expected_sha:&str)->Result<()>{self.checked_profile()?;let(tool,pin)=self.profile.tool_pin(alias)?;if !alias.starts_with("trusted-rust-")||tool.file.canonical!=expected_path||tool.sha256!=expected_sha||tool.file.identity.uid!=unsafe{libc::geteuid()}||tool.file.identity.nlink!=1||tool.file.identity.mode&0o7022!=0||tool.file.identity.mode&0o100==0{return Err(Error::GrantMismatch)}let mut magic=[0u8;4];if std::os::unix::fs::FileExt::read_at(&pin,&mut magic,0).map_err(|_|Error::Changed)?!=4||magic!=*b"\x7fELF"{return Err(Error::InvalidProfile)}Ok(())}
     pub(crate) fn verified_tool_canonical_path(&self,alias:&str)->Result<PathBuf>{self.checked_profile()?;let(tool,_pin)=self.profile.tool_pin(alias)?;Ok(tool.file.canonical.clone())}
@@ -835,7 +856,7 @@ impl ProfileRunner{
         let mut receipt=match script{
             Some((input,limits)) if local.tool=="rustc"=>{
                 if !production||native_hash.is_some()||checkpoint.is_some(){return Err(Error::GrantMismatch)}
-                supervise_inline_rust(&self.root,&self.profile,tool,exec,&cwd,&local,&fp,&grant_id,input,limits)?
+                supervise_inline_rust(&self.root,&self.profile,tool,exec,&cwd,&local,&fp,Some(&grant_id),input,limits)?
             }
             other=>supervise_env(&self.profile,tool,exec,&cwd,&local,&fp,if production{Some(grant_id.as_str())}else{None},checkpoint.is_some_and(|c|c.is_git()),env,other)
         };
@@ -1033,7 +1054,7 @@ fn supervise_env(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,loc
 /// is an ordinary owner-private file (not an executable memfd), exact digest
 /// and pinned descriptor used at launch. This is not confinement against the
 /// source author's same-UID access or a general untrusted compilation sandbox.
-fn supervise_inline_rust(root:&Path,profile:&RuntimeProfile,compiler:&BoundTool,compiler_pin:&File,cwd:&File,local:&ToolRequest,fp:&str,grant:&str,input:File,limits:crate::trusted_workspace_script::Limits)->Result<ToolReceipt>{
+fn supervise_inline_rust(root:&Path,profile:&RuntimeProfile,compiler:&BoundTool,compiler_pin:&File,cwd:&File,local:&ToolRequest,fp:&str,grant:Option<&str>,input:File,limits:crate::trusted_workspace_script::Limits)->Result<ToolReceipt>{
     let start=Instant::now();
     private_dir(root)?;
     if compiler.alias!="rustc"||local.tool!="rustc"||!limits.valid()||!valid_hash(&compiler.sha256){return Err(Error::GrantMismatch)}
@@ -1086,7 +1107,7 @@ fn supervise_inline_rust(root:&Path,profile:&RuntimeProfile,compiler:&BoundTool,
     witness.artifact_sha256=Some(digest);
     let mut request=local.clone();request.timeout_seconds=remaining;
     let null=File::open("/dev/null").map_err(|_|Error::Uncertain)?;
-    let mut ran=supervise_env(profile,&generated,&pin,cwd,&request,fp,Some(grant),false,Some(&empty),Some((null,limits)));
+    let mut ran=supervise_env(profile,&generated,&pin,cwd,&request,fp,grant,false,Some(&empty),Some((null,limits)));
     ran.elapsed_ms=start.elapsed().as_millis().min(u64::MAX as u128)as u64;
     witness.run_started=ran.stop!=Stop::SpawnError;ran.rust_compile=Some(witness);
     Ok(ran)
