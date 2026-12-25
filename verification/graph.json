@@ -51,7 +51,9 @@
         "rust-experiment/src/*runtime*",
         "rust-experiment/src/*supervisor*",
         "rust-experiment/src/*runner*",
-        "rust-experiment/src/*scheduler*"
+        "rust-experiment/src/*scheduler*",
+        "rust-experiment/src/bin/https_fixture_gateway.rs",
+        "rust-experiment/tools/https_fixture_install.rs"
       ]
     },
     {
@@ -619,6 +621,30 @@
       "type": "evidence",
       "url": "https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/",
       "result": "Staged isolated fixed Git-version HTTPS fixture, separate port/trial root, owner-local ephemeral public-key enrollment, exact signed receipts, SQLite one-use claim and non-replay, bounded lifespan/requests/IO. Quick Tunnel testing only; public health, no arbitrary execution, no production Bridge integration."
+    },
+    {
+      "id": "check:rust-https-fixture",
+      "type": "verification_check",
+      "invariant": "Owner-local signature scope, authenticated fixed recipe, non-replay and signed receipt",
+      "kind": "targeted-tests",
+      "lane": "native",
+      "phases": [
+        "dev",
+        "merge",
+        "production"
+      ]
+    },
+    {
+      "id": "evidence:https-fixture-native-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51707827424",
+      "result": "Exact e8b8503136c1f3e329aec25ae1a173d899718c7d candidate: 8 fixture unit/integration tests and 387 existing library tests pass on both Ubuntu x86-64 and ARM64 (4 existing ignored). Actual loopback HTTP, fixed Git, OpenSSL Ed25519 SPKI, duplicate durable receipt, crash hold, concurrent one-use claim, parser bounds and bounded timeout tested. No Android PRoot/live tunnel yet."
+    },
+    {
+      "id": "evidence:https-fixture-installer-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51708052811",
+      "result": "Owner bootstrap 8c76a440fc533be8d96ae65a562dd664811385a2 SHA256 282dc9dbe04e27e2ff064037f63bed0d1a48e345dd4a3d25e9cbe4d28687ea03: 3/3 tests and optimized build both architectures. New private worktree, cached toolchain, separate trial gateway/tunnel; no production deployment."
     }
   ],
   "edges": [
@@ -1184,6 +1210,26 @@
     },
     {
       "source": "evidence:https-fixture-transport-design",
+      "target": "component:https-fixture-transport",
+      "type": "supports"
+    },
+    {
+      "source": "component:worker",
+      "target": "check:rust-https-fixture",
+      "type": "requires"
+    },
+    {
+      "source": "component:https-fixture-transport",
+      "target": "check:rust-https-fixture",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:https-fixture-native-ci",
+      "target": "check:rust-https-fixture",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:https-fixture-installer-ci",
       "target": "component:https-fixture-transport",
       "type": "supports"
     }

@@ -14,3 +14,10 @@ Use a **separate** existing native Termux Cloudflare quick tunnel `cloudflared t
 
 ## Tests and limits
 Use native x86-64 and ARM64 GitHub CI with existing locked dependencies (ring already present transitively). Tests exercise signature, scope, expiry, replay, crash hold, concurrent claims, bounded command timeout, actual Git, protocol parser, signed exact receipt and actual loopback HTTP entry point. OpenSSL client SPKI interoperability also tested. Ubuntu ARM64 is not Android PRoot; owner-local exact candidate is necessary to validate the actual existing tablet. No production changes or new paid APIs.
+
+## Native verification, 10:17 Manila
+
+- [Exact candidate CI](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51707827424), source `e8b8503136c1f3e329aec25ae1a173d899718c7d`: 8/8 fixture tests, 387 existing library tests passed, 4 existing ignored on both x86-64 and ARM64 Ubuntu; builds passed. Checked OpenSSL-generated Ed25519 keys/signatures, actual fixed Git, actual TCP wire route, exact duplicate receipt, durable concurrent claims, crash hold, parser bounds, timeout.
+- [Owner installer CI](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51708052811), helper `8c76a440fc533be8d96ae65a562dd664811385a2`, SHA-256 `282dc9dbe04e27e2ff064037f63bed0d1a48e345dd4a3d25e9cbe4d28687ea03`: 3/3 tests and optimized build on both x86-64 and ARM64. Tests private source-to-binary hash and mode, exact public hostname recognition, public scope validation.
+- Verified native Linux behavior, not Android PRoot compatibility or actual tunnel performance. Owner separately starts exact candidate, then test fresh request signed by the enrolled caller; verify server receipt against owner-reported public key. No production changes.
+- Added fixture-specific risk-based check and Graphify-compatible relationships for subsequent development. Existing source and installer commit remain exact, branch is staged only.
