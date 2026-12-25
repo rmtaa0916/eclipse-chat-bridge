@@ -123,6 +123,8 @@ fn action(root:&NativeRoot,a:&Action)->Result<serde_json::Value,FsError>{
 }
 #[derive(Debug,Default,Serialize)]
 pub struct DrainReport{pub scanned:usize,pub published:usize,pub existing:usize,pub refused:usize,pub held:usize,pub limit_reached:bool,pub acknowledged:usize,pub retired_records:usize,pub ack_held:usize}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct ExpiredReadReview{pub request_id:String,pub envelope_sha256:String,pub grant_digest:String,pub expires_at:u64,pub checked_at:u64}
 pub struct Adapter{policy:OwnerPolicy,policy_digest:String,journal:NativeRoot,ipc:NativeRoot,receipt_key:Ed25519KeyPair}
 impl Adapter{
     pub fn load(policy_path:&Path,expected_policy_digest:&str,key_path:&Path)->Result<Self,Error>{
@@ -189,6 +191,59 @@ impl Adapter{
         let durable=self.existing(g,&receipt_name)?;
         if durable!=signed{return Err(Error::Held)}
         Ok(durable)
+    }
+    /// Read-only preview for the exact expired original NativeRead envelope.
+    /// No action is issued. The caller is a separate owner-local maintenance
+    /// executable holding the existing native-exclusive supervisor lock.
+    fn expired_read_candidate(&self,id:&str,envelope_sha:&str,at:u64)->Result<(SignedGrant,String,String,String),Error>{
+        if !wire::valid_id(id,128)||!wire::hex_valid(envelope_sha,32){return Err(Error::Scope)}
+        let entry=format!("request-{envelope_sha}.json");
+        let raw=self.ipc.read_text(&entry,wire::MAX_ENVELOPE).map_err(|_|Error::Held)?;
+        if wire::hash(&raw)!=envelope_sha{return Err(Error::Signature)}
+        let signed:SignedGrant=serde_json::from_slice(&raw).map_err(|_|Error::Scope)?;
+        if serde_json::to_vec(&signed).map_err(|_|Error::Scope)?!=raw||!signed.verify(&self.policy.issuer_public_key){return Err(Error::Signature)}
+        let g=&signed.grant;
+        if g.request_id!=id||!matches!(&g.action,Action::NativeRead{..})||
+          g.native_policy_digest!=self.policy_digest||g.route_digest!=self.policy.route_digest||
+          g.bridge_root_policy_digest!=self.policy.bridge_root_policy_digest||g.expires_at>self.policy.expires_at||
+          self.policy.rule(g).is_none(){return Err(Error::Scope)}
+        if at<g.issued_at||at<g.expires_at||at>=self.policy.expires_at{return Err(Error::Expired)}
+        let request_key=request_key(g.provider,&g.route_digest,&g.request_id);
+        let req=name("request",&request_key);let grant=name("grant",&g.grant_id);let receipt=name("receipt",&request_key);let ack=name("ack",&request_key);
+        for n in [&req,&grant,&receipt,&ack]{if !self.journal.internal_record_absent(n).map_err(|_|Error::Held)?{return Err(Error::Held)}}
+        for n in [format!("response-{envelope_sha}.json"),format!("ack-{envelope_sha}.json")]{if !self.ipc.internal_record_absent(&n).map_err(|_|Error::Held)?{return Err(Error::Held)}}
+        let (files,truncated)=self.journal.list("").map_err(|_|Error::Held)?;
+        if truncated||files.len().saturating_add(3)>MAX_JOURNAL_FILES{return Err(Error::Journal)}
+        Ok((signed,req,grant,receipt))
+    }
+    pub fn preview_expired_read(&self,id:&str,envelope_sha:&str)->Result<ExpiredReadReview,Error>{
+        let at=now()?;let (signed,_,_,_)=self.expired_read_candidate(id,envelope_sha,at)?;
+        Ok(ExpiredReadReview{request_id:id.into(),envelope_sha256:envelope_sha.into(),grant_digest:signed.grant.digest().ok_or(Error::Scope)?,expires_at:signed.grant.expires_at,checked_at:at})
+    }
+    /// A single owner-reviewed exact terminal non-execution receipt. Never
+    /// calls dispatch(), target-root opening, or action(). Existing claims,
+    /// receipts, response or ACK cause refusal; partial dual-claim writes
+    /// remain held, never removed/replayed. Normal signed ACK retirement applies.
+    pub fn retire_expired_read_without_execution(&self,review:&ExpiredReadReview)->Result<SignedReceipt,Error>{
+        let at=now()?;if at<review.checked_at{return Err(Error::Expired)}
+        let (signed,req,grant,receipt_name)=self.expired_read_candidate(&review.request_id,&review.envelope_sha256,at)?;
+        let g=&signed.grant;let digest=g.digest().ok_or(Error::Scope)?;
+        if digest!=review.grant_digest||g.expires_at!=review.expires_at{return Err(Error::Held)}
+        let claim=claim_bytes(&digest,&g.request_id,&g.grant_id)?;
+        // Each native create is atomic no-replace. Never overwrite, remove
+        // or recover through a partially consumed claim, even on failure.
+        self.journal.create_text(&req,&claim).map_err(|_|Error::Held)?;
+        self.journal.create_text(&grant,&claim).map_err(|_|Error::Held)?;
+        if now()?<at{return Err(Error::Held)}
+        let body=Receipt::for_grant(g,Status::Failed,"EXPIRED_BEFORE_EXECUTION",serde_json::Value::Null).ok_or(Error::Receipt)?;
+        let receipt=SignedReceipt::sign(body,&self.receipt_key).ok_or(Error::Held)?;
+        let bytes=serde_json::to_vec(&receipt).map_err(|_|Error::Held)?;
+        self.journal.create_text(&receipt_name,&bytes).map_err(|_|Error::Held)?;
+        if self.existing(g,&receipt_name)?!=receipt{return Err(Error::Held)}
+        let response=format!("response-{}.json",review.envelope_sha256);
+        self.ipc.create_text(&response,&bytes).map_err(|_|Error::Held)?;
+        if self.ipc.read_text(&response,wire::MAX_RECEIPT).map_err(|_|Error::Held)?!=bytes{return Err(Error::Held)}
+        Ok(receipt)
     }
     fn verify_ack(&self,signed:&SignedAck)->Result<(),Error>{
         let a=&signed.ack;
@@ -337,4 +392,38 @@ impl Adapter{
         }
         Ok(report)
     }
+}
+
+#[cfg(test)]mod expired_read_maintenance_tests{
+ use super::*;use std::{fs::DirBuilder,io::Write,os::unix::fs::DirBuilderExt};
+ struct Fixture(PathBuf);impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+ fn put(p:&Path,raw:&[u8]){let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).unwrap();f.write_all(raw).unwrap();f.sync_all().unwrap();}
+ fn pin(p:&Path)->Pin{let m=fs::symlink_metadata(p).unwrap();Pin{physical:p.into(),dev:m.dev(),ino:m.ino(),uid:m.uid()}}
+ #[test]fn expired_original_read_retirement_never_executes_and_refuses_conflicts(){
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("native-expired-read-maintenance-{}-{}",std::process::id(),now().unwrap()));
+  DirBuilder::new().mode(0o700).create(&root).unwrap();let _fixture=Fixture(root.clone());
+  let journal=root.join("journal");let ipc=root.join("ipc");let target=root.join("target");for p in [&journal,&ipc,&target]{DirBuilder::new().mode(0o700).create(p).unwrap();}
+  let rng=ring::rand::SystemRandom::new();let issuer=Ed25519KeyPair::generate_pkcs8(&rng).unwrap();let issuer=Ed25519KeyPair::from_pkcs8(issuer.as_ref()).unwrap();
+  let receipt=Ed25519KeyPair::generate_pkcs8(&rng).unwrap();let receipt_file=root.join("receipt.pkcs8");put(&receipt_file,receipt.as_ref());let receipt=Ed25519KeyPair::from_pkcs8(receipt.as_ref()).unwrap();
+  let t=now().unwrap();let policy=OwnerPolicy{schema_version:1,issuer_public_key:wire::hex(issuer.public_key().as_ref()),receipt_public_key:wire::hex(receipt.public_key().as_ref()),route_digest:"a".repeat(64),bridge_root_policy_digest:"b".repeat(64),expires_at:t+600,journal:pin(&journal),ipc:pin(&ipc),rules:vec![Rule{alias:"fixture".into(),pin:pin(&target),providers:vec![Provider::Chatgpt],operations:vec![Operation::NativeRead,Operation::NativeCreateNew]}]};
+  let p=root.join("policy.json");let raw=serde_json::to_vec(&policy).unwrap();put(&p,&raw);let ph=wire::hash(&raw);let a=Adapter::load(&p,&ph,&receipt_file).unwrap();
+  let make=|id:&str,action:Action,expired:bool|{
+   let g=Grant{schema_version:1,provider:Provider::Chatgpt,request_id:id.into(),grant_id:format!("grant-{id}"),request_fingerprint:"c".repeat(64),proof_digest:"d".repeat(64),global_gate_digest:"e".repeat(64),route_digest:policy.route_digest.clone(),bridge_root_policy_digest:policy.bridge_root_policy_digest.clone(),native_policy_digest:ph.clone(),root_alias:"fixture".into(),issued_at:t-20,expires_at:if expired{t-1}else{t+60},action};
+   SignedGrant::sign_after_gate(g,&issuer).unwrap()
+  };
+  let read=||Action::NativeRead{relative:"nonexistent-target.txt".into(),start_line:1,line_count:1};
+  let post=|g:&SignedGrant|{let bytes=serde_json::to_vec(g).unwrap();let h=wire::hash(&bytes);put(&ipc.join(format!("request-{h}.json")),&bytes);h};
+  let g=make("expired-read",read(),true);let h=post(&g);let review=a.preview_expired_read("expired-read",&h).unwrap();
+  assert!(a.dispatch(&serde_json::to_vec(&g).unwrap()).is_err());assert_eq!(fs::read_dir(&journal).unwrap().count(),0);
+  let terminal=a.retire_expired_read_without_execution(&review).unwrap();
+  assert!(terminal.verify_for(&policy.receipt_public_key,&g.grant));assert_eq!(terminal.receipt.status,Status::Failed);assert_eq!(terminal.receipt.code,"EXPIRED_BEFORE_EXECUTION");assert_eq!(terminal.receipt.result,serde_json::Value::Null);
+  assert_eq!(fs::read_dir(&journal).unwrap().count(),3);assert!(fs::read(ipc.join(format!("response-{h}.json"))).is_ok());assert_eq!(fs::read_dir(&target).unwrap().count(),0);
+  assert!(a.retire_expired_read_without_execution(&review).is_err());
+  let collision=make("expired-conflict",read(),true);let h2=post(&collision);let key=request_key(Provider::Chatgpt,&policy.route_digest,"expired-conflict");put(&journal.join(name("request",&key)),b"prior-claim");
+  assert!(a.preview_expired_read("expired-conflict",&h2).is_err());assert!(!ipc.join(format!("response-{h2}.json")).exists());
+  let mut bad=make("expired-tamper",read(),true);bad.signature="0".repeat(128);let h3=post(&bad);assert!(a.preview_expired_read("expired-tamper",&h3).is_err());
+  let fresh=make("fresh-read",read(),false);let h4=post(&fresh);assert!(a.preview_expired_read("fresh-read",&h4).is_err());
+  let content="no action";let write=make("expired-write",Action::NativeCreateNew{relative:"must-not-exist.txt".into(),text:content.into(),content_sha256:wire::hash(content.as_bytes())},true);let h5=post(&write);assert!(a.preview_expired_read("expired-write",&h5).is_err());
+  assert_eq!(fs::read_dir(&target).unwrap().count(),0);
+ }
 }
