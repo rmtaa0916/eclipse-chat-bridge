@@ -14,6 +14,10 @@ const MAX_POLICY:usize=65_536;
 const MAX_ROOTS:usize=16;
 const MAX_RESULT:usize=2048;
 const MAX_FILE:usize=2_000_000;
+// Pilot storage bound; authenticated retention/ack compaction must be wired
+// with the production receipt publisher before continuous high-volume use.
+const MAX_JOURNAL_FILES:usize=240;
+const MAX_DRAIN:usize=16;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Policy,Signature,Scope,Expired,Held,Journal,Receipt,Key,Io}
 
@@ -34,10 +38,11 @@ pub struct OwnerPolicy{
     pub schema_version:u32,
     pub issuer_public_key:String,pub receipt_public_key:String,
     pub route_digest:String,pub bridge_root_policy_digest:String,
-    pub expires_at:u64,pub journal:Pin,pub rules:Vec<Rule>,
+    pub expires_at:u64,pub journal:Pin,pub ipc:Pin,pub rules:Vec<Rule>,
 }
 impl OwnerPolicy{
     fn valid(&self)->bool{
+        !self.journal.physical.starts_with(&self.ipc.physical)&&!self.ipc.physical.starts_with(&self.journal.physical)&&
         self.schema_version==1&&wire::hex_valid(&self.issuer_public_key,32)&&wire::hex_valid(&self.receipt_public_key,32)&&
         self.issuer_public_key!=self.receipt_public_key&&wire::hex_valid(&self.route_digest,32)&&wire::hex_valid(&self.bridge_root_policy_digest,32)&&
         !self.rules.is_empty()&&self.rules.len()<=MAX_ROOTS&&self.rules.iter().enumerate().all(|(i,r)|{
@@ -45,7 +50,8 @@ impl OwnerPolicy{
             r.pin.physical.is_absolute()&&r.pin.uid==unsafe{libc::geteuid()}&&
             !self.rules[..i].iter().any(|p|p.alias==r.alias)&&
             // Never permit remotely accessing the private receipt journal.
-            r.pin.physical!=self.journal.physical&&!self.journal.physical.starts_with(&r.pin.physical)&&!r.pin.physical.starts_with(&self.journal.physical)
+            r.pin.physical!=self.journal.physical&&!self.journal.physical.starts_with(&r.pin.physical)&&!r.pin.physical.starts_with(&self.journal.physical)&&
+            !self.ipc.physical.starts_with(&r.pin.physical)&&!r.pin.physical.starts_with(&self.ipc.physical)
         })
     }
     fn rule(&self,g:&Grant)->Option<&Rule>{
@@ -97,7 +103,9 @@ fn action(root:&NativeRoot,a:&Action)->Result<serde_json::Value,FsError>{
         },
     }
 }
-pub struct Adapter{policy:OwnerPolicy,policy_digest:String,journal:NativeRoot,receipt_key:Ed25519KeyPair}
+#[derive(Debug,Default,Serialize)]
+pub struct DrainReport{pub scanned:usize,pub published:usize,pub existing:usize,pub refused:usize,pub held:usize,pub limit_reached:bool}
+pub struct Adapter{policy:OwnerPolicy,policy_digest:String,journal:NativeRoot,ipc:NativeRoot,receipt_key:Ed25519KeyPair}
 impl Adapter{
     pub fn load(policy_path:&Path,expected_policy_digest:&str,key_path:&Path)->Result<Self,Error>{
         let raw=local_read(policy_path,MAX_POLICY)?;
@@ -108,8 +116,12 @@ impl Adapter{
         if wire::hex(key.public_key().as_ref())!=policy.receipt_public_key{return Err(Error::Key)}
         // A target root must also not contain the policy or receipt signing key.
         if policy.rules.iter().any(|r|policy_path.starts_with(&r.pin.physical)||key_path.starts_with(&r.pin.physical)){return Err(Error::Policy)}
+        // Both private IPC and journal directories are native identity-pinned.
+        // They may not contain the signing key or policy.
+        if [policy_path,key_path].iter().any(|p|p.starts_with(&policy.journal.physical)||p.starts_with(&policy.ipc.physical)){return Err(Error::Policy)}
         let journal=policy.journal.open()?;
-        Ok(Self{policy,policy_digest:expected_policy_digest.into(),journal,receipt_key:key})
+        let ipc=policy.ipc.open()?;
+        Ok(Self{policy,policy_digest:expected_policy_digest.into(),journal,ipc,receipt_key:key})
     }
     fn existing(&self,g:&Grant,receipt_name:&str)->Result<SignedReceipt,Error>{
         let raw=self.journal.read_text(receipt_name,wire::MAX_RECEIPT).map_err(|_|Error::Held)?;
@@ -132,6 +144,8 @@ impl Adapter{
         let receipt_name=name("receipt",&request_key);
         if let Ok(existing)=self.existing(g,&receipt_name){return Ok(existing)}
         if !g.fresh(now()?)||now()?>=self.policy.expires_at{return Err(Error::Expired)}
+        let (files,truncated)=self.journal.list("").map_err(|_|Error::Held)?;
+        if truncated||files.len()>=MAX_JOURNAL_FILES{return Err(Error::Journal)}
         let digest=g.digest().ok_or(Error::Scope)?;
         let claim=serde_json::to_vec(&serde_json::json!({"grant_digest":digest,"request_id":g.request_id,"grant_id":g.grant_id})).map_err(|_|Error::Journal)?;
         match self.journal.create_text(&req,&claim){
@@ -157,5 +171,45 @@ impl Adapter{
         let durable=self.existing(g,&receipt_name)?;
         if durable!=signed{return Err(Error::Held)}
         Ok(durable)
+    }
+    /// One bounded drain of the exact owner-pinned local spool. No listener,
+    /// arbitrary path, network, polling service, or unsigned command. Issuer
+    /// writes request-<SHA256(raw signed grant)>.json and only accepts a
+    /// verified response-<same digest>.json through the shared receipt gate.
+    pub fn drain_once(&self)->Result<DrainReport,Error>{
+        let (entries,truncated)=self.ipc.list("").map_err(|_|Error::Scope)?;
+        let mut report=DrainReport{limit_reached:truncated,..Default::default()};
+        for entry in entries{
+            let Some(digest)=entry.strip_prefix("request-").and_then(|s|s.strip_suffix(".json"))else{continue};
+            if !wire::hex_valid(digest,32){continue}
+            if report.scanned>=MAX_DRAIN{report.limit_reached=true;break}
+            report.scanned+=1;
+            let raw=match self.ipc.read_text(&entry,wire::MAX_ENVELOPE){Ok(v)=>v,Err(_)=>{report.refused+=1;continue}};
+            if wire::hash(&raw)!=digest{report.refused+=1;continue}
+            let g:SignedGrant=match serde_json::from_slice(&raw){Ok(v)=>v,Err(_)=>{report.refused+=1;continue}};
+            if !g.verify(&self.policy.issuer_public_key){report.refused+=1;continue}
+            let response=format!("response-{digest}.json");
+            if let Ok(bytes)=self.ipc.read_text(&response,wire::MAX_RECEIPT){
+                if serde_json::from_slice::<SignedReceipt>(&bytes).is_ok_and(|r|r.verify_for(&self.policy.receipt_public_key,&g.grant)){report.existing+=1}
+                else{report.held+=1}
+                continue
+            }
+            match self.dispatch(&raw){
+                Ok(receipt)=>{
+                    let bytes=serde_json::to_vec(&receipt).map_err(|_|Error::Held)?;
+                    match self.ipc.create_text(&response,&bytes){
+                        Ok(())=>report.published+=1,
+                        Err(FsError::AlreadyExists)=>{
+                            let exact=self.ipc.read_text(&response,wire::MAX_RECEIPT).ok().is_some_and(|b|b==bytes);
+                            if exact{report.existing+=1}else{report.held+=1}
+                        },
+                        Err(_)=>report.held+=1,
+                    }
+                },
+                Err(Error::Held|Error::Journal)=>report.held+=1,
+                Err(_)=>report.refused+=1,
+            }
+        }
+        Ok(report)
     }
 }
