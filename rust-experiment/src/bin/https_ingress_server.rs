@@ -36,7 +36,7 @@ fn run()->Result<(),String>{
   let clients=a[5..].chunks_exact(2).map(|v|(v[0].clone(),v[1].clone())).collect::<Vec<_>>();
   return Ingress::enroll(Path::new(&a[1]),&routes,&policy,&registry,profiles,&clients).map_err(|e|format!("HTTPS enrollment refused: {e:?}"))
  }
- if a.len()!=9||a[0]!="serve"||!io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("serve ROOT ROUTES ROOT_POLICY WORKER_ROOT HISTORY_DB HISTORY_SHA EPOCH PROFILE_PARENT (owner local, staged only)".into())}
+ if a.len()!=9||!matches!(a[0].as_str(),"serve"|"serve-registered-only")||!io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("serve-registered-only|serve ROOT ROUTES ROOT_POLICY WORKER_ROOT HISTORY_DB HISTORY_SHA EPOCH PROFILE_PARENT (owner local, staged only)".into())}
  let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Routes refused")?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Root policy refused")?;
  let paths=WorkerPaths::under(Path::new(&a[4])).map_err(|_|"Worker state refused")?;
@@ -47,6 +47,7 @@ fn run()->Result<(),String>{
  // persist only signed proposals; the worker must separately opt in.
  let ingress=Ingress::open(Path::new(&a[1]),&routes,&policy).map_err(|_|"Ingress root refused")?;
  if RegisteredRegistry::load(&registry_path,&routes,&policy).is_err()&&!ingress.parity_enrolled(){return Err("No current registered or encrypted transport enrollment".into())}
+ if a[0]=="serve-registered-only"&&!ingress.registered_only_mode().map_err(|_|"Registered-only anchor refused")?{return Err("Refusing broader transport anchor in registered-only mode".into())}
  let mode=if ingress.registered_only_mode().unwrap_or(false){"REGISTERED-ONLY"}else{"other existing enrolled scope"};
  let maintenance=ingress.clone();let mut service=IngressService::new(ingress,routes,policy,paths,scope,history,registry_path)?;
  let listener=wire::bind().map_err(|_|"Loopback ingress bind refused")?;

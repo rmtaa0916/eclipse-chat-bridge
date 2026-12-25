@@ -440,10 +440,10 @@ impl ProductionDispatcherStatusReader{
    (json!({"id":"auto-restricted-read","action":"read_file","path":"demo.txt","start_line":1,"line_count":1,"device_requirement":"background"}),None),
    (json!({"id":"auto-restricted-list","action":"list_files","path":"trial","device_requirement":"background"}),None),
    (json!({"id":"auto-restricted-run","action":"run","script":"fixture-tool","cwd":"trial","timeout_seconds":5,"device_requirement":"background"}),Some(digest.as_str())),
-   (json!({"id":"auto-restricted-native","action":"run_rust","artifact":"fixture-rust","artifact_sha256":"d".repeat(64),"argv_json":"[]","cwd":"trial","timeout_seconds":5,"device_requirement":"background"}),Some(digest.as_str()))
+   (json!({"id":"auto-restricted-native","action":"run_rust","artifact":"fixture-rust","artifact_sha256":"d".repeat(64),"argv_json":"[]","cwd":"/root/projects/fixture-root/trial","timeout_seconds":5,"device_requirement":"background"}),Some(digest.as_str()))
   ];
   for(req,profile)in denied{
-   assert!(extended::parse_review_transport_request(p,&req.to_string()).is_ok());
+   assert!(extended::parse_review_transport_request(p,&req.to_string()).is_ok(),"negative request must be lexically valid: {}",req["action"]);
    assert!(https_ingress::sign_parity(&setup,&key,"chatgpt","fixture-root",profile,None,&req,Operation::Submit).is_err());
    let n=now().unwrap();let payload=json!({"schema_version":2,"provider":"chatgpt","route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"transport_scope_digest":setup["transport_scope_digest"],"registry_digest":null,"profile_digest":profile,"root_alias":"fixture-root","issued_at":n,"expires_at":n+55,"request":req}).to_string();
    let sig:String=key.sign(format!("ECLIPSE_HTTPS_INGRESS_V2\nsubmit\n{payload}\n").as_bytes()).as_ref().iter().map(|b|format!("{b:02x}")).collect();
