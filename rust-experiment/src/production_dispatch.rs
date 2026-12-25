@@ -326,12 +326,13 @@ impl ProductionDispatcher{
  if digest!=*recipe_digest||grant!=grant_id||Some(stored_profile.as_str())!=profile||v.get("recipe_digest").and_then(serde_json::Value::as_str)!=Some(digest.as_str())||v.get("recipe_grant_id").and_then(serde_json::Value::as_str)!=Some(grant.as_str())||v.get("recipe_scope_digest").and_then(serde_json::Value::as_str)!=Some(scope.as_str())||v.get("profile_digest").and_then(serde_json::Value::as_str)!=profile||v.get("id").and_then(serde_json::Value::as_str)!=Some(r.id.as_str())||v.get("request_fingerprint").and_then(serde_json::Value::as_str)!=Some(r.fingerprint.as_str()){return Err(Error::Receipt)}}
  match self.native_fs_record(&r.id)?{Some(record)=>record.check_terminal(r,grant_id,doc,self.routes.route_digest(),global_digest,&receipt)?,None if receipt.result.get("native_filesystem").is_some()=>return Err(Error::Receipt),None=>{}}
  Ok(receipt)}
- pub(crate) fn acknowledge_native_confirmed(&mut self,verified:&VerifiedProductionReceipt,journal:&crate::production_receipts::ProductionReceiptJournal,issuer:&crate::production_native_fs::NativeFsIssuer)->Result<bool>{
+ pub(crate) fn acknowledge_native_confirmed(&mut self,verified:&VerifiedProductionReceipt,journal:&crate::production_receipts::ProductionReceiptJournal,issuer:&crate::production_native_fs::NativeFsIssuer)->Result<bool>{self.acknowledge_native_delivery(verified,journal,issuer,None)}
+ pub(crate) fn acknowledge_native_delivery(&mut self,verified:&VerifiedProductionReceipt,journal:&crate::production_receipts::ProductionReceiptJournal,issuer:&crate::production_native_fs::NativeFsIssuer,direct:Option<&crate::https_ingress::VerifiedDirectDelivery>)->Result<bool>{
   let Some(record)=self.native_fs_record(&verified.request().id)?else{return Ok(false)};
   let root=self.dispatch_root_digest()?;if root!=verified.dispatcher_root_digest()||verified.document_id()!=self.routes.doc_for(verified.request().protocol)||verified.route_digest()!=self.routes.route_digest(){return Err(Error::Receipt)}
   let row=row(&self.conn,&verified.request().id)?;let receipt=self.verified_terminal_receipt(verified.document_id(),verified.request(),&row.grant,row.profile.as_deref(),&row.global_digest)?;
   if &receipt!=verified.receipt()||sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Receipt)?)!=verified.receipt_digest(){return Err(Error::Receipt)}
-  if !journal.is_confirmed(verified.document_id(),&verified.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{return Ok(false)}
+  if !journal.is_confirmed(verified.document_id(),&verified.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?&&!direct.is_some_and(|a|a.matches(verified)){return Ok(false)}
   self.conn.execute_batch("CREATE TABLE IF NOT EXISTS native_fs_acknowledged(id TEXT PRIMARY KEY,receipt_digest TEXT NOT NULL);")?;
   let prior:Option<String>=self.conn.query_row("SELECT receipt_digest FROM native_fs_acknowledged WHERE id=?1",[&verified.request().id],|r|r.get(0)).optional()?;
   if let Some(prior)=prior{return if prior==verified.receipt_digest(){Ok(true)}else{Err(Error::Receipt)}}
