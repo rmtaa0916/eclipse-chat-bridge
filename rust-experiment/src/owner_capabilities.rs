@@ -118,9 +118,18 @@ impl CapabilityAdmission{
  pub fn request(&self)->&CapabilityRequest{&self.request}
  pub fn fingerprint(&self)->&str{&self.fingerprint}
  pub fn rule(&self)->&CapabilityRule{&self.rule}
+ pub(crate) fn native_action(&self)->Option<(String,crate::production_native_fs::wire::Action)>{
+  use crate::production_native_fs::wire::Action;
+  match(&self.rule.class,&self.request.action){
+   (CapabilityClass::NativeRead{native_policy_sha256,..},CapabilityAction::NativeRead{relative,start_line,line_count})=>Some((native_policy_sha256.clone(),Action::NativeRead{relative:relative.clone(),start_line:*start_line,line_count:*line_count})),
+   (CapabilityClass::NativeList{native_policy_sha256,..},CapabilityAction::NativeList{relative})=>Some((native_policy_sha256.clone(),Action::NativeList{relative:relative.clone()})),
+   (CapabilityClass::NativeCreateNew{native_policy_sha256,..},CapabilityAction::NativeCreateNew{relative,text,content_sha256})=>Some((native_policy_sha256.clone(),Action::NativeCreateNew{relative:relative.clone(),text:text.clone(),content_sha256:content_sha256.clone()})),
+   _=>None
+  }
+ }
  pub fn policy_expires_at(&self)->u64{self.policy_expiry}
 }
-pub struct CapabilityPolicy{path:PathBuf,digest:String,policy:Policy}
+#[derive(Clone)]pub struct CapabilityPolicy{path:PathBuf,digest:String,policy:Policy}
 impl CapabilityPolicy{
  fn validate(p:&Policy,routes:&LocalReviewRoutes,roots:&RootPolicy,n:u64)->R<()>{
   if p.schema_version!=1||p.route_digest!=routes.route_digest()||p.root_policy_digest!=roots.digest()||p.issued_at>n||p.expires_at<=n||p.expires_at-p.issued_at>MAX_SCOPE||p.rules.is_empty()||p.rules.len()>MAX_RULES{return Err(Error::Scope)}
@@ -155,6 +164,19 @@ impl CapabilityPolicy{
   if serde_json::to_vec(&p).map_err(|_|Error::Invalid)?!=raw{return Err(Error::Invalid)}
   Self::validate(&p,routes,roots,now()?)?;
   let this=Self{path:path.into(),digest:expected_sha.into(),policy:p};this.check_revoked()?;Ok(this)
+ }
+ pub fn digest(&self)->&str{&self.digest}
+ pub fn expires_at(&self)->u64{self.policy.expires_at}
+ pub(crate) fn native_bindings(&self,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<Vec<(String,String,String)>>{
+  self.check_revoked()?;if sha(&local_private_bytes(&self.path,MAX_POLICY).map_err(|_|Error::Revoked)?)!=self.digest{return Err(Error::Revoked)}
+  Self::validate(&self.policy,routes,roots,now()?)?;
+  Ok(self.policy.rules.iter().filter(|r|matches!(r.class,CapabilityClass::NativeRead{..}|CapabilityClass::NativeList{..}|CapabilityClass::NativeCreateNew{..})).map(|r|(r.provider.clone(),r.root_alias.clone(),r.capability_id.clone())).collect())
+ }
+ pub(crate) fn authorize_native_extended(&self,r:&crate::protocol::extended::ExtendedRequest,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<CapabilityAdmission>{
+  let crate::protocol::extended::ExtendedAction::RunCapability{capability_json}=&r.action else{return Err(Error::Scope)};
+  let request=CapabilityRequest::parse(capability_json.as_bytes())?;
+  let approved=self.authorize(r.protocol,&request,routes,roots)?;
+  if approved.fingerprint()!=r.fingerprint||request.id!=r.id||approved.native_action().is_none(){return Err(Error::Scope)}Ok(approved)
  }
  fn check_revoked(&self)->R<()>{
   let path=self.path.parent().ok_or(Error::Scope)?.join(format!("capability-revoked-{}",self.digest));
