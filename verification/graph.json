@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "4b3ebe4a9d69df364876b9b97bc4170a3ddcff4c",
-    "incremental_method": "Stable-ID append of independently verified actual signed status, receipt and separated latency evidence; no generated scan, broad parity or additional jobs claimed."
+    "incremental_from": "a57878db8b5357b59890cae431155ee8266366a0",
+    "incremental_method": "Stable-ID append verified candidate tests and separately staged integration, no generated scan or live installation claim."
   },
   "nodes": [
     {
@@ -1257,6 +1257,107 @@
       "id": "evidence:registered-renewal-admission-actual-live-repair",
       "type": "evidence",
       "result": "Actual tablet latest registered-only release ebb88c0f927d2b6d195eb16362fc5eec6c8d6a0d active; signed prior proposal reports expired_unadmitted and prior consumed-permit hold owner_reviewed_abandoned_no_replay. Exact prior records remained non-success/no-replay. Actual distinct owner-authorized registered Git-version HTTPS request verified terminal receipt exit 0; measured command 212ms, encrypted submission 5.328s, receipt polling response 7.293s (separately measured steps, do not conflate transport/action latency). Existing previously pending Docs fallback command also completed with verified receipt, 165ms command duration. Broad path/native capability still blocked on actual device, no parity claim."
+    },
+    {
+      "id": "component:registered-execution-lifecycle-notifications",
+      "type": "component",
+      "risk": "medium",
+      "paths": [
+        "rust-experiment/src/android_notifications.rs",
+        "rust-experiment/src/approved_runner.rs",
+        "rust-experiment/src/runtime_profile.rs",
+        "rust-experiment/src/bin/production_bridge.rs",
+        "rust-experiment/src/bin/production_background_worker.rs"
+      ],
+      "result": "Staged notification-only worker candidate emits bounded, redacted lifecycle notifications when actual local execution starts/ends rather than mere queue admission; existing scope, task permit, durable receipt, and worker interlock remain unchanged. Android heads-up delivery needs actual device verification."
+    },
+    {
+      "id": "evidence:registered-execution-lifecycle-notifications-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51753501182",
+      "result": "Exact source de47bf529ec2b418d053546c40f63d37fc2eb3ed, ARM64 13 focused tests, existing registered execution regression and worker binary compile passed. Notification-only; live device result pending."
+    },
+    {
+      "id": "evidence:registered-execution-notifications-owner-installer",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51755563535",
+      "result": "Exact notification installer source/checkpoint 901a7d90e063756233267dc2b2e4ef9d87374617, 8 focused helper tests passed native ARM64, exact pinned source compilation. Prior owner-approved transport, registry, state and artifacts preserved; user selected notification-only owner activation, actual tablet result not yet verified."
+    },
+    {
+      "id": "component:registered-additive-generation-preview",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/installed_recipes.rs",
+        "rust-experiment/src/production_controller.rs"
+      ],
+      "result": "Read-only owner-scope candidate preview compares immutable prior root/registry, exact single additive project and existing reviewed profile, three fixed read-only Git metadata selectors, no expiry extension. Retains original queue proof inventory and prior terminal/abandoned evidence; candidate generator writes only private inactive canonical candidate, not live permissions. Explicit owner-reviewed activation and strict drain remain mandatory."
+    },
+    {
+      "id": "evidence:registered-additive-generation-preview-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51752859587",
+      "result": "Exact staged core fe6a1f1fbf1a99379d2f92579fd0a162a2d6c5fd, 4 focused tests each native ARM64/x86 and key tools compiled. Exact additive root/registry, altered old scope, overlap, mutating selector and expiry rejected; prior queue cannot reopen under candidate policy. Separate canonical candidate preparer 3887ec78ba773bd8f65574f6857f156b67522434 focused run 51755714759 green; integrated preview 48c10da860c5f7d29854d7d6bad076df58adc7e4 run 51756766045 green. No active authority changed."
+    },
+    {
+      "id": "component:registered-generation-retired-id-fence",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/https_ingress.rs"
+      ],
+      "result": "Owner-pinned generation manifest binds original immutable queue policy/digests, exact active queue identity and all retired approval/grant and old HTTPS inbox request IDs including expired/unadmitted with no global permit. Candidate guarded central persistence refuses reuse; prior proof lookup read-only under original policy. Initial manifest preflight requires genuine interlock, strict drain and separately created empty candidate queue. Never delegates a second worker or migrates active/uncertain proof rights."
+    },
+    {
+      "id": "evidence:registered-generation-retired-id-fence-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51753644742",
+      "result": "Exact staged source 957c5bc46c6852db2960435ea5e31021d4d609b6, six focused tests each native ARM64/x86; old queue/inbox identity and old grants remain fenced; actual synthetic Signed expired unadmitted proposal remains recorded, independent new approval permitted; manifest/path tamper denied. No device activation."
+    },
+    {
+      "id": "component:registered-generation-worker-routing",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/bin/production_bridge.rs",
+        "rust-experiment/src/bin/production_background_worker.rs",
+        "rust-experiment/src/production_review.rs",
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/production_gate.rs"
+      ],
+      "result": "Staged explicit generation resume/status/owner review modes; only guarded active queue may approve/dispatch exact existing registered plus newly reviewed read-only selectors. Ordinary/manual standalone queue API rejects generation queue prefix, no old general standing policy migrated. Old receipt-only fallback recovery uses retained original queue, same global gate/dispatcher/receipt records; exact aggregate prior+active release drain and dashboard, no deletion or replay. Existing live launcher unchanged; new generation requires owner-reviewed rebind."
+    },
+    {
+      "id": "evidence:registered-generation-worker-routing-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51756460147",
+      "result": "Exact staged worker 910001b5062bf7d515798d6ec751490766ff1e54, seven focused tests on each native ARM64/x86, both workers and owner tools compiled. Additive scope and guarded queue; manifest; exact prior receipt + signed expired old proposal inventory; encrypted admission rollover; held recovery; signed rebind. This is not a live test."
+    },
+    {
+      "id": "component:registered-generation-signed-historical-status-rebind",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/https_ingress.rs",
+        "rust-experiment/src/https_transport_renewal.rs",
+        "rust-experiment/src/https_ingress_service.rs",
+        "rust-experiment/src/managed_transport.rs"
+      ],
+      "result": "Staged signed exact generation rebind validates prior/next scope, retained pins and manifest, new registry + existing owner-approved same server/client identity. Old retained exact submitted identity/proof can return verified historical status and receipt only under authenticated current signer and old binding; prior ID submit rejected before any inbox write. Managed child and service integrated in candidate to stay one owner process/one active worker; focus tests pending. Separate existing carrier compatibility/rebind and final owner activation remain outstanding."
+    },
+    {
+      "id": "evidence:registered-generation-signed-historical-rebind-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51756506716",
+      "result": "Signed rebind startup validator source 956d0a53ab91e3eb5681538883dba0715e8f5bc8 focused CI passed, wrong manifest/server/client pin and tamper tests; active candidate renewal/auth must remain bounded. No active owner rebind verified."
+    },
+    {
+      "id": "evidence:registered-generation-managed-service-candidate",
+      "type": "evidence",
+      "result": "Combined managed generation service candidate 8e5c23a349b137fc755054c76a5597974336a210 staged over verified 910001b, with historical auth/status-only routing, managed child and active status path integration. Focused integration not yet verified at checkpoint; inherited unrelated workflow configuration failure is not actual test evidence. Separate existing carrier rebind and final owner activation not yet ready. No production deployment."
     }
   ],
   "edges": [
@@ -2609,6 +2710,116 @@
       "source": "evidence:registered-renewal-admission-actual-live-repair",
       "target": "evidence:managed-registered-transport-live-admission",
       "type": "refines"
+    },
+    {
+      "source": "component:registered-execution-lifecycle-notifications",
+      "target": "component:worker",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-execution-lifecycle-notifications",
+      "target": "component:dispatch",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:registered-execution-lifecycle-notifications-ci",
+      "target": "component:registered-execution-lifecycle-notifications",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-execution-notifications-owner-installer",
+      "target": "evidence:registered-execution-lifecycle-notifications-ci",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-additive-generation-preview",
+      "target": "component:owner-registered-recipes",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-additive-generation-preview",
+      "target": "component:authorization",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:registered-additive-generation-preview-ci",
+      "target": "component:registered-additive-generation-preview",
+      "type": "supports"
+    },
+    {
+      "source": "component:registered-generation-retired-id-fence",
+      "target": "component:registered-additive-generation-preview",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-generation-retired-id-fence",
+      "target": "component:registered-owner-reviewed-abandonment",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-generation-retired-id-fence",
+      "target": "component:dispatch",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:registered-generation-retired-id-fence-ci",
+      "target": "component:registered-generation-retired-id-fence",
+      "type": "supports"
+    },
+    {
+      "source": "component:registered-generation-worker-routing",
+      "target": "component:registered-generation-retired-id-fence",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-generation-worker-routing",
+      "target": "component:worker",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-generation-worker-routing",
+      "target": "component:dashboard",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-generation-worker-routing",
+      "target": "component:docs-receipt-inventory",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:registered-generation-worker-routing-ci",
+      "target": "component:registered-generation-worker-routing",
+      "type": "supports"
+    },
+    {
+      "source": "component:registered-generation-signed-historical-status-rebind",
+      "target": "component:registered-generation-worker-routing",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-generation-signed-historical-status-rebind",
+      "target": "component:https-transport-renewal",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-generation-signed-historical-status-rebind",
+      "target": "component:https-read-only-status",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:registered-generation-signed-historical-rebind-ci",
+      "target": "component:registered-generation-signed-historical-status-rebind",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-generation-managed-service-candidate",
+      "target": "component:registered-generation-signed-historical-status-rebind",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-generation-managed-service-candidate",
+      "target": "evidence:registered-generation-worker-routing-ci",
+      "type": "requires"
     }
   ]
 }
