@@ -6,14 +6,15 @@ use crate::https_ingress_crypto::{ClientHello,ServerSessions,EncryptedMessage,Se
 use serde::Deserialize;
 use std::path::PathBuf;
 
-pub struct IngressService{ingress:Ingress,routes:LocalReviewRoutes,policy:RootPolicy,paths:WorkerPaths,scope:Scope,history:HistoryBinding,registry_path:PathBuf,key:Ed25519KeyPair,sessions:ServerSessions}
+pub struct IngressService{ingress:Ingress,routes:LocalReviewRoutes,policy:RootPolicy,paths:WorkerPaths,scope:Scope,history:HistoryBinding,registry_path:PathBuf,key:Ed25519KeyPair,sessions:ServerSessions,generation:Option<production_controller::GenerationReviewSelection>}
 impl IngressService{
  pub fn new(ingress:Ingress,routes:LocalReviewRoutes,policy:RootPolicy,paths:WorkerPaths,scope:Scope,history:HistoryBinding,registry_path:PathBuf)->Result<Self,String>{
   // Registry is required per registered request, not to start an ingress
   // serving independently enrolled manual/standing read/list/run scopes.
   let key=ingress.server_key().map_err(|_|"Server identity refused")?;
-  Ok(Self{ingress,routes,policy,paths,scope,history,registry_path,key,sessions:ServerSessions::new()})
+  Ok(Self{ingress,routes,policy,paths,scope,history,registry_path,key,sessions:ServerSessions::new(),generation:None})
  }
+ pub fn with_generation(mut self,generation:production_controller::GenerationReviewSelection)->Result<Self,String>{self.paths=generation.active_status_paths(&self.paths).map_err(|_|"Active status snapshot refused")?;self.generation=Some(generation);Ok(self)}
  pub fn public_key(&self)->String{https_ingress::public_key(&self.key)}
  pub fn handle(&mut self,method:&str,path:&str,body:&[u8])->(u16,serde_json::Value){
   #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Challenge{nonce:String}
@@ -47,15 +48,22 @@ impl IngressService{
    let state_value=|name:&str|serde_json::json!({"status":name,"id":v.request().id,"fingerprint":v.request().fingerprint});
    let mut forced=None;
    if op==Operation::Submit{
-    match self.ingress.submit_parity(registry.as_ref(),&e){
+    if let Some(generation)=self.generation.as_ref(){
+     match generation.is_retired_id(&v.request().id){
+      Ok(false)=>(),Ok(true)=>forced=Some((409,state_value("review_required"))),
+      Err(_)=>forced=Some((503,state_value("busy")))
+     }
+    }
+    if forced.is_none(){match self.ingress.submit_parity(registry.as_ref(),&e){
      Ok(exact) if exact.binding()==v.binding()=>(),
      Err(https_ingress::Error::Conflict)=>forced=Some((409,state_value("review_required"))),
      Err(https_ingress::Error::Storage|https_ingress::Error::Busy|https_ingress::Error::Capacity)=>forced=Some((503,state_value("busy"))),
      _=>return denied(403,"authorization_refused")
-    }
+    }}
    }
    let (code,mut state)=if let Some(f)=forced{f}else{
-    let value=production_controller::https_status(&self.paths,&self.routes,&self.scope,&self.history,&self.policy,&self.ingress,&v).unwrap_or_else(|_|state_value("review_required"));
+    let retired=if op==Operation::Status{self.generation.as_ref().map(|g|g.retained_status(&self.paths,&self.scope,&self.history,&self.ingress,&v)).transpose()}else{Ok(None)};
+    let value=match retired{Ok(Some(Some(state)))=>state,Err(_)=>state_value("review_required"),_=>production_controller::https_status(&self.paths,&self.routes,&self.scope,&self.history,&self.policy,&self.ingress,&v).unwrap_or_else(|_|state_value("review_required"))};
     let code=match value["status"].as_str(){Some("busy")=>503,Some("review_required")=>409,_=>200};(code,value)
    };
    if let Some(obj)=state.as_object_mut(){obj.insert("scope_binding".into(),serde_json::json!(v.binding()));}
