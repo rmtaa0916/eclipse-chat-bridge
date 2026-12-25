@@ -686,6 +686,41 @@ pub fn prepare_native_chain_successor(paths:&WorkerPaths,routes:&LocalReviewRout
  let chain=crate::generation_chain::ArchiveChainManifest{schema_version:1,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_sha256:history.sha256.clone(),links};
  let chain_sha=format!("{:x}",Sha256::digest(serde_json::to_vec(&chain).map_err(|_|Error::Scope)?));guard.assert_production_intact().map_err(|_|Error::Scope)?;Ok((m,digest,chain,chain_sha))
 }
+pub fn prepare_capability_chain_successor(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
+ selected:&GenerationReviewSelection,current_args:&[String],current_policy:&RootPolicy,current_registry:&crate::installed_recipes::RegisteredRegistry,
+ candidate_registry:&crate::installed_recipes::RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,current_ingress:&crate::https_ingress::Ingress,next_ingress_root:&Path,next_review_root:&Path,next_manifest_path:&Path,guard:&Interlock)->Result<(ScopeGenerationManifest,String,crate::generation_chain::ArchiveChainManifest,String)>{
+ guard.assert_production_intact().map_err(|_|Error::Scope)?;
+ if current_args.len()!=19||selected.base_review_root()!=paths.review||selected.new_policy.digest()!=current_policy.digest()||selected.candidate_registry.digest()!=current_registry.digest()||selected.routes.route_digest()!=routes.route_digest(){return Err(Error::Scope)}
+ let actual_current=crate::https_ingress::Ingress::open(Path::new(&current_args[12]),routes,current_policy).map_err(|_|Error::Scope)?;
+ if actual_current.registered_only_public_setup().map_err(|_|Error::Scope)?!=current_ingress.registered_only_public_setup().map_err(|_|Error::Scope)?||actual_current.retained_generation_inventory().map_err(|_|Error::Receipt)?!=current_ingress.retained_generation_inventory().map_err(|_|Error::Receipt)?||generation_manifest_digest(&selected.manifest)?!=current_args[14]||next_ingress_root.parent()!=Path::new(&current_args[12]).parent()||next_ingress_root==Path::new(&current_args[12])||!next_ingress_root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-"))||next_manifest_path.file_name().and_then(|n|n.to_str())!=Some("generation-manifest.json"){return Err(Error::Scope)}
+ if current_registry.digest()!=candidate_registry.digest(){return Err(Error::Scope)}
+ capabilities.verify_native_transport(issuer,routes,current_policy).map_err(|_|Error::Approval)?;
+ verify_generation_drained_release(paths,routes,scope,history,selected)?;
+ let old_review=&selected.manifest.active_review_root;
+ verify_generation_queue_path(old_review,next_review_root)?;
+ let q=crate::production_review::ApprovalReadSnapshot::open(old_review,routes,current_policy).map_err(|_|Error::Approval)?;
+ let(retention,mut local_ids)=q.retained_identity_set().map_err(|_|Error::Hold)?;
+ let(inbox,inbox_ids)=current_ingress.retained_generation_inventory().map_err(|_|Error::Receipt)?;local_ids.request_ids.extend(inbox_ids);
+ let inherited=selected.retired_identities()?;
+ if local_ids.request_ids.iter().any(|id|inherited.request_ids.contains(id))||local_ids.grant_ids.iter().any(|id|inherited.grant_ids.contains(id)){return Err(Error::Hold)}
+ let gate=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let dispatch=crate::production_dispatch::ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let mut terminals=0;let mut abandoned=0;
+ for p in q.retained_generation().map_err(|_|Error::Hold)?.1{
+  if gate.state_for(p.doc_id(),p.request()).map_err(|_|Error::History)?.as_deref()==Some("ABANDONED_HOLD"){dispatch.verified_abandoned(&p,&q,&gate).map_err(|_|Error::Receipt)?;abandoned+=1}
+  else{dispatch.verified_publication(&p,&q,&gate).map_err(|_|Error::Receipt)?;terminals+=1}
+ }
+ let next=crate::production_review::ApprovalReadSnapshot::open(next_review_root,routes,current_policy).map_err(|_|Error::Approval)?;
+ if next.generation_approval_count().map_err(|_|Error::Approval)?!=0{return Err(Error::Hold)}
+ let preview=ScopeGenerationPreview{schema_version:1,prior_policy_digest:current_policy.digest().into(),candidate_policy_digest:current_policy.digest().into(),prior_registry_digest:current_registry.digest().into(),candidate_registry_digest:candidate_registry.digest().into(),new_root_digest:format!("{:x}",Sha256::digest(format!("capability-policy-no-new-root-v1\n{}\n{}",current_policy.digest(),capabilities.digest()).as_bytes())),prior_queue_identity_digest:retention.identity_digest,prior_queue_inventory_digest:retention.inventory_digest,expired_approvals:retention.expired_approvals,reserved_approvals:retention.reserved_approvals,verified_terminal:terminals,verified_abandoned:abandoned,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_digest:history.sha256.clone(),owner_review_and_drain_required:true};
+ let m=ScopeGenerationManifest{schema_version:1,preview_digest:format!("{:x}",Sha256::digest(serde_json::to_vec(&preview).map_err(|_|Error::Scope)?)),preview,prior_review_root:old_review.clone(),active_review_root:next_review_root.into(),active_queue_identity_digest:next.generation_identity_digest().map_err(|_|Error::Approval)?,prior_inbox_inventory_digest:inbox,retired_id_count:local_ids.request_ids.len()};
+ let digest=generation_manifest_digest(&m)?;
+ let mut links=if let Some(chain)=&selected.chain{chain.archive_links()}else{vec![crate::generation_chain::ArchiveLink{manifest_path:PathBuf::from(&current_args[13]),manifest_sha256:current_args[14].clone(),prior_policy_path:PathBuf::from(&current_args[15]),prior_ingress_root:PathBuf::from(&current_args[18]),active_ingress_root:PathBuf::from(&current_args[12])}]};
+ if links.len()>=4||links.last().is_none_or(|l|l.active_ingress_root!=Path::new(&current_args[12])){return Err(Error::Scope)}
+ links.push(crate::generation_chain::ArchiveLink{manifest_path:next_manifest_path.into(),manifest_sha256:digest.clone(),prior_policy_path:PathBuf::from(&current_args[3]),prior_ingress_root:PathBuf::from(&current_args[12]),active_ingress_root:next_ingress_root.into()});
+ let chain=crate::generation_chain::ArchiveChainManifest{schema_version:1,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_sha256:history.sha256.clone(),links};
+ let chain_sha=format!("{:x}",Sha256::digest(serde_json::to_vec(&chain).map_err(|_|Error::Scope)?));guard.assert_production_intact().map_err(|_|Error::Scope)?;Ok((m,digest,chain,chain_sha))
+}
 /// Explicit owner-pinned generation selector; existing live worker uses
 /// its existing queue until a separately reviewed launcher integrates
 /// this selector. No alternate worker, process, transport or task spawned.
