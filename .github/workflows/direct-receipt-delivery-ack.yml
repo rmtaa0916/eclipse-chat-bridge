@@ -1,0 +1,25 @@
+name: Direct receipt delivery ACK
+on:
+  push:
+    branches: [experiment/direct-receipt-delivery-ack-20261225]
+    paths: ['.github/workflows/direct-receipt-delivery-ack.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 51b516ba4ebe711940ad834e23aef77f811cd5ac
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --lib native_registered_selectors_signed_transport_and_gate
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib native_fs_signed_shared_gate_exact_receipt_and_no_replay
+        working-directory: rust-experiment
+      - run: cargo check --locked --bin https_ingress_client --bin production_bridge_visual
+        working-directory: rust-experiment
