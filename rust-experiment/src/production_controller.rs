@@ -760,8 +760,18 @@ fn launcher_binary(launcher:&[u8])->Result<PathBuf>{
  if !binary.is_absolute()||binary.file_name().and_then(|n|n.to_str())!=Some("production_bridge_visual"){return Err(Error::Scope)}
  Ok(binary)
 }
+/// Reconstruct only the exact existing B assignment; no argument, scope,
+/// profile parent, manifest or transport path can change.
+pub fn artifact_repair_launcher(original:&[u8],new_binary:&Path)->Result<Vec<u8>>{
+ let old=launcher_binary(original)?;
+ if old==new_binary||!new_binary.is_absolute()||new_binary.to_str().is_none_or(|s|s.bytes().any(|b|!(b.is_ascii_alphanumeric()||matches!(b,b'/'|b'.'|b'_'|b'-'))))||new_binary.file_name().and_then(|n|n.to_str())!=Some("production_bridge_visual"){return Err(Error::Scope)}
+ let text=std::str::from_utf8(original).map_err(|_|Error::Scope)?;
+ let needle=format!("B={}\n",old.display());if text.matches(&needle).count()!=1{return Err(Error::Scope)}
+ let next=text.replacen(&needle,&format!("B={}\n",new_binary.display()),1).into_bytes();
+ if launcher_binary(&next)?!=new_binary{return Err(Error::Scope)}Ok(next)
+}
 fn exact_private_json(path:&Path)->Result<(serde_json::Value,String)>{
- let bytes=crate::runtime_profile::read_owner_recipe(path).map_err(|_|Error::Scope)?;
+ let bytes=if path.file_name().and_then(|n|n.to_str())==Some("activation-review.unapproved.json"){crate::runtime_profile::read_owner_activation_review(path)}else{crate::runtime_profile::read_owner_recipe(path)}.map_err(|_|Error::Scope)?;
  let value:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|Error::Scope)?;
  if serde_json::to_vec(&value).map_err(|_|Error::Scope)?!=bytes{return Err(Error::Scope)}
  Ok((value,format!("{:x}",Sha256::digest(&bytes))))
@@ -794,7 +804,23 @@ fn verify_generation_activation_startup(args:&[String],prior:&crate::https_ingre
  let launch_path=Path::new(&args[2]).parent().ok_or(Error::Scope)?.join("bridge-launch.sh");
  let(launcher_sha,launcher)=pinned_release_file(&launch_path,64*1024,true)?;
  let binary=launcher_binary(&launcher)?;let(binary_sha,_)=pinned_release_file(&binary,128*1024*1024,false)?;
- if !activation_fields_match(body,&manifest_sha,&prior_setup,&new_setup,&ingress_setup_sha,&launcher_sha,&binary_sha){return Err(Error::Scope)}
+ let repair_path=stage.join("generation-artifact-recovery.json");
+ match fs::symlink_metadata(&repair_path){
+  Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if !activation_fields_match(body,&manifest_sha,&prior_setup,&new_setup,&ingress_setup_sha,&launcher_sha,&binary_sha){return Err(Error::Scope)}},
+  Err(_)=>return Err(Error::Scope),
+  Ok(_)=>{
+   let(repair,_)=exact_private_json(&repair_path)?;
+   crate::https_ingress::verify_generation_artifact_repair(&repair,&commit,&approval,pin).map_err(|_|Error::Scope)?;
+   let proof=&repair["body"];
+   // Original immutable signed launcher and executable remain available
+   // and all original scope, manifest, and ingress hashes still match.
+   let(original_sha,original)=pinned_release_file(&stage.join("bridge-launch.generation-final.sh"),64*1024,true)?;
+   let old_binary=launcher_binary(&original)?;let(old_binary_sha,_)=pinned_release_file(&old_binary,128*1024*1024,false)?;
+   if !activation_fields_match(body,&manifest_sha,&prior_setup,&new_setup,&ingress_setup_sha,&original_sha,&old_binary_sha){return Err(Error::Scope)}
+   let review=crate::runtime_profile::read_owner_activation_review(&stage.join("activation-review.unapproved.json")).map_err(|_|Error::Scope)?;
+   if proof["review_bytes"].as_u64()!=Some(review.len()as u64)||proof["original_review_sha256"]!=format!("{:x}",Sha256::digest(&review))||proof["new_launcher_sha256"]!=launcher_sha||proof["new_binary_sha256"]!=binary_sha||artifact_repair_launcher(&original,&binary)?!=launcher{return Err(Error::Scope)}
+  }
+ }
  Ok(())
 }
 /// Reusable explicit generation launch argument loader for the single worker,
@@ -844,6 +870,32 @@ pub fn generation_from_launch_args(paths:&WorkerPaths,routes:&LocalReviewRoutes,
   selected.activated_capability_digest=Some(digest);
  }
  Ok(selected)
+}
+/// Owner-local repair preflight. No worker, transport listener, admission,
+/// command or duplicate execution is started. Requires no new work has
+/// been observed in the committed generation and old history stays exact.
+pub fn verify_generation_artifact_repair_preflight(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,current_policy:&RootPolicy,args:&[String])->Result<()>{
+ if args.len()!=19||args[0]!="review-generation"{return Err(Error::Scope)}
+ let stage=Path::new(&args[13]).parent().ok_or(Error::Scope)?;
+ if !matches!(fs::symlink_metadata(stage.join("generation-artifact-recovery.json")),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(Error::Scope)}
+ let review=crate::runtime_profile::read_owner_activation_review(&stage.join("activation-review.unapproved.json")).map_err(|_|Error::Scope)?;
+ if !(24001..=64*1024).contains(&review.len()){return Err(Error::Scope)}
+ let selected=generation_from_launch_args(paths,routes,scope,history,current_policy,args)?;
+ let signed_review:serde_json::Value=serde_json::from_slice(&review).map_err(|_|Error::Scope)?;
+ if let Some(digest)=signed_review["capability_policy_sha256"].as_str(){
+  let input=&signed_review["generation_review"]["native_generation_input"];
+  let read=|k:&str|input[k].as_str().ok_or(Error::Scope);
+  if read("capability_policy_sha256")?!=digest||!selected.capability_generation_authorized(digest){return Err(Error::Scope)}
+  let issuer=crate::production_native_fs::NativeFsIssuer::load(Path::new(read("native_policy_path")?),read("native_policy_sha256")?,Path::new(read("native_issuer_key_path")?)).map_err(|_|Error::Scope)?;
+  let capability=crate::owner_capabilities::CapabilityPolicy::load(Path::new(read("capability_policy_path")?),digest,routes,current_policy).map_err(|_|Error::Scope)?;
+  capability.verify_native_transport(&issuer,routes,current_policy).map_err(|_|Error::Scope)?;
+ }
+ if selected.is_chained(){return Err(Error::Scope)}
+ let reader=crate::production_review::ApprovalReadSnapshot::open(&selected.manifest.active_review_root,routes,current_policy).map_err(|_|Error::Approval)?;
+ if reader.generation_approval_count().map_err(|_|Error::Approval)?!=0{return Err(Error::Hold)}
+ let active=crate::https_ingress::Ingress::open(Path::new(&args[12]),routes,current_policy).map_err(|_|Error::Scope)?;
+ if !active.retained_generation_inventory().map_err(|_|Error::Receipt)?.1.is_empty(){return Err(Error::Hold)}
+ verify_generation_drained_release(paths,routes,scope,history,&selected)
 }
 impl GenerationReviewSelection{
  fn base_review_root(&self)->&Path{self.chain.as_ref().map(|c|c.base_queue()).unwrap_or(&self.manifest.prior_review_root)}
@@ -1063,6 +1115,23 @@ pub fn dashboard_snapshot_generation(paths:&WorkerPaths,routes:&LocalReviewRoute
 #[cfg(test)]
 mod cycle_lock_tests{
  use super::*;use std::{io::Write,os::unix::fs::{OpenOptionsExt,PermissionsExt}};
+ #[test]fn activation_review_exact_64k_bound_and_repair_launcher_only(){
+  use std::os::unix::fs::PermissionsExt;
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("generation-review-bound-{}",std::process::id()));
+  fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(root.clone());
+  let p=root.join("activation-review.unapproved.json");let recipe=root.join("ordinary-owner-recipe.json");
+  let review=serde_json::json!({"review":"x".repeat(45300)});let raw=serde_json::to_vec(&review).unwrap();
+  for f in [&p,&recipe]{fs::write(f,&raw).unwrap();fs::set_permissions(f,fs::Permissions::from_mode(0o600)).unwrap();}
+  assert!(raw.len()>24000&&raw.len()<64*1024);assert!(crate::runtime_profile::read_owner_recipe(&p).is_err());
+  assert_eq!(exact_private_json(&p).unwrap(),(review,format!("{:x}",Sha256::digest(&raw))));
+  assert!(exact_private_json(&recipe).is_err());assert!(crate::runtime_profile::read_owner_activation_review(&recipe).is_err());
+  fs::write(&p,serde_json::to_vec(&serde_json::json!({"review":"x".repeat(65536)})).unwrap()).unwrap();assert!(exact_private_json(&p).is_err());
+  fs::write(&p,b"{ \"review\": 1 }").unwrap();assert!(exact_private_json(&p).is_err());
+  let old=b"#!/bin/bash\nB=/old/production_bridge_visual\nexec \"$B\" resume-generation exact-scope\n";
+  assert_eq!(artifact_repair_launcher(old,Path::new("/new/production_bridge_visual")).unwrap(),b"#!/bin/bash\nB=/new/production_bridge_visual\nexec \"$B\" resume-generation exact-scope\n");
+  assert!(artifact_repair_launcher(old,Path::new("/new/production_bridge_visual;bad")).is_err());
+ }
  #[test]fn generation_activation_startup_pinned_artifacts_and_body_fields(){
   use std::os::unix::fs::PermissionsExt;
   let root=std::env::temp_dir().canonicalize().unwrap().join(format!("rust-background-worker-activation-gate-test-{}",std::process::id()));
