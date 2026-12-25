@@ -241,7 +241,7 @@ impl Ingress{
    let old_e:Envelope=serde_json::from_str(&previous).map_err(|_|Error::Conflict)?;
    let before=canonical_parity(&old_e.payload_json).map_err(|_|Error::Conflict)?;
    let next=canonical_parity(&e.payload_json)?;
-   if provider!=code(v.request.protocol)||fp!=v.request.fingerprint||parity_binding(&before,&v.request)!=v.binding||before.expires_at!=expiry{return Err(Error::Conflict)}
+   if provider!=code(v.request.protocol)||fp!=v.request.fingerprint||before.request!=next.request||parity_binding(&before,&v.request)!=v.binding||before.expires_at!=expiry{return Err(Error::Conflict)}
    if expiry<=now()?&&next.issued_at>=before.issued_at&&v.expires>expiry{
     tx.execute("UPDATE proposals SET envelope=?1,expires_at=?2 WHERE id=?3 AND expires_at=?4",params![raw,v.expires,v.request.id,expiry]).map_err(db)?;
    }

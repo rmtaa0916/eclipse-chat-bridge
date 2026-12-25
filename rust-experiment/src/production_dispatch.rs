@@ -545,10 +545,16 @@ impl ProductionDispatcherStatusReader{
   let listener=TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();let stop=Arc::new(AtomicBool::new(false));let thread_stop=stop.clone();
   struct Stop(Arc<AtomicBool>);impl Drop for Stop{fn drop(&mut self){self.0.store(true,AOrdering::Release);}}
   let _stop=Stop(stop.clone());let server=std::thread::spawn(move||crate::https_ingress_wire::serve(listener,&thread_stop,|m,p,b|service.handle(m,p,b)).unwrap());
+  // Exercise actual production wire/token bucket, without changing its cap.
+  // Fifteen immediate calls fit the burst; pace subsequent calls below the
+  // existing two-per-second refill so the simulation cannot hit rate denial.
+  let calls=AtomicUsize::new(0);
   let post=|route:&str,raw:&[u8]|{
+   let call=calls.fetch_add(1,Ordering::Relaxed);
+   if call>=15{std::thread::sleep(Duration::from_millis(520));}
    let mut sock=TcpStream::connect(addr).unwrap();sock.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
    write!(sock,"POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",raw.len()).unwrap();sock.write_all(raw).unwrap();
-   let mut value=vec![];sock.read_to_end(&mut value).unwrap();let i=value.windows(4).position(|w|w==b"\r\n\r\n").unwrap();
+   let mut value=vec![];sock.read_to_end(&mut value).unwrap_or_else(|e|panic!("TCP fixture call {call} route {route}: {e}"));let i=value.windows(4).position(|w|w==b"\r\n\r\n").unwrap();
    let head=std::str::from_utf8(&value[..i]).unwrap();(head.split_ascii_whitespace().nth(1).unwrap().parse::<u16>().unwrap(),value[i+4..].to_vec())
   };
   let exchange=|e:&https_ingress::Envelope,op:SecureOperation|{

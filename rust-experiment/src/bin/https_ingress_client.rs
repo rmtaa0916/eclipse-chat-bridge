@@ -31,11 +31,15 @@ fn run()->Result<(),String>{
   },
   ["send-parity",setup,key_file,request,operation,state,record,output]=>{
    let op=match *operation{"submit"=>eclipse_bridge_rust_experiment::https_ingress_crypto::SecureOperation::Submit,"status"=>eclipse_bridge_rust_experiment::https_ingress_crypto::SecureOperation::Status,_=>return Err("Specify submit or status".into())};
+   // Reject unavailable output before sending. If the output fails later,
+   // execution may already be complete: use same-ID status, never resubmit.
+   let path=Path::new(output);tunnel_discovery_state::private_dir(path.parent().ok_or("Private output parent missing")?).map_err(|_|"Private output parent refused")?;
+   match std::fs::symlink_metadata(path){Ok(_)=>return Err("Output already exists; no network action".into()),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),Err(_)=>return Err("Output location unavailable; no network action".into())}
    // The caller explicitly invokes the network operation. A timeout gives no
    // execution evidence and must never cause a new logical ID.
    let exchange=eclipse_bridge_rust_experiment::https_encrypted_client::exchange(Path::new(setup),Path::new(key_file),Path::new(request),op,Path::new(state),Path::new(record))?;
    let v=https_ingress::verify_parity_response(&exchange.server_public,&exchange.payload_json,&exchange.signed_body).map_err(|e|format!("Signed encrypted response refused: {e:?}; do not choose a replacement ID"))?;
-   write_private(output,&exchange.signed_body)?;
+   write_private(output,&exchange.signed_body).map_err(|_|"Verified response could not be saved; execution may be complete. Use fresh same-ID status only.")?;
    println!("Verified encrypted status: {:?}. Signed response saved privately.",v.state());Ok(())
   },
   ["verify-parity",setup,request,response,output]=>{
