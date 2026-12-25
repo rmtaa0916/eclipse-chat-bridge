@@ -143,6 +143,7 @@ fn run()->Result<(),String>{
  // The exact production interlock is already acquired. A second BRIDGE status view returns above and cannot launch a transport.
  let(mut transport,mut transport_state)=match a.get(12){Some(root)if resume_mode=>match ManagedChild::launch(Path::new(root),&routes,&policy,&a){Ok(Some(v))=>(Some(v),TransportState::Starting),Ok(None)=>(None,TransportState::Off),Err(_)=>(None,TransportState::Unavailable)},_=>(None,TransportState::Off)};
  ui.transport(Some(transport_state));if !ui.active(){println!("{}",transport_state.label());}
+ let mut receipt_only=false;
  let registry_path=if generation_mode{Some(Path::new(&a[17]).to_path_buf())}else{profile_parent.map(|p|p.join("registered-recipes.json"))};
  while !STOP.load(Ordering::Acquire){
   if let Some(n)=&notifier{let missed=n.take_missed();if missed>0{log::warn!("Bridge notifications unavailable for {missed} execution events");}}
@@ -160,7 +161,7 @@ fn run()->Result<(),String>{
   // Native cycle performs the existing recovery, exact approval and permit
   // gates. A newly accepted proposal should not wait behind two remote
   // Docs provider requests whose combined bounded timeouts may exceed 60s.
-  if !prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
+  if !receipt_only&&!prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
    cadence.started(origin.elapsed());let intake_started=std::time::Instant::now();
    {
     if standing.is_some()&&a.get(11).and_then(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).ok()).is_none(){
@@ -215,7 +216,9 @@ fn run()->Result<(),String>{
     let p=Path::new(parent).join(if proof.request().protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
     ProfileRunner::open(&p,proof.doc_id(),d).and_then(|v|v.reviewed_profile()).map(Some).map_err(|_|Error::Profile)}}
   };
-  let (cycle_result,cycle_timing)=if let Some(c)=capability_policy.as_ref(){
+  let (cycle_result,cycle_timing)=if receipt_only{
+   production_controller::cycle_receipt_recovery_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),generation.as_ref(),native_fs.as_ref(),capability_policy.as_ref())
+  }else if let Some(c)=capability_policy.as_ref(){
    let (Some(registry),Some(ingress),Some(generation),Some(issuer))=(registry.as_ref(),ingress.as_ref(),generation.as_ref(),native_fs.as_ref())else{return Err("Exact signed capability generation/registry/native issuer missing".into())};
    production_controller::cycle_with_native_capabilities_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry,profile_parent,ingress,generation,issuer,c,load_profile)
   }else if let Some(issuer)=native_fs.as_ref(){
@@ -230,7 +233,8 @@ fn run()->Result<(),String>{
   // Bounded heartbeat distinguishes a truly idle live worker from an
   // apparently live process that has not completed a native cycle.
   let heartbeat=last_timing.is_none_or(|v|v.elapsed()>=Duration::from_secs(60));
-  if heartbeat||changed||intake_granted||intake_failed||!matches!(cycle_result,Ok(Cycle::Idle)){
+  let repeated_recovery_hold=receipt_only&&matches!(cycle_result,Ok(Cycle::UncertainHold)|Err(Error::Hold));
+  if heartbeat||changed||intake_granted||intake_failed||(!repeated_recovery_hold&&!matches!(cycle_result,Ok(Cycle::Idle))){
    let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(_)=>"error"};
    if let Some(log)=&mut timing_log{
     if let Ok(now)=unix_now(){if log.record(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing).is_err(){timing_log=None;}else{last_timing=Some(std::time::Instant::now());}}
@@ -241,10 +245,11 @@ fn run()->Result<(),String>{
     failures=0;
     match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified result delivered. Completed: {delivered}.");}},
      Cycle::DirectReady=>{if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified direct result ready.");}},
-     Cycle::UncertainHold=>{return Err("A job requires receipt recovery. No new work started; legacy hold retained.".into())},
+     Cycle::UncertainHold=>{if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;ui.notice(Notice::Attention);},
      _ if prior!=Some(c)=>{if ui.active(){ui.notice(Notice::Waiting)}else{println!("Waiting for approved requests.");}},_=>()}
     prior=Some(c);
    }
+   Err(Error::Hold)=>{if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;failures=0;ui.notice(Notice::Attention);},
    Err(Error::Remote)=>{ui.notice(Notice::Attention);failures=failures.saturating_add(1);if failures>=3{return Err("Bridge connection needs attention; legacy hold retained.".into())}},
    Err(e)=>return Err(format!("Bridge stopped safely: {e:?}. Legacy hold retained.")),
   }
@@ -254,6 +259,7 @@ fn run()->Result<(),String>{
     }
   }
   let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some()||ingress.is_some(),confirmed,failures,cycle_started.elapsed());
+  let wait=if receipt_only{wait.min(Duration::from_secs(5))}else{wait};
   let deadline=std::time::Instant::now()+wait;
   while !STOP.load(Ordering::Acquire){if ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
