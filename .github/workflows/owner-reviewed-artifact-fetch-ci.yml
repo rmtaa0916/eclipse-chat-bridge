@@ -1,0 +1,20 @@
+name: Owner-reviewed GitHub artifact helper
+on:
+  push:
+    branches: [experiment/owner-reviewed-github-artifact-fetch-20261226]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0b8609924c3b0cd67e511341af6fc95524355568
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --bin trusted_rust_github_artifact_fetch
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib arbitrary_github_repository_bound_without_urls
