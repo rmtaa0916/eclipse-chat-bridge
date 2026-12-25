@@ -1,0 +1,127 @@
+//! Exact owner-enrolled native filesystem handoff. No listener, no shell,
+//! no independent remote authorization. Only existing production dispatcher
+//! can issue a signed grant after consuming its one-use permit.
+#![cfg(target_os="linux")]
+#[path="../native-fs-dispatch/src/wire.rs"]pub(crate) mod wire;
+use crate::{production_review::BackgroundProof,protocol::{Protocol,Action,extended::ExtendedAction}};
+use ring::signature::{Ed25519KeyPair,KeyPair};
+use serde::{Serialize,Deserialize};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write},os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},time::{Duration,Instant}};
+use wire::{Provider,Operation,Grant,SignedGrant,SignedReceipt,Status};
+type R<T>=Result<T,crate::production_dispatch::Error>;
+use crate::production_dispatch::Error;
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Pin{physical:PathBuf,dev:u64,ino:u64,uid:u32}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule{alias:String,pin:Pin,providers:Vec<Provider>,operations:Vec<Operation>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerPolicy{schema_version:u32,issuer_public_key:String,receipt_public_key:String,route_digest:String,bridge_root_policy_digest:String,expires_at:u64,journal:Pin,ipc:Pin,rules:Vec<Rule>}
+#[derive(Clone)]
+pub struct NativeFsIssuer{path:PathBuf,policy_sha:String,key_path:PathBuf}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeRecord{grant:SignedGrant,issuer_public_key:String,receipt_public_key:String,ipc:Pin}
+fn local_read(p:&Path,limit:usize)->R<Vec<u8>>{
+ let a=fs::symlink_metadata(p).map_err(|_|Error::Scope)?;
+ if !p.is_absolute()||p.canonicalize().map_err(|_|Error::Scope)?!=p||!a.is_file()||a.uid()!=unsafe{libc::geteuid()}||a.nlink()!=1||a.mode()&0o777!=0o600||a.len()>limit as u64{return Err(Error::Scope)}
+ let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(p).map_err(|_|Error::Scope)?;
+ let same=|b:&fs::Metadata|(a.dev(),a.ino(),a.mode(),a.len(),a.nlink(),a.mtime(),a.mtime_nsec(),a.ctime(),a.ctime_nsec())==(b.dev(),b.ino(),b.mode(),b.len(),b.nlink(),b.mtime(),b.mtime_nsec(),b.ctime(),b.ctime_nsec());
+ if !same(&f.metadata().map_err(|_|Error::Scope)?){return Err(Error::Scope)}
+ let mut bytes=Vec::new();(&f).take(limit as u64+1).read_to_end(&mut bytes).map_err(|_|Error::Scope)?;
+ if bytes.len() as u64!=a.len()||!same(&f.metadata().map_err(|_|Error::Scope)?)||!same(&fs::symlink_metadata(p).map_err(|_|Error::Scope)?){return Err(Error::Scope)}Ok(bytes)
+}
+fn private_ipc(pin:&Pin)->R<()>{
+ let p=&pin.physical;let m=fs::symlink_metadata(p).map_err(|_|Error::Scope)?;
+ // Native Android validates actual uid separately. Debian PRoot translates
+ // uid but must still see exact device/inode and owner-private directory.
+ if !p.is_absolute()||p.canonicalize().map_err(|_|Error::Scope)?!=*p||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700||(m.dev(),m.ino())!=(pin.dev,pin.ino){return Err(Error::Scope)}Ok(())
+}
+fn selected_action(proof:&BackgroundProof)->R<wire::Action>{
+ let relative=proof.target_relative().ok_or(Error::Root)?.to_owned();
+ let a=match &proof.request().action{
+ ExtendedAction::Existing(Action::ReadFile{start_line,line_count,..})=>wire::Action::NativeRead{relative,start_line:*start_line,line_count:*line_count},
+ ExtendedAction::Existing(Action::ListFiles{..})=>wire::Action::NativeList{relative},
+ _=>return Err(Error::Unsupported)};
+ if proof.profile_digest().is_some()||!a.valid(){return Err(Error::Scope)}Ok(a)
+}
+fn provider(p:Protocol)->Provider{match p{Protocol::Chatgpt=>Provider::Chatgpt,Protocol::Gemini=>Provider::Gemini}}
+impl NativeFsIssuer{
+ /// Caller must pass exact owner-enrolled policy raw SHA and existing issuer
+ /// key explicitly on local launch. No config discovery from remote requests.
+ pub fn load(policy:&Path,policy_sha:&str,key:&Path)->R<Self>{
+  let out=Self{path:policy.to_owned(),policy_sha:policy_sha.into(),key_path:key.to_owned()};
+  out.policy()?;Ok(out)
+ }
+ fn policy(&self)->R<(OwnerPolicy,Ed25519KeyPair)>{
+  let raw=local_read(&self.path,65536)?;
+  if wire::hash(&raw)!=self.policy_sha{return Err(Error::Scope)}
+  let p:OwnerPolicy=serde_json::from_slice(&raw).map_err(|_|Error::Scope)?;
+  let key=Ed25519KeyPair::from_pkcs8(&local_read(&self.key_path,2048)?).map_err(|_|Error::Scope)?;
+  if p.schema_version!=1||!wire::hex_valid(&p.route_digest,32)||!wire::hex_valid(&p.bridge_root_policy_digest,32)||!wire::hex_valid(&p.receipt_public_key,32)||p.receipt_public_key==p.issuer_public_key||wire::hex(key.public_key().as_ref())!=p.issuer_public_key||p.rules.is_empty()||p.rules.len()>16{return Err(Error::Scope)}
+  if p.rules.iter().any(|r|r.pin.physical.starts_with(&p.ipc.physical)||p.ipc.physical.starts_with(&r.pin.physical)||self.key_path.starts_with(&r.pin.physical)||self.path.starts_with(&r.pin.physical))||p.journal.physical.starts_with(&p.ipc.physical)||p.ipc.physical.starts_with(&p.journal.physical)||self.key_path.starts_with(&p.ipc.physical)||self.path.starts_with(&p.ipc.physical){return Err(Error::Scope)}
+  private_ipc(&p.ipc)?;Ok((p,key))
+ }
+ pub(crate) fn validate(&self,proof:&BackgroundProof,now:u64)->R<()>{
+  let (p,_)=self.policy()?;let a=selected_action(proof)?;
+  if p.route_digest!=proof.route_digest()||p.bridge_root_policy_digest!=proof.root_policy_digest()||p.expires_at<=now||proof.expires_at()<=now||!p.rules.iter().any(|r|r.alias==proof.root_alias()&&r.providers.contains(&provider(proof.request().protocol))&&r.operations.contains(&a.operation())){return Err(Error::Scope)}Ok(())
+ }
+ /// Does not sign, publish, reserve, or execute anything. Used only for
+ /// deciding whether a locally opted-in filesystem proof matches the backend.
+ pub(crate) fn matches_operation(&self,proof:&BackgroundProof)->bool{selected_action(proof).is_ok()}
+ pub(crate) fn issue_after_gate(&self,permit:crate::production_dispatch::NativeFsRunPermit,proof:&BackgroundProof,global_digest:&str,now:u64)->R<NativeRecord>{
+  if !permit.matches(proof,global_digest){return Err(Error::Held)}
+  self.validate(proof,now)?;let(p,key)=self.policy()?;
+  let expires=proof.expires_at().min(p.expires_at).min(now.saturating_add(300));
+  let grant=Grant{schema_version:1,provider:provider(proof.request().protocol),request_id:proof.request().id.clone(),grant_id:proof.grant_id().into(),request_fingerprint:proof.request().fingerprint.clone(),proof_digest:proof.proof_digest().into(),global_gate_digest:global_digest.into(),route_digest:proof.route_digest().into(),bridge_root_policy_digest:proof.root_policy_digest().into(),native_policy_digest:self.policy_sha.clone(),root_alias:proof.root_alias().into(),issued_at:now,expires_at:expires,action:selected_action(proof)?};
+  let grant=SignedGrant::sign_after_gate(grant,&key).ok_or(Error::Held)?;
+  Ok(NativeRecord{grant,issuer_public_key:p.issuer_public_key,receipt_public_key:p.receipt_public_key,ipc:p.ipc})
+ }
+}
+impl NativeRecord{
+ pub(crate) fn verify_proof(&self,proof:&BackgroundProof,global_digest:&str)->R<()>{
+  let g=&self.grant.grant;
+  if !self.grant.verify(&self.issuer_public_key)||g.provider!=provider(proof.request().protocol)||g.request_id!=proof.request().id||g.grant_id!=proof.grant_id()||g.request_fingerprint!=proof.request().fingerprint||g.proof_digest!=proof.proof_digest()||g.global_gate_digest!=global_digest||g.route_digest!=proof.route_digest()||g.bridge_root_policy_digest!=proof.root_policy_digest()||g.root_alias!=proof.root_alias()||g.expires_at>proof.expires_at()||g.action!=selected_action(proof)?{return Err(Error::Receipt)}Ok(())
+ }
+ fn raw(&self)->R<Vec<u8>>{let b=serde_json::to_vec(&self.grant).map_err(|_|Error::Receipt)?;if b.len()>wire::MAX_ENVELOPE{return Err(Error::Capacity)}Ok(b)}
+ fn path(&self,prefix:&str)->R<PathBuf>{Ok(self.ipc.physical.join(format!("{prefix}-{}.json",wire::hash(&self.raw()?))))}
+ /// Exactly one creation attempt, after the durable dispatcher row. No call
+ /// from recovery; replay is never used to repair a missing publication.
+ pub(crate) fn publish_once(&self)->R<()>{
+  private_ipc(&self.ipc)?;let raw=self.raw()?;let final_path=self.path("request")?;
+  let mut nonce=[0;16];getrandom::getrandom(&mut nonce).map_err(|_|Error::Held)?;
+  let tmp=self.ipc.physical.join(format!(".issuer-{}",wire::hex(&nonce)));
+  let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&tmp).map_err(|_|Error::Held)?;
+  f.write_all(&raw).and_then(|_|f.sync_all()).map_err(|_|Error::Held)?;drop(f);
+  // A hard link can never replace an existing spool request. Native peer
+  // refuses transient link count >1; later read sees the single durable file.
+  let linked=fs::hard_link(&tmp,&final_path).map_err(|_|Error::Held);let removed=fs::remove_file(&tmp).map_err(|_|Error::Held);linked?;removed?;
+  File::open(&self.ipc.physical).and_then(|f|f.sync_all()).map_err(|_|Error::Held)?;
+  private_ipc(&self.ipc)?;if local_read(&final_path,wire::MAX_ENVELOPE)?!=raw{return Err(Error::Held)}Ok(())
+ }
+ pub(crate) fn response(&self)->R<Option<SignedReceipt>>{
+  private_ipc(&self.ipc)?;let p=self.path("response")?;
+  match fs::symlink_metadata(&p){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(_)=>return Err(Error::Held),_=>{}}
+  let raw=local_read(&p,wire::MAX_RECEIPT)?;let receipt:SignedReceipt=serde_json::from_slice(&raw).map_err(|_|Error::Receipt)?;
+  if serde_json::to_vec(&receipt).map_err(|_|Error::Receipt)?!=raw||!receipt.verify_for(&self.receipt_public_key,&self.grant.grant){return Err(Error::Receipt)}
+  Ok(Some(receipt))
+ }
+ pub(crate) fn wait_response(&self)->R<SignedReceipt>{
+  let start=Instant::now();loop{if let Some(r)=self.response()?{return Ok(r)}if start.elapsed()>=Duration::from_secs(6){return Err(Error::Held)}std::thread::sleep(Duration::from_millis(100));}
+ }
+ pub(crate) fn projection(&self,receipt:&SignedReceipt)->R<(&'static str,serde_json::Value)>{
+  if !self.grant.verify(&self.issuer_public_key)||!receipt.verify_for(&self.receipt_public_key,&self.grant.grant){return Err(Error::Receipt)}
+  let status=match receipt.receipt.status{Status::Completed=>"completed",Status::Failed=>"failed",Status::Uncertain=>return Err(Error::Held)};
+  let mut out=serde_json::json!({"native_filesystem":true,"native_receipt":receipt,"native_result":receipt.receipt.result,"native_code":receipt.receipt.code});
+  if let Some(obj)=receipt.receipt.result.as_object(){for name in ["relative","content","entries","truncated","total_lines","start_line"]{if let Some(v)=obj.get(name){out[name]=v.clone();}}}
+  Ok((status,out))
+ }
+ pub(crate) fn check_terminal(&self,r:&crate::protocol::extended::ExtendedRequest,grant_id:&str,doc:&str,route:&str,global_digest:&str,receipt:&crate::action_dispatch::DispatchReceipt)->R<()>{
+  let g=&self.grant.grant;
+  if doc.is_empty()||g.provider!=provider(r.protocol)||g.request_id!=r.id||g.grant_id!=grant_id||g.request_fingerprint!=r.fingerprint||g.route_digest!=route||g.global_gate_digest!=global_digest{return Err(Error::Receipt)}
+  let signed:SignedReceipt=serde_json::from_value(receipt.result.get("native_receipt").ok_or(Error::Receipt)?.clone()).map_err(|_|Error::Receipt)?;
+  let(status,value)=self.projection(&signed)?;if receipt.status!=status||receipt.result!=value{return Err(Error::Receipt)}Ok(())
+ }
+}
