@@ -55,7 +55,7 @@ struct DirPin{path:PathBuf,dev:u64,ino:u64,uid:u32,mode:u32}
 impl DirPin{fn at(p:&Path)->R<Self>{let m=clean_dir(p)?;Ok(Self{path:p.into(),dev:m.dev(),ino:m.ino(),uid:m.uid(),mode:m.mode()})}}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-struct LinkedGitBinding{workspace:DirPin,gitdir:DirPin,common:DirPin,objects:DirPin,pointer_sha256:String,backpointer_sha256:String,commondir_sha256:String,head_sha256:String,index_sha256:String,config_sha256:String}
+struct LinkedGitBinding{workspace:DirPin,gitdir:DirPin,common:DirPin,objects:DirPin,pointer_sha256:String,backpointer_sha256:String,commondir_sha256:String,head_sha256:String,head_ref_storage:PathBuf,head_ref_sha256:String,index_sha256:String,config_sha256:String}
 fn bounded_metadata(p:&Path,max:u64)->R<(String,String)>{
  let (n,digest)=read_digest(p,max,None)?;
  let mut f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p).map_err(|_|"Linked Git metadata open refused")?;
@@ -80,12 +80,14 @@ fn config_fixed_read_only(s:&str)->R<()>{
   if l.is_empty()||l.starts_with('#')||l.starts_with(';'){continue}
   if l.contains('\\')||l.chars().any(char::is_control){return fail("Complex Git config requires separate review")}
   if l.starts_with('[')&&l.ends_with(']'){section=l[1..l.len()-1].to_ascii_lowercase();if section!="core"&&!section.starts_with("remote \"")&&!section.starts_with("branch \""){return fail("Git config section outside fixed read-only scope")}continue}
-  let (key,_)=l.split_once('=').ok_or("Git config key format refused")?;
+  let (key,val)=l.split_once('=').ok_or("Git config key format refused")?;
   let key=key.trim().to_ascii_lowercase();
   if section=="core"&&!matches!(key.as_str(),"repositoryformatversion"|"filemode"|"bare"|"logallrefupdates"|"ignorecase"|"precomposeunicode"|"symlinks"){return fail("Git core config key requires separate review")}
-  else if section.starts_with("remote \"")&&!matches!(key.as_str(),"url"|"fetch"|"pushurl"){return fail("Git remote config key requires separate review")}
+  else if section.starts_with("remote \"")&&!matches!(key.as_str(),"url"|"fetch"|"pushurl"|"promisor"|"partialclonefilter"){return fail("Git remote config key requires separate review")}
   else if section.starts_with("branch \"")&&!matches!(key.as_str(),"remote"|"merge"){return fail("Git branch config key requires separate review")}
   else if section.is_empty(){return fail("Git config section missing")}
+  if key=="promisor"&&(section!="remote \"origin\""||val.trim()!="true"){return fail("Unreviewed partial clone promisor")}
+  if key=="partialclonefilter"&&(section!="remote \"origin\""||!matches!(val.trim(),"blob:none"|"tree:0")){return fail("Unreviewed partial clone filter")}
  }
  Ok(())
 }
@@ -101,12 +103,20 @@ impl LinkedGitBinding{
   if commondir.trim_end_matches('\n')!="../.."&&commondir.trim_end_matches('\n')!=common.to_str().ok_or("Linked common path encoding refused")?{return fail("Linked Git common metadata pointer differs")}
   if gitdir.join(commondir.trim_end_matches('\n')).canonicalize().map_err(|_|"Linked Git common metadata unavailable")?!=common{return fail("Linked Git common metadata canonical path differs")}
   let (head,head_sha256)=bounded_metadata(&gitdir.join("HEAD"),4096)?;
-  if head!=format!("{commit}\n"){return fail("Linked Git must remain at exact detached reviewed commit")}
+  const REF:&str="refs/heads/experiment/stocked-spatial-room-20261224";
+  if head!=format!("ref: {REF}\n"){return fail("Linked Git must remain on exact reviewed spatial branch")}
+  let loose=common.join(REF);
+  for dir in [common.join("refs"),common.join("refs/heads"),common.join("refs/heads/experiment")]{match fs::symlink_metadata(&dir){Ok(_)=>{clean_dir(&dir)?;},Err(e)if e.kind()==io::ErrorKind::NotFound=>(),Err(_)=>return fail("Reviewed ref directory metadata unavailable")}}
+  let (head_ref_storage,head_ref_sha256)=match fs::symlink_metadata(&loose){
+   Ok(_)=>{for dir in [common.join("refs"),common.join("refs/heads"),common.join("refs/heads/experiment")]{clean_dir(&dir)?;}let (v,d)=bounded_metadata(&loose,4096)?;if v!=format!("{commit}\n"){return fail("Reviewed spatial branch commit changed")}(loose,d)},
+   Err(e)if e.kind()==io::ErrorKind::NotFound=>{let packed=common.join("packed-refs");let(v,d)=bounded_metadata(&packed,4*1024*1024)?;let mut entries=v.lines().filter_map(|l|l.split_once(' ')).filter(|(_,r)|*r==REF);if entries.next().map(|(h,_)|h)!=Some(commit)||entries.next().is_some(){return fail("Reviewed packed spatial branch commit changed")}(packed,d)},
+   Err(_)=>return fail("Reviewed spatial branch metadata unavailable")
+  };
   let (config,config_sha256)=bounded_metadata(&common.join("config"),128*1024)?;config_fixed_read_only(&config)?;
   let (_,index_sha256)=read_digest(&gitdir.join("index"),32*1024*1024,None)?;
-  for p in [common.join("objects/info/alternates"),common.join("objects/info/http-alternates"),gitdir.join("config.worktree"),common.join("config.worktree"),gitdir.join("index.lock"),gitdir.join("HEAD.lock")] {absent_git_file(&p)?;}
+  for p in [common.join("objects/info/alternates"),common.join("objects/info/http-alternates"),gitdir.join("config.worktree"),common.join("config.worktree"),gitdir.join("index.lock"),gitdir.join("HEAD.lock"),common.join("refs/heads/experiment/stocked-spatial-room-20261224.lock")] {absent_git_file(&p)?;}
   for p in [gitdir,common]{for e in fs::read_dir(p).map_err(|_|"Git metadata directory unavailable")?{let e=e.map_err(|_|"Git metadata entry unavailable")?;if e.file_name().to_string_lossy().starts_with("sharedindex."){return fail("Split Git index requires separate review")}}}
-  Ok(Self{workspace,gitdir:gitdir_pin,common:common_pin,objects,pointer_sha256,backpointer_sha256,commondir_sha256,head_sha256,index_sha256,config_sha256})
+  Ok(Self{workspace,gitdir:gitdir_pin,common:common_pin,objects,pointer_sha256,backpointer_sha256,commondir_sha256,head_sha256,head_ref_storage,head_ref_sha256,index_sha256,config_sha256})
  }
  fn exact(work:&Path,commit:&str)->R<Self>{
   if work!=Path::new(LINKED_SPATIAL){return fail("Linked Git authorization limited to exact spatial checkout")}
@@ -267,16 +277,17 @@ impl CheckedCheckpoint{
  }
  #[test]fn linked_git_exact_pointer_backpointer_and_mutation(){
   let(f,_work,_root,_lock,_m)=fixture();let w=f.0.join("linked");let common=f.0.join("common.git");let gd=common.join("worktrees/linked");
-  fs::create_dir_all(&w).unwrap();fs::create_dir_all(&gd).unwrap();fs::create_dir_all(common.join("objects/info")).unwrap();
+  fs::create_dir_all(&w).unwrap();fs::create_dir_all(&gd).unwrap();fs::create_dir_all(common.join("objects/info")).unwrap();fs::create_dir_all(common.join("refs/heads/experiment")).unwrap();
   let head="a".repeat(40);let pointer=format!("gitdir: {}\n",gd.display());let back=format!("{}\n",w.join(".git").display());
-  put(&w.join(".git"),pointer.as_bytes(),0o600);put(&gd.join("gitdir"),back.as_bytes(),0o600);put(&gd.join("commondir"),b"../..\n",0o600);put(&gd.join("HEAD"),format!("{head}\n").as_bytes(),0o600);put(&gd.join("index"),b"synthetic index",0o600);put(&common.join("config"),b"[core]\n repositoryformatversion = 0\n bare = false\n[remote \"origin\"]\n url = https://example.invalid/test\n",0o600);
+  put(&w.join(".git"),pointer.as_bytes(),0o600);put(&gd.join("gitdir"),back.as_bytes(),0o600);put(&gd.join("commondir"),b"../..\n",0o600);put(&gd.join("HEAD"),b"ref: refs/heads/experiment/stocked-spatial-room-20261224\n",0o600);put(&common.join("refs/heads/experiment/stocked-spatial-room-20261224"),format!("{head}\n").as_bytes(),0o600);put(&gd.join("index"),b"synthetic index",0o600);put(&common.join("config"),b"[core]\n repositoryformatversion = 0\n bare = false\n[remote \"origin\"]\n url = https://example.invalid/test\n",0o600);
   let baseline=LinkedGitBinding::capture(&w,&gd,&common,&head).unwrap();assert_eq!(LinkedGitBinding::capture(&w,&gd,&common,&head).unwrap(),baseline);
+  let loose=common.join("refs/heads/experiment/stocked-spatial-room-20261224");fs::remove_file(&loose).unwrap();put(&common.join("packed-refs"),format!("# pack-refs with: sorted\n{head} refs/heads/experiment/stocked-spatial-room-20261224\n").as_bytes(),0o600);assert_ne!(LinkedGitBinding::capture(&w,&gd,&common,&head).unwrap(),baseline);put(&loose,format!("{head}\n").as_bytes(),0o600);
   fs::write(gd.join("index"),b"changed").unwrap();assert_ne!(LinkedGitBinding::capture(&w,&gd,&common,&head).unwrap(),baseline);
-  fs::write(gd.join("HEAD"),format!("{}\n","b".repeat(40))).unwrap();assert!(LinkedGitBinding::capture(&w,&gd,&common,&head).is_err());fs::write(gd.join("HEAD"),format!("{head}\n")).unwrap();
+  fs::write(common.join("refs/heads/experiment/stocked-spatial-room-20261224"),format!("{}\n","b".repeat(40))).unwrap();assert!(LinkedGitBinding::capture(&w,&gd,&common,&head).is_err());fs::write(common.join("refs/heads/experiment/stocked-spatial-room-20261224"),format!("{head}\n")).unwrap();
   fs::write(gd.join("gitdir"),b"/outside/.git\n").unwrap();assert!(LinkedGitBinding::capture(&w,&gd,&common,&head).is_err());fs::write(gd.join("gitdir"),back).unwrap();
   put(&common.join("objects/info/alternates"),b"/outside\n",0o600);assert!(LinkedGitBinding::capture(&w,&gd,&common,&head).is_err());fs::remove_file(common.join("objects/info/alternates")).unwrap();
   fs::write(common.join("config"),b"[include]\n path = /outside/config\n").unwrap();assert!(LinkedGitBinding::capture(&w,&gd,&common,&head).is_err());
-  assert!(LinkedGitBinding::exact(&w,&head).is_err());assert_eq!(FixedTask::GitStatus.tool(),"git");assert_eq!(FixedTask::GitStatus.cwd(),".");
+  assert!(config_fixed_read_only("[core]\n repositoryformatversion = 0\n[remote \"origin\"]\n promisor = true\n partialclonefilter = blob:none\n").is_ok());assert!(config_fixed_read_only("[remote \"origin\"]\n partialclonefilter = arbitrary://external\n").is_err());assert!(LinkedGitBinding::exact(&w,&head).is_err());assert_eq!(FixedTask::GitStatus.tool(),"git");assert_eq!(FixedTask::GitStatus.cwd(),".");
  }
  #[test]fn exact_source_and_dependency_checkpoint(){
   let(_f,_work,root,lock,m)=fixture();let raw=m.canonical_bytes().unwrap();let checked=CheckpointManifest::from_exact_bytes(&raw,&m.digest().unwrap()).unwrap().lock_and_verify(&lock).unwrap();
