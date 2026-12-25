@@ -1,0 +1,35 @@
+name: First generation combined execution gate
+on:
+  push:
+    branches: [experiment/first-generation-capability-release-20261225]
+    paths: ['.github/workflows/first-generation-capability-release.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3905883958397c4088878670479dc38050e4bc79
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker --bin production_registered_release_check --bin production_registered_enroll --bin https_ingress_client --bin owner_capabilities
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib native_reusable_capability_classes_authenticated_admission_and_gate
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib trusted_reviewed_tool
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib two_generation_chain_routes_old_terminal_receipts_and_fences_ids
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib delivery_ack
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib checkpoint
+        working-directory: rust-experiment
+      - run: cargo test --locked --bin production_registered_release_check
+        working-directory: rust-experiment
+      - run: cargo test --locked --manifest-path native-fs-dispatch/Cargo.toml
+        working-directory: rust-experiment
