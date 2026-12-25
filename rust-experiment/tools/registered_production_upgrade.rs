@@ -3,7 +3,7 @@
 //! legacy restart, permission changes, remote enrollment, or unreviewed code.
 use std::{env,fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal},os::fd::AsRawFd,os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt},path::Path,process::{Command,Stdio},time::{Instant,Duration}};
 unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;}
-const EXACT:&str="4a899b8deeb76791b11a207ef6109993a64ecd47";
+const EXACT:&str="dc763a4640694a6a5483fe92f7bde93fec8d2169";
 const PRIOR:&str="07233a6a3ffd36183dafcc31da77360ad7e38147";
 const TRIAL:&str="/root/.local/state/eclipse-rust-native-trial-61a00b8";
 const TOOL:&str="/root/.local/state/rust-stage-toolchain";
