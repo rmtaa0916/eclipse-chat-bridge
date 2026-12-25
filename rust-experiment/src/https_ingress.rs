@@ -79,11 +79,14 @@ impl Ingress{
   Self::check_root(&self.root)?;let m=fs::symlink_metadata(&self.root).map_err(|_|Error::Storage)?;
   Ok(sha(format!("https-proposals-v1\n{}\n{}\n{}\n{}\n",self.routes.route_digest(),self.policy.digest(),m.dev(),m.ino()).as_bytes()))
  }
- fn db(&self)->R<Connection>{
+ fn db(&self)->R<Connection>{self.db_mode(false)}
+ fn db_mode(&self,read_only:bool)->R<Connection>{
   Self::check_root(&self.root)?;private_file(&self.root.join(DB))?;
   for ext in ["-journal","-wal","-shm"]{let p=self.root.join(format!("{DB}{ext}"));match fs::symlink_metadata(&p){Ok(_)=>private_file(&p)?,Err(e)if e.kind()==io::ErrorKind::NotFound=>(),Err(_)=>return Err(Error::Storage)}}
-  let c=Connection::open_with_flags(self.root.join(DB),OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(db)?;
-  c.busy_timeout(Duration::from_millis(300)).map_err(db)?;c.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;").map_err(db)?;
+  let flags=if read_only{OpenFlags::SQLITE_OPEN_READ_ONLY}else{OpenFlags::SQLITE_OPEN_READ_WRITE};
+  let c=Connection::open_with_flags(self.root.join(DB),flags|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(db)?;
+  c.busy_timeout(Duration::from_millis(300)).map_err(db)?;
+  c.execute_batch(if read_only{"PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;"}else{"PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;"}).map_err(db)?;
   if c.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0)).map_err(db)?!=APP||
      c.query_row("SELECT count(*) FROM identity",[],|r|r.get::<_,i64>(0)).map_err(db)?!=1||c.query_row("SELECT identity FROM identity",[],|r|r.get::<_,String>(0)).map_err(db)?!=self.identity()?{return Err(Error::Scope)}Ok(c)
  }
@@ -127,7 +130,7 @@ impl Ingress{
   tx.commit().map_err(db)?;Ok(v)
  }
  pub fn contains(&self,r:&ExtendedRequest)->R<bool>{
-  let c=self.db()?;let row:Option<(String,String)>=c.query_row("SELECT provider,fingerprint FROM proposals WHERE id=?1",[&r.id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?;
+  let c=self.db_mode(true)?;let row:Option<(String,String)>=c.query_row("SELECT provider,fingerprint FROM proposals WHERE id=?1",[&r.id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?;
   match row{None=>Ok(false),Some((p,fp))if p==code(r.protocol)&&fp==r.fingerprint=>Ok(true),_=>Err(Error::Conflict)}
  }
  pub fn wake_stamp(&self)->R<(i64,i64,u64)>{

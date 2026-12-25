@@ -165,15 +165,24 @@ pub fn note_docs_candidates(paths:&WorkerPaths,routes:&LocalReviewRoutes,request
 pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  ingress:&crate::https_ingress::Ingress,validated:&crate::https_ingress::ValidatedRequest)->Result<serde_json::Value>{
  let r=validated.request();let doc=routes.doc_for(r.protocol);
- let Some(mut q)=open_cycle_queue(paths,routes,policy)? else{return Ok(serde_json::json!({"status":"busy","id":r.id,"fingerprint":r.fingerprint}))};
- let g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
- let state=g.state(&r.id).map_err(|_|Error::History)?;
- let proof=q.lookup_reserved(r.protocol,doc,&r.id).or_else(|_|q.lookup(r.protocol,doc,&r.id)).ok();
+ // Only authenticated, immutable status snapshots. The worker is the sole
+ // owner of execution locks. Observe the durable gate first, then approval:
+ // a concurrent transition may yield an older in-progress status, never a
+ // new permit or an unverified terminal receipt.
+ let g=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let state=g.state_for(doc,r).map_err(|_|Error::History)?;
+ let busy=||serde_json::json!({"status":"busy","id":r.id,"fingerprint":r.fingerprint});
+ let q=match crate::production_review::ApprovalReadSnapshot::open(&paths.review,routes,policy){
+  Ok(v)=>v,Err(crate::production_review::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Approval)
+ };
+ let proof=match q.lookup_any(r.protocol,doc,&r.id){
+  Ok(v)=>v,Err(crate::production_review::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Approval)
+ };
  if proof.as_ref().is_some_and(|p|!validated.matches_proof(p)){return Err(Error::Scope)}
  if g.terminal_digest(doc,r).map_err(|_|Error::Receipt)?.is_some(){
   let p=proof.as_ref().ok_or(Error::Receipt)?;
-  let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
-  let verified=d.verified_publication(p,&mut q,&g).map_err(|_|Error::Receipt)?;
+  let d=crate::production_dispatch::ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+  let verified=d.verified_publication(p,&q,&g).map_err(|_|Error::Receipt)?;
   let rec=verified.receipt();
   if rec.action!="run_registered"||rec.request_id!=r.id||rec.fingerprint!=r.fingerprint{return Err(Error::Receipt)}
   // Only harmless Git version is enrolled. Never expose raw dispatcher
@@ -348,6 +357,13 @@ pub fn reconcile_registered_prepermit_incident(paths:&WorkerPaths,routes:&LocalR
  Ok(())
 }
 
+/// A completed direct-only receipt is not a missing Docs delivery. The
+/// terminal digest and exact durable receipt have already been verified.
+/// Actual Docs fallback still requires an independently confirmed publication.
+pub(crate) fn release_receipt_satisfied(j:&ProductionReceiptJournal,proof:&BackgroundProof,verified:&VerifiedProductionReceipt)->Result<bool>{
+ if verified.request()!=proof.request()||verified.document_id()!=proof.doc_id(){return Err(Error::Receipt)}
+ Ok(j.is_confirmed(verified.document_id(),&proof.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?||j.direct_only(proof).map_err(|_|Error::Receipt)?)
+}
 /// Local release check, with the independent legacy launch lock held by the
 /// operator's updater. Read-only inspection and no queued execution.
 pub fn verify_drained_release(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,rollback_to_old:bool)->Result<()>{
@@ -360,7 +376,7 @@ pub fn verify_drained_release(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope
  let mut witnessed=false;
  for proof in q.list_reserved().map_err(|_|Error::Approval)?{
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
-  if !j.is_confirmed(verified.document_id(),&proof.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{return Err(Error::Hold)}
+  if !release_receipt_satisfied(&j,&proof,&verified)?{return Err(Error::Hold)}
   witnessed=true;
  }
  if !witnessed||j.pending_count(Protocol::Chatgpt).map_err(|_|Error::Receipt)?>0||j.pending_count(Protocol::Gemini).map_err(|_|Error::Receipt)?>0{return Err(Error::Hold)}

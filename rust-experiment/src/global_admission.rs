@@ -110,7 +110,7 @@ pub enum Completion{Completed,Failed,Uncertain}
 pub struct TerminalDigest{pub state:String,pub receipt_digest:String}
 pub struct Gate{conn:Connection,scope:Scope,history:HistoryBinding}
 #[path="production_gate.rs"] mod production_gate;
-pub use production_gate::ProductionGate;
+pub use production_gate::{ProductionGate,ProductionGateStatusReader};
 #[derive(Debug,Clone,Eq,PartialEq)]
 struct ProductionBinding{proof_digest:String,queue_root_digest:String,dispatcher_root_digest:String}
 fn production_root(root:&Path)->bool{root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with(PROD_PREFIX))}

@@ -1,7 +1,7 @@
 name: Shared registered HTTPS adapter staging
 on:
   push:
-    branches: [experiment/https-registered-adapter-20261225]
+    branches: [experiment/https-registered-adapter-20261225, experiment/https-status-reader-20261225]
 permissions:
   contents: read
 concurrency:
