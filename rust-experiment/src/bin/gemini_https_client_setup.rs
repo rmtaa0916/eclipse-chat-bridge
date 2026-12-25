@@ -3,12 +3,12 @@
 //! wrapper around the exact existing HTTPS client binary. Actual Gemini scope
 //! must be added by the independently owner-reviewed server generation.
 #![cfg(target_os="linux")]
-use eclipse_bridge_rust_experiment::tunnel_discovery_state::{self,private_dir,read_private};
+use eclipse_bridge_rust_experiment::tunnel_discovery_state::{private_dir,read_private};
 use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
 use serde::{Serialize,Deserialize};
 use serde_json::Value;
 use sha2::{Digest,Sha256};
-use std::{fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt},path::{Path,PathBuf},process::Command};
+use std::{fs::{self,File,OpenOptions,DirBuilder},io::{BufRead,Read,Write},os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt},path::{Path,PathBuf},process::{Command,Stdio}};
 
 type Res<T>=Result<T,String>;
 const PROVIDER:&str="gemini";
@@ -123,9 +123,159 @@ fn run_exact(root:&Path,b:&Binding,args:&[String])->Res<()>{
     let status=Command::new(&b.client_path).args(args).current_dir(root).status().map_err(|_|"exact HTTPS client unavailable")?;
     if status.success(){Ok(())}else{Err("exact HTTPS operation failed or outcome uncertain; do not replay; query the same ID".into())}
 }
+const MAX_QUEUE_RECORDS:usize=240;
+const MAX_MCP_LINE:usize=65_536;
+const MAX_MCP_CONTENT:usize=16_384;
+const RECORD:&str="signed-discovery-record.json";
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitArgs{root_alias:String,profile:String,registry_digest:String,request_json:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusArgs{request_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AckArgs{request_id:String,response_filename:String}
+fn safe_id(id:&str)->bool{id.starts_with("auto-")&&(8..=80).contains(&id.len())&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
+fn bounded_submit(a:&SubmitArgs)->Res<(String,Value)>{
+    if a.root_alias.is_empty()||a.root_alias.len()>64||!a.root_alias.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')||
+       (a.profile!="-"&&!digest(&a.profile))||(a.registry_digest!="-"&&!digest(&a.registry_digest))||a.request_json.len()>32*1024{return Err("typed request scope parameters invalid".into())}
+    let req:Value=serde_json::from_str(&a.request_json).map_err(|_|"typed request JSON invalid")?;
+    let id=field(&req,"id")?;if !safe_id(id)||req["device_requirement"]!="background"{return Err("bounded background auto-ID request required".into())}
+    match req["action"].as_str(){
+        Some("run_registered") if req.get("recipe_id").and_then(Value::as_str).is_some()&&req.get("recipe_digest").and_then(Value::as_str).is_some_and(digest)=>(),
+        Some("run_capability")=>{
+            let c:Value=serde_json::from_str(field(&req,"capability_json")?).map_err(|_|"exact capability request invalid")?;
+            if c["id"]!=id||c["provider"]!=PROVIDER||c["root_alias"]!=a.root_alias||c["schema_version"]!=1||!c["policy_sha256"].as_str().is_some_and(digest){return Err("Gemini capability identity/scope mismatch".into())}
+        },
+        _=>return Err("only owner-enrolled typed capability or registered selector; no arbitrary shell".into()),
+    }
+    Ok((id.into(),req))
+}
+fn available(root:&Path)->Res<Binding>{
+    let b=binding(root)?;
+    if fs::read_dir(root.join("queue")).map_err(|_|"private queue unavailable")?.take(MAX_QUEUE_RECORDS).count()>=MAX_QUEUE_RECORDS{return Err("local receipt queue capacity reached; retain exact records and reconcile before new work".into())}
+    Ok(b)
+}
+fn run_quiet(root:&Path,b:&Binding,args:&[String])->Res<()>{
+    binary(&b.client_path,&b.client_sha256)?;
+    let status=Command::new(&b.client_path).args(args).current_dir(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_err(|_|"exact HTTPS client unavailable")?;
+    if status.success(){Ok(())}else{Err("HTTPS action refused or exact outcome unknown; no resend, query same ID".into())}
+}
+fn sign_args(root:&Path,a:&SubmitArgs,req:&str,op:&str,env:&str)->Res<Vec<String>>{
+    Ok(vec!["sign-parity".into(),path_str(root.join(SETUP))?,path_str(root.join(KEY))?,PROVIDER.into(),a.root_alias.clone(),a.profile.clone(),a.registry_digest.clone(),path_str(q(root,req)?)?,op.into(),path_str(q(root,env)?)?])
+}
+fn send_args(root:&Path,env:&str,op:&str,response:&str)->Res<Vec<String>>{
+    Ok(vec!["send-parity".into(),path_str(root.join(SETUP))?,path_str(root.join(KEY))?,path_str(q(root,env)?)?,op.into(),path_str(root.join("discovery"))?,path_str(q(root,RECORD)?)?,path_str(q(root,response)?)?])
+}
+fn verify_args(root:&Path,env:&str,response:&str,verified:&str)->Res<Vec<String>>{
+    Ok(vec!["verify-parity".into(),path_str(root.join(SETUP))?,path_str(q(root,env)?)?,path_str(q(root,response)?)?,path_str(q(root,verified)?)?])
+}
+fn tool_receipt(root:&Path,verified:&str,response:&str,id:&str)->Res<Value>{
+    let raw=read(&q(root,verified)?,4*1024*1024+8192)?;
+    if raw.len()>MAX_MCP_CONTENT{return Ok(serde_json::json!({"request_id":id,"verified_receipt_file":verified,"response_filename":response,"verified_receipt_sha256":hash(&raw),"note":"Verified result exceeds MCP output cap; retained privately. No new request."}))}
+    let v:Value=serde_json::from_slice(&raw).map_err(|_|"verified receipt encoding refused")?;
+    Ok(serde_json::json!({"request_id":id,"response_filename":response,"verified_receipt":v}))
+}
+fn exchange_once(root:&Path,b:&Binding,a:&SubmitArgs,id:&str,req:&str,op:&str,attempt:&str)->Res<Value>{
+    let env=format!("{id}-{attempt}-envelope.json");let response=format!("{id}-{attempt}-response.json");let verified=format!("{id}-{attempt}-verified.json");
+    run_quiet(root,b,&sign_args(root,a,req,op,&env)?)?;
+    run_quiet(root,b,&send_args(root,&env,op,&response)?)?;
+    run_quiet(root,b,&verify_args(root,&env,&response,&verified)?)?;
+    tool_receipt(root,&verified,&response,id)
+}
+fn mcp_tool(root:&Path,name:&str,args:Value)->Res<Value>{
+    match name{
+        "eclipse_https_submit"=>{
+            let a:SubmitArgs=serde_json::from_value(args).map_err(|_|"invalid typed submit arguments")?;
+            let (id,req)=bounded_submit(&a)?;let b=available(root)?;
+            let req_name=format!("{id}-request.json");let meta_name=format!("{id}-meta.json");
+            // Immutable local identity precedes any network command.
+            // A prior/partial record prohibits repeated submit.
+            write(&q(root,&req_name)?,&serde_json::to_vec(&req).map_err(|_|"request encoding refused")?)?;
+            write(&q(root,&meta_name)?,&serde_json::to_vec(&a).map_err(|_|"request metadata refused")?)?;
+            exchange_once(root,&b,&a,&id,&req_name,"submit","submit")
+        },
+        "eclipse_https_status"=>{
+            let x:StatusArgs=serde_json::from_value(args).map_err(|_|"invalid same-ID status arguments")?;
+            if !safe_id(&x.request_id){return Err("invalid same-ID request".into())}
+            let b=available(root)?;let id=x.request_id;
+            let req_name=format!("{id}-request.json");let meta_name=format!("{id}-meta.json");
+            let a:SubmitArgs=serde_json::from_slice(&read(&q(root,&meta_name)?,64*1024)?).map_err(|_|"exact prior request metadata absent")?;
+            let (stored,req)=bounded_submit(&a)?;
+            if stored!=id||serde_json::to_vec(&req).map_err(|_|"request malformed")?!=read(&q(root,&req_name)?,64*1024)?{return Err("same-ID request identity changed".into())}
+            let n=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|"clock unavailable")?.as_nanos();
+            exchange_once(root,&b,&a,&id,&req_name,"status",&format!("status-{n}"))
+        },
+        "eclipse_https_ack"=>{
+            let x:AckArgs=serde_json::from_value(args).map_err(|_|"invalid delivery ACK arguments")?;
+            if !safe_id(&x.request_id){return Err("invalid ACK request identity".into())}
+            let b=available(root)?;let id=x.request_id;
+            let prefix=format!("{id}-");
+            let attempt=x.response_filename.strip_prefix(&prefix).and_then(|s|s.strip_suffix("-response.json")).ok_or("exact response filename required")?;
+            if attempt!="submit"&& !attempt.strip_prefix("status-").is_some_and(|n|!n.is_empty()&&n.bytes().all(|b|b.is_ascii_digit())){return Err("response is not an exact submit/status receipt".into())}
+            let original=format!("{id}-{attempt}-envelope.json");
+            let verified=format!("{id}-{attempt}-verified.json");
+            // Tool must previously have delivered the verified receipt. No
+            // automatic ACK before the model explicitly acknowledges receipt.
+            let _=read(&q(root,&verified)?,4*1024*1024+8192)?;
+            let ack=format!("{id}-{attempt}-ack-envelope.json");let ack_resp=format!("{id}-{attempt}-ack-response.json");
+            run_quiet(root,&b,&vec!["sign-delivery-ack".into(),path_str(root.join(SETUP))?,path_str(root.join(KEY))?,path_str(q(root,&original)?)?,path_str(q(root,&x.response_filename)?)?,path_str(q(root,&ack)?)?])?;
+            run_quiet(root,&b,&send_args(root,&ack,"status",&ack_resp)?)?;
+            Ok(serde_json::json!({"request_id":id,"verified_ack_response":ack_resp,"note":"Verified ACK response saved. No execution resent."}))
+        },
+        _=>Err("unknown Eclipse HTTPS tool".into()),
+    }
+}
+fn tools_list()->Value{serde_json::json!({"tools":[
+    {"name":"eclipse_https_submit","description":"Submit one exact owner-enrolled Gemini typed capability or registered HTTPS selector. Do not resubmit on uncertain outcome; use same-ID status.", "inputSchema":{"type":"object","properties":{"root_alias":{"type":"string"},"profile":{"type":"string"},"registry_digest":{"type":"string"},"request_json":{"type":"string"}},"required":["root_alias","profile","registry_digest","request_json"],"additionalProperties":false}},
+    {"name":"eclipse_https_status","description":"Retrieve status using the exact previous logical request ID; no new execution.","inputSchema":{"type":"object","properties":{"request_id":{"type":"string"}},"required":["request_id"],"additionalProperties":false}},
+    {"name":"eclipse_https_ack","description":"After receiving a verified terminal response, acknowledge that exact delivered receipt; no command execution.","inputSchema":{"type":"object","properties":{"request_id":{"type":"string"},"response_filename":{"type":"string"}},"required":["request_id","response_filename"],"additionalProperties":false}}
+]})}
+fn rpc(root:&Path,request:Value)->Option<Value>{
+    let id=request.get("id").cloned()?;if !(id.is_string()||id.is_number()||id.is_null()){return None}
+    let error=|code,msg|serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}});
+    if request["jsonrpc"]!="2.0"{return Some(error(-32600,"Invalid request"))}
+    let result=match request["method"].as_str(){
+        Some("initialize")=>{
+            let v=request["params"]["protocolVersion"].as_str().unwrap_or_default();
+            let version=if matches!(v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25"){v}else{"2024-11-05"};
+            serde_json::json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"eclipse-gemini-https","version":"1.0.0"}})
+        },
+        Some("ping")=>serde_json::json!({}),
+        Some("tools/list")=>tools_list(),
+        Some("tools/call")=>{
+            let Some(name)=request["params"]["name"].as_str()else{return Some(error(-32602,"Invalid tool"))};
+            let args=request["params"]["arguments"].clone();
+            match mcp_tool(root,name,args){
+                Ok(v)=>serde_json::json!({"content":[{"type":"text","text":serde_json::to_string(&v).unwrap_or_default()}]}),
+                Err(e)=>serde_json::json!({"isError":true,"content":[{"type":"text","text":e}]}),
+            }
+        },
+        _=>return Some(error(-32601,"Method not found")),
+    };
+    Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+fn mcp(root:&Path)->Res<()>{
+    // Refuse before offering tools if no explicit owner-reviewed Gemini
+    // transport setup is bound. Stdio only, no network listener.
+    binding(root)?;
+    let mut input=std::io::stdin().lock();let mut output=std::io::stdout().lock();
+    loop{
+        let mut line=Vec::new();let count=Read::by_ref(&mut input).take((MAX_MCP_LINE+1) as u64).read_until(b'\n',&mut line).map_err(|_|"MCP input refused")?;
+        if count==0{return Ok(())}if count>MAX_MCP_LINE{return Err("MCP input exceeds bound".into())}
+        if line.iter().all(u8::is_ascii_whitespace){continue}
+        let result=match serde_json::from_slice(&line){
+            Ok(v)=>rpc(root,v),
+            Err(_)=>Some(serde_json::json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})),
+        };
+        if let Some(v)=result{serde_json::to_writer(&mut output,&v).map_err(|_|"MCP output refused")?;output.write_all(b"\n").and_then(|_|output.flush()).map_err(|_|"MCP output refused")?;}
+    }
+}
 fn run()->Res<()>{
     let a=std::env::args().skip(1).collect::<Vec<_>>();let args=a.iter().map(String::as_str).collect::<Vec<_>>();
     match args.as_slice(){
+        ["mcp",root]=>mcp(Path::new(root)),
         ["init",root]=>{let i=init(Path::new(root))?;println!("{}",serde_json::json!({"provider":PROVIDER,"client_public_key":i.client_public_key,"enrollment_required":true}));Ok(())},
         ["bind",root,setup,setup_sha,client,client_sha]=>{bind(Path::new(root),Path::new(setup),setup_sha,Path::new(client),client_sha)?;println!("GEMINI_HTTPS_LOCAL_BINDING_READY; owner-enrolled setup pinned; no execution sent");Ok(())},
         ["sign",root,alias,profile,registry,request,operation,output]=>{
@@ -151,7 +301,7 @@ fn run()->Res<()>{
             let args=vec!["sign-delivery-ack".into(),path_str(root.join(SETUP))?,path_str(root.join(KEY))?,path_str(q(root,original)?)?,path_str(q(root,response)?)?,path_str(q(root,output)?)?];
             run_exact(root,&b,&args)
         },
-        _=>Err("init ROOT | bind ROOT OWNER_SETUP SETUP_SHA EXACT_CLIENT CLIENT_SHA | sign ROOT ALIAS PROFILE|- REGISTRY|- REQUEST_FILENAME submit|status OUTPUT_FILENAME | send ROOT ENVELOPE_FILENAME submit|status SIGNED_DISCOVERY_FILENAME OUTPUT_FILENAME | ack ROOT ORIGINAL_FILENAME RESPONSE_FILENAME OUTPUT_FILENAME".into())
+        _=>Err("mcp ROOT | init ROOT | bind ROOT OWNER_SETUP SETUP_SHA EXACT_CLIENT CLIENT_SHA | sign ROOT ALIAS PROFILE|- REGISTRY|- REQUEST_FILENAME submit|status OUTPUT_FILENAME | send ROOT ENVELOPE_FILENAME submit|status SIGNED_DISCOVERY_FILENAME OUTPUT_FILENAME | ack ROOT ORIGINAL_FILENAME RESPONSE_FILENAME OUTPUT_FILENAME".into())
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
@@ -168,6 +318,17 @@ mod tests{
         assert_ne!(a.client_public_key,b.client_public_key);
         assert_eq!(init(&f.0.join("a")).unwrap().client_public_key,a.client_public_key);
         let m=fs::symlink_metadata(f.0.join("a").join(KEY)).unwrap();assert_eq!(m.mode()&0o777,0o600);
+    }
+    #[test]fn mcp_never_exposes_shell_or_replacement_id(){
+        let f=Temp::new();
+        let tools=tools_list();let names=tools["tools"].as_array().unwrap().iter().map(|x|x["name"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names,vec!["eclipse_https_submit","eclipse_https_status","eclipse_https_ack"]);
+        let raw=|action:&str,provider:&str|SubmitArgs{root_alias:"fixture".into(),profile:"-".into(),registry_digest:"a".repeat(64),request_json:serde_json::json!({"id":"auto-test-123","action":action,"device_requirement":"background","capability_json":serde_json::json!({"id":"auto-test-123","provider":provider,"root_alias":"fixture","schema_version":1,"policy_sha256":"b".repeat(64)}).to_string()}).to_string()};
+        assert!(bounded_submit(&raw("run","gemini")).is_err());assert!(bounded_submit(&raw("run_capability","chatgpt")).is_err());
+        assert!(bounded_submit(&raw("run_capability","gemini")).is_ok());
+        let out=rpc(&f.0,serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"eclipse_https_status","arguments":{"request_id":"../bad"}}})).unwrap();
+        assert_eq!(out["result"]["isError"],true);
+        assert!(rpc(&f.0,serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
     }
     #[test]fn rejects_chatgpt_key_alias_and_unenrolled_provider(){
         let f=Temp::new();let id=init(&f.0.join("gemini")).unwrap();
