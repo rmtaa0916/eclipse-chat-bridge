@@ -82,9 +82,10 @@ impl NativeFsIssuer{
   let grant=SignedGrant::sign_after_gate(grant,&key).ok_or(Error::Held)?;
   Ok(NativeRecord{grant,issuer_public_key:p.issuer_public_key,receipt_public_key:p.receipt_public_key,ipc:p.ipc,registered:None,capability_policy_sha:None})
  }
+ pub(crate) fn enrollment_expiry(&self)->R<u64>{Ok(self.policy()?.0.expires_at)}
  pub(crate) fn verify_enrollment(&self,alias:&str,route:&str,root_policy:&str,native:&crate::installed_recipes::NativeSelector)->R<()>{
   let(p,_)=self.policy()?;
-  if native.native_policy_sha256!=self.policy_sha||p.route_digest!=route||p.bridge_root_policy_digest!=root_policy||!native.action.valid()||!p.rules.iter().any(|r|r.alias==alias&&r.providers.contains(&Provider::Chatgpt)&&r.operations.contains(&native.action.operation())){return Err(Error::Scope)}
+  if p.expires_at<=crate::approved_runner::unix_now().map_err(|_|Error::Expired)?||native.native_policy_sha256!=self.policy_sha||p.route_digest!=route||p.bridge_root_policy_digest!=root_policy||!native.action.valid()||!p.rules.iter().any(|r|r.alias==alias&&r.providers.contains(&Provider::Chatgpt)&&r.operations.contains(&native.action.operation())){return Err(Error::Scope)}
   Ok(())
  }
  pub(crate) fn capability_expiry(&self)->R<u64>{Ok(self.policy()?.0.expires_at)}
@@ -157,6 +158,38 @@ impl NativeRecord{
  }
  pub(crate) fn wait_response(&self)->R<SignedReceipt>{
   let start=Instant::now();loop{if let Some(r)=self.response()?{return Ok(r)}if start.elapsed()>=Duration::from_secs(6){return Err(Error::Held)}std::thread::sleep(Duration::from_millis(100));}
+ }
+ /// Receipt-only native retirement after opaque existing publication witness.
+ /// Native policy may expire after legitimate execution; this does not mint an
+ /// action grant. Its exact owner key/policy bytes must still match issuance.
+ pub(crate) fn acknowledge_confirmed(&self,issuer:&NativeFsIssuer,permit:crate::production_dispatch::NativeFsPublicationPermit,verified:&crate::production_dispatch::VerifiedProductionReceipt,now:u64)->R<()>{
+  if !permit.matches(verified){return Err(Error::Receipt)}
+  let(p,key)=issuer.policy()?;
+  let g=&self.grant.grant;
+  if issuer.policy_sha!=g.native_policy_digest||p.issuer_public_key!=self.issuer_public_key||p.receipt_public_key!=self.receipt_public_key||p.ipc!=self.ipc||verified.request().id!=g.request_id||verified.request().fingerprint!=g.request_fingerprint||verified.route_digest()!=g.route_digest{return Err(Error::Receipt)}
+  let signed:SignedReceipt=serde_json::from_value(verified.receipt().result["native_receipt"].clone()).map_err(|_|Error::Receipt)?;
+  let(status,result)=self.projection(&signed)?;
+  if status!=verified.receipt().status||result!=verified.receipt().result{return Err(Error::Receipt)}
+  let envelope=self.raw()?;let response=serde_json::to_vec(&signed).map_err(|_|Error::Receipt)?;
+  let ack_path=self.path("ack")?;private_ipc(&self.ipc)?;
+  // Exact readback of an already published signed ACK is idempotent. No
+  // second ACK timestamp or replacement may be emitted on retry.
+  match fs::symlink_metadata(&ack_path){
+   Ok(_)=>{let raw=local_read(&ack_path,wire::MAX_ENVELOPE)?;let old:wire::SignedAck=serde_json::from_slice(&raw).map_err(|_|Error::Receipt)?;
+    if !old.verify(&self.issuer_public_key)||!old.ack.matches(g,&envelope,&response,&self.receipt_public_key)||old.ack.verified_publication_digest!=verified.receipt_digest()||serde_json::to_vec(&old).map_err(|_|Error::Receipt)?!=raw{return Err(Error::Receipt)}return Ok(())},
+   Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(_)=>return Err(Error::Held)
+  }
+  let body=wire::Ack::for_verified_publication(g,&envelope,&response,&self.receipt_public_key,verified.receipt_digest(),now).ok_or(Error::Receipt)?;
+  let signed=wire::SignedAck::sign_after_publication(body,&key).ok_or(Error::Receipt)?;
+  let raw=serde_json::to_vec(&signed).map_err(|_|Error::Receipt)?;
+  let mut nonce=[0;16];getrandom::getrandom(&mut nonce).map_err(|_|Error::Held)?;let tmp=self.ipc.physical.join(format!(".issuer-ack-{}",wire::hex(&nonce)));
+  let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&tmp).map_err(|_|Error::Held)?;
+  f.write_all(&raw).and_then(|_|f.sync_all()).map_err(|_|Error::Held)?;drop(f);let linked=fs::hard_link(&tmp,&ack_path).map_err(|_|Error::Held);let removed=fs::remove_file(&tmp).map_err(|_|Error::Held);linked?;removed?;
+  File::open(&self.ipc.physical).and_then(|f|f.sync_all()).map_err(|_|Error::Held)?;
+  // Native peer is allowed to retire ACK after durable authenticated
+  // consumption. Missing immediately after publication is not permission to
+  // replay a request; ACK itself is cleanup-only and can be retried if needed.
+  if ack_path.exists()&&local_read(&ack_path,wire::MAX_ENVELOPE)?!=raw{return Err(Error::Receipt)}Ok(())
  }
  pub(crate) fn projection(&self,receipt:&SignedReceipt)->R<(&'static str,serde_json::Value)>{
   if !self.grant.verify(&self.issuer_public_key)||!receipt.verify_for(&self.receipt_public_key,&self.grant.grant){return Err(Error::Receipt)}
