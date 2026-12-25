@@ -8,7 +8,9 @@
       "6ff2ce8d8cc0c9a34f3d8b098d982e98928b2e70",
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
-    "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan."
+    "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
+    "incremental_from": "2326ac29c51b4f46c163478179a85de80ef35155",
+    "incremental_method": "Stable-ID append, exact CI/source comparison and actual owner-local metadata evidence; no claim of live activation or generated scan."
   },
   "nodes": [
     {
@@ -1156,6 +1158,72 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51727008915",
       "result": "Exact OS-trust Rust client e18a13ad705c450436da087d50cdda6d1111e67b verified configured trust/TLS handshake and authenticated signed same-ID Unknown with independent Docs absence; then same exact authorized harmless Git submit Accepted, repeated authenticated statuses Accepted only. No receipt or command execution claimed. TLS validation, exact client/server pins and encrypted messages retained; no bypass."
+    },
+    {
+      "id": "evidence:registered-consumed-permit-tablet-hold",
+      "type": "evidence",
+      "result": "Actual owner-local read-only incident metadata, 25 December 2026: a distinct exact registered Git-version proposal reached RESERVED and UNCERTAIN_HOLD after one consumed dispatcher permit. Exact five-event chain matched, dispatcher and registered runtime remained APPROVED with no receipt, grant/root/profile bindings matched, no publication intent or terminal receipt, exact encrypted origin recorded; proposal expired. This is consumed-before-start evidence, not terminal execution success; the live held record has not yet been owner-classified."
+    },
+    {
+      "id": "component:registered-owner-reviewed-abandonment",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/production_dispatch.rs",
+        "rust-experiment/src/production_gate.rs",
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/bin/production_registered_release_check.rs"
+      ],
+      "result": "Exact locally reviewed harmless registered Git-version-only expired consumed-before-start incident classification. Complete reserved proof/global grant/permit/event/dispatcher/runtime unused witness/HTTPS origin and no publication verified; interlock held, exact owner confirmation. Persistent ABANDONED_HOLD and review event preserve all prior records including consumed one-use permit forever, never generate success receipt or authorize replay. Exact repeated classifier is idempotent. Signed status review_required with explicit abandoned-no-replay reason; strict release drain still rejects unrelated unresolved holds."
+    },
+    {
+      "id": "evidence:registered-owner-reviewed-abandonment-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51737730333",
+      "result": "Exact staged core 939da59d06121f78939035f22cb39176e201cf51, both native ARM64/x86 29 targeted tests each with zero failures, key binaries compiled. Exact expired consumed permit, negative altered runtime receipt/dispatcher root/event chain, preserved permit/history/restart, other hold refusal. No actual owner classification or live change claimed."
+    },
+    {
+      "id": "component:registered-safe-hold-continuity",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/production_gate.rs"
+      ],
+      "result": "Worker's bounded complete unresolved execution inventory is independently checked before new work. Only all-expired, exact locally enrolled harmless registered Git-version HTTPS holds with complete preserved unused runtime and permit/event witnesses and absent publication permit continued polling. Eligible independently approved Git-version selectors alone proceed via unchanged per-ID authorization and one-use dispatcher; withheld general actions stay unexecuted. Unknown/missing/changed-scope, still-running, integrity or publication conflicts fail closed. No replay, no hold deletion, no widening of scope; strict release drain unchanged."
+    },
+    {
+      "id": "evidence:registered-safe-hold-continuity-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51740223730",
+      "result": "Exact staged core 1d42f222db5bb9a5f2a1a6a0cbba85f271af1511; 29 focused tests each native ARM64/x86, all passed; exact worker/HTTPS server/release-check compiled. Synthetic fixture actually executes a second authorized local Git-version job and verifies terminal receipt while original remains UNCERTAIN_HOLD; generic non-Git/unknown inventory denied and release drain unchanged. This is not a production measurement. Existing unrelated approval prioritization may still delay new direct proposal admission."
+    },
+    {
+      "id": "component:bridge-compact-readonly-dashboard",
+      "type": "component",
+      "risk": "low",
+      "paths": [
+        "rust-experiment/src/visual_dashboard.rs"
+      ],
+      "result": "Compact read-only local aggregate service status, freshness and queue/active/receipt/pending/review display; bounded reads, tight timeout, unavailable/unverified state instead of assuming status. No authorization, remote calls, request contents, service ownership or mutation; independent service remains separate. Abandoned held records separately labeled, not completed or pending review."
+    },
+    {
+      "id": "evidence:bridge-compact-readonly-dashboard-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51740341314",
+      "result": "Exact dashboard-only source daf5cdda2c8a438b3e087f7de2e979db08acb1e2 native ARM64 focused CI passed; no actual tablet visual claim."
+    },
+    {
+      "id": "evidence:registered-continuity-dashboard-combined-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51740853785",
+      "result": "Combined exact core beb9c32513a05b4e4a7191a86be3e95ed389d072 includes independently verified 1d42f and sole visual source daf5cdda. Initial workflow scalar YAML invalid, no tests ran. Corrected only workflow file (2 additions/1 deletion) at 280c4d194b268a68c57388a364ecb8ce872f5f5c; source/dependencies identical, independently compared. Combined focused exact held/independent Git fixture, dashboard contract tests, and key binary compilation all passed on native ARM64/x86. Unchanged prior full gates reused."
+    },
+    {
+      "id": "evidence:registered-continuity-dashboard-guarded-installer",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51740764742",
+      "result": "Exact guarded helper c03dbb4c65c1ac6f77e5c0a198a687849bd41e3b SHA256 0686fff392912bbad7cb0189091d1c99c02ae435ca9a5623e75bd20ccf0e7932, 9/9 helper tests each ARM64/x86 and optimized compilation passed. Retains prior exact authenticated registry/autostart/renewal markers and artifacts, receipt history, genuine interlock, actual tablet gates, local exact abandonment confirmation and strict drain, atomic launcher cutover. No new scope; no replay. Owner received command; actual owner-local recovery, installation and live post-deployment receipt not yet verified."
     }
   ],
   "edges": [
@@ -2302,6 +2370,121 @@
     {
       "source": "evidence:https-encrypted-os-trust-client-live",
       "target": "evidence:managed-registered-transport-live-admission",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-consumed-permit-tablet-hold",
+      "target": "component:registered-owner-reviewed-abandonment",
+      "type": "motivates"
+    },
+    {
+      "source": "evidence:registered-consumed-permit-tablet-hold",
+      "target": "component:registered-direct-admission-freshness",
+      "type": "refines"
+    },
+    {
+      "source": "component:registered-owner-reviewed-abandonment",
+      "target": "component:dispatch",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-owner-reviewed-abandonment",
+      "target": "component:authorization",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-owner-reviewed-abandonment",
+      "target": "component:registered-production-worker",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-owner-reviewed-abandonment",
+      "target": "component:dashboard",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-owner-reviewed-abandonment",
+      "target": "component:https-read-only-status",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:registered-owner-reviewed-abandonment-ci",
+      "target": "component:registered-owner-reviewed-abandonment",
+      "type": "supports"
+    },
+    {
+      "source": "component:registered-safe-hold-continuity",
+      "target": "component:registered-owner-reviewed-abandonment",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-safe-hold-continuity",
+      "target": "component:worker",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-safe-hold-continuity",
+      "target": "component:authorization",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-safe-hold-continuity",
+      "target": "component:owner-registered-recipes",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-safe-hold-continuity",
+      "target": "component:dispatch",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:registered-safe-hold-continuity-ci",
+      "target": "component:registered-safe-hold-continuity",
+      "type": "supports"
+    },
+    {
+      "source": "component:bridge-compact-readonly-dashboard",
+      "target": "component:dashboard",
+      "type": "affects"
+    },
+    {
+      "source": "component:bridge-compact-readonly-dashboard",
+      "target": "component:registered-owner-reviewed-abandonment",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:bridge-compact-readonly-dashboard-ci",
+      "target": "component:bridge-compact-readonly-dashboard",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-continuity-dashboard-combined-ci",
+      "target": "component:registered-safe-hold-continuity",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-continuity-dashboard-combined-ci",
+      "target": "component:bridge-compact-readonly-dashboard",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-continuity-dashboard-combined-ci",
+      "target": "component:registered-owner-reviewed-abandonment",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-continuity-dashboard-guarded-installer",
+      "target": "evidence:registered-continuity-dashboard-combined-ci",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:registered-continuity-dashboard-guarded-installer",
+      "target": "component:registered-owner-reviewed-abandonment",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-continuity-dashboard-guarded-installer",
+      "target": "component:bridge-managed-registered-transport",
       "type": "supports"
     }
   ]
