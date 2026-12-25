@@ -71,10 +71,11 @@ fn center(s:&str,w:usize)->String{let body=fit(s,w);format!("{}{}"," ".repeat(w.
 fn lane_status(l:Lane)->(&'static str,&'static str){if l.needs_attention>0{("REVIEW","1;38;5;220")}else if l.working>0{("WORKING","1;38;5;51")}else if l.waiting>0{("QUEUED","1;38;5;141")}else{("READY","1;38;5;120")}}
 fn lane_lines(name:&str,l:Lane,w:usize)->Vec<String>{
  let (label,col)=lane_status(l);let mut out=vec![format!("{}  {}",paint(&fit(name,w.saturating_sub(label.len()+2)),"1;38;5;255"),paint(label,col))];
- let counts=format!("Done {}  Queue {}  Active {}  Review {}{}",l.completed,l.waiting,l.working,l.needs_attention,if l.abandoned>0{format!("  Abandoned {}",l.abandoned)}else{String::new()});
+ let counts=format!("Done {}  Queue {}  Active {}  Review {}{}{}",l.completed,l.waiting,l.working,l.needs_attention,if l.abandoned>0{format!("  Abandoned {}",l.abandoned)}else{String::new()},if l.failed>0{format!("  Failed {}",l.failed)}else{String::new()});
  if counts.chars().count()<=w{out.push(paint(&counts,"38;5;252"))}else{
   out.push(paint(&fit(&format!("Done {} | Queue {}",l.completed,l.waiting),w),"38;5;252"));
   out.push(paint(&fit(&format!("Active {} | Review {}",l.working,l.needs_attention),w),"38;5;252"));
+  if l.failed>0{out.push(paint(&fit(&format!("Failed {}",l.failed),w),"38;5;252"));}
   if l.abandoned>0{out.push(paint(&fit(&format!("Abandoned {} (no replay)",l.abandoned),w),"38;5;252"));}
  }out
 }
@@ -184,7 +185,7 @@ fn frame_lines_github(d:Option<Dashboard>,cols:usize,rows:usize,frame:u64,standi
  let w=cols.clamp(1,100); if w<24||rows<14{return vec![paint(&fit("ECLIPSE BRIDGE",w),"1;36"),fit("Expand terminal for live view",w)]}
  let mut out=vec![paint(&center("E C L I P S E",w),"1;38;5;51"),paint(&center("RUST  |  LIVE BRIDGE",w),"1;38;5;255")];
  let work=d.is_some_and(|x|x.status==Status::Working)||notice==Notice::Authorized;
- let extra=d.map_or(0,|x|usize::from(x.chatgpt.abandoned>0)+usize::from(x.gemini.abandoned>0));
+ let extra=d.map_or(0,|x|usize::from(x.chatgpt.abandoned>0)+usize::from(x.gemini.abandoned>0)+usize::from(x.chatgpt.failed>0)+usize::from(x.gemini.failed>0));
  let h=rows.saturating_sub((if w<40{13}else{11})+usize::from(transport.is_some())+usize::from(github.is_some())+extra).clamp(2,10);
  let aw=w.min(86);let mut scene=Scene::new(aw,h,frame);scene.build(frame,work);
  for line in scene.lines(){out.push(format!("{}{}"," ".repeat((w-aw)/2),line))}
@@ -242,6 +243,7 @@ mod tests{
  fn shape()->Dashboard{Dashboard{status:Status::Working,chatgpt:Lane::new(1,1,3,0,LastEvent::Started),gemini:Lane::new(0,0,2,0,LastEvent::ReceiptConfirmed),next_action:NextAction::WaitForRequests}}
  fn strip(s:&str)->String{let mut out=String::new();let mut c=s.chars();while let Some(x)=c.next(){if x=='\x1b'{assert_eq!(c.next(),Some('['));for y in c.by_ref(){if y=='m'{break}}}else{out.push(x)}}out}
  #[test]fn projected_bridge_animated_and_visible(){let a=frame_lines(Some(shape()),60,24,0,Some(true),ViewRole::Worker,Notice::Ready);let b=frame_lines(Some(shape()),60,24,17,Some(true),ViewRole::Worker,Notice::Ready);assert_ne!(a,b);assert!(a.join("").chars().any(|c|('⠀'..='⣿').contains(&c)));assert!(a.join("").contains("ChatGPT"));assert!(a.join("").contains("Gemini"));}
+ #[test]fn addressed_failure_is_visible_without_review(){let mut d=shape();d.chatgpt.needs_attention=0;d.chatgpt.failed=2;for w in [24,36,80]{let lines=frame_lines_transport(Some(d),w,24,7,Some(true),ViewRole::Worker,Notice::Waiting,Some(TransportState::Online));assert!(lines.join("").contains("Failed 2"));assert!(lines.join("").contains("Review 0"));assert!(lines.iter().all(|x|strip(x).chars().count()<=w));}}
  #[test]fn abandoned_review_is_separate_from_completed(){let mut d=shape();d.chatgpt.abandoned=1;for w in [24,36,80]{let lines=frame_lines_transport(Some(d),w,24,7,Some(true),ViewRole::Worker,Notice::Waiting,Some(TransportState::Online));assert!(lines.join("").contains("Abandoned 1"));assert!(lines.iter().all(|x|strip(x).chars().count()<=w));}}
  #[test]fn managed_transport_status_visible_compact(){for w in [24,30,36,60,80]{let lines=frame_lines_transport(Some(shape()),w,24,7,Some(true),ViewRole::Worker,Notice::Waiting,Some(TransportState::Online));assert!(lines.join("").contains("HTTPS online"));assert!(lines.iter().all(|v|strip(v).chars().count()<=w));}}
  #[test]fn github_runit_state_fails_closed(){let mut raw=[0u8;20];assert_eq!(runit_state(&raw),RunitState::Down);raw[12..16].copy_from_slice(&123u32.to_le_bytes());raw[19]=1;assert_eq!(runit_state(&raw),RunitState::Up(123));raw[19]=2;assert_eq!(runit_state(&raw),RunitState::Unknown);assert_eq!(runit_state(&raw[..19]),RunitState::Unknown);}
