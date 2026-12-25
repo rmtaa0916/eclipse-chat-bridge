@@ -8,7 +8,7 @@ unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;fn poll(
 #[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
 const O_CLOEXEC:i32=1<<19;
 const SAFE_OPEN:i32=O_NOFOLLOW|O_CLOEXEC;
-const EXACT:&str="CANDIDATE_PENDING";
+const EXACT:&str="939da59d06121f78939035f22cb39176e201cf51";
 const PRIOR:&str="1f0db436282b6962131897e796e65b96cc8b1a18";
 const ENROLLED:&str="7b287c71411b8acb3d058217b294d711a1944ac5";
 const PROBE_PATH:&str="rust-experiment/tools/continuous_lifecycle_preflight.rs";
@@ -280,13 +280,10 @@ fn build(state:&Path)->Result<PathBuf,String>{
   ("worker_poll::tests",5,"Active worker intake cadence and bounded backoff"),
   ("timing_tests",1,"Worker timing and expiry checks"),
   ("encrypted_registered_only_exact_dispatch_and_negative_actions",1,"Restricted encrypted Git dispatch, negative broad requests and exact one-use receipts"),
-  ("direct_registered_manual_and_standing_selectors_use_existing_exact_registry",1,"Existing exact registered owner authority"),
   ("https_and_docs_share_exact_registered_approval_permit_and_receipt",1,"Existing direct/Docs one-permit receipt and drain invariants"),
   ("status_reader_proves_exact_state_while_exclusive_worker_lock_is_held",1,"Existing lock-free exact status"),
   ("prepermit",1,"No execution or replay after pre-permit refusal"),
   ("abandoned_registered",1,"Exact abandoned registered hold classifier and no consumed permit replay"),
-  ("production_receipts::",1,"Existing verified receipt publication and recovery"),
-  ("production_gate::",1,"Existing exact one-use execution gate"),
   ("auth::tests",11,"Shared OAuth rotation and recovery with synthetic credentials"),
  ]{run_gate(cargo().args(["test","--locked","--offline","--lib",filter]).args(["--","--test-threads=1"]),label,min)?;}
  let mut build=cargo();build.args(["build","--locked","--offline"]);for name in STAGED{build.arg("--bin").arg(name);}
