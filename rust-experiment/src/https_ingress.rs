@@ -849,6 +849,29 @@ mod client_tests{
 #[cfg(test)]
 mod registered_selector_tests{
  use super::*;
+ #[test] fn signed_generation_rebind_rejects_wrong_manifest_or_pin(){
+  let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+  let key=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();
+  let public=public_key(&key);let n=now().unwrap();let manifest="e".repeat(64);
+  let old=ParityPolicy{schema_version:2,route_digest:"a".repeat(64),root_policy_digest:"b".repeat(64),issued_at:n,expires_at:n+600,
+   rules:vec![ParityRule{provider:"chatgpt".into(),client_public_key:public.clone(),root_alias:"fixture-root".into(),profile_digest:Some("c".repeat(64)),actions:vec!["run_registered".into()]}],
+   registered_only:Some(RegisteredOnly{registry_digest:"d".repeat(64),recipes:vec![RegisteredBinding{provider:"chatgpt".into(),root_alias:"fixture-root".into(),profile_digest:"c".repeat(64),recipe_digest:"f".repeat(64),recipe_id:None}]})};
+  let old_digest=sha(&serde_json::to_vec(&old).unwrap());
+  let mut new=old.clone();new.root_policy_digest="1".repeat(64);new.registered_only.as_mut().unwrap().registry_digest="2".repeat(64);
+  let new_digest=sha(&serde_json::to_vec(&new).unwrap());
+  let before=serde_json::json!({"scope":old,"transport_scope_digest":old_digest,"server_public_key":public});
+  let body=serde_json::json!({"schema_version":1,"prior_scope_digest":old_digest,"new_scope_digest":new_digest,"generation_manifest_sha":manifest,"server_public_key":public});
+  let text=serde_json::to_string(&body).unwrap();
+  let signature=hex(key.sign(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{text}\n").as_bytes()).as_ref());
+  let next=serde_json::json!({"scope":new,"transport_scope_digest":new_digest,"server_public_key":public,"generation_rebind":{"body":body,"signature":signature}});
+  assert!(verify_generation_rebind(&before,&next,&manifest).is_ok());
+  assert!(verify_generation_rebind(&before,&next,&"0".repeat(64)).is_err());
+  let mut tampered=next.clone();tampered["generation_rebind"]["signature"]="0".repeat(128).into();
+  assert!(verify_generation_rebind(&before,&tampered,&manifest).is_err());
+  tampered=next.clone();tampered["server_public_key"]="0".repeat(64).into();
+  assert!(verify_generation_rebind(&before,&tampered,&manifest).is_err());
+ }
+
  #[test] fn legacy_binding_keeps_exact_serialization_and_git_only(){
   let legacy=r#"{"provider":"chatgpt","root_alias":"fixture-root","profile_digest":"p","recipe_digest":"d"}"#;
   let binding:RegisteredBinding=serde_json::from_str(legacy).unwrap();
