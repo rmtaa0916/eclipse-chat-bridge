@@ -320,7 +320,7 @@ impl Ingress{
   let(old,old_digest)=self.parity_anchor()?;let restricted=old.registered_only.as_ref().ok_or(Error::Scope)?;
   if restricted.registry_digest!=registry.digest()||restricted.capability_scope.is_some(){return Err(Error::Scope)}
   let mut owner=old.clone();let mut bindings=Vec::new();
-  for(provider,root_alias,capability_id)in capabilities.native_bindings(&self.routes,&self.policy).map_err(|_|Error::Scope)?{
+  let mut selected=capabilities.native_bindings(&self.routes,&self.policy).map_err(|_|Error::Scope)?;selected.extend(capabilities.reviewed_tool_bindings(&self.routes,&self.policy).map_err(|_|Error::Scope)?);for(provider,root_alias,capability_id)in selected{
    let pin=old.rules.iter().find(|r|r.provider==provider).ok_or(Error::Scope)?.client_public_key.clone();
    let rule=ParityRule{provider:provider.clone(),client_public_key:pin,root_alias:root_alias.clone(),profile_digest:None,actions:vec!["run_capability".into()]};
    if !owner.rules.contains(&rule){owner.rules.push(rule)}bindings.push(CapabilityTransportBinding{provider,root_alias,capability_id});
@@ -653,6 +653,18 @@ impl Ingress{
  /// Exact reusable scope proposals are only admitted by the matching local
  /// owner capability policy. The signed transport envelope alone cannot mint
  /// a grant; invalid class/path/provider remains an inert proposal.
+ pub(crate) fn admit_reviewed_tool(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,queue:&mut ApprovalQueue,profile_parent:&std::path::Path)->R<bool>{
+  let (live,_)=queue.live_approval_inventory().map_err(|_|Error::Busy)?;if !live.is_empty(){return Ok(false)}
+  let(owner,_)=self.parity_owner()?;let restricted=owner.registered_only.as_ref().ok_or(Error::Scope)?;
+  if restricted.capability_scope.as_ref().is_none_or(|c|c.policy_digest!=capabilities.digest()){return Err(Error::Scope)}
+  for v in self.pending_scan(Some(registry))?.0{
+   let Ok(a)=capabilities.authorize_tool_extended(&v.request,&self.routes,&self.policy)else{continue};if !crate::reviewed_tool_execution::supports(&a){continue}
+   let plan=a.tool_plan().ok_or(Error::Scope)?;let path=profile_parent.join(if v.request.protocol==crate::protocol::Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
+   let Ok(runner)=crate::runtime_profile::ProfileRunner::open(&path,self.routes.doc_for(v.request.protocol),&plan.profile_digest)else{continue};
+   if crate::reviewed_tool_execution::candidate(&a,&runner,&self.policy).is_err(){continue}
+   if queue.approve_reviewed_tool_capability(capabilities,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
+  }Ok(false)
+ }
  pub(crate) fn admit_native_capability(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,queue:&mut ApprovalQueue)->R<bool>{
   if !queue.list_approved().map_err(|_|Error::Busy)?.is_empty(){return Ok(false)}
   let(owner,_)=self.parity_owner()?;let restricted=owner.registered_only.as_ref().ok_or(Error::Scope)?;

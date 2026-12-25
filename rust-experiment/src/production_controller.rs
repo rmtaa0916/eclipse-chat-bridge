@@ -367,7 +367,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  if let (Some(ingress),NativeMode::Production{..})=(https,mode){
   // Only one owner-enrolled standing grant, and only when Docs has not
   // already placed an approved grant in this same queue.
-  if let (Some(c),Some(registry))=(capabilities,registry){ingress.admit_native_capability(registry,c,&mut q).map_err(|_|Error::Approval)?;}
+  if let (Some(c),Some(registry))=(capabilities,registry){ingress.admit_native_capability(registry,c,&mut q).map_err(|_|Error::Approval)?;if let Some(parent)=profile_parent{ingress.admit_reviewed_tool(registry,c,&mut q,parent).map_err(|_|Error::Approval)?;}}
   match ingress.admit_any_detailed(registry,standing,&mut q){
    Ok(report)=>{timing.direct_admission=Some(report.outcome);timing.expired_approvals=Some(report.expired_approvals);timing.direct_live_proposals=Some(report.live_proposals);timing.direct_refused_proposals=Some(report.refused_proposals);timing.direct_auth_busy=Some(report.auth_busy);timing.direct_auth_scope=Some(report.auth_scope);timing.direct_auth_expired=Some(report.auth_expired);timing.direct_auth_signature=Some(report.auth_signature);timing.direct_auth_other=Some(report.auth_other);timing.direct_standing_not_granted=Some(report.standing_not_granted);timing.direct_expired_after_scan=Some(report.expired_after_scan);},
    Err(crate::https_ingress::Error::Busy)=>{timing.direct_admission=Some("review_inventory_unavailable");},
@@ -400,7 +400,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   // Never begin a new execution when prior delivery for this lane is pending.
   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
   let pre=match registered{Some(p)=>p,None=>{
-   if matches!(proof.request().action,crate::protocol::extended::ExtendedAction::RunCapability{..}){let(Some(issuer),Some(c))=(native_fs,capabilities)else{return Err(Error::Scope)};d.preflight_native_capability(&mut q,&proof,policy,c,issuer).map_err(|_|Error::Approval)?}
+   if matches!(proof.request().action,crate::protocol::extended::ExtendedAction::RunCapability{..}){let Some(c)=capabilities else{return Err(Error::Scope)};if let Ok(a)=c.authorize_tool_extended(proof.request(),routes,policy){if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Scope)}let parent=profile_parent.ok_or(Error::Profile)?;let plan=a.tool_plan().ok_or(Error::Approval)?;let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});let runner=crate::runtime_profile::ProfileRunner::open(&path,proof.doc_id(),&plan.profile_digest).map_err(|_|Error::Profile)?;d.preflight_reviewed_tool(&mut q,&proof,policy,c,runner).map_err(|_|Error::Approval)?}else{let issuer=native_fs.ok_or(Error::Scope)?;d.preflight_native_capability(&mut q,&proof,policy,c,issuer).map_err(|_|Error::Approval)?}}
    else if let Some(issuer)=native_fs.filter(|i|i.matches_operation(&proof)){d.preflight_native_fs(&mut q,&proof,issuer).map_err(|_|Error::Approval)?}
    else{d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?}
   }};

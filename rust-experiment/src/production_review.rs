@@ -150,7 +150,7 @@ fn inspect_request_mode(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&st
    let c=crate::owner_capabilities::CapabilityRequest::parse(capability_json.as_bytes()).map_err(|_|Error::InvalidRequest)?;
    if c.root_alias!=root.alias||profile.is_some()||c.id!=r.id||c.fingerprint().map_err(|_|Error::InvalidRequest)?!=r.fingerprint{return Err(Error::Unsupported)}
    use crate::owner_capabilities::CapabilityAction;
-   let relative=match &c.action{CapabilityAction::NativeRead{relative,..}|CapabilityAction::NativeList{relative}|CapabilityAction::NativeCreateNew{relative,..}=>relative,_=>return Err(Error::Unsupported)};
+   let relative=match &c.action{CapabilityAction::NativeRead{relative,..}|CapabilityAction::NativeList{relative}|CapabilityAction::NativeCreateNew{relative,..}=>relative,CapabilityAction::ReviewedTool{..}=>return Ok(Some(String::new())),_=>return Err(Error::Unsupported)};
    if relative.is_empty(){if !matches!(c.action,CapabilityAction::NativeList{..}){return Err(Error::Root)}Some(String::new())}
    else if relative.starts_with('/'){return Err(Error::Root)}else{Some(root.relative_target(relative)?.to_str().ok_or(Error::Root)?.into())}
   },
@@ -375,11 +375,13 @@ impl ApprovalQueue{
  /// Exact authenticated capability proposal. One owner class review permits
  /// repeated bounded requests; every request still gets a distinct durable
  /// local proof before admission/claim. No manual arbitrary file can grant it.
- pub(crate) fn approve_native_capability(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest)->Result<bool>{
+ pub(crate) fn approve_native_capability(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest)->Result<bool>{self.approve_reusable_capability(policy,request,false)}
+ pub(crate) fn approve_reviewed_tool_capability(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest)->Result<bool>{self.approve_reusable_capability(policy,request,true)}
+ fn approve_reusable_capability(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest,tool:bool)->Result<bool>{
   self.check_identity()?;
   if self.retired.as_ref().is_some_and(|v|v.request_ids.contains(&request.id)){return Ok(false)}
   if self.generation_registry.is_some()&&self.generation_capabilities.as_ref().is_none_or(|p|p.digest()!=policy.digest()){return Err(Error::Confirmation)}
-  let approved=policy.authorize_native_extended(request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;
+  let approved=if tool{let a=policy.authorize_tool_extended(request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Unsupported)}a}else{policy.authorize_native_extended(request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?};
   if approved.fingerprint()!=request.fingerprint{return Err(Error::Confirmation)}
   let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&request.id],|row|row.get(0))?;if exists{return Ok(false)}
   let n=self.clock()?;let expiry=approved.request().expires_at;
@@ -388,7 +390,7 @@ impl ApprovalQueue{
   let file=self.root.join(format!("capability-draft-{nonce}.json"));let value=serde_json::json!({"schema_version":1,"provider":code(request.protocol),"doc_id":self.routes.doc_for(request.protocol),"grant_id":format!("capability-{}-{nonce}",&policy.digest()[..12]),"root_alias":approved.request().root_alias,"profile_digest":null,"issued_at":n,"expires_at":expiry,"request_json":request.payload.to_string(),"registered_registry_digest":null});
   let mut f=new_file(&file)?;f.write_all(&serde_json::to_vec(&value).map_err(|_|Error::InvalidRequest)?).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;drop(f);
   let result=(||{let fresh=self.review_file(&file)?;
-   let rechecked=policy.authorize_native_extended(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;
+   let rechecked=if tool{policy.authorize_tool_extended(&fresh.request,&self.routes,&self.policy)}else{policy.authorize_native_extended(&fresh.request,&self.routes,&self.policy)}.map_err(|_|Error::Confirmation)?;
    if fresh.request!=*request||rechecked.fingerprint()!=approved.fingerprint()||rechecked.rule()!=approved.rule(){return Err(Error::Confirmation)}
    let confirmed=self.clock()?;self.persist_authorized(fresh,confirmed)?;Ok(true)})();
   let cleanup=fs::remove_file(&file).map_err(|_|Error::Storage);match result{Err(e)=>Err(e),Ok(v)=>{cleanup?;Ok(v)}}
@@ -396,7 +398,7 @@ impl ApprovalQueue{
  fn persist_authorized(&mut self,fresh:ReviewCandidate,confirmed_at:u64)->Result<BackgroundProof>{
   if self.retired.as_ref().is_some_and(|r|r.contains(&fresh.binding.request_id,&fresh.binding.grant_id)){return Err(Error::Conflict)}
   if let Some(registry)=&self.generation_registry{
-   if matches!(fresh.request.action,ExtendedAction::RunCapability{..}){let p=self.generation_capabilities.as_ref().ok_or(Error::Unsupported)?;p.authorize_native_extended(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;}
+   if matches!(fresh.request.action,ExtendedAction::RunCapability{..}){let p=self.generation_capabilities.as_ref().ok_or(Error::Unsupported)?;if p.authorize_native_extended(&fresh.request,&self.routes,&self.policy).is_err(){let a=p.authorize_tool_extended(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Unsupported)}};}
    else{
    let rule=registry.standing_scope(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?.ok_or(Error::Unsupported)?;
    if rule.root_alias!=fresh.binding.root_alias||Some(rule.profile_digest.as_str())!=fresh.binding.profile_digest.as_deref()||fresh.binding.registered_registry_digest.as_deref()!=Some(registry.digest()){return Err(Error::Confirmation)}

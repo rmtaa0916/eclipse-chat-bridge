@@ -547,6 +547,7 @@ impl ProfileRunner{
         self.profile.tool_pin(alias)?;
         Ok(())
     }
+    pub(crate) fn verified_tool_canonical_path(&self,alias:&str)->Result<PathBuf>{self.checked_profile()?;let(tool,_pin)=self.profile.tool_pin(alias)?;Ok(tool.file.canonical.clone())}
     fn checked_profile(&self)->Result<()>{
         private_dir(&self.root)?;
         if read_private(&self.root.join("identity"),512)?!=format!("{MARKER}\n{}\n{}\n",self.doc,self.digest).as_bytes(){return Err(Error::Changed)}
@@ -703,6 +704,19 @@ impl ProfileRunner{
         if receipt.fingerprint!=fp||receipt.profile_digest!=self.digest||receipt.tool!=request.tool||receipt.recipe_digest.as_deref()!=Some(digest)||receipt.recipe_scope_digest.as_deref()!=Some(scope)||receipt.recipe_grant_id.as_deref()!=Some(grant){return Err(Error::GrantMismatch)}
         Ok(receipt)
     }
+    /// Fixed local read-only checks for a trusted owner tool proposal; no
+    /// arbitrary argv, no output publication. No external mutation here.
+    pub(crate) fn reviewed_tool_preflight(&self,cwd:&File,kind:crate::reviewed_tool_execution::PreflightKind,env:&std::collections::BTreeMap<String,String>)->Result<String>{
+      self.checked_profile()?;let (alias,args)=kind.command();let (tool,pin)=self.profile.tool_pin(alias)?;
+      let request=ToolRequest{id:"local-reviewed-preflight".into(),profile_digest:self.digest.clone(),tool:alias.into(),args,cwd:".".into(),timeout_seconds:15};
+      let fp=request.fingerprint()?;let receipt=supervise_env(&self.profile,tool,&pin,cwd,&request,&fp,Some(env));
+      if receipt.stop!=Stop::Completed||receipt.exit_code!=Some(0)||receipt.truncated||receipt.redacted||receipt.cleanup_incomplete{return Err(Error::Changed)}Ok(receipt.stdout.trim().to_owned())
+    }
+    pub(crate) fn execute_production_reviewed_tool(&mut self,permit:crate::production_dispatch::ReviewedToolRunPermit,doc:&str,grant:&str,request:&ToolRequest,binding:&str,scope:&str,cwd:File,env:&std::collections::BTreeMap<String,String>)->Result<ToolReceipt>{
+      if !permit.matches(grant,binding,scope){return Err(Error::GrantMismatch)}
+      self.verify_scoped_recipe_approved(doc,grant,request,binding,scope,permit.expires())?;
+      self.execute_bound_cwd_env(doc,request,None,Some(binding),Some(scope),Some(cwd),Some(env))
+    }
     pub fn execute(&mut self,doc:&str,request:&ToolRequest)->Result<ToolReceipt>{
         self.execute_bound(doc,request,None,None,None)
     }
@@ -710,6 +724,9 @@ impl ProfileRunner{
         self.execute_bound_cwd(doc,request,native_hash,recipe_digest,scope,None)
     }
     fn execute_bound_cwd(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>)->Result<ToolReceipt>{
+        self.execute_bound_cwd_env(doc,request,native_hash,recipe_digest,scope,external,None)
+    }
+    fn execute_bound_cwd_env(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>,env:Option<&std::collections::BTreeMap<String,String>>)->Result<ToolReceipt>{
         if doc!=self.doc{return Err(Error::WrongDocument)}
         let fp=bound_fingerprint(request,native_hash,recipe_digest,scope)?;
         if request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
@@ -868,6 +885,7 @@ fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&
     let mut cmd=Command::new(format!("/proc/self/fd/{execfd}"));
     cmd.arg0(&tool.file.path).args(&local.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     if profile.apply_env(&mut cmd).is_err(){return receipt}
+    if let Some(env)=env{cmd.env_remove("HOME").env_remove("XDG_CONFIG_HOME");for(k,v)in env{if !matches!(k.as_str(),"GH_CONFIG_DIR"|"GH_HOST"|"GH_PROMPT_DISABLED"|"GIT_TERMINAL_PROMPT"|"GIT_CONFIG_NOSYSTEM"|"GIT_CONFIG_GLOBAL"|"GIT_CONFIG_SYSTEM"){return receipt}cmd.env(k,v);}}
     unsafe{cmd.pre_exec(move||{
         if libc::fchdir(cwd_fd)!=0{return Err(io::Error::last_os_error())}
         let flags=libc::fcntl(execfd,libc::F_GETFD);
