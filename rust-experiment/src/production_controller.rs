@@ -19,7 +19,7 @@ type Result<T>=std::result::Result<T,Error>;
 pub struct CycleTiming{
  pub prepare_ms:Option<u64>,pub observe_ms:Option<u64>,pub dispatch_ms:Option<u64>,
  pub tool_ms:Option<u64>,pub publish_ms:Option<u64>,pub total_ms:u64,
- pub direct_admission:Option<&'static str>,pub expired_approvals:Option<usize>,pub direct_live_proposals:Option<usize>,pub direct_refused_proposals:Option<usize>,pub registered_scope_available:Option<bool>
+ pub direct_admission:Option<&'static str>,pub expired_approvals:Option<usize>,pub direct_live_proposals:Option<usize>,pub direct_refused_proposals:Option<usize>,pub registered_scope_available:Option<bool>,pub direct_auth_busy:Option<usize>,pub direct_auth_scope:Option<usize>,pub direct_auth_expired:Option<usize>,pub direct_auth_signature:Option<usize>,pub direct_auth_other:Option<usize>,pub direct_standing_not_granted:Option<usize>,pub direct_expired_after_scan:Option<usize>
 }
 fn elapsed_ms(t:std::time::Instant)->u64{t.elapsed().as_millis().min(u64::MAX as u128) as u64}
 pub struct WorkerPaths{pub review:PathBuf,pub gate:PathBuf,pub dispatcher:PathBuf,pub receipts:PathBuf}
@@ -291,7 +291,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   // Only one owner-enrolled standing grant, and only when Docs has not
   // already placed an approved grant in this same queue.
   match ingress.admit_any_detailed(registry,standing,&mut q){
-   Ok(report)=>{timing.direct_admission=Some(report.outcome);timing.expired_approvals=Some(report.expired_approvals);timing.direct_live_proposals=Some(report.live_proposals);timing.direct_refused_proposals=Some(report.refused_proposals);},
+   Ok(report)=>{timing.direct_admission=Some(report.outcome);timing.expired_approvals=Some(report.expired_approvals);timing.direct_live_proposals=Some(report.live_proposals);timing.direct_refused_proposals=Some(report.refused_proposals);timing.direct_auth_busy=Some(report.auth_busy);timing.direct_auth_scope=Some(report.auth_scope);timing.direct_auth_expired=Some(report.auth_expired);timing.direct_auth_signature=Some(report.auth_signature);timing.direct_auth_other=Some(report.auth_other);timing.direct_standing_not_granted=Some(report.standing_not_granted);timing.direct_expired_after_scan=Some(report.expired_after_scan);},
    Err(crate::https_ingress::Error::Busy)=>{timing.direct_admission=Some("review_inventory_unavailable");},
    Err(_)=>{timing.direct_admission=Some("direct_admission_refused");}
   }

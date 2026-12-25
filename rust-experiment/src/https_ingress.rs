@@ -91,7 +91,14 @@ fn request_version(e:&Envelope)->R<u64>{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum ProposalPresence{Absent,Live,Expired}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) struct AdmissionReport{pub outcome:&'static str,pub expired_approvals:usize,pub live_proposals:usize,pub refused_proposals:usize}
+pub(crate) struct AdmissionReport{pub outcome:&'static str,pub expired_approvals:usize,pub live_proposals:usize,pub refused_proposals:usize,
+ pub auth_busy:usize,pub auth_scope:usize,pub auth_expired:usize,pub auth_signature:usize,pub auth_other:usize,pub standing_not_granted:usize,pub expired_after_scan:usize}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct PendingRefusals{busy:usize,scope:usize,expired:usize,signature:usize,other:usize}
+impl PendingRefusals{
+ fn record(&mut self,e:Error){match e{Error::Busy=>self.busy+=1,Error::Scope=>self.scope+=1,Error::Expired=>self.expired+=1,Error::Authentication=>self.signature+=1,_=>self.other+=1}}
+ fn total(&self)->usize{self.busy+self.scope+self.expired+self.signature+self.other}
+}
 #[derive(Clone)]
 pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64,binding:String,parity:bool,registered_only:bool}
 impl ValidatedRequest{
@@ -355,6 +362,7 @@ impl Ingress{
   let c=self.db_mode(true)?;
   c.query_row("SELECT seq,expires_at FROM proposals WHERE expires_at>?1 ORDER BY seq DESC LIMIT 1",[now()?],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)
  }
+ #[cfg(test)]pub(crate) fn test_renewal_clock_floor(&self)->u64{self.db_mode(true).unwrap().query_row("SELECT clock_floor FROM transport_renewal WHERE singleton=1",[],|r|r.get(0)).unwrap()}
  #[cfg(test)]pub(crate) fn test_expire_proposal(&self,id:&str){let c=self.db().unwrap();assert_eq!(c.execute("UPDATE proposals SET expires_at=?1 WHERE id=?2",params![now().unwrap().saturating_sub(1),id]).unwrap(),1);}
  pub fn wake_stamp(&self)->R<(i64,i64,u64)>{
   private_file(&self.root.join(DB))?;let m=fs::symlink_metadata(self.root.join(DB)).map_err(|_|Error::Storage)?;
@@ -370,15 +378,36 @@ impl Ingress{
  pub fn pending(&self,registry:&RegisteredRegistry)->R<Vec<ValidatedRequest>>{
   self.pending_all(Some(registry)).map(|v|v.into_iter().filter(|v|!v.parity).collect())
  }
- fn pending_scan(&self,registry:Option<&RegisteredRegistry>)->R<(Vec<ValidatedRequest>,usize,usize)>{
-  let c=self.db_mode(true)?;let mut st=c.prepare("SELECT id,provider,fingerprint,envelope FROM proposals WHERE expires_at>?1 ORDER BY seq LIMIT 129").map_err(db)?;
-  let rows=st.query_map([now()?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).map_err(db)?;
-  let mut result=vec![];let mut count=0usize;let mut refused=0usize;
-  for row in rows{count+=1;if count>MAX_PROPOSALS as usize{return Err(Error::Capacity)}
-   let(id,p,fp,raw)=row.map_err(db)?;let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
-   if let Ok(v)=self.authenticate_any(registry,&e){
-    if v.request.id!=id||code(v.request.protocol)!=p||v.request.fingerprint!=fp{return Err(Error::Conflict)}result.push(v)
-   }else{refused+=1}
+ fn pending_scan(&self,registry:Option<&RegisteredRegistry>)->R<(Vec<ValidatedRequest>,usize,PendingRefusals)>{
+  // Snapshot only bounded identifiers/expiry and release the DELETE-mode
+  // SQLite read cursor before per-proposal authentication. Renewable
+  // transport authentication may persist a signed clock floor in this same
+  // database; retaining the cursor while it commits self-blocks at a second
+  // boundary. No transaction or clock/authorization check is omitted.
+  let snapshot={
+   let c=self.db_mode(true)?;let mut st=c.prepare("SELECT id,provider,fingerprint,expires_at FROM proposals WHERE expires_at>?1 ORDER BY seq LIMIT 129").map_err(db)?;
+   let rows=st.query_map([now()?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?))).map_err(db)?;
+   let mut out=vec![];
+   for row in rows{if out.len()>=MAX_PROPOSALS as usize{return Err(Error::Capacity)}out.push(row.map_err(db)?)}out
+  };
+  let count=snapshot.len();let mut result=vec![];let mut refused=PendingRefusals::default();
+  for(id,p,fp,expiry)in snapshot{
+   if expiry<=now()?{refused.record(Error::Expired);continue}
+   // Materialize just one exact envelope, then release its short read too.
+   let raw={
+    let c=self.db_mode(true)?;
+    let row:Option<(String,String,String,u64)>=c.query_row("SELECT provider,fingerprint,envelope,expires_at FROM proposals WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(db)?;
+    let Some((provider,fingerprint,raw,current_expiry))=row else{return Err(Error::Conflict)};
+    if provider!=p||fingerprint!=fp||current_expiry!=expiry{return Err(Error::Conflict)}raw
+   };
+   let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
+   match self.authenticate_any(registry,&e){
+    Ok(v)=>{
+     if v.request.id!=id||code(v.request.protocol)!=p||v.request.fingerprint!=fp||v.expires!=expiry{return Err(Error::Conflict)}
+     match self.proposal_presence(&v.request)?{ProposalPresence::Live=>result.push(v),ProposalPresence::Expired=>refused.record(Error::Expired),ProposalPresence::Absent=>return Err(Error::Conflict)}
+    },
+    Err(e)=>refused.record(e)
+   }
   }Ok((result,count,refused))
  }
  pub fn pending_all(&self,registry:Option<&RegisteredRegistry>)->R<Vec<ValidatedRequest>>{self.pending_scan(registry).map(|v|v.0)}
@@ -396,12 +425,12 @@ impl Ingress{
  }
  pub(crate) fn admit_any_detailed(&self,registry:Option<&RegisteredRegistry>,standing:Option<&StandingAuthorization>,queue:&mut ApprovalQueue)->R<AdmissionReport>{
   let(approved,expired)=queue.live_approval_inventory().map_err(|_|Error::Busy)?;
-  let mut report=AdmissionReport{outcome:"idle",expired_approvals:expired,live_proposals:0,refused_proposals:0};
+  let mut report=AdmissionReport{outcome:"idle",expired_approvals:expired,live_proposals:0,refused_proposals:0,auth_busy:0,auth_scope:0,auth_expired:0,auth_signature:0,auth_other:0,standing_not_granted:0,expired_after_scan:0};
   if !approved.is_empty(){report.outcome="existing_live_approval";return Ok(report)}
-  let(pending,total,refused)=self.pending_scan(registry)?;report.live_proposals=total;report.refused_proposals=refused;
+  let(pending,total,refused)=self.pending_scan(registry)?;report.live_proposals=total;report.refused_proposals=refused.total();report.auth_busy=refused.busy;report.auth_scope=refused.scope;report.auth_expired=refused.expired;report.auth_signature=refused.signature;report.auth_other=refused.other;
   for v in pending{
    // No new local approval if a previously read proposal has since expired.
-   if v.expires<=now()?{report.refused_proposals+=1;continue}
+   if v.expires<=now()?{report.refused_proposals+=1;report.expired_after_scan+=1;continue}
    let granted=if v.registered_only{
     let registry=registry.ok_or(Error::Scope)?;
     queue.approve_registered_standing(registry,&v.request).map_err(|_|Error::Scope)?
@@ -416,7 +445,7 @@ impl Ingress{
     queue.approve_registered_standing(registry,&v.request).map_err(|_|Error::Scope)?
    }else{false};
    if granted{report.outcome="granted";return Ok(report)}
-   report.refused_proposals+=1;
+   report.refused_proposals+=1;report.standing_not_granted+=1;
   }
   if total!=0{report.outcome="no_eligible_proposal"}
   Ok(report)

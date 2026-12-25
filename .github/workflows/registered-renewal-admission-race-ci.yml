@@ -1,0 +1,41 @@
+name: Registered renewal admission clock-floor race regression
+on:
+  push:
+    branches: [experiment/registered-renewal-admission-race-20261225]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Actual renewed encrypted admission across signed clock-floor change
+        working-directory: rust-experiment
+        run: cargo test --locked --lib encrypted_registered_only_exact_dispatch_and_negative_actions -- --nocapture
+      - name: Affected admission and transport renewal plus hold and dashboard integration
+        working-directory: rust-experiment
+        run: |
+          cargo test --locked --lib https_transport_renewal::
+          cargo test --locked --lib https_ingress::
+          cargo test --locked --lib worker_poll::
+          cargo test --locked --lib https_and_docs_share_exact_registered_approval_permit_and_receipt
+          cargo test --locked --lib abandoned_registered
+          cargo test --locked --lib dashboard::
+      - name: Compile worker and registered release check
+        working-directory: rust-experiment
+        run: cargo check --locked --bin production_registered_release_check --bin production_bridge_visual --bin production_background_worker --bin https_ingress_server

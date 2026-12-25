@@ -491,8 +491,14 @@ impl ProductionDispatcherStatusReader{
   let mut q=ApprovalQueue::open(&qroot,&routes,&policy).unwrap();let mut d=ProductionDispatcher::open(&droot,&routes,&scope).unwrap();let mut g=ProductionGate::reopen(&groot,scope.clone(),history.clone(),&routes).unwrap();
   let mut j=crate::production_receipts::ProductionReceiptJournal::reopen(&journal_root,&routes).unwrap();
   assert!(ingress.pending_hint().unwrap().is_some());
+  // Force the actual signed transport renewal clock-floor write during
+  // pending scan; same-second fast-path would not expose the DELETE-mode
+  // read-cursor / nested write self-lock race.
+  let floor=ingress.test_renewal_clock_floor();let wait=std::time::Instant::now();
+  while now().unwrap()<=floor{assert!(wait.elapsed()<Duration::from_secs(3),"fixture clock did not advance");std::thread::sleep(Duration::from_millis(10));}
   let report=ingress.admit_any_detailed(Some(&registry),None,&mut q).unwrap();
-  assert_eq!(report.outcome,"granted");assert_eq!(report.expired_approvals,1);assert_eq!(report.live_proposals,1);
+  assert_eq!(report.outcome,"granted","bounded admission refusal categories: {report:?}");
+  assert!(ingress.test_renewal_clock_floor()>floor,"renewal floor must advance during scan");assert_eq!(report.auth_busy,0);assert_eq!(report.expired_approvals,1);assert_eq!(report.live_proposals,1);
   assert_eq!(q.live_approval_inventory().unwrap().1,1);
   let id=request["id"].as_str().unwrap();let proof=q.lookup(p,routes.doc_for(p),id).unwrap();assert_eq!(proof.registered_registry_digest(),Some(registry.digest()));
   let prep=d.prepare_registered_production_inner(&mut q,&proof,&scope,&policy,&registry,runner).unwrap();
