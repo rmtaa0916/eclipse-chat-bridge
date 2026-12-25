@@ -1,0 +1,17 @@
+name: Renewed trusted script compatibility
+on:
+  push:
+    branches: [experiment/trusted-workspace-script-successor-20261226]
+    paths: [.github/workflows/trusted-workspace-script-successor.yml]
+jobs:
+  gate:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c635894c2ebb2ac5c8c2369eefa7544056e1bd84
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --lib trusted_workspace_scripts_real_shared_gate
