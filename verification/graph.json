@@ -1693,6 +1693,27 @@
       "result": "Separately owner-enrolled named reviewed scripts and explicit trusted-user-level inline scripts with bounded interpreter and sealed data stdin; no PRoot filesystem/network sandbox claim. ARM64 cargo check and script unit tests passed; real shared-gate test failed. Not ready for activation or scope expansion.",
       "source_commit": "3ceb55a5c815099b850cc34594c9ee4985667534",
       "workflow_run": 51818084053
+    },
+    {
+      "id": "evidence:typed-capability-admission-race-final-focused",
+      "type": "evidence",
+      "source_commit": "44b7b156ae72dd6ef6ea17e20d634a2baee21802",
+      "workflow_run": 51818245741,
+      "result": "Final focused ARM64 typed Busy/Expired deferral, clock rollback/integrity failure distinction, existing shared capability gate and production worker compile passed. Specific prior live shutdown cause remains unconfirmed; not deployed. Separate general dashboard workflow reported failure with no job details; no full release gate claim."
+    },
+    {
+      "id": "evidence:trusted-owner-workspace-scripts-focused-pass",
+      "type": "evidence",
+      "source_commit": "f2552beb911483fa344c99e867bbb22ae43604f8",
+      "workflow_run": 51818282269,
+      "result": "Corrected trusted workspace script candidate passed focused binary compile, script unit and real shared-gate tests. Owner-enrolled named script and explicit trusted dynamic code classes retain signed scope, bounded interpreter/data input and request binding. Trusted user-level execution is not a filesystem/network sandbox; actual Android/PRoot compatibility and owner scope review remain required. Not deployed."
+    },
+    {
+      "id": "evidence:same-rights-owner-renewal-focused",
+      "type": "evidence",
+      "source_commit": "937afac291b9520e507db8ceb11a09a5844e42c9",
+      "workflow_run": 51820872302,
+      "result": "Final focused same-rights review checker passed. Staged successor preserves existing capability scope, historical status-only evidence and separately reviewed artifact chain. Renewal must not expand action authority; local build, exact runtime test and combined owner activation pending. Separate dashboard workflow reported failure with no job details; full release gate not established."
     }
   ],
   "edges": [
@@ -3545,6 +3566,31 @@
       "source": "evidence:trusted-owner-workspace-scripts-partial-ci",
       "target": "component:owner-reusable-capability-classes",
       "type": "qualifies"
+    },
+    {
+      "source": "evidence:typed-capability-admission-race-final-focused",
+      "target": "evidence:typed-capability-admission-race-focused",
+      "type": "supersedes"
+    },
+    {
+      "source": "evidence:trusted-owner-workspace-scripts-focused-pass",
+      "target": "evidence:trusted-owner-workspace-scripts-partial-ci",
+      "type": "supersedes"
+    },
+    {
+      "source": "evidence:trusted-owner-workspace-scripts-focused-pass",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:same-rights-owner-renewal-focused",
+      "target": "decision:transport-renewal-distinct-from-action-scope",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:same-rights-owner-renewal-focused",
+      "target": "evidence:native-same-rights-renewal-focused",
+      "type": "depends_on"
     }
   ]
 }
