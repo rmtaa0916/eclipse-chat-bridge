@@ -41,6 +41,13 @@ fn run()->Result<(),String>{
    if raw.len()>64*1024{return Err("Signed encrypted-transport input exceeds bound".into())}
    write_private(output,&raw)?;println!("Exact v2 signed request saved privately; no network action.");Ok(())
   },
+  ["sign-delivery-ack",setup,key_file,original,response,output]=>{
+   let setup=json(setup,64*1024)?;let original:https_ingress::Envelope=serde_json::from_slice(&read(original,64*1024)?).map_err(|_|"Original signed request refused")?;
+   let key=Ed25519KeyPair::from_pkcs8_maybe_unchecked(&read(key_file,1024)?).map_err(|_|"Private signing key refused")?;
+   let a=https_ingress::sign_verified_delivery_ack(&setup,&key,&original,&read(response,4*1024*1024+8192)?).map_err(|e|format!("Verified terminal receipt acknowledgment refused: {e:?}"))?;
+   write_private(output,&serde_json::to_vec(&a).map_err(|_|"Delivery ACK encoding refused")?)?;
+   println!("Signed exact receipt delivery ACK saved. Send only via existing status carrier; no command replay.");Ok(())
+  },
   ["send-parity",setup,key_file,request,operation,state,record,output]=>{
    let op=match *operation{"submit"=>eclipse_bridge_rust_experiment::https_ingress_crypto::SecureOperation::Submit,"status"=>eclipse_bridge_rust_experiment::https_ingress_crypto::SecureOperation::Status,_=>return Err("Specify submit or status".into())};
    // Reject unavailable output before sending. If the output fails later,
@@ -56,7 +63,7 @@ fn run()->Result<(),String>{
   },
   ["verify-parity",setup,request,response,output]=>{
    let setup=json(setup,64*1024)?;let request=json(request,64*1024)?;
-   let v=https_ingress::verify_parity_response(str_field(&setup,"server_public_key")?,str_field(&request,"payload_json")?,&read(response,4*1024*1024+8192)?).map_err(|e|format!("Exact response refused: {e:?}"))?;
+   let v=https_ingress::verify_parity_response(str_field(&setup,"server_public_key")?,str_field(request.get("envelope").unwrap_or(&request),"payload_json")?,&read(response,4*1024*1024+8192)?).map_err(|e|format!("Exact response refused: {e:?}"))?;
    write_private(output,&serde_json::to_vec(v.value()).map_err(|_|"Verified result encoding refused")?)?;
    println!("Verified encrypted status: {:?}. Result saved privately.",v.state());Ok(())
   },
