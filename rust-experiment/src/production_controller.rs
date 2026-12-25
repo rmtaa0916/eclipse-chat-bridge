@@ -93,7 +93,7 @@ fn rd(receipt:&DispatchReceipt)->Result<String>{Ok(format!("{:x}",Sha256::digest
 /// Only temporary lock contention is retryable. Integrity failures remain fatal.
 pub fn open_review_for_worker(paths:&WorkerPaths,routes:&LocalReviewRoutes,policy:&RootPolicy,generation:Option<&GenerationReviewSelection>)->Result<Option<ApprovalQueue>>{
  if let Some(selected)=generation{
-  if selected.manifest.prior_review_root!=paths.review||selected.routes.route_digest()!=routes.route_digest()||selected.new_policy.digest()!=policy.digest(){return Err(Error::Scope)}
+  if selected.base_review_root()!=paths.review||selected.routes.route_digest()!=routes.route_digest()||selected.new_policy.digest()!=policy.digest(){return Err(Error::Scope)}
   return selected.try_open_active_review()
  }
  open_cycle_queue(paths,routes,policy)
@@ -190,11 +190,12 @@ pub fn note_docs_candidates_generation(paths:&WorkerPaths,routes:&LocalReviewRou
  if requests.is_empty(){return Ok(())}
  let gate=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
  let retired=generation.retired_identities()?;
- let prior=crate::production_review::ApprovalReadSnapshot::open(&generation.manifest.prior_review_root,routes,&generation.old_policy).map_err(|_|Error::Approval)?;
+ let prior=if generation.chain.is_none(){Some(crate::production_review::ApprovalReadSnapshot::open(&generation.manifest.prior_review_root,routes,&generation.old_policy).map_err(|_|Error::Approval)?)}else{None};
  let mut candidates=vec![];
  for r in requests{
   if retired.request_ids.contains(&r.id){
-   let Some(proof)=prior.lookup_any(r.protocol,routes.doc_for(r.protocol),&r.id).map_err(|_|Error::Approval)? else{continue};
+   let proof=if let Some(chain)=&generation.chain{chain.historical_proof(routes,r)?}else{prior.as_ref().ok_or(Error::Scope)?.lookup_any(r.protocol,routes.doc_for(r.protocol),&r.id).map_err(|_|Error::Approval)?};
+   let Some(proof)=proof else{continue};
    if proof.request()!=r||gate.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?.is_none(){continue}
   }
   candidates.push(r.clone())
@@ -306,8 +307,8 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
  // Generation-specific native authority is not enrolled by the current
  // registered-only scope transaction; keep it closed until separate review.
- if !matches!(mode,NativeMode::Production{..})||generation.is_some(){return (Err(Error::Scope),timing)}
- let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,standing,None,Some(issuer),None,load_profile,&mut timing);
+ if !matches!(mode,NativeMode::Production{..})||generation.is_some_and(|g|!g.is_chained()||registry.is_none_or(|r|r.digest()!=g.candidate_registry.digest())){return (Err(Error::Scope),timing)}
+ let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,standing,generation,Some(issuer),None,load_profile,&mut timing);
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
 /// Existing worker cycle with independently owner-committed dynamic native
@@ -316,7 +317,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
 pub fn cycle_with_native_capabilities_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:&crate::installed_recipes::RegisteredRegistry,profile_parent:Option<&Path>,https:&crate::https_ingress::Ingress,generation:&GenerationReviewSelection,issuer:&crate::production_native_fs::NativeFsIssuer,capabilities:&crate::owner_capabilities::CapabilityPolicy,load_profile:F)->(Result<Cycle>,CycleTiming)
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>>{
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
- if !matches!(mode,NativeMode::Production{..})||generation.candidate_registry.digest()!=registry.digest()||https.capability_policy_digest().ok().flatten().as_deref()!=Some(capabilities.digest())||capabilities.verify_native_transport(issuer,routes,policy).is_err(){return (Err(Error::Scope),timing)}
+ if !matches!(mode,NativeMode::Production{..})||!generation.is_chained()||generation.candidate_registry.digest()!=registry.digest()||https.capability_policy_digest().ok().flatten().as_deref()!=Some(capabilities.digest())||capabilities.verify_native_transport(issuer,routes,policy).is_err(){return (Err(Error::Scope),timing)}
  let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,Some(registry),profile_parent,Some(https),None,Some(generation),Some(issuer),Some(capabilities),load_profile,&mut timing);
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
@@ -335,6 +336,9 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  // Retired generation is publication-only. No prior request is admitted,
  // claimed, or reconciled as a new execution through this branch.
  if let Some(selected)=generation{
+  if let Some(chain)=&selected.chain{
+   if let Some(verified)=chain.historical_delivery(paths,routes,scope,history,&j)?.into_iter().next(){let mut session=Session::open(routes,verified.request().protocol,mode,auth)?;session.deliver(&mut j,&verified)?;return Ok(Cycle::Recovered)}
+  }else{
   let mut old=selected.open_retained_for_recovery()?;
   for proof in old.list_reserved().map_err(|_|Error::Approval)?{
    let r=proof.request();
@@ -343,9 +347,16 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
     j.verify_absent_for_reconciliation(&r.id).map_err(|_|Error::Receipt)?;continue
    }
    let verified=d.verified_publication(&proof,&mut old,&g).map_err(|_|Error::Receipt)?;
-   if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?||j.direct_only(&proof).map_err(|_|Error::Receipt)?{continue}
+   if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?{
+   if let Some(issuer)=native_fs{let _=d.acknowledge_native_confirmed(&verified,&j,issuer);}
+   continue
+  }if j.direct_only(&proof).map_err(|_|Error::Receipt)?{
+   if let (Some(issuer),Some(ingress))=(native_fs,https){if let Ok(Some(ack))=ingress.verified_direct_delivery(&verified){let _=d.acknowledge_native_delivery(&verified,&j,issuer,Some(&ack));}}
+   continue
+  }
    let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.direct_admission=Some("retained_receipt_recovery");timing.prepare_ms=Some(elapsed_ms(prepare_started));
    let t=std::time::Instant::now();session.deliver(&mut j,&verified)?;timing.publish_ms=Some(elapsed_ms(t));return Ok(Cycle::Recovered)
+  }
   }
  }
  // Delivery/recovery takes priority. Never execute a reserved job again.
@@ -360,7 +371,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
   if j.is_confirmed(verified.document_id(),&r.id,verified.receipt_digest()).map_err(|_|Error::Receipt)?||j.direct_only(&proof).map_err(|_|Error::Receipt)?{continue}
   if https.is_some(){timing.direct_admission=Some("receipt_recovery_first");}
-  let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.prepare_ms=Some(elapsed_ms(prepare_started));let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Recovered)
+  let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.prepare_ms=Some(elapsed_ms(prepare_started));let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;if let Some(issuer)=native_fs{let _=d.acknowledge_native_confirmed(&verified,&j,issuer);}return Ok(Cycle::Recovered)
  }
  let restricted_hold=restricted_hold_mode(&g,&d,&mut q,&j,routes,policy,registry,profile_parent,mode)?;
  if restricted_hold{timing.direct_admission=Some("verified_readonly_hold");}
@@ -450,7 +461,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   timing.dispatch_ms=Some(elapsed_ms(dispatch_started));
   if j.direct_only(&proof).map_err(|_|Error::Receipt)?{return Ok(Cycle::DirectReady)}
   let mut session=match session{Some(v)=>v,None=>Session::open(routes,r.protocol,mode,auth)?};
-  let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;return Ok(Cycle::Delivered)
+  let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;if let Some(issuer)=native_fs{let _=d.acknowledge_native_confirmed(&verified,&j,issuer);}return Ok(Cycle::Delivered)
  }
  Ok(Cycle::Idle)
 }
@@ -577,8 +588,7 @@ pub struct ScopeGenerationPreview{
 }
 pub fn preview_coldwatch_scope_generation(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
  old_policy:&RootPolicy,new_policy:&RootPolicy,prior:&crate::installed_recipes::RegisteredRegistry,candidate:&crate::installed_recipes::RegisteredRegistry)->Result<(ScopeGenerationPreview,String)>{
- let profile=prior.verify_additive_coldwatch(candidate,routes,old_policy,new_policy).map_err(|_|Error::Approval)?;
- let added=old_policy.verify_single_additive_root(new_policy,"coldwatch",Path::new("/root/projects/Freezer-Monitor"),"/root/projects/Freezer-Monitor",&profile).map_err(|_|Error::Scope)?;
+ let (added,_)=prior.generation_delta(candidate,routes,old_policy,new_policy).map_err(|_|Error::Approval)?;
  let q=crate::production_review::ApprovalReadSnapshot::open(&paths.review,routes,old_policy).map_err(|_|Error::Approval)?;
  let (retained,proofs)=q.retained_generation().map_err(|_|Error::Hold)?;
  let gate=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
@@ -637,10 +647,49 @@ pub fn prepare_coldwatch_generation_manifest(paths:&WorkerPaths,routes:&LocalRev
  let m=ScopeGenerationManifest{schema_version:1,preview,preview_digest,prior_review_root:paths.review.clone(),active_review_root:active_review_root.into(),active_queue_identity_digest:active.generation_identity_digest().map_err(|_|Error::Approval)?,prior_inbox_inventory_digest:inbox_digest,retired_id_count:ids.request_ids.len()};
  let digest=generation_manifest_digest(&m)?;guard.assert_production_intact().map_err(|_|Error::Scope)?;Ok((m,digest))
 }
+/// Stage a native selector successor after an existing signed generation.
+/// Keeps all inherited archives and exact current active queue identity.
+/// Caller must hold the genuine service interlock and independent transport
+/// idle/native V3 cutover guards. No file write, signature or authority here.
+pub fn prepare_native_chain_successor(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
+ selected:&GenerationReviewSelection,current_args:&[String],current_policy:&RootPolicy,current_registry:&crate::installed_recipes::RegisteredRegistry,
+ candidate_registry:&crate::installed_recipes::RegisteredRegistry,current_ingress:&crate::https_ingress::Ingress,next_ingress_root:&Path,next_review_root:&Path,next_manifest_path:&Path,guard:&Interlock)->Result<(ScopeGenerationManifest,String,crate::generation_chain::ArchiveChainManifest,String)>{
+ guard.assert_production_intact().map_err(|_|Error::Scope)?;
+ if current_args.len()!=19||selected.base_review_root()!=paths.review||selected.new_policy.digest()!=current_policy.digest()||selected.candidate_registry.digest()!=current_registry.digest()||selected.routes.route_digest()!=routes.route_digest(){return Err(Error::Scope)}
+ let actual_current=crate::https_ingress::Ingress::open(Path::new(&current_args[12]),routes,current_policy).map_err(|_|Error::Scope)?;
+ if actual_current.registered_only_public_setup().map_err(|_|Error::Scope)?!=current_ingress.registered_only_public_setup().map_err(|_|Error::Scope)?||actual_current.retained_generation_inventory().map_err(|_|Error::Receipt)?!=current_ingress.retained_generation_inventory().map_err(|_|Error::Receipt)?||generation_manifest_digest(&selected.manifest)?!=current_args[14]||next_ingress_root.parent()!=Path::new(&current_args[12]).parent()||next_ingress_root==Path::new(&current_args[12])||!next_ingress_root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-"))||next_manifest_path.file_name().and_then(|n|n.to_str())!=Some("generation-manifest.json"){return Err(Error::Scope)}
+ let ids=current_registry.verify_additive_native_selectors(candidate_registry,routes,current_policy).map_err(|_|Error::Approval)?;
+ if ids.len()!=3{return Err(Error::Scope)}
+ verify_generation_drained_release(paths,routes,scope,history,selected)?;
+ let old_review=&selected.manifest.active_review_root;
+ verify_generation_queue_path(old_review,next_review_root)?;
+ let q=crate::production_review::ApprovalReadSnapshot::open(old_review,routes,current_policy).map_err(|_|Error::Approval)?;
+ let(retention,mut local_ids)=q.retained_identity_set().map_err(|_|Error::Hold)?;
+ let(inbox,inbox_ids)=current_ingress.retained_generation_inventory().map_err(|_|Error::Receipt)?;local_ids.request_ids.extend(inbox_ids);
+ let inherited=selected.retired_identities()?;
+ if local_ids.request_ids.iter().any(|id|inherited.request_ids.contains(id))||local_ids.grant_ids.iter().any(|id|inherited.grant_ids.contains(id)){return Err(Error::Hold)}
+ let gate=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let dispatch=crate::production_dispatch::ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let mut terminals=0;let mut abandoned=0;
+ for p in q.retained_generation().map_err(|_|Error::Hold)?.1{
+  if gate.state_for(p.doc_id(),p.request()).map_err(|_|Error::History)?.as_deref()==Some("ABANDONED_HOLD"){dispatch.verified_abandoned(&p,&q,&gate).map_err(|_|Error::Receipt)?;abandoned+=1}
+  else{dispatch.verified_publication(&p,&q,&gate).map_err(|_|Error::Receipt)?;terminals+=1}
+ }
+ let next=crate::production_review::ApprovalReadSnapshot::open(next_review_root,routes,current_policy).map_err(|_|Error::Approval)?;
+ if next.generation_approval_count().map_err(|_|Error::Approval)?!=0{return Err(Error::Hold)}
+ let preview=ScopeGenerationPreview{schema_version:1,prior_policy_digest:current_policy.digest().into(),candidate_policy_digest:current_policy.digest().into(),prior_registry_digest:current_registry.digest().into(),candidate_registry_digest:candidate_registry.digest().into(),new_root_digest:format!("{:x}",Sha256::digest(format!("native-selector-no-new-root-v1\n{}\n{}",current_policy.digest(),candidate_registry.digest()).as_bytes())),prior_queue_identity_digest:retention.identity_digest,prior_queue_inventory_digest:retention.inventory_digest,expired_approvals:retention.expired_approvals,reserved_approvals:retention.reserved_approvals,verified_terminal:terminals,verified_abandoned:abandoned,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_digest:history.sha256.clone(),owner_review_and_drain_required:true};
+ let m=ScopeGenerationManifest{schema_version:1,preview_digest:format!("{:x}",Sha256::digest(serde_json::to_vec(&preview).map_err(|_|Error::Scope)?)),preview,prior_review_root:old_review.clone(),active_review_root:next_review_root.into(),active_queue_identity_digest:next.generation_identity_digest().map_err(|_|Error::Approval)?,prior_inbox_inventory_digest:inbox,retired_id_count:local_ids.request_ids.len()};
+ let digest=generation_manifest_digest(&m)?;
+ let mut links=if let Some(chain)=&selected.chain{chain.archive_links()}else{vec![crate::generation_chain::ArchiveLink{manifest_path:PathBuf::from(&current_args[13]),manifest_sha256:current_args[14].clone(),prior_policy_path:PathBuf::from(&current_args[15]),prior_ingress_root:PathBuf::from(&current_args[18]),active_ingress_root:PathBuf::from(&current_args[12])}]};
+ if links.len()>=4||links.last().is_none_or(|l|l.active_ingress_root!=Path::new(&current_args[12])){return Err(Error::Scope)}
+ links.push(crate::generation_chain::ArchiveLink{manifest_path:next_manifest_path.into(),manifest_sha256:digest.clone(),prior_policy_path:PathBuf::from(&current_args[3]),prior_ingress_root:PathBuf::from(&current_args[12]),active_ingress_root:next_ingress_root.into()});
+ let chain=crate::generation_chain::ArchiveChainManifest{schema_version:1,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_sha256:history.sha256.clone(),links};
+ let chain_sha=format!("{:x}",Sha256::digest(serde_json::to_vec(&chain).map_err(|_|Error::Scope)?));guard.assert_production_intact().map_err(|_|Error::Scope)?;Ok((m,digest,chain,chain_sha))
+}
 /// Explicit owner-pinned generation selector; existing live worker uses
 /// its existing queue until a separately reviewed launcher integrates
 /// this selector. No alternate worker, process, transport or task spawned.
-pub struct GenerationReviewSelection{manifest:ScopeGenerationManifest,routes:LocalReviewRoutes,old_policy:RootPolicy,new_policy:RootPolicy,candidate_registry:crate::installed_recipes::RegisteredRegistry,prior_ingress:crate::https_ingress::Ingress}
+pub struct GenerationReviewSelection{manifest:ScopeGenerationManifest,routes:LocalReviewRoutes,old_policy:RootPolicy,new_policy:RootPolicy,candidate_registry:crate::installed_recipes::RegisteredRegistry,prior_ingress:crate::https_ingress::Ingress,chain:Option<crate::generation_chain::RetainedGenerationChain>}
 /// Read a pinned owner-private installed release file. Owner-only 0700
 /// is intentional: PRoot fake-root permission translation can transiently
 /// chmod 0500 paths. Require consistent complete real descriptor and path
@@ -719,19 +768,33 @@ fn verify_generation_activation_startup(args:&[String],prior:&crate::https_ingre
 pub fn generation_from_launch_args(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,current_policy:&RootPolicy,args:&[String])->Result<GenerationReviewSelection>{
  if args.len()!=19||!matches!(args.first().map(String::as_str),Some("resume-generation"|"status-watch-generation"|"review-generation"))||args[11]!="-"{return Err(Error::Scope)}
  let old=RootPolicy::load_private(Path::new(&args[15])).map_err(|_|Error::Scope)?;
- let prior=crate::installed_recipes::RegisteredRegistry::load(Path::new(&args[16]),routes,&old).map_err(|_|Error::Approval)?;
  let candidate=crate::installed_recipes::RegisteredRegistry::load(Path::new(&args[17]),routes,current_policy).map_err(|_|Error::Approval)?;
  let prior_ingress=crate::https_ingress::Ingress::open(Path::new(&args[18]),routes,&old).map_err(|_|Error::Scope)?;
- // Do not open candidate queue or active ingress before the atomic owner
- // activation commit, exact launch artifacts and signed generation agree.
  verify_generation_activation_startup(args,&prior_ingress)?;
- let selected=GenerationReviewSelection::load(Path::new(&args[13]),&args[14],paths,routes,scope,history,&old,current_policy,&prior,&candidate,&prior_ingress)?;
- // The active transport must carry the signed same-owner generation binding.
+ let stage=Path::new(&args[13]).parent().ok_or(Error::Scope)?;
+ let (approval,_)=exact_private_json(&stage.join("activation-review.approved.json"))?;
+ let review_path=stage.join("activation-review.unapproved.json");
+ let review=if review_path.exists(){let (review,review_sha)=exact_private_json(&review_path)?;if approval["body"]["review_sha256"].as_str()!=Some(review_sha.as_str()){return Err(Error::Scope)}review}else{serde_json::Value::Null};
  let active=crate::https_ingress::Ingress::open(Path::new(&args[12]),routes,current_policy).map_err(|_|Error::Scope)?;
+ let selected=if let Some(chain_sha)=review.get("archive_chain_sha256").and_then(serde_json::Value::as_str){
+  let chain_path=stage.join("archive-chain.json");
+  let raw=crate::runtime_profile::read_owner_recipe(Path::new(&args[13])).map_err(|_|Error::Scope)?;
+  if format!("{:x}",Sha256::digest(&raw))!=args[14]{return Err(Error::Scope)}
+  let manifest:ScopeGenerationManifest=serde_json::from_slice(&raw).map_err(|_|Error::Scope)?;
+  let chain=crate::generation_chain::RetainedGenerationChain::load(&chain_path,chain_sha,paths,routes,scope,history,current_policy,Path::new(&args[12]),&manifest.active_review_root)?;
+  if !chain.ends_at(Path::new(&args[13]),&args[14])||manifest.preview.prior_policy_digest!=old.digest()||manifest.preview.candidate_registry_digest!=candidate.digest(){return Err(Error::Scope)}
+  let selected=GenerationReviewSelection{manifest,routes:routes.clone(),old_policy:old.clone(),new_policy:current_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:Some(chain)};
+  selected.retired_identities()?;selected
+ }else{
+  let prior=crate::installed_recipes::RegisteredRegistry::load(Path::new(&args[16]),routes,&old).map_err(|_|Error::Approval)?;
+  GenerationReviewSelection::load(Path::new(&args[13]),&args[14],paths,routes,scope,history,&old,current_policy,&prior,&candidate,&prior_ingress)?
+ };
  active.verify_active_generation(&prior_ingress,&args[14],&candidate).map_err(|_|Error::Scope)?;
  Ok(selected)
 }
 impl GenerationReviewSelection{
+ fn base_review_root(&self)->&Path{self.chain.as_ref().map(|c|c.base_queue()).unwrap_or(&self.manifest.prior_review_root)}
+ pub fn is_chained(&self)->bool{self.chain.is_some()}
  /// The caller supplies the exact trusted local manifest byte SHA-256;
  /// a remote manifest string or unauthenticated scope cannot select a queue.
  pub fn load(manifest_path:&Path,expected_sha:&str,paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
@@ -744,7 +807,7 @@ impl GenerationReviewSelection{
   verify_generation_queue_path(&m.prior_review_root,&m.active_review_root)?;
   let (preview,digest)=preview_coldwatch_scope_generation(paths,routes,scope,history,old_policy,new_policy,prior,candidate)?;
   if m.preview!=preview||m.preview_digest!=digest{return Err(Error::Hold)}
-  let result=Self{manifest:m,routes:routes.clone(),old_policy:old_policy.clone(),new_policy:new_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone()};
+  let result=Self{manifest:m,routes:routes.clone(),old_policy:old_policy.clone(),new_policy:new_policy.clone(),candidate_registry:candidate.clone(),prior_ingress:prior_ingress.clone(),chain:None};
   // Validate actual prior IDs and active queue identity on every load;
   // do not return an unguarded active queue path to dispatch code.
   let _=result.retired_identities()?;
@@ -753,6 +816,7 @@ impl GenerationReviewSelection{
   Ok(result)
  }
  fn retired_identities(&self)->Result<crate::production_review::RetiredIdentities>{
+  if let Some(chain)=&self.chain{return chain.checked_retired_identities(&self.routes)}
   let q=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.prior_review_root,&self.routes,&self.old_policy).map_err(|_|Error::Approval)?;
   let (retained,mut ids)=q.retained_identity_set().map_err(|_|Error::Hold)?;
   if retained.identity_digest!=self.manifest.preview.prior_queue_identity_digest||retained.inventory_digest!=self.manifest.preview.prior_queue_inventory_digest{return Err(Error::Hold)}
@@ -775,6 +839,7 @@ impl GenerationReviewSelection{
  /// Only controller receipt recovery/drain can open the retired queue.
  /// It cannot admit or execute any prior request.
  fn open_retained_for_recovery(&self)->Result<ApprovalQueue>{
+  if self.chain.is_some(){return Err(Error::Scope)}
   let _=self.retired_identities()?;
   ApprovalQueue::open(&self.manifest.prior_review_root,&self.routes,&self.old_policy).map_err(|_|Error::Approval)
  }
@@ -782,7 +847,7 @@ impl GenerationReviewSelection{
  /// Read-only service projection: select the active policy-bound review
  /// snapshot without granting an execution queue or dispatch permit.
  pub(crate) fn active_status_paths(&self,base:&WorkerPaths)->Result<WorkerPaths>{
-  if base.review!=self.manifest.prior_review_root{return Err(Error::Scope)}
+  if base.review!=self.base_review_root(){return Err(Error::Scope)}
   self.retired_identities()?;
   let active=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.active_review_root,&self.routes,&self.new_policy).map_err(|_|Error::Approval)?;
   if active.generation_identity_digest().map_err(|_|Error::Approval)?!=self.manifest.active_queue_identity_digest{return Err(Error::Scope)}
@@ -790,14 +855,15 @@ impl GenerationReviewSelection{
  }
  pub(crate) fn is_retired_id(&self,id:&str)->Result<bool>{Ok(self.retired_identities()?.request_ids.contains(id))}
  pub fn resume_witness(&self,paths:&WorkerPaths,scope:&Scope,history:&HistoryBinding)->Result<ResumeWitness>{
-  if self.manifest.prior_review_root!=paths.review{return Err(Error::Scope)}
-  self.retired_identities()?;resume_witness(paths,&self.routes,scope,history,&self.old_policy)
+  if self.base_review_root()!=paths.review{return Err(Error::Scope)}
+  self.retired_identities()?;resume_witness(paths,&self.routes,scope,history,self.chain.as_ref().map(|c|c.base_policy()).unwrap_or(&self.old_policy))
  }
  /// Transport must first authenticate current signed status through its
  /// active generation. Retired lookup can only project independently
  /// verified exact old proof and terminal receipt under the original signer.
  /// A retained ID without proof is review-required, never unknown/fallback.
  pub(crate) fn retained_status(&self,paths:&WorkerPaths,scope:&Scope,history:&HistoryBinding,active:&crate::https_ingress::Ingress,validated:&crate::https_ingress::ValidatedRequest)->Result<Option<serde_json::Value>>{
+  if let Some(chain)=&self.chain{return chain.retained_status(paths,&self.routes,scope,history,active,validated)}
   let r=validated.request();if !self.is_retired_id(&r.id)?{return Ok(None)}
   let review=||serde_json::json!({"status":"review_required","id":r.id,"fingerprint":r.fingerprint});
   let q=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.prior_review_root,&self.routes,&self.old_policy).map_err(|_|Error::Approval)?;
@@ -861,9 +927,23 @@ pub fn verify_drained_release(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope
 /// Aggregate strict drain over both immutable prior and current active
 /// generation. No release based on only the new queue or missing old proof.
 pub fn verify_generation_drained_release(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,generation:&GenerationReviewSelection)->Result<()>{
- if generation.manifest.prior_review_root!=paths.review||generation.routes.route_digest()!=routes.route_digest(){return Err(Error::Scope)}
- let active=generation.open_active_review()?;let prior=generation.open_retained_for_recovery()?;
- verify_release_queues(paths,routes,scope,history,vec![prior,active],false)
+ if generation.base_review_root()!=paths.review||generation.routes.route_digest()!=routes.route_digest(){return Err(Error::Scope)}
+ let mut active=generation.open_active_review()?;
+ if let Some(chain)=&generation.chain{
+  let g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+  let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+  let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+  if !g.release_drained(now()?).map_err(|_|Error::Lease)?||!d.release_drained().map_err(|_|Error::Storage)?||!active.list_approved().map_err(|_|Error::Approval)?.is_empty()||!chain.historical_delivery(paths,routes,scope,history,&j)?.is_empty(){return Err(Error::Hold)}
+  let (complete,mut abandoned)=chain.archived_counts();let mut witnessed=complete>0;
+  let mut seen=chain.retained_proofs(routes)?.into_iter().map(|p|p.request().id.clone()).collect::<std::collections::BTreeSet<_>>();
+  for p in active.list_reserved().map_err(|_|Error::Approval)?{
+   if !seen.insert(p.request().id.clone()){return Err(Error::Hold)}
+   if g.reviewed_abandoned_registered(&p,&d).map_err(|_|Error::Receipt)?{active.verify_reserved(&p).map_err(|_|Error::Approval)?;j.verify_absent_for_reconciliation(&p.request().id).map_err(|_|Error::Receipt)?;if !j.direct_only(&p).map_err(|_|Error::Receipt)?{return Err(Error::Receipt)}abandoned+=1;continue}
+   let v=d.verified_publication(&p,&mut active,&g).map_err(|_|Error::Receipt)?;if !release_receipt_satisfied(&j,&p,&v)?{return Err(Error::Hold)}witnessed=true;
+  }
+  if !witnessed||seen!=g.generation_receipt_ids().map_err(|_|Error::History)?||abandoned!=g.reviewed_abandoned_count().map_err(|_|Error::History)?||j.pending_count(Protocol::Chatgpt).map_err(|_|Error::Receipt)?>0||j.pending_count(Protocol::Gemini).map_err(|_|Error::Receipt)?>0{return Err(Error::Hold)}return Ok(())
+ }
+ let prior=generation.open_retained_for_recovery()?;verify_release_queues(paths,routes,scope,history,vec![prior,active],false)
 }
 /// Redacted dashboard snapshot from exact durable owner-review/gate/receipt data.
 pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy)->Result<crate::terminal_dashboard::Dashboard>{
@@ -908,7 +988,15 @@ fn dashboard_for_queue(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope
 
 pub fn dashboard_snapshot_generation(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,generation:&GenerationReviewSelection)->Result<crate::terminal_dashboard::Dashboard>{
  use crate::terminal_dashboard as ui;
- let prior=dashboard_for_queue(paths,routes,scope,history,generation.open_retained_for_recovery()?)?;
+ let prior=if let Some(chain)=&generation.chain{
+  let g=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+  let mut lanes=[ui::Lane::empty(),ui::Lane::empty()];for p in chain.retained_proofs(routes)?{let r=p.request();let lane=&mut lanes[usize::from(r.protocol==Protocol::Gemini)];
+   if g.state_for(p.doc_id(),r).map_err(|_|Error::History)?.as_deref()==Some("ABANDONED_HOLD"){lane.abandoned+=1;continue}
+   let t=g.terminal_digest(p.doc_id(),r).map_err(|_|Error::Receipt)?.ok_or(Error::Receipt)?;
+   if j.direct_only(&p).map_err(|_|Error::Receipt)?||j.is_confirmed(p.doc_id(),&r.id,&t.receipt_digest).map_err(|_|Error::Receipt)?{if t.state=="COMPLETED"{lane.completed+=1}else{lane.needs_attention+=1}}else{lane.waiting+=1}
+  }
+  ui::Dashboard{status:ui::Status::Running,chatgpt:lanes[0],gemini:lanes[1],next_action:ui::NextAction::WaitForRequests}
+ }else{dashboard_for_queue(paths,routes,scope,history,generation.open_retained_for_recovery()?)?};
  let active=dashboard_for_queue(paths,routes,scope,history,generation.open_active_review()?)?;
  fn merge(a:ui::Lane,b:ui::Lane)->ui::Lane{
   let mut lane=ui::Lane{waiting:a.waiting.saturating_add(b.waiting),working:a.working.saturating_add(b.working),completed:a.completed.saturating_add(b.completed),needs_attention:a.needs_attention.saturating_add(b.needs_attention),abandoned:a.abandoned.saturating_add(b.abandoned),last_event:ui::LastEvent::NoActivity};
