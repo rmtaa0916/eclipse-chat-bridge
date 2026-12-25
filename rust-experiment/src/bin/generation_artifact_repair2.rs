@@ -72,6 +72,8 @@ fn owner_confirm(expected:&str)->R<bool>{
 fn run()->R<()>{
  let mut a=std::env::args().skip(1).collect::<Vec<_>>();let inspect=a.first().is_some_and(|v|v=="--inspect");if inspect{a.remove(0);}
  if a.len()!=4{return Err("Usage: generation_artifact_repair2 [--inspect] PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA".into())}
+ const PREPARED_CORE_SOURCE:&str="e95a83f90b89371b2f04a3ddb9e7f2cffc571340";
+ if a[3]!=PREPARED_CORE_SOURCE{return Err("Require exact already prepared production core source; do not rebuild or substitute it".into())}
  let stage=Path::new(&a[0]);let new=Path::new(&a[1]);if !hex(&a[2],64)||!hex(&a[3],40)||!safe_path(stage)||stage.canonicalize().map_err(|_|"Stage canonical path unavailable")?!=stage{return Err("Exact owner repair inputs required".into())}
  let sm=fs::symlink_metadata(stage).map_err(|_|"Stage unavailable")?;if !sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o7777!=0o700{return Err("Private stage required".into())}
  if !inspect&&(!io::stdin().is_terminal()||!io::stdout().is_terminal()){return Err("Owner local TTY required".into())}
