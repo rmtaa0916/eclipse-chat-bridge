@@ -77,6 +77,7 @@ pub trait PoolBackend{
 #[derive(Debug,Default,Eq,PartialEq)]
 pub struct Cycle{pub admitted:usize,pub waiting:usize,pub duplicates:usize,pub published:usize,pub claimed:usize,pub recovered:usize,pub reconciled:usize,pub metrics_unavailable:bool}
 fn action_name(r:&ExtendedRequest)->&'static str{match &r.action{
+    ExtendedAction::RunCapability{..}=>"run_capability",
     ExtendedAction::Run{..}=>"run",
     ExtendedAction::RunRust{..}=>"run_rust",
     ExtendedAction::RunRegistered{..}=>"run_registered",
