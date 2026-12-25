@@ -323,6 +323,16 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  }else{None};
  if binary_hash(Path::new(field("candidate_binary_path")?))?!=field("candidate_binary_sha256")?||binary_hash(&native_release.join("github_v3_release"))?!=field("native_helper_sha256")?{return Err("Native candidate/helper artifact differs".into())}
 
+ let native_ui_review=if cap_mode{
+  let ui=Path::new("/data/data/com.termux/files/home/.local/bin/eclipse-rust-ui");
+  let old_ui=b"#!/data/data/com.termux/files/usr/bin/bash\nexec proot-distro login debian -- bash /root/.local/state/rust-production-cutover-20261224-1934/bridge-launch.sh\n";
+  let wrapper=|token:&str|format!("#!/data/data/com.termux/files/usr/bin/sh\nexec /data/data/com.termux/files/home/.eclipse-execution-pilot/rust-v3-release/github_v3_release launch {token} \"$@\"\n");
+  let new=wrapper(field("new_deployment")?);
+  let old=owned_script(ui).ok();
+  let prior_backup=native_release.join(format!("deployment-{}/old-ui",field("old_deployment")?));let linked=wrapper(field("old_deployment")?);
+  let link=old.as_ref().is_some_and(|b|b==old_ui||(b==linked.as_bytes()&&owned_script(&prior_backup).ok().as_deref()==Some(old_ui.as_slice())));
+  Some(json!({"path":ui,"link_native_bridge":link,"old_ui_sha256":old.as_ref().map(|b|hash(b)),"new_ui_sha256":if link{Some(hash(new.as_bytes()))}else{None}}))
+ }else{None};
  let original_registry:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(old_registry_path,128*1024).map_err(|_|"Original registry unavailable")?).map_err(|_|"Original registry malformed")?;
  let staged_registry:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(candidate_registry_path,128*1024).map_err(|_|"Staged registry unavailable")?).map_err(|_|"Staged registry malformed")?;
  let original_rules=original_registry["rules"].as_array().ok_or("Original rules unavailable")?;
@@ -347,6 +357,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let mut activation_review=json!({"schema_version":1,"generation_review":review,"generation_review_sha256":hash(&rb),"exact_added_recipes":exact_added_recipes,"v3_plan":v3_plan,"v3_plan_sha256":v3_plan_sha});
  if let Some(chain_sha)=&archive_chain_sha{activation_review["archive_chain_sha256"]=json!(chain_sha);}if let Some(n)=&native_input{activation_review["capability_scope_preview"]=transport.clone();activation_review["capability_policy_sha256"]=json!(n.capability_policy_sha256);let cp=tunnel_discovery_state::read_private(Path::new(&n.capability_policy_path),128*1024).map_err(|_|"Exact owner capability policy unavailable")?;if hash(&cp)!=n.capability_policy_sha256{return Err("Capability file digest changed".into())}activation_review["exact_capability_policy"]=serde_json::from_slice(&cp).map_err(|_|"Capability policy review malformed")?;}
  if let Some(native_binding)=&native_binding_review{activation_review["native_adapter_binding"]=native_binding.clone();}
+ if let Some(native_ui)=&native_ui_review{activation_review["native_ui"]=native_ui.clone();}
  let ar=serde_json::to_vec(&activation_review).map_err(|_|"Combined review encoding refused")?;if ar.len()>64*1024{return Err("Combined review exceeds native verifier bound".into())}let review_sha=hash(&ar);
  let ar_path=stage.join("activation-review.unapproved.json");let approval_path=stage.join("activation-review.approved.json");
  if is_approve{
@@ -437,6 +448,7 @@ fn owner_confirm(expected:&str)->Result<bool,String>{
  // The digest is newly displayed. No buffered pre-approval or extra lines.
  if pending(0)?{if unsafe{libc::tcflush(tty.as_raw_fd(),libc::TCIFLUSH)}!=0{return Err("Cannot clear queued owner input".into())}}
  write!(tty,"> ").and_then(|_|tty.flush()).map_err(|_|"Owner terminal unavailable")?;
+ if !pending(120_000)?{return Ok(false)}
  let mut raw=Vec::new();let mut b=[0u8;192];
  while raw.len()<192{let n=tty.read(&mut b[..192-raw.len()]).map_err(|_|"Owner terminal unavailable")?;if n==0{break}raw.extend_from_slice(&b[..n]);if raw.contains(&b'\n')||raw.contains(&b'\r'){break}}
  let mut p=libc::pollfd{fd:tty.as_raw_fd(),events:libc::POLLIN,revents:0};
