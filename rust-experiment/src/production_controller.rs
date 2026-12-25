@@ -127,7 +127,7 @@ pub fn resume_witness(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,
 pub fn cycle<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
- cycle_inner(paths,routes,scope,history,policy,mode,auth,None,None,None,None,None,None,None,load_profile,&mut CycleTiming::default())
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,None,None,None,None,None,None,None,false,load_profile,&mut CycleTiming::default())
 }
 /// Optional owner-enrolled registry for genuine live operation only. Ordinary
 /// V1 work and reserved receipt recovery continue when no registry exists.
@@ -135,7 +135,7 @@ pub fn cycle_with_registry<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,sco
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  if !matches!(mode,NativeMode::Production{..}){return Err(Error::Scope)}
- cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,None,None,load_profile,&mut CycleTiming::default())
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,None,None,false,load_profile,&mut CycleTiming::default())
 }
 /// Same production entry point and safety gate, with payload-free local timing.
 pub fn cycle_with_registry_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
@@ -143,7 +143,7 @@ pub fn cycle_with_registry_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRout
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
  let result=if matches!(mode,NativeMode::Production{..}){
-  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,None,None,load_profile,&mut timing)
+  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,None,None,None,None,None,false,load_profile,&mut timing)
  }else{Err(Error::Scope)};
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
@@ -153,7 +153,7 @@ pub fn cycle_with_https_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
  let result=if matches!(mode,NativeMode::Production{..}){
-  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,standing,None,None,None,load_profile,&mut timing)
+  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,standing,None,None,None,false,load_profile,&mut timing)
  }else{Err(Error::Scope)};
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
@@ -165,7 +165,7 @@ pub fn cycle_with_generation_timed<T,F>(paths:&WorkerPaths,routes:&LocalReviewRo
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>>{
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
  let result=if matches!(mode,NativeMode::Production{..})&&registry.is_some_and(|r|r.digest()==generation.candidate_registry.digest()){
-  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,None,Some(generation),None,None,load_profile,&mut timing)
+  cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,None,Some(generation),None,None,false,load_profile,&mut timing)
  }else{Err(Error::Scope)};
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
@@ -308,7 +308,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  // Generation-specific native authority is not enrolled by the current
  // registered-only scope transaction; keep it closed until separate review.
  if !matches!(mode,NativeMode::Production{..})||generation.is_some_and(|g|!g.is_chained()||registry.is_none_or(|r|r.digest()!=g.candidate_registry.digest())){return (Err(Error::Scope),timing)}
- let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,standing,generation,Some(issuer),None,load_profile,&mut timing);
+ let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,standing,generation,Some(issuer),None,false,load_profile,&mut timing);
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
 /// Existing worker cycle with independently owner-committed dynamic native
@@ -318,11 +318,26 @@ pub fn cycle_with_native_capabilities_timed<T,F>(paths:&WorkerPaths,routes:&Loca
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>>{
  let started=std::time::Instant::now();let mut timing=CycleTiming::default();
  if !matches!(mode,NativeMode::Production{..})||!generation.capability_generation_authorized(capabilities.digest())||generation.candidate_registry.digest()!=registry.digest()||https.capability_policy_digest().ok().flatten().as_deref()!=Some(capabilities.digest())||capabilities.verify_native_transport(issuer,routes,policy).is_err(){return (Err(Error::Scope),timing)}
- let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,Some(registry),profile_parent,Some(https),None,Some(generation),Some(issuer),Some(capabilities),load_profile,&mut timing);
+ let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,Some(registry),profile_parent,Some(https),None,Some(generation),Some(issuer),Some(capabilities),false,load_profile,&mut timing);
  timing.total_ms=elapsed_ms(started);(result,timing)
 }
+/// Sticky status-only mode after an unresolved execution hold. Keep the
+/// existing managed transport and dashboard available, while only the exact
+/// already-reserved receipt reconciliation paths may run. No new approval,
+/// ingress admission, permit or dispatch is reachable from this entrypoint.
+pub fn cycle_receipt_recovery_timed<T:RefreshTransport>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,generation:Option<&GenerationReviewSelection>,issuer:Option<&crate::production_native_fs::NativeFsIssuer>,capabilities:Option<&crate::owner_capabilities::CapabilityPolicy>)->(Result<Cycle>,CycleTiming){
+ let start=std::time::Instant::now();let mut timing=CycleTiming::default();
+ if !matches!(mode,NativeMode::Production{..}){return (Err(Error::Scope),timing)}
+ if let Some(c)=capabilities{
+  let (Some(g),Some(r),Some(h),Some(i))=(generation,registry,https,issuer)else{return (Err(Error::Scope),timing)};
+  if !g.capability_generation_authorized(c.digest())||g.candidate_registry.digest()!=r.digest()||h.capability_policy_digest().ok().flatten().as_deref()!=Some(c.digest())||c.verify_native_transport(i,routes,policy).is_err(){return (Err(Error::Scope),timing)}
+ }else if issuer.is_some()&&generation.is_some_and(|g|!g.is_chained()||registry.is_none_or(|r|r.digest()!=g.candidate_registry.digest())){return (Err(Error::Scope),timing)}
+ let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,None,generation,issuer,capabilities,true,|_|Ok(None),&mut timing);
+ timing.total_ms=elapsed_ms(start);(result,timing)
+}
 fn cycle_inner<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
- mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,standing:Option<&StandingAuthorization>,generation:Option<&GenerationReviewSelection>,native_fs:Option<&crate::production_native_fs::NativeFsIssuer>,capabilities:Option<&crate::owner_capabilities::CapabilityPolicy>,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,standing:Option<&StandingAuthorization>,generation:Option<&GenerationReviewSelection>,native_fs:Option<&crate::production_native_fs::NativeFsIssuer>,capabilities:Option<&crate::owner_capabilities::CapabilityPolicy>,receipt_only:bool,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let prepare_started=std::time::Instant::now();
  if https.is_some(){timing.registered_scope_available=Some(registry.is_some());}
@@ -373,6 +388,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   if https.is_some(){timing.direct_admission=Some("receipt_recovery_first");}
   let mut session=Session::open(routes,r.protocol,mode,auth)?;timing.prepare_ms=Some(elapsed_ms(prepare_started));let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;if let Some(issuer)=native_fs{let _=d.acknowledge_native_confirmed(&verified,&j,issuer);}return Ok(Cycle::Recovered)
  }
+ if receipt_only{timing.direct_admission=Some("receipt_recovery_only");return Ok(Cycle::UncertainHold)}
  let restricted_hold=restricted_hold_mode(&g,&d,&mut q,&j,routes,policy,registry,profile_parent,mode)?;
  if restricted_hold{timing.direct_admission=Some("verified_readonly_hold");}
  if let (Some(ingress),NativeMode::Production{..})=(https,mode){
