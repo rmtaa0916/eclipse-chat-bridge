@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "81671c0766b8c24af312508a73cbce781930e781",
-    "incremental_method": "Append verified public source-only renderer correction and focused CI; no private operational details."
+    "incremental_from": "d4a425edb7a8afd1a4edae2c24b77b0737191f79",
+    "incremental_method": "Append public source and CI evidence for compatible clients, current guard, and additive dashboard/artifact helper candidate; private device details remain private."
   },
   "nodes": [
     {
@@ -1766,6 +1766,48 @@
       "source_commit": "f9f057e303b6575c3cf5ce965d9fd6c5f5b7a8b7",
       "workflow_run": 51858473563,
       "result": "Explicit script expansion template mode now enters the same exact native-capability launcher renderer as renewal; both command-routing matches corrected. Focused ARM64 CI passed existing additive policy tests and release-check/visual compilation. This does not itself activate new scope or verify live execution."
+    },
+    {
+      "id": "evidence:additive-scope-x86-client-build",
+      "type": "evidence",
+      "source_commit": "b12badf6b9276f83a014890bbf23453475b097ed",
+      "workflow_run": 51862024657,
+      "result": "Current-scope x86 HTTPS client built with focused proxy checks and updated capability request schema; old signed-client compatibility remains distinct."
+    },
+    {
+      "id": "evidence:script-scope-v3-carrier-client-build",
+      "type": "evidence",
+      "source_commit": "bc0a4c580d5dfbb81f429e1ba8d0862f3446c94b",
+      "workflow_run": 51865655784,
+      "result": "Carrier accepts exact enrolled run_capability and status-only signed delivery ACK wrapper, while server verifies scope and request. Matching x86 artifact built; no device code changed."
+    },
+    {
+      "id": "evidence:current-scope-v3-retirement-guard-build",
+      "type": "evidence",
+      "source_commit": "4f5f048d59536c974c24b5eb4f50f95a1c02b1d2",
+      "workflow_run": 51863362260,
+      "result": "Reviewed interlock guard additions combined with current script-scope core; ARM64 build and package digest verified. Guard retains original unknown classification, no replay."
+    },
+    {
+      "id": "evidence:addressed-failure-dashboard-focused",
+      "type": "evidence",
+      "source_commit": "2e60ddffed13917b836521c4eac975ee7d87a1d5",
+      "workflow_run": 51863921735,
+      "result": "Focused dashboard classification distinguishes exact acknowledged failed terminal results from genuinely unresolved review entries across active and historical ingress; retains failure records and uncertain holds. Not deployed."
+    },
+    {
+      "id": "evidence:repository-agnostic-artifact-fetch-focused",
+      "type": "evidence",
+      "source_commit": "0b8609924c3b0cd67e511341af6fc95524355568",
+      "workflow_run": 51864409564,
+      "result": "Dedicated fixed Rust helper accepts strict repository, artifact ID, expected digest, bounded create-new output. Anonymous/public or existing authorized account access; one credential-free restricted storage redirect, no token disclosure. Same UID is not a sandbox. Candidate only."
+    },
+    {
+      "id": "evidence:consolidated-artifact-supplement-focused",
+      "type": "evidence",
+      "source_commit": "f826b7ee9111fe7e1a2620d2ea04ea9cbe3e1d0a",
+      "workflow_run": 51866075033,
+      "result": "Dashboard and single exact artifact helper supplement integrated with existing profile and additive scope gate. No default enrollment, old registry/roots/profile/native binding/expiry preserved; ARM64 build 51866281309 passed. Owner review and actual helper delivery pending."
     }
   ],
   "edges": [
@@ -3693,6 +3735,41 @@
       "source": "evidence:script-expansion-renderer-route-fix",
       "target": "evidence:script-scope-expansion-integrated-pass",
       "type": "extends"
+    },
+    {
+      "source": "evidence:additive-scope-x86-client-build",
+      "target": "evidence:script-expansion-renderer-route-fix",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:script-scope-v3-carrier-client-build",
+      "target": "evidence:additive-scope-x86-client-build",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:current-scope-v3-retirement-guard-build",
+      "target": "evidence:guarded-outer-retirement-linux-pass",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:addressed-failure-dashboard-focused",
+      "target": "evidence:script-expansion-renderer-route-fix",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:repository-agnostic-artifact-fetch-focused",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:consolidated-artifact-supplement-focused",
+      "target": "evidence:addressed-failure-dashboard-focused",
+      "type": "depends_on"
+    },
+    {
+      "source": "evidence:consolidated-artifact-supplement-focused",
+      "target": "evidence:repository-agnostic-artifact-fetch-focused",
+      "type": "depends_on"
     }
   ]
 }
