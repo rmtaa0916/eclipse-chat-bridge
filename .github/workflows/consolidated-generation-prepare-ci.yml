@@ -1,0 +1,19 @@
+name: Consolidated core preparation helper
+on:
+  push:
+    branches: [experiment/consolidated-generation-prepare-20261225]
+permissions:
+  contents: read
+jobs:
+  prepare-helper:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact prior classification and retained artifact checks
+        run: |
+          rustc --edition=2024 --test rust-experiment/tools/https_managed_generation_prepare.rs -o /tmp/generation-prepare-tests
+          /tmp/generation-prepare-tests --test-threads=1
