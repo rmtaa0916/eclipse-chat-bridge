@@ -8,7 +8,10 @@ use std::path::{Path,PathBuf};
 type Result<T>=runtime_profile::Result<T>;
 #[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Recipe{schema_version:u32,recipe_id:String,profile_digest:String,tool:String,argv:Vec<String>,cwd:String,timeout_seconds:u64}
+struct Recipe{schema_version:u32,recipe_id:String,profile_digest:String,tool:String,argv:Vec<String>,cwd:String,timeout_seconds:u64,#[serde(default,skip_serializing_if="Option::is_none")] native_fs:Option<NativeSelector>}
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSelector{pub native_policy_sha256:String,pub action:crate::production_native_fs::wire::Action}
 #[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeSelector{pub id:String,pub recipe_id:String,pub recipe_digest:String}
@@ -23,13 +26,16 @@ impl RecipeSelector{
 }
 impl Recipe{
  fn request(&self,id:&str)->Result<ToolRequest>{
-  if self.schema_version!=1||!valid_id(&self.recipe_id){return Err(Error::InvalidRequest)}
+  if self.schema_version!=1||self.native_fs.is_some()||!valid_id(&self.recipe_id){return Err(Error::InvalidRequest)}
   let r=ToolRequest{id:id.into(),profile_digest:self.profile_digest.clone(),tool:self.tool.clone(),args:self.argv.clone(),cwd:self.cwd.clone(),timeout_seconds:self.timeout_seconds};
   r.fingerprint()?;Ok(r)
  }
  fn digest(&self)->Result<String>{
-  self.request("recipe-template-check")?;
-  let mut h=Sha256::new();h.update(b"owner-installed-recipe-v1\n");
+  let mut h=Sha256::new();
+  if let Some(n)=&self.native_fs{
+   if self.schema_version!=3||!valid_id(&self.recipe_id)||!digest_ok(&self.profile_digest)||!digest_ok(&n.native_policy_sha256)||!n.action.valid()||self.tool!="native-fs"||!self.argv.is_empty()||self.cwd!="."||self.timeout_seconds!=10{return Err(Error::InvalidRequest)}
+   h.update(b"owner-native-fs-selector-v1\n");
+  }else{self.request("recipe-template-check")?;h.update(b"owner-installed-recipe-v1\n");}
   h.update(serde_json::to_vec(self).map_err(|_|Error::InvalidRequest)?);Ok(format!("{:x}",h.finalize()))
  }
 }
@@ -42,6 +48,9 @@ pub struct OwnerRecipe{path:PathBuf,initial:Recipe,digest:String}
 #[derive(Clone,Debug,Serialize,Eq,PartialEq)]
 pub struct ScopedRecipeBinding{request_id:String,recipe_digest:String,scope_digest:String,grant_id:String}
 impl ScopedRecipeBinding{pub fn scope_digest(&self)->&str{&self.scope_digest}pub fn grant_id(&self)->&str{&self.grant_id}}
+pub(crate) fn native_selector_digest(recipe_id:&str,profile:&str,native:NativeSelector)->Result<String>{
+ Recipe{schema_version:3,recipe_id:recipe_id.into(),profile_digest:profile.into(),tool:"native-fs".into(),argv:vec![],cwd:".".into(),timeout_seconds:10,native_fs:Some(native)}.digest()
+}
 impl OwnerRecipe{
  pub fn load_private(path:&Path)->Result<Self>{
   let bytes=runtime_profile::read_owner_recipe(path)?;
@@ -57,6 +66,13 @@ impl OwnerRecipe{
   let live=Self::load_private(&self.path)?;
   if live.initial!=self.initial||live.digest!=self.digest||s.recipe_id!=self.initial.recipe_id||s.recipe_digest!=self.digest{return Err(Error::GrantMismatch)}
   self.initial.request(&s.id)
+ }
+ /// A dedicated native selector has no installed ToolRequest. Scope and
+ /// action are owner-local data; normal recipe execution rejects it.
+ pub(crate) fn native_selector(&self,s:&RecipeSelector)->Result<Option<NativeSelector>>{
+  let live=Self::load_private(&self.path)?;
+  if live.initial!=self.initial||live.digest!=self.digest||self.selector(&s.id)?!=*s{return Err(Error::GrantMismatch)}
+  Ok(self.initial.native_fs.clone())
  }
  /// Owner-local explicit review of this request+recipe only. The existing
  /// runtime journal persists domain-separated recipe grants and claims once.
@@ -249,6 +265,37 @@ impl RegisteredRegistry{
 
  /// Existing registry rule plus the exact installed reviewed Git executable.
  /// The caller must independently verify additive candidate registry scope.
+ /// Exact native typed selector scope candidate; no changes to existing
+ /// registry or profile; no new roots, no arbitrary remote action parameters.
+ pub fn verify_additive_native_selectors(&self,candidate:&Self,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<Vec<String>>{
+  self.exact_live(routes,policy)?;candidate.exact_live(routes,policy)?;
+  if candidate.file.expires_at>self.file.expires_at||candidate.file.rules.len()!=self.file.rules.len()+3||candidate.digest==self.digest{return Err(Error::GrantMismatch)}
+  for previous in &self.file.rules{previous.load_recipe()?;if !candidate.file.rules.contains(previous){return Err(Error::GrantMismatch)}}
+  let added=candidate.file.rules.iter().filter(|r|!self.file.rules.contains(r)).collect::<Vec<_>>();
+  let mut policy_sha=None;let mut ids=Vec::new();
+  for (id,operation) in [("native-fs-read-fixture",crate::production_native_fs::wire::Operation::NativeRead),("native-fs-list-fixture",crate::production_native_fs::wire::Operation::NativeList),("native-fs-create-fixture",crate::production_native_fs::wire::Operation::NativeCreateNew)]{
+   let rule=added.iter().find(|r|r.recipe_id==id).ok_or(Error::GrantMismatch)?;
+   let recipe=rule.load_recipe()?;let native=recipe.initial.native_fs.as_ref().ok_or(Error::GrantMismatch)?;
+   if rule.provider!="chatgpt"||rule.root_alias!="fixture-root"||!rule.standing||native.action.operation()!=operation{return Err(Error::GrantMismatch)}
+   let prior=self.file.rules.iter().find(|r|r.provider==rule.provider&&r.root_alias==rule.root_alias&&r.profile_digest==rule.profile_digest).ok_or(Error::GrantMismatch)?;
+   prior.load_recipe()?;
+   if policy_sha.as_ref().is_some_and(|x|x!=&native.native_policy_sha256){return Err(Error::GrantMismatch)}policy_sha=Some(native.native_policy_sha256.clone());
+   policy.recipe_production_root(&rule.root_alias,&rule.profile_digest).map_err(|_|Error::GrantMismatch)?;
+   ids.push(id.into());
+  }
+  Ok(ids)
+ }
+ pub(crate) fn native_transport_enrollment(&self,id:&str,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,profile_parent:&Path,issuer:&crate::production_native_fs::NativeFsIssuer)->Result<RegisteredRule>{
+  self.exact_live(routes,policy)?;
+  if !matches!(id,"native-fs-read-fixture"|"native-fs-list-fixture"|"native-fs-create-fixture"){return Err(Error::GrantMismatch)}
+  let rule=self.file.rules.iter().find(|r|r.provider=="chatgpt"&&r.recipe_id==id&&r.root_alias=="fixture-root"&&r.standing).ok_or(Error::GrantMismatch)?;
+  let recipe=rule.load_recipe()?;let native=recipe.initial.native_fs.as_ref().ok_or(Error::GrantMismatch)?;
+  let runner=ProfileRunner::open(&profile_parent.join("rust-runtime-chatgpt"),routes.doc_for(crate::protocol::Protocol::Chatgpt),&rule.profile_digest)?;
+  runner.reviewed_profile()?.verify_identities()?;
+  policy.recipe_production_root(&rule.root_alias,&rule.profile_digest).map_err(|_|Error::GrantMismatch)?;
+  issuer.verify_enrollment(&rule.root_alias,routes.route_digest(),policy.digest(),native).map_err(|_|Error::GrantMismatch)?;
+  Ok(rule.clone())
+ }
  pub(crate) fn https_generation_enrollment(&self,p:crate::protocol::Protocol,recipe_id:&str,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,profile_parent:&Path)->Result<RegisteredRule>{
   self.exact_live(routes,policy)?;
   if !matches!(recipe_id,"registered-git-version"|"coldwatch-git-head"|"coldwatch-git-status"|"coldwatch-spatial-tracked-files"){return Err(Error::GrantMismatch)}
@@ -404,7 +451,7 @@ mod tests{
   let repo=runner.workspace().join("repo");DirBuilder::new().mode(0o700).create(&repo).unwrap();
   // Synthetic setup only, no network or existing repository mutation.
   assert!(Command::new(git).env_clear().env("HOME",&root).env("PATH","/usr/bin:/bin").current_dir(&repo).args(["init","--quiet"]).status().unwrap().success());
-  let definition=Recipe{schema_version:1,recipe_id:"git-status-fixture".into(),profile_digest:runner.profile_digest().into(),tool:"git".into(),argv:vec!["--no-optional-locks".into(),"status".into(),"--porcelain=v1".into(),"--untracked-files=no".into()],cwd:"repo".into(),timeout_seconds:5};
+  let definition=Recipe{schema_version:1,recipe_id:"git-status-fixture".into(),profile_digest:runner.profile_digest().into(),tool:"git".into(),argv:vec!["--no-optional-locks".into(),"status".into(),"--porcelain=v1".into(),"--untracked-files=no".into()],cwd:"repo".into(),timeout_seconds:5,native_fs:None};
   let file=root.join("recipe.json");write(&file,&definition);
   let recipe=OwnerRecipe::load_private(&file).unwrap();
   let selector=recipe.selector("recipe-status-request-one").unwrap();
@@ -436,7 +483,7 @@ mod tests{
   let profile=RuntimeProfile::review_local("scoped-recipe-profile",&[review(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:review(git)}]).unwrap();
   let doc="synthetic-scoped-recipe-document";let runner_root=root.join("rust-runtime-scoped-recipe");
   let mut runner=ProfileRunner::create(&runner_root,doc,profile).unwrap();
-  let definition=Recipe{schema_version:1,recipe_id:"scoped-recipe-fixture".into(),profile_digest:runner.profile_digest().into(),tool:"git".into(),argv:vec!["--version".into()],cwd:".".into(),timeout_seconds:5};
+  let definition=Recipe{schema_version:1,recipe_id:"scoped-recipe-fixture".into(),profile_digest:runner.profile_digest().into(),tool:"git".into(),argv:vec!["--version".into()],cwd:".".into(),timeout_seconds:5,native_fs:None};
   let file=root.join("recipe.json");write(&file,&definition);
   let recipe=OwnerRecipe::load_private(&file).unwrap();
   let selector=recipe.selector("scoped-recipe-request-one").unwrap();
