@@ -115,9 +115,13 @@ pub(super) fn effective(ingress:&Ingress,anchor:&ParityPolicy,digest:&str,n:u64)
  t.commit().map_err(db)?;Ok(expiry)
 }
 fn create_grant(ingress:&Ingress,anchor:&ParityPolicy,digest:&str,routes:&Path,roots:&Path,hours:u64,n:u64)->R<Grant>{
- if !(1..=2160).contains(&hours)||n<anchor.issued_at||n>=anchor.expires_at{return Err(Error::Expired)}
+ if !(1..=2160).contains(&hours){return Err(Error::Expired)}
+ create_grant_until(ingress,anchor,digest,routes,roots,n.checked_add(hours*3600).ok_or(Error::Expired)?,n)
+}
+fn create_grant_until(ingress:&Ingress,anchor:&ParityPolicy,digest:&str,routes:&Path,roots:&Path,until:u64,n:u64)->R<Grant>{
+ if n<anchor.issued_at||n>=anchor.expires_at||until<=n||until-n>2160*3600{return Err(Error::Expired)}
  let key=ingress.server_key()?;let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|Error::Storage)?;
- let a=Authority{schema_version:1,anchor_digest:digest.into(),server_public_key:public_key(&key),route_digest:anchor.route_digest.clone(),root_policy_digest:anchor.root_policy_digest.clone(),routes_path:routes.into(),roots_path:roots.into(),routes_sha:sha(&private_config(routes)?),roots_sha:sha(&private_config(roots)?),authorized_at:n,standing_expires_at:n.checked_add(hours*3600).ok_or(Error::Expired)?,lease_seconds:LEASE,nonce:hex(&nonce)};
+ let a=Authority{schema_version:1,anchor_digest:digest.into(),server_public_key:public_key(&key),route_digest:anchor.route_digest.clone(),root_policy_digest:anchor.root_policy_digest.clone(),routes_path:routes.into(),roots_path:roots.into(),routes_sha:sha(&private_config(routes)?),roots_sha:sha(&private_config(roots)?),authorized_at:n,standing_expires_at:until,lease_seconds:LEASE,nonce:hex(&nonce)};
  let certificate=sign_cert(&a,&key)?;let g=Grant{authority:a,certificate};verify_grant(ingress,anchor,digest,&g,true)?;Ok(g)
 }
 fn install(ingress:&Ingress,anchor:&ParityPolicy,digest:&str,g:&Grant,n:u64)->R<()>{
@@ -140,6 +144,16 @@ fn install(ingress:&Ingress,anchor:&ParityPolicy,digest:&str,g:&Grant,n:u64)->R<
  tx.execute("INSERT INTO transport_renewal VALUES(1,?1,?2,?3,1,?2,0,?4)",params![h,n,expiry,signature]).map_err(db)?;
  tx.commit().map_err(db)?;Ok(())
 }
+
+ /// Internal fresh generation renewal. The owner-local generation release
+ /// checker has already approved the exact absolute upper horizon.
+ pub(super) fn install_generation_renewal(ingress:&Ingress,routes:&Path,roots:&Path,until:u64)->R<serde_json::Value>{
+  let(anchor,digest)=ingress.parity_anchor()?;let n=now()?;
+  if marker(ingress)?.is_some()||anchor.registered_only.is_none(){return Err(Error::Scope)}
+  let g=create_grant_until(ingress,&anchor,&digest,routes,roots,until,n)?;
+  install(ingress,&anchor,&digest,&g,n)?;
+  ingress.transport_renewal_status()
+ }
 fn status_value(g:&Grant,r:&LeaseRow,n:u64)->serde_json::Value{
  serde_json::json!({"enabled":!r.revoked&&n<r.expires&&n<g.authority.standing_expires_at,"revoked":r.revoked,"lease_expires_at":r.expires,"lease_generation":r.generation,"standing_expires_at":g.authority.standing_expires_at,"standing_issued_at":g.authority.authorized_at,"transport_scope_digest":g.authority.anchor_digest,"server_public_key":g.authority.server_public_key,"transport_renewal":g.certificate})
 }
