@@ -90,9 +90,7 @@ fn scope_plans(a:&[String],with_capabilities:bool)->Result<(),String>{
  let mut mappings=vec![];let mut plans=vec![];let mut tool_aliases=vec![];
  for (alias,prefixes) in aliases{
   let (logical,dev,ino,profiles)=roots.owner_scope_root_metadata(alias).map_err(|_|format!("Expected enrolled alias {alias} unavailable"))?;
-  let physical=backing.join(logical.strip_prefix("/").map_err(|_|"Root path refused")?);
-  let native=fs::symlink_metadata(&physical).map_err(|_|format!("Backing path unavailable for {alias}"))?;
-  if physical.canonicalize().map_err(|_|"Backing canonical path unavailable")?!=physical||!native.is_dir()||native.dev()!=dev||native.ino()!=ino{return Err(format!("Cross-ABI root identity mismatch for {alias}"))}
+  let physical=exact_backing_path(&logical,backing,dev,ino).map_err(|_|format!("Cross-ABI root identity mismatch for {alias}"))?;
   let mut selected=vec![];for prefix in prefixes{
    let local=logical.join(prefix);let translated=physical.join(prefix);
    if let(Ok(a),Ok(b))=(fs::symlink_metadata(&local),fs::symlink_metadata(&translated)){
@@ -166,6 +164,17 @@ fn scope_plans(a:&[String],with_capabilities:bool)->Result<(),String>{
  println!("OWNER_CAPABILITY_PLAN_STAGED; no grants or execution until owner review");Ok(())
 }
 #[cfg(target_os="linux")]
+fn exact_backing_path(logical:&std::path::Path,backing:&std::path::Path,dev:u64,ino:u64)->Result<std::path::PathBuf,String>{
+ use std::{fs,path::PathBuf,os::unix::fs::MetadataExt};
+ // Default PRoot rootfs plus its established Termux /tmp bind only. No
+ // directory scanning, fallback to arbitrary filesystem root or symlink.
+ let mut candidates=vec![backing.join(logical.strip_prefix("/").map_err(|_|"Logical root refused")?)];
+ if let Ok(suffix)=logical.strip_prefix("/tmp"){candidates.push(PathBuf::from("/data/data/com.termux/files/usr/tmp").join(suffix));}
+ candidates.dedup();
+ for p in candidates{if let Ok(m)=fs::symlink_metadata(&p){if m.is_dir()&&m.dev()==dev&&m.ino()==ino&&p.canonicalize().ok().as_deref()==Some(p.as_path()){return Ok(p)}}}
+ Err("No exact native backing path matches enrolled root identity".into())
+}
+#[cfg(target_os="linux")]
 fn fixture_location(a:&[String])->Result<(),String>{
  use eclipse_bridge_rust_experiment::production_review::{LocalReviewRoutes,RootPolicy};
  use std::{fs,path::Path,os::unix::fs::MetadataExt};
@@ -174,9 +183,20 @@ fn fixture_location(a:&[String])->Result<(),String>{
  let roots=RootPolicy::load_private(Path::new(&a[2])).map_err(|_|"Candidate roots unavailable")?;
  let backing=Path::new(&a[3]);if backing!=Path::new("/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian")||backing.canonicalize().map_err(|_|"Backing root unavailable")?!=backing{return Err("Exact backing root refused".into())}
  let(path,dev,ino,_)=roots.owner_scope_root_metadata("fixture-root").map_err(|_|"Enrolled harmless fixture root unavailable")?;
- let physical=backing.join(path.strip_prefix("/").map_err(|_|"Fixture path refused")?);let m=fs::symlink_metadata(&physical).map_err(|_|"Native fixture root unavailable")?;
- if !m.is_dir()||physical.canonicalize().map_err(|_|"Fixture canonical path unavailable")?!=physical||m.dev()!=dev||m.ino()!=ino{return Err("Native fixture identity differs".into())}
+ let physical=exact_backing_path(&path,backing,dev,ino).map_err(|_|"Native fixture identity differs")?;
  println!("{}",serde_json::json!({"alias":"fixture-root","physical":physical,"dev":dev,"ino":ino,"staging_dir":"eclipse-native-fixture"}));Ok(())
+}
+#[cfg(all(target_os="linux",test))]
+mod backing_tests{
+ use super::*;use std::{fs,os::unix::{fs::{DirBuilderExt,MetadataExt,symlink}},path::Path};
+ #[test]fn exact_native_backing_requires_canonical_same_inode(){
+  let mut nonce=[0u8;12];getrandom::getrandom(&mut nonce).unwrap();let p=std::env::temp_dir().canonicalize().unwrap().join(format!("backing-plan-{}",nonce.iter().map(|b|format!("{b:02x}")).collect::<String>()));
+  fs::DirBuilder::new().mode(0o700).create(&p).unwrap();struct Clean(std::path::PathBuf);impl Drop for Clean{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _clean=Clean(p.clone());
+  fs::create_dir_all(p.join("root/project")).unwrap();let target=p.join("root/project");let m=fs::metadata(&target).unwrap();
+  assert_eq!(exact_backing_path(Path::new("/root/project"),&p,m.dev(),m.ino()).unwrap(),target);
+  assert!(exact_backing_path(Path::new("/root/project"),&p,m.dev(),m.ino()+1).is_err());
+  symlink(&target,p.join("root/other")).unwrap();assert!(exact_backing_path(Path::new("/root/other"),&p,m.dev(),m.ino()).is_err());
+ }
 }
 #[cfg(not(target_os="linux"))]fn run()->Result<(),String>{Err("Linux only".into())}
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
