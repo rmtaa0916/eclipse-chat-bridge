@@ -62,6 +62,49 @@ fn canonical_generation_launcher(c:&std::path::Path,b:&std::path::Path,w:&std::p
 }
 
 #[cfg(target_os="linux")]
+struct ProfileRefreshSelection{active_parent:std::path::PathBuf,receipt:serde_json::Value,receipt_sha256:String}
+#[cfg(target_os="linux")]
+fn select_profile_refresh(stage:&std::path::Path,prior_parent:&std::path::Path)->Result<Option<ProfileRefreshSelection>,String>{
+ use eclipse_bridge_rust_experiment::tunnel_discovery_state;use std::{fs,path::Path};use sha2::{Digest,Sha256};
+ let p=stage.join("profile-refresh-review.json");match fs::symlink_metadata(&p){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(_)=>return Err("Profile refresh receipt unavailable".into()),Ok(_)=>{}}
+ let bytes=tunnel_discovery_state::read_private(&p,128*1024).map_err(|_|"Owner profile refresh receipt unavailable")?;
+ let v:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|"Profile refresh receipt malformed")?;
+ let review=&v["review"];let active_parent=stage.join("rust-production-profiles-generation");
+ if serde_json::to_vec(&v).map_err(|_|"Profile receipt encoding refused")?!=bytes||v.as_object().is_none_or(|x|x.len()!=3)||review["schema_version"]!=1||review["prior_parent"]!=prior_parent.to_str().ok_or("Prior profile path invalid")?||review["candidate_parent"]!=active_parent.to_str().ok_or("Candidate profile path invalid")?||review["old_grants_reused"]!=false||review["candidate_only"]!=true||!generation_safe_path(&active_parent)||tunnel_discovery_state::private_dir(&active_parent).is_err(){return Err("Exact owner-reviewed fresh profile parent refused".into())}
+ let raw=serde_json::to_vec(review).map_err(|_|"Profile review encoding refused")?;
+ if v["review_sha256"]!=format!("{:x}",Sha256::digest(&raw)){return Err("Owner profile review digest differs".into())}
+ Ok(Some(ProfileRefreshSelection{active_parent,receipt:v,receipt_sha256:format!("{:x}",Sha256::digest(&bytes))}))
+}
+#[cfg(target_os="linux")]
+fn profile_generation_launcher(plan:&[u8],profile:Option<&ProfileRefreshSelection>)->Result<Vec<u8>,String>{
+ let Some(p)=profile else{return Ok(plan.to_vec())};let text=std::str::from_utf8(plan).map_err(|_|"Generation launcher text refused")?;
+ let needle="\"$C/rust-production-profiles-main\" -";if text.matches(needle).count()!=2{return Err("Exact active profile launcher selectors unavailable".into())}
+ Ok(text.replace(needle,&format!("\"{}\" -",p.active_parent.display())).into_bytes())
+}
+#[cfg(target_os="linux")]
+fn verify_profile_refresh(selection:&ProfileRefreshSelection,prior_parent:&std::path::Path,routes:&eclipse_bridge_rust_experiment::production_review::LocalReviewRoutes,old_policy:&eclipse_bridge_rust_experiment::production_review::RootPolicy,candidate_policy:&eclipse_bridge_rust_experiment::production_review::RootPolicy,prior:&eclipse_bridge_rust_experiment::installed_recipes::RegisteredRegistry,candidate:&eclipse_bridge_rust_experiment::installed_recipes::RegisteredRegistry,old_registry_path:&std::path::Path,candidate_registry_path:&std::path::Path)->Result<(),String>{
+ use eclipse_bridge_rust_experiment::{runtime_profile::{RuntimeProfile,ProfileRunner},protocol::Protocol,tunnel_discovery_state};use serde_json::{Value,json};use std::collections::BTreeMap;
+ let r=&selection.receipt["review"];if r["prior_root_policy"]!=old_policy.digest()||r["prior_registry"]!=prior.digest(){return Err("Prior profile receipt not bound to exact roots and registry".into())}
+ prior.verify_coldwatch_successor_profile_refresh(candidate,routes,old_policy,candidate_policy).map_err(|e|format!("Structural same-tool refresh refused: {e:?}"))?;
+ let old:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(old_registry_path,128*1024).map_err(|_|"Old registry unavailable")?).map_err(|_|"Old registry malformed")?;
+ let new:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(candidate_registry_path,128*1024).map_err(|_|"New registry unavailable")?).map_err(|_|"New registry malformed")?;
+ if old["expires_at"]!=new["expires_at"]||r["expiry_unchanged"]!=old["expires_at"]{return Err("Profile rotation cannot change prior expiry".into())}
+ let mut reports=vec![];let mut map=BTreeMap::new();
+ for(name,p)in [("chatgpt",Protocol::Chatgpt),("gemini",Protocol::Gemini)]{
+  let old_root=prior_parent.join(format!("rust-runtime-{name}"));let new_root=selection.active_parent.join(format!("rust-runtime-{name}"));
+  let(_,report)=RuntimeProfile::prepare_exact_gemini_refresh(&old_root,routes.doc_for(p)).map_err(|e|format!("Exact original {name} profile refresh drift: {e:?}"))?;
+  let od=report["prior_profile_digest"].as_str().ok_or("Old profile digest missing")?;let nd=report["candidate_profile_digest"].as_str().ok_or("Fresh profile digest missing")?;
+  let bind=|v:&Value,d:&str|v["rules"].as_array().is_some_and(|rules|rules.iter().filter(|r|r["provider"]==name&&r["recipe_id"]=="registered-git-version"&&r["profile_digest"]==d).count()==1);
+  if !bind(&old,od)||!bind(&new,nd)||map.insert(od.to_owned(),nd.to_owned()).is_some_and(|existing|existing!=nd){return Err("Exact provider profile mapping differs from retained recipe".into())}
+  let fresh=ProfileRunner::open(&new_root,routes.doc_for(p),nd).map_err(|e|format!("Fresh {name} profile pin refused: {e:?}"))?;
+  fresh.verify_empty_generation_profile().map_err(|e|format!("Fresh profile journal is not empty: {e:?}"))?;
+  fresh.verify_reviewed_tool_hash("git").map_err(|e|format!("Fresh Git pin refused: {e:?}"))?;if name=="chatgpt"{fresh.verify_reviewed_tool_hash("node").map_err(|e|format!("Fresh Node pin refused: {e:?}"))?;}
+  reports.push(json!({"provider":name,"review":report}));
+ }
+ if r["profiles"]!=json!(reports)||selection.receipt["profile_digest_map"]!=json!(map){return Err("Exact owner-reviewed profile report/map changed".into())}
+ Ok(())
+}
+#[cfg(target_os="linux")]
 #[derive(serde::Deserialize,serde::Serialize,Clone)]
 #[serde(deny_unknown_fields)]
 struct CapabilityGenerationInput{schema_version:u32,current_args:Vec<String>,native_policy_path:String,native_policy_sha256:String,native_issuer_key_path:String,capability_policy_path:String,capability_policy_sha256:String}
@@ -92,7 +135,7 @@ fn render_coldwatch_generation_template(a:&[String])->Result<(),String>{
  let root=Path::new(&a[1]);let routes=Path::new(&a[2]);let history=Path::new(&a[3]);let epoch=&a[4];let policy=Path::new(&a[5]);let registry=Path::new(&a[6]);let old=Path::new(&a[7]);let new=Path::new(&a[8]);let stage=Path::new(&a[9]);let binary=Path::new(&a[10]);
  let c=routes.parent().ok_or("Routes parent unavailable")?;let m=fs::symlink_metadata(stage).map_err(|_|"Private stage missing")?;
  if !generation_safe_path(stage)||stage.canonicalize().map_err(|_|"Stage canonical path unavailable")?!=stage||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700||routes!=c.join("routes.json")||policy!=stage.join("roots.candidate.json")||registry!=stage.join("registered-recipes.unapproved-candidate.json")||new.parent()!=old.parent()||new==old||!new.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-")){return Err("Exact staged launcher inputs refused".into())}
- let bytes=canonical_generation_launcher(c,binary,root,history,epoch,policy,registry,new,old)?;let bytes=if matches!(a[0].as_str(),"render-capability-generation-template"|"render-initial-capability-generation-template"){let n=CapabilityGenerationInput::load(stage)?;if n.current_args.is_empty()!=(a[0]=="render-initial-capability-generation-template"){return Err("Generation template predecessor mismatch".into())}n.launcher(&bytes)?}else{bytes};
+ let bytes=canonical_generation_launcher(c,binary,root,history,epoch,policy,registry,new,old)?;let profile=select_profile_refresh(stage,&c.join("rust-production-profiles-main"))?;let bytes=profile_generation_launcher(&bytes,profile.as_ref())?;let bytes=if matches!(a[0].as_str(),"render-capability-generation-template"|"render-initial-capability-generation-template"){let n=CapabilityGenerationInput::load(stage)?;if n.current_args.is_empty()!=(a[0]=="render-initial-capability-generation-template"){return Err("Generation template predecessor mismatch".into())}n.launcher(&bytes)?}else{bytes};
  let p=stage.join("bridge-launch.generation-plan.sh");let mut out=OpenOptions::new().write(true).create_new(true).mode(0o700).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&p).map_err(|_|"Existing launcher candidate retained")?;out.write_all(&bytes).and_then(|_|out.sync_all()).map_err(|_|"Stage launcher write refused")?;File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Stage launcher sync refused")?;
  println!("COLDWATCH_GENERATION_TEMPLATE_PREPARED {:x}\nCandidate only; no launcher or worker changed.",Sha256::digest(&bytes));Ok(())
 }
@@ -130,6 +173,18 @@ fn publish_activation_commit(temp:&std::path::Path,final_path:&std::path::Path,e
 mod generation_preview_tests{
  use super::*;
 
+ #[test]fn profile_refresh_launcher_changes_only_the_active_profile_parent(){
+  use std::path::Path;
+  let root=Path::new("/root/owner");let bin=root.join("production_bridge_visual");
+  let plan=canonical_generation_launcher(root,&bin,root,root,"epoch",root,root,root,root).unwrap();
+  let fresh=ProfileRefreshSelection{active_parent:root.join("stage/rust-production-profiles-generation"),receipt:serde_json::Value::Null,receipt_sha256:"a".repeat(64)};
+  let output=profile_generation_launcher(&plan,Some(&fresh)).unwrap();let text=std::str::from_utf8(&output).unwrap();
+  assert_eq!(text.matches("\"/root/owner/stage/rust-production-profiles-generation\" -").count(),2);
+  assert_eq!(text.matches("\"$C/rust-production-profiles-main/registered-recipes.json\"").count(),2);
+  assert!(!text.contains("\"$C/rust-production-profiles-main\" -"));
+  assert_eq!(profile_generation_launcher(&plan,None).unwrap(),plan);
+  assert!(profile_generation_launcher(b"missing selectors",Some(&fresh)).is_err());
+ }
  #[test]fn six_successor_spatial_checkpoint_bindings_mandatory(){
   let stage=std::path::Path::new("/root/private/stage");
   let mut recipes=vec![serde_json::json!({"recipe_id":"capture-head"}),serde_json::json!({"recipe_id":"capture-status"})];
@@ -190,6 +245,20 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let old_registry_path=Path::new(&a[10]);let prior=RegisteredRegistry::load(old_registry_path,routes,old_policy).map_err(|e|format!("Prior registry refused: {e:?}"))?;
  let candidate_policy=RootPolicy::load_private(candidate_policy_path).map_err(|e|format!("Candidate roots refused: {e:?}"))?;
  let candidate=RegisteredRegistry::load(candidate_registry_path,routes,&candidate_policy).map_err(|e|format!("Candidate registry refused: {e:?}"))?;
+ let profile_refresh=select_profile_refresh(stage,Path::new(&a[9]))?;
+ if let Some(p)=&profile_refresh{if chain_cap{return Err("Profile refresh belongs to first owner generation only".into())}verify_profile_refresh(p,Path::new(&a[9]),routes,old_policy,&candidate_policy,&prior,&candidate,old_registry_path,candidate_registry_path)?;}
+ let active_profile_parent=profile_refresh.as_ref().map(|p|p.active_parent.as_path()).unwrap_or(Path::new(&a[9]));
+ let recheck_profile=||->Result<(),String>{
+  let current=select_profile_refresh(stage,Path::new(&a[9]))?;
+  match (&profile_refresh,current){(Some(p),Some(q))if p.receipt_sha256==q.receipt_sha256=>verify_profile_refresh(&q,Path::new(&a[9]),routes,old_policy,&candidate_policy,&prior,&candidate,old_registry_path,candidate_registry_path),(None,None)=>Ok(()),_=>Err("Owner profile refresh receipt changed".into())}
+ };
+ if profile_refresh.is_none()&&!chain_cap{
+  let old:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(old_registry_path,128*1024).map_err(|_|"Prior registry unavailable")?).map_err(|_|"Prior registry malformed")?;
+  let next:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(candidate_registry_path,128*1024).map_err(|_|"Candidate registry unavailable")?).map_err(|_|"Candidate registry malformed")?;
+  let rules=next["rules"].as_array().ok_or("Candidate registry rules missing")?;
+  if !old["rules"].as_array().ok_or("Old registry rules missing")?.iter().all(|r|rules.contains(r)){return Err("Changed profile rules require exact owner refresh receipt".into())}
+ }
+
  let prior_ingress=Ingress::open(Path::new(&a[13]),routes,old_policy).map_err(|e|format!("Prior ingress refused: {e:?}"))?;
  let new_ingress=Path::new(&a[14]);if !generation_safe_path(new_ingress)||new_ingress==Path::new(&a[13])||new_ingress.parent()!=Path::new(&a[13]).parent()||!new_ingress.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-"))||(!is_commit&&!matches!(fs::symlink_metadata(new_ingress),Err(e) if e.kind()==io::ErrorKind::NotFound)){return Err("New ingress must be distinct and unused before approval".into())}
 
@@ -198,6 +267,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let plan_text=std::str::from_utf8(&plan).map_err(|_|"Launcher plan not UTF8")?;
  let candidate_binary=std::path::PathBuf::from(plan_text.lines().find_map(|l|l.strip_prefix("B=")).ok_or("Candidate binary missing in exact template")?);
  let canonical=canonical_generation_launcher(cut,&candidate_binary,Path::new(&a[1]),Path::new(&a[4]),&a[6],candidate_policy_path,candidate_registry_path,new_ingress,Path::new(&a[13]))?;
+ let canonical=profile_generation_launcher(&canonical,profile_refresh.as_ref())?;
  let canonical=if let Some(n)=&native_input{n.launcher(&canonical)?}else{canonical};
  if canonical!=plan{return Err("Launcher template differs from exact fixed generation entry point".into())}
  let candidate_binary_sha=binary_hash(&candidate_binary)?;if !hex(&a[22],64)||candidate_binary_sha!=a[22]{return Err("Candidate binary does not match verified installer artifact".into())}
@@ -241,12 +311,14 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let old_review_path=stage.join("generation-review.unapproved.json");
  let prior_review_raw=if is_preview{Vec::new()}else{tunnel_discovery_state::read_private(&old_review_path,256*1024).map_err(|_|"Generation review unavailable")?};
  let prior_review:Value=if is_preview{Value::Null}else{serde_json::from_slice(&prior_review_raw).map_err(|_|"Generation review JSON refused")?};
- let transport=if let Some((issuer,capabilities))=native_context.as_ref().filter(|_|first_cap){if is_preview{prior_ingress.preview_initial_capability_generation(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration,capabilities,issuer).map_err(|e|format!("Initial capability scope preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_initial_capability_generation(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,capabilities,issuer,&v).map_err(|e|format!("Recorded initial capability preview changed: {e:?}"))?;}v}}else if let Some((issuer,capabilities))=&native_context{if is_preview{prior_ingress.preview_capability_scope(&prior,capabilities,issuer).map_err(|e|format!("Native capability preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_capability_scope_preview(&prior,capabilities,issuer,&v).map_err(|e|format!("Recorded native scope preview changed: {e:?}"))?;}v}}else if is_preview{prior_ingress.preview_registered_generation(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration).map_err(|e|format!("Signed scope generation preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_registered_generation_preview(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,&v).map_err(|e|format!("Recorded scope preview changed: {e:?}"))?;}v};
+ let transport=if let Some((issuer,capabilities))=native_context.as_ref().filter(|_|first_cap){if is_preview{prior_ingress.preview_initial_capability_generation(&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration,capabilities,issuer).map_err(|e|format!("Initial capability scope preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_initial_capability_generation(&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,capabilities,issuer,&v).map_err(|e|format!("Recorded initial capability preview changed: {e:?}"))?;}v}}else if let Some((issuer,capabilities))=&native_context{if is_preview{prior_ingress.preview_capability_scope(&prior,capabilities,issuer).map_err(|e|format!("Native capability preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_capability_scope_preview(&prior,capabilities,issuer,&v).map_err(|e|format!("Recorded native scope preview changed: {e:?}"))?;}v}}else if is_preview{prior_ingress.preview_registered_generation(&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration).map_err(|e|format!("Signed scope generation preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_registered_generation_preview(&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,&v).map_err(|e|format!("Recorded scope preview changed: {e:?}"))?;}v};
 
  let final_plan=render_generation_plan(&plan,&manifest_path,&manifest_sha)?;let final_plan_path=stage.join("bridge-launch.generation-final.sh");if is_preview{create(&final_plan_path,&final_plan,0o700)?;}else if owned_script(&final_plan_path)?!=final_plan{return Err("Final launcher plan changed".into())}
  let candidate_summary=tunnel_discovery_state::read_private(&stage.join("candidate-review.json"),128*1024).map_err(|_|"Candidate summary unavailable")?;
  let candidate_measured=serde_json::from_slice::<serde_json::Value>(&candidate_summary).map_err(|_|"Candidate summary invalid")?;
+ if let Some(p)=&profile_refresh{if candidate_measured["profile_refresh"]!=p.receipt{return Err("Candidate summary omits exact profile refresh receipt".into())}}else if !candidate_measured["profile_refresh"].is_null(){return Err("Unbound profile refresh summary refused".into())}
  let mut review=json!({"schema_version":1,"candidate_only":true,"source_commit":a[20],"candidate_binary_path":candidate_binary,"candidate_binary_sha256":candidate_binary_sha,"previous_policy_digest":old_policy.digest(),"candidate_policy_digest":candidate_policy.digest(),"previous_registry_digest":prior.digest(),"candidate_registry_digest":candidate.digest(),"manifest_sha256":manifest_sha,"manifest_path":manifest_path,"old_launcher_sha256":hash(&prior_launcher),"new_launcher_sha256":hash(&final_plan),"launcher_plan_path":final_plan_path,"active_launcher":active_launcher,"new_ingress_root":new_ingress,"transport":transport,"candidate":candidate_measured,"activation_requires_v3_rebind":true});
+ if let Some(p)=&profile_refresh{review["profile_refresh_receipt_sha256"]=json!(p.receipt_sha256);review["active_profile_parent"]=json!(p.active_parent);review["profile_refresh_review"]=p.receipt.clone();}
  if let Some(chain_sha)=&archive_chain_sha{review["archive_chain_sha256"]=json!(chain_sha);}if let Some(n)=&native_input{review["native_generation_input"]=json!(n);}
  let rb=serde_json::to_vec(&review).map_err(|_|"Generation review encoding refused")?;
  if is_preview{create(&old_review_path,&rb,0o600)?;}else if rb!=prior_review_raw{return Err("Prior review does not match current verified generation".into())}File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Generation draft sync refused")?;
@@ -336,7 +408,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let original_registry:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(old_registry_path,128*1024).map_err(|_|"Original registry unavailable")?).map_err(|_|"Original registry malformed")?;
  let staged_registry:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(candidate_registry_path,128*1024).map_err(|_|"Staged registry unavailable")?).map_err(|_|"Staged registry malformed")?;
  let original_rules=original_registry["rules"].as_array().ok_or("Original rules unavailable")?;
- let mut exact_added_recipes=Vec::new();for rule in staged_registry["rules"].as_array().ok_or("Staged rules unavailable")?.iter().filter(|r|!original_rules.contains(r)){
+ let mut exact_added_recipes=Vec::new();for rule in staged_registry["rules"].as_array().ok_or("Staged rules unavailable")?.iter().filter(|r|!original_rules.iter().any(|old|old["provider"]==r["provider"]&&old["recipe_id"]==r["recipe_id"])){
   let p=Path::new(rule["recipe_file"].as_str().ok_or("Added recipe file missing")?);if p.parent()!=Some(stage){return Err("Added recipe path outside stage".into())}
   let checked=eclipse_bridge_rust_experiment::installed_recipes::OwnerRecipe::load_private(p).map_err(|e|format!("Exact added recipe unavailable: {e:?}"))?;
   if rule["recipe_digest"]!=checked.digest()||!matches!(rule["root_alias"].as_str(),Some("coldwatch"|"coldwatch-capture"|"coldwatch-spatial")){return Err("Added recipe rule binding changed".into())}
@@ -355,6 +427,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
   Ok(())
  };
  let mut activation_review=json!({"schema_version":1,"generation_review":review,"generation_review_sha256":hash(&rb),"exact_added_recipes":exact_added_recipes,"v3_plan":v3_plan,"v3_plan_sha256":v3_plan_sha});
+ if let Some(p)=&profile_refresh{activation_review["profile_refresh_receipt_sha256"]=json!(p.receipt_sha256);activation_review["active_profile_parent"]=json!(p.active_parent);activation_review["profile_refresh_review"]=p.receipt.clone();}
  if let Some(chain_sha)=&archive_chain_sha{activation_review["archive_chain_sha256"]=json!(chain_sha);}if let Some(n)=&native_input{activation_review["capability_scope_preview"]=transport.clone();activation_review["capability_policy_sha256"]=json!(n.capability_policy_sha256);let cp=tunnel_discovery_state::read_private(Path::new(&n.capability_policy_path),128*1024).map_err(|_|"Exact owner capability policy unavailable")?;if hash(&cp)!=n.capability_policy_sha256{return Err("Capability file digest changed".into())}activation_review["exact_capability_policy"]=serde_json::from_slice(&cp).map_err(|_|"Capability policy review malformed")?;}
  if let Some(native_binding)=&native_binding_review{activation_review["native_adapter_binding"]=native_binding.clone();}
  if let Some(native_ui)=&native_ui_review{activation_review["native_ui"]=native_ui.clone();}
@@ -368,7 +441,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
   create(&ar_path,&ar,0o600)?;
   println!("Review exact candidate scope below. All listed recipes and any reusable native capability scope require owner approval. Prior expiry, authorizations, history and both existing transports retained. No arbitrary shell grants. Exact managed launcher, V3 plan, new signed scope and manifest are bound below. Successful deterministic guarded activation will switch both existing entry points; any incomplete transition remains blocked.\n{}",serde_json::to_string_pretty(&activation_review).map_err(|_|"Combined review display refused")?);
   if !owner_confirm(&format!("ACTIVATE COLDWATCH GENERATION {review_sha}"))?{return Err("Cancelled; no activation authority or ingress created".into())}
-  guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;
+  guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;recheck_profile()?;
   if hash(&owned_script(active_launcher)?)!=a[19]||binary_hash(&candidate_binary)?!=candidate_binary_sha||hash(&tunnel_discovery_state::read_private(v3_plan_path,128*1024).map_err(|_|"V3 plan unavailable")?)!=v3_plan_sha{return Err("Reviewed artifacts changed; no activation".into())}
   if let Some(selected)=&old_selection{production_controller::verify_generation_drained_release(paths,routes,scope,history,selected)}else{production_controller::verify_drained_release(paths,routes,scope,history,old_policy,false)}.map_err(|e|format!("Old state changed after review: {e:?}"))?;
   let approved_at=unix_now().map_err(|_|"Clock unavailable")?;let expires_at=approved_at.saturating_add(300).min(transport["scope"]["expires_at"].as_u64().ok_or("Scope expiry unavailable")?);
@@ -376,7 +449,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
   let body=json!({"schema_version":1,"review_sha256":review_sha,"generation_manifest_sha256":manifest_sha,"prior_scope_digest":old_scope,"new_scope_digest":new_scope,"server_public_key":server,"v3_plan_sha256":v3_plan_sha,"launcher_sha256":hash(&final_plan),"candidate_binary_sha256":candidate_binary_sha,"candidate_source_sha":a[20],"approved_at":approved_at,"expires_at":expires_at});
   let approval=prior_ingress.sign_generation_owner_review(&body).map_err(|e|format!("Signed owner review refused: {e:?}"))?;
   let approval_raw=serde_json::to_vec(&approval).map_err(|_|"Signed approval encoding refused")?;create(&approval_path,&approval_raw,0o600)?;
-  let setup=if let Some((issuer,capabilities))=native_context.as_ref().filter(|_|first_cap){prior_ingress.materialize_initial_capability_generation(new_ingress,&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,capabilities,issuer,&transport,&activation_review,&approval)}else if let (Some((issuer,capabilities)),Some(chain_sha))=(&native_context,&archive_chain_sha){prior_ingress.materialize_capability_scope_generation(new_ingress,&candidate,capabilities,issuer,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}else{prior_ingress.materialize_registered_generation(new_ingress,&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,&transport)}.map_err(|e|format!("Generation ingress materialization refused: {e:?}"))?;
+  let setup=if let Some((issuer,capabilities))=native_context.as_ref().filter(|_|first_cap){prior_ingress.materialize_initial_capability_generation(new_ingress,&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,capabilities,issuer,&transport,&activation_review,&approval)}else if let (Some((issuer,capabilities)),Some(chain_sha))=(&native_context,&archive_chain_sha){prior_ingress.materialize_capability_scope_generation(new_ingress,&candidate,capabilities,issuer,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}else{prior_ingress.materialize_registered_generation(new_ingress,&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,&transport)}.map_err(|e|format!("Generation ingress materialization refused: {e:?}"))?;
   eclipse_bridge_rust_experiment::https_ingress::verify_generation_rebind(&prior_ingress.registered_only_public_setup().map_err(|_|"Prior setup refused")?,&setup,&manifest_sha).map_err(|e|format!("Signed generation descriptor refused: {e:?}"))?;
   eclipse_bridge_rust_experiment::managed_transport::materialize_generation_autostart(Path::new(&a[13]),new_ingress,routes,old_policy,&candidate_policy,&manifest_sha,&candidate)?;
   let setup_raw=serde_json::to_vec(&setup).map_err(|_|"Generation setup encoding refused")?;create(&stage.join("generation-public-setup.json"),&setup_raw,0o600)?;
@@ -422,7 +495,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let backup=stage.join("bridge-launch.prior.sh");create(&backup,&prior_launcher,0o700)?;
  let candidate_tmp=cut.join("bridge-launch.generation.pending");create(&candidate_tmp,&final_plan,0o700)?;
  let commit_tmp=stage.join("activation-commit.pending.json");create(&commit_tmp,&commit_raw,0o600)?;
- guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;
+ guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;native_locks_unchanged()?;recheck_profile()?;
  for (p,expected) in [(v3_plan_path,&v3_plan_raw),(receipt_path,&receipt_raw),(pending_path,&pending_raw),(&native_plan_path,&native_plan_raw),(Path::new(field("new_setup_path")?),&new_setup_raw),(Path::new(field("new_marker_path")?),&new_marker_raw),(Path::new(field("new_config_path")?),&new_config_raw),(&new_ingress.join("generation-public-setup.json"),&ingress_setup_raw)]{
   if tunnel_discovery_state::read_private(p,256*1024).map_err(|_|"Final staged artifact unavailable")?!=*expected{return Err("Final staged artifact changed; no launcher swap".into())}
  }
