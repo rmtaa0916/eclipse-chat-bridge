@@ -15,6 +15,7 @@ fn run()->Result<(),String>{
     if drain {
         let report=adapter.drain_once().map_err(|e|format!("native spool refused or held: {e:?}"))?;
         println!("{}",serde_json::to_string(&report).map_err(|_|"spool report failed")?);
+        if report.held>0||report.ack_held>0{return Err("native spool has held work; no execution replay".into())}
         return Ok(());
     }
     let mut raw=Vec::new();
