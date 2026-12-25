@@ -1,0 +1,22 @@
+name: Guarded owner artifact repair CLI
+on:
+  push:
+    branches: [experiment/owner-artifact-repair-cli-20261225]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: |
+          cargo test --locked --bin generation_artifact_repair
+          cargo test --locked --lib artifact_repair
+          cargo check --locked --bin production_bridge_visual --bin generation_artifact_repair
