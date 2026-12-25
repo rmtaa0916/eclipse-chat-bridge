@@ -503,6 +503,23 @@
         "rust-experiment/src/bin/production_registered_enroll.rs",
         "rust-experiment/src/bin/production_bridge.rs"
       ]
+    },
+    {
+      "id": "evidence:registered-production-gates",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51693352152",
+      "result": "dc763a4 all six release lanes passed; 380 Rust library tests, zero failures, 4 ignored child helpers; 5353810 fuzz inputs without failure."
+    },
+    {
+      "id": "evidence:proot-owner-mode-root-cause",
+      "type": "evidence",
+      "url": "https://github.com/termux/proot/blob/master/src/extension/fake_id0/fake_id0.c#L2924-L3123",
+      "result": "Actual tablet 0500→0700 path/descriptor modes and ctime_ns mismatches; upstream fake_id0 temporarily chmods owner permissions. Use owner-private 0700 executable placement with strict full identity+SHA, no descriptor timestamp exceptions. Corrected installer 698c4af passed ARM64+x86 Linux CI 51695677588 and actual tablet installation."
+    },
+    {
+      "id": "evidence:registered-production-live",
+      "type": "evidence",
+      "result": "2026-12-25 08:48 PHT actual tablet live dc763a4; ChatGPT registered Git version completed exit 0 166ms and Gemini exit 0 10ms, both Git 2.47.3; prior V1 list_files returned expected entries in 1ms. Matching authenticated independent Docs receipts and ready dashboard with queues empty. Exact time-limited owner-enrolled Git recipe only; no claim of arbitrary execution/external exactly-once."
     }
   ],
   "edges": [
@@ -955,6 +972,21 @@
       "source": "component:registered-production-worker",
       "target": "component:docs",
       "type": "affects"
+    },
+    {
+      "source": "evidence:registered-production-gates",
+      "target": "component:registered-production-worker",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:proot-owner-mode-root-cause",
+      "target": "component:registered-production-worker",
+      "type": "refines"
+    },
+    {
+      "source": "evidence:registered-production-live",
+      "target": "component:registered-production-worker",
+      "type": "supports"
     }
   ]
 }

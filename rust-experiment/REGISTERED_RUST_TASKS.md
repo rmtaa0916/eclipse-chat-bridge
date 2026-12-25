@@ -1,5 +1,7 @@
 # Owner-configurable installed Rust recipes
 
+**Current production status (25 December 2026, 08:48 Manila): live on actual Android/Termux Debian.** See the verified release record at the end. Earlier evidence sections describe their historical staging state.
+
 ## Verified facts
 
 Actual Android host probe: native Android ARM64 PIE launched, and separately isolated POSIX no-follow traversal and complete descriptor identity passed. The app policy killed raw openat2 with signal 31, and denied executable chmod on memfd (errno 13). Sealed arbitrary ELF execution is not supported in this environment; do not weaken the sealed-artifact route or attempt to bypass Android policy. Current live Bridge remains unchanged.
@@ -52,3 +54,19 @@ Example owner input (private, mode 0600 in a mode 0700 directory), with actual e
 ```
 
 The candidate must pass all release CI lanes, actual old-profile compatibility preflight, verified idle cutover preserving legacy hold and prior binary, and independent live receipt checks. Prior binary rollback is safe only before any new registered approval/dispatch is persisted (it does not understand registered records); after a registered record exists keep the registered-aware worker for receipt reconciliation/recovery, disable the registry and do not erase durable state to force an old binary. No production activation is claimed here.
+
+## Verified live release, 25 December 2026
+
+Core code `dc763a4640694a6a5483fe92f7bde93fec8d2169` passed [all six verification lanes and release gate](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51693352152): 380 library tests, zero failures, 4 ignored child helpers, 5,353,810 fuzz inputs without failure. The actual tablet built the same pinned code and reused the installed cache, with no dependency reinstall.
+
+The initial installer stopped before changing the live worker because PRoot temporarily changed owner permissions on 0500 executables, which led to mode and ctime differences even on an opened descriptor. [Upstream PRoot permission emulation](https://github.com/termux/proot/blob/master/src/extension/fake_id0/fake_id0.c#L2924-L3123) explains this observed pattern; [Linux inode semantics](https://man7.org/linux/man-pages/man7/inode.7.html) document mode changes updating ctime. Use a new owner-private 0700 release directory and owner-only 0700 executable files, so temporary owner read/write permission changes are unnecessary. Require full descriptor-bound SHA-256, exact file and path identity and all stable metadata, no symlink following, architecture-appropriate POSIX flags, and exact cached-source/staged digest equality. No relaxation of metadata comparison remains, no Android policy changes, no arbitrary executable memory. The matching installer source `698c4afd86b459893e40aff6d8a34ca21e7de0f9` (SHA-256 `0db53433096308577420724cf854c3b6a490e52c6f9136a82991362e75eb365a`) passed [ARM64 and x86-64 compile, checksum, and Linux regressions](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51695677588). Actual owner-local profile preflight, exact Git enrollment, old-worker drain, launcher replacement and new worker startup were confirmed on the tablet. The previous binary and durable history are retained.
+
+Actual independently verified production Google Docs receipts (no private document/request identifiers retained here):
+
+| Provider | Authorized operation | Tool/dispatcher elapsed reported | Outcome |
+|---|---|---:|---|
+| ChatGPT | Registered Git version | 166 ms | completed, exit 0, Git 2.47.3 |
+| Gemini | Registered Git version | 10 ms | completed, exit 0, Git 2.47.3 |
+| ChatGPT | Previously enrolled V1 list_files | 1 ms | completed, expected fixture listing |
+
+The user confirmed the live dashboard showed both providers ready, queue/active/review 0 after the registered jobs. The isolated real tablet test also confirmed duplicate cycle idle. These are measured per-operation receipts, not end-to-end network latency or an exactly-once guarantee for arbitrary external effects. New production registered records exist; do not restart the old binary by erasing records or remove the persistent Python hold. Revoke future registered work via owner-local registry after draining; maintain the registered-aware worker for recovery. Existing owner approval is exact Git version per provider only and time-limited to the locally enrolled 24-hour window. The generic owner-local recipe mechanism is available; unreviewed tools and native arbitrary uploads are not authorized. Actual broad tool parity, automatic publication of all future diagnostics, and Android sealed executable memory remain unverified or unsupported as described above.
