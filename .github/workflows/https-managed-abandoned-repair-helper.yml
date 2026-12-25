@@ -1,0 +1,24 @@
+name: Owner managed abandoned hold repair helper staging
+on:
+  push:
+    branches: [experiment/managed-abandoned-repair-helper-20261225]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Narrow owner helper tests
+        run: |
+          rustc --edition=2024 -D warnings --test rust-experiment/tools/https_managed_abandoned_repair.rs -o /tmp/https-abandoned-test
+          /tmp/https-abandoned-test --test-threads=1
+          rustc --edition=2024 -D warnings -O rust-experiment/tools/https_managed_abandoned_repair.rs -o /tmp/https-abandoned-repair
+          sha256sum rust-experiment/tools/https_managed_abandoned_repair.rs
