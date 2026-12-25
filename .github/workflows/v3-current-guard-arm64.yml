@@ -1,0 +1,36 @@
+name: Current generation V3 retirement guard ARM64
+on:
+  push:
+    branches: [experiment/v3-retirement-after-script-scope-20261226]
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4f5f048d59536c974c24b5eb4f50f95a1c02b1d2
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Build exact guard, no deployment
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin v3_outer_retirement_guard
+          mkdir guard-artifact
+          install -m755 rust-experiment/target/debug/v3_outer_retirement_guard guard-artifact/v3_outer_retirement_guard
+          strip --strip-debug guard-artifact/v3_outer_retirement_guard
+          test "$(stat -c %s guard-artifact/v3_outer_retirement_guard)" -lt 67108864
+          printf '%s\n' 4f5f048d59536c974c24b5eb4f50f95a1c02b1d2 > guard-artifact/SOURCE_COMMIT
+          (cd guard-artifact && sha256sum v3_outer_retirement_guard > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v3-current-guard-arm64
+          path: guard-artifact
+          retention-days: 2
