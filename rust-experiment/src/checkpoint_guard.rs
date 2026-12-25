@@ -178,10 +178,17 @@ impl CheckedCheckpoint{
  fn reviewed_node_fixed_test(){
   use crate::runtime_profile::{ProfileRunner,RuntimeProfile,ReviewedPath,ReviewedTool,Stop};
   let node_input=std::env::var_os("CHECKPOINT_TEST_NODE").expect("Provide existing Node executable path");
-  let node=PathBuf::from(node_input).canonicalize().unwrap();let dir=node.parent().unwrap().to_path_buf();
+  let existing=PathBuf::from(node_input).canonicalize().unwrap();
+  let mut nonce=[0u8;8];getrandom::getrandom(&mut nonce).unwrap();let base=std::env::temp_dir().canonicalize().unwrap().join(format!("coldwatch-node-checkpoint-{}",sha(&nonce)));DirBuilder::new().mode(0o700).create(&base).unwrap();let _f=Fixture(base.clone());
+  // Some CI tool caches are group-writable and correctly fail the existing
+  // runtime profile gate. Reuse the existing executable bytes in a private
+  // *synthetic fixture* (not a production tool enrollment or package install).
+  let dir=base.join("bin");DirBuilder::new().mode(0o700).create(&dir).unwrap();let node=dir.join("node");
+  let size=fs::metadata(&existing).unwrap().len();assert!(size>0&&size<=MAX_BYTES);
+  let file_sha=|p:&Path|{let mut f=File::open(p).unwrap();let mut h=Sha256::new();let mut b=[0u8;65536];loop{let n=f.read(&mut b).unwrap();if n==0{break}h.update(&b[..n]);}format!("{:x}",h.finalize())};
+  assert_eq!(fs::copy(&existing,&node).unwrap(),size);fs::set_permissions(&node,std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();assert_eq!(file_sha(&existing),file_sha(&node));
   let reviewed=|p:&Path|ReviewedPath{path:p.into(),canonical:p.canonicalize().unwrap()};
   let profile=RuntimeProfile::review_local("checkpoint-synthetic-node",&[reviewed(&dir)],&[],None,&[ReviewedTool{alias:"node".into(),executable:reviewed(&node)}]).unwrap();
-  let mut nonce=[0u8;8];getrandom::getrandom(&mut nonce).unwrap();let base=std::env::temp_dir().canonicalize().unwrap().join(format!("coldwatch-node-checkpoint-{}",sha(&nonce)));DirBuilder::new().mode(0o700).create(&base).unwrap();let _f=Fixture(base.clone());
   let doc="synthetic-checkpoint-node-doc";let mut runner=ProfileRunner::create(&base.join("rust-runtime-checkpoint"),doc,profile).unwrap();runner.verify_reviewed_tool_hash("node").unwrap();
   let work=runner.workspace();let root=work.join(SPATIAL);fs::create_dir_all(root.join("tests")).unwrap();fs::create_dir_all(root.join("node_modules")).unwrap();
   put(&root.join("package-lock.json"),b"{}",0o600);put(&root.join("package.json"),b"{}",0o600);
