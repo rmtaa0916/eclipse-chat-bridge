@@ -1,0 +1,21 @@
+name: Repair2 original discovery owner helper
+on:
+  push:
+    branches: [experiment/repair2-original-discovery-idle-20261226]
+    paths: ['.github/workflows/repair2-original-discovery-idle.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dc7f3588db4f72f34154d4e2bc326e7240a1e3eb
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --bin generation_artifact_repair2
+        working-directory: rust-experiment
