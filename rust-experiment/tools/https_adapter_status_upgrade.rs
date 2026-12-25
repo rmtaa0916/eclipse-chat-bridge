@@ -6,7 +6,7 @@ unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;fn kill(
 #[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
 const O_CLOEXEC:i32=1<<19;
 const SAFE_OPEN:i32=O_NOFOLLOW|O_CLOEXEC;
-const EXACT:&str="CANDIDATE_PENDING";
+const EXACT:&str="42d70fd64c5770659b13f7da6e4746f4f7cb9be9";
 const PRIOR:&str="07b809dff0bcf1be482eac5f234f835bc93aad57";
 const TRIAL:&str="/root/.local/state/eclipse-rust-native-trial-61a00b8";
 const TOOL:&str="/root/.local/state/rust-stage-toolchain";
@@ -205,8 +205,8 @@ fn build(state:&Path)->Result<PathBuf,String>{
  }
  if digest(&lock)?!=lock_hash{return Err("Cargo.lock changed; no setup".into())}
  println!("Running real TCP/shared registered worker and signed discovery checks on this tablet with existing toolchain.");
- run(cargo().args(["test","--locked","--offline","--lib","https_"]),"Native HTTPS integration checks")?;
- run(cargo().args(["test","--locked","--offline","--lib","production_"]),"Native production receipt and gate checks")?;
+ run(cargo().args(["test","--locked","--offline","--lib","https_and_docs_share_exact_registered_approval_permit_and_receipt"]),"Native direct/Docs exact approval, gate, receipt and drain checks")?;
+ run(cargo().args(["test","--locked","--offline","--lib","status_reader_proves_exact_state_while_exclusive_worker_lock_is_held"]),"Native read-only status with held execution lock")?;
  run(cargo().args(["test","--locked","--offline","--lib","tunnel_"]),"Native tunnel/discovery checks")?;
  let mut build=cargo();build.args(["build","--locked","--offline"]);for name in STAGED{build.arg("--bin").arg(name);}
  run(&mut build,"Exact staged binary build")?;
@@ -333,12 +333,14 @@ fn consent(message:&str)->Result<(),String>{
  let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|"Terminal unavailable")?;
  if line.trim_end_matches(['\r','\n'])!="ACTIVATE HTTPS STATUS REPAIR"{return Err("Cancelled; existing worker unchanged".into())}Ok(())
 }
+fn pinned_candidate(s:&str)->bool{s.len()==40&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&s!=PRIOR}
 fn prepare()->Result<(),String>{
  let state=Path::new(STATE);private_dir(state)?;
- // Reject unpinned development builds even if invoked on a tablet.
- if EXACT.len()!=40||!EXACT.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||EXACT==PRIOR{return Err("Exact tested status repair SHA required; no preparation".into())}
+ if !pinned_candidate(EXACT){return Err("Exact tested status repair SHA required; no preparation".into())}
  let cut=Path::new(CUT);private_dir(cut)?;
- if read_private(&cut.join("bridge-launch.sh"),16384)?!=old_launcher()?.as_bytes(){return Err("Prior live HTTPS launcher differs; no preparation".into())}
+ let existing=read_private(&cut.join("bridge-launch.sh"),16384)?;
+ if existing==new_launcher()?.as_bytes(){verify_staged(&release())?;let _=registry_bytes()?;println!("Exact status repair already installed; no build or metadata changes.");return Ok(())}
+ if existing!=old_launcher()?.as_bytes(){return Err("Prior live HTTPS launcher differs; no preparation".into())}
  verify_prior(&prior())?;let witness=registry_bytes()?;
  let candidate=build(state)?;verify_staged(&candidate)?;
  if registry_bytes()?!=witness{return Err("Owner configuration changed during preparation; no activation".into())}
@@ -405,6 +407,7 @@ fn transport()->Result<(),String>{
  drop(gateway);println!("Own HTTPS transport stopped. Existing Docs Bridge remains running.");result
 }
 fn go()->Result<(),String>{
+ if !pinned_candidate(EXACT){return Err("Exact tested status repair SHA required; no action".into())}
  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner local terminal required".into())}
  let a:Vec<_>=env::args().skip(1).collect();
  match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice(){["prepare"]=>prepare(),["upgrade"]=>{prepare()?;activate()},["activate"]=>activate(),["transport"]=>transport(),_=>Err("prepare | upgrade | activate | transport (separate owner-local sessions; no action taken)".into())}
@@ -412,6 +415,7 @@ fn go()->Result<(),String>{
 fn main(){if let Err(e)=go(){let report=format!("HTTPS_STATUS_REPAIR_STOPPED\n{e}\nNo automatic rollback, Python restart or unrelated tunnel stop. Inspect exact launcher before resuming.\n");eprint!("{report}");clipboard(&report);std::process::exit(2)}}
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn unpinned_or_prior_candidate_refused(){assert!(!pinned_candidate("CANDIDATE_PENDING"));assert!(!pinned_candidate(PRIOR));assert!(pinned_candidate(&"a".repeat(40)));}
  #[test]fn exact_launcher_only_binary_path_changes(){
   let old=old_launcher().unwrap();
   // A synthetic candidate tests the renderer even before the final SHA is pinned.
