@@ -107,7 +107,8 @@ impl RetainedGenerationChain{
       if !journal.direct_only(&proof).map_err(|_|Error::Receipt)?{return Err(Error::Receipt)}abandoned+=1;
     }else{
       let v=dispatch.verified_publication(&proof,&q,&gate).map_err(|_|Error::Receipt)?;
-      if !journal.is_confirmed(proof.doc_id(),&r.id,v.receipt_digest()).map_err(|_|Error::Receipt)?&&!journal.direct_only(&proof).map_err(|_|Error::Receipt)?{return Err(Error::Receipt)}terminal+=1;
+      let _=journal.is_confirmed(proof.doc_id(),&r.id,v.receipt_digest()).map_err(|_|Error::Receipt)?;
+      let _=journal.direct_only(&proof).map_err(|_|Error::Receipt)?;terminal+=1;
     }
    }
    if terminal!=m.preview.verified_terminal||abandoned!=m.preview.verified_abandoned{return Err(Error::Receipt)}
@@ -121,6 +122,28 @@ impl RetainedGenerationChain{
   Ok(Self{manifest,layers,ids,owner,active_queue:active_queue_root.to_owned()})
  }
  pub(crate) fn retired_identities(&self)->RetiredIdentities{self.ids.clone()}
+ pub(crate) fn base_queue(&self)->&Path{&self.layers[0].manifest.prior_review_root}
+ pub(crate) fn base_policy(&self)->&RootPolicy{&self.layers[0].policy}
+ pub(crate) fn checked_retired_identities(&self,routes:&LocalReviewRoutes)->R<RetiredIdentities>{
+  let mut ids=RetiredIdentities::default();let mut owners=BTreeMap::new();
+  for (i,l) in self.layers.iter().enumerate(){let q=ApprovalReadSnapshot::open(&l.manifest.prior_review_root,routes,&l.policy).map_err(|_|Error::Approval)?;let(before,mut layer_ids)=q.retained_identity_set().map_err(|_|Error::Hold)?;let(inbox,old)=l.ingress.retained_generation_inventory().map_err(|_|Error::Receipt)?;layer_ids.request_ids.extend(old);
+   if before.identity_digest!=l.manifest.preview.prior_queue_identity_digest||before.inventory_digest!=l.manifest.preview.prior_queue_inventory_digest||inbox!=l.manifest.prior_inbox_inventory_digest||layer_ids.request_ids!=l.ids.request_ids||layer_ids.grant_ids!=l.ids.grant_ids{return Err(Error::Hold)}merge_ids(&mut ids,&mut owners,&layer_ids,i)?;
+  }if ids.request_ids!=self.ids.request_ids||ids.grant_ids!=self.ids.grant_ids{return Err(Error::Hold)}Ok(ids)
+ }
+ pub(crate) fn historical_proof(&self,routes:&LocalReviewRoutes,r:&crate::protocol::extended::ExtendedRequest)->R<Option<crate::production_review::BackgroundProof>>{
+  let Some(idx)=self.owner.get(&r.id)else{return Ok(None)};self.checked_retired_identities(routes)?;
+  let l=&self.layers[*idx];let q=ApprovalReadSnapshot::open(&l.manifest.prior_review_root,routes,&l.policy).map_err(|_|Error::Approval)?;
+  let p=q.lookup_any(r.protocol,routes.doc_for(r.protocol),&r.id).map_err(|_|Error::Approval)?;
+  if p.as_ref().is_some_and(|p|p.request()!=r){return Err(Error::Receipt)}Ok(p)
+ }
+ pub(crate) fn historical_delivery(&self,paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,journal:&ProductionReceiptJournal)->R<Vec<crate::production_dispatch::VerifiedProductionReceipt>>{
+  self.checked_retired_identities(routes)?;let gate=ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;let d=ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Receipt)?;
+  let mut pending=Vec::new();for l in &self.layers{let q=ApprovalReadSnapshot::open(&l.manifest.prior_review_root,routes,&l.policy).map_err(|_|Error::Approval)?;let(_,proofs)=q.retained_generation().map_err(|_|Error::Hold)?;for p in proofs{
+   if gate.state_for(p.doc_id(),p.request()).map_err(|_|Error::History)?.as_deref()==Some("ABANDONED_HOLD"){d.verified_abandoned(&p,&q,&gate).map_err(|_|Error::Receipt)?;journal.verify_absent_for_reconciliation(&p.request().id).map_err(|_|Error::Receipt)?;continue}
+   let verified=d.historical_delivery_proof(&p,&q,&gate).map_err(|_|Error::Receipt)?;
+   if !journal.is_confirmed(p.doc_id(),&p.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?&&!journal.direct_only(&p).map_err(|_|Error::Receipt)?{pending.push(verified)}
+  }}Ok(pending)
+ }
  pub fn retired_request_count(&self)->usize{self.ids.request_ids.len()}
  pub fn active_queue(&self)->&Path{&self.active_queue}
  pub fn contains(&self,id:&str)->bool{self.owner.contains_key(id)}
