@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Ord,PartialOrd,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum ToolCategory{GitHistory,GitFetch,GitStage,GitCommit,GitPush,GitStagingPush,ClaspInspect,ClaspReplace,ClaspVersion,ClaspDeploy,ReviewedBuild,TrustedRustArtifact,ReviewedCheckpointBuild}
+pub enum ToolCategory{GitHistory,GitFetch,GitStage,GitCommit,GitPush,GitStagingPush,ClaspInspect,ClaspReplace,ClaspVersion,ClaspDeploy,ReviewedBuild,TrustedRustArtifact,ReviewedCheckpointBuild,TrustedWorkspaceScript}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
 pub enum ClaspDialect{V2,V3}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
@@ -60,7 +60,7 @@ pub enum RequiredCheck{
  ClaspLocalScriptBinding{script_id:String,dialect:ClaspDialect},ClaspExactDeployment{deployment_id:String,current_version:u32},
  ClaspReviewedFileSet{sha256:String},ClaspRemoteContent{sha256:String},
  ClaspRequestedVersion{version:u32,sha256:String},VerifiedReleaseCheckpoint{sha256:String},VerifiedGitChangeGate{oid:String},TrustedReviewedProjectCode,DependencyCheckpoint{sha256:String},
- ExternalReceiptNoReplay,TrustedRustArtifactIdentity{artifact_path:std::path::PathBuf,artifact_sha256:String,source_sha256:String},SafeArtifactPaths{paths:Vec<String>},ReviewedCheckpointBuild{manifest_file:std::path::PathBuf,manifest_sha256:String,lock_file:std::path::PathBuf,guard_artifact_sha256:String,task:crate::checkpoint_guard::FixedTask},
+ ExternalReceiptNoReplay,TrustedWorkspaceScriptInput{relative_source:Option<String>,script_sha256:String,limits:crate::trusted_workspace_script::Limits},TrustedRustArtifactIdentity{artifact_path:std::path::PathBuf,artifact_sha256:String,source_sha256:String},SafeArtifactPaths{paths:Vec<String>},ReviewedCheckpointBuild{manifest_file:std::path::PathBuf,manifest_sha256:String,lock_file:std::path::PathBuf,guard_artifact_sha256:String,task:crate::checkpoint_guard::FixedTask},
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
 pub struct ToolPlan{
@@ -101,7 +101,7 @@ fn category(op:&ToolOperation)->ToolCategory{use ToolOperation::*;match op{
  ClaspStatus{}|ClaspDeployments{}=>ToolCategory::ClaspInspect,ClaspReplace{..}=>ToolCategory::ClaspReplace,ClaspVersion{..}=>ToolCategory::ClaspVersion,ClaspDeploy{..}=>ToolCategory::ClaspDeploy,ReviewedBuild{..}=>ToolCategory::ReviewedBuild}}
 impl ToolScope{
  pub fn validate(&self)->Result<(),Error>{
-  if !alias(&self.root_alias)||!hex(&self.profile_digest,64)||self.categories.is_empty()||self.categories.contains(&ToolCategory::TrustedRustArtifact)||self.categories.contains(&ToolCategory::ReviewedCheckpointBuild){return Err(Error::InvalidScope)}
+  if !alias(&self.root_alias)||!hex(&self.profile_digest,64)||self.categories.is_empty()||self.categories.contains(&ToolCategory::TrustedRustArtifact)||self.categories.contains(&ToolCategory::ReviewedCheckpointBuild)||self.categories.contains(&ToolCategory::TrustedWorkspaceScript){return Err(Error::InvalidScope)}
   let git=self.categories.contains(&ToolCategory::GitFetch)||self.categories.contains(&ToolCategory::GitPush)||self.categories.contains(&ToolCategory::GitStagingPush);
   if git!=self.git_destination.is_some()||self.git_destination.as_ref().is_some_and(|x|!repository(&x.https_repository)||!branch(&x.branch)){return Err(Error::InvalidScope)}
   if self.categories.contains(&ToolCategory::GitStagingPush)&&self.git_destination.as_ref().is_none_or(|x|!["experiment/","staging/","feature/","test/","dot/"].iter().any(|p|x.branch.starts_with(p))){return Err(Error::InvalidScope)}
