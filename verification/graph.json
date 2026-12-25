@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "2ef681023a05e751ad307b2e9b413465e8acb316",
-    "incremental_method": "Stable-ID append of actual device preflight refusal, source-derived SQLite cursor race and deterministic native test evidence; no generated scan or live activation claim."
+    "incremental_from": "4b3ebe4a9d69df364876b9b97bc4170a3ddcff4c",
+    "incremental_method": "Stable-ID append of independently verified actual signed status, receipt and separated latency evidence; no generated scan, broad parity or additional jobs claimed."
   },
   "nodes": [
     {
@@ -1252,6 +1252,11 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51742618956",
       "result": "Exact repinned helper 873657e0b1f60e130c4bb69ed9696f89fc35a3f5 SHA256 d2ee3d27a011b22e6dfa4eba4b327bbec40f715d404286a1822c3a01de7eabcf, both native ARM64/x86 9/9 tests and optimized compile; unchanged current owner guards, exact prior launcher, actual device preflight and local hold classification/drain before switch. No live installation, replay or terminal receipt verified."
+    },
+    {
+      "id": "evidence:registered-renewal-admission-actual-live-repair",
+      "type": "evidence",
+      "result": "Actual tablet latest registered-only release ebb88c0f927d2b6d195eb16362fc5eec6c8d6a0d active; signed prior proposal reports expired_unadmitted and prior consumed-permit hold owner_reviewed_abandoned_no_replay. Exact prior records remained non-success/no-replay. Actual distinct owner-authorized registered Git-version HTTPS request verified terminal receipt exit 0; measured command 212ms, encrypted submission 5.328s, receipt polling response 7.293s (separately measured steps, do not conflate transport/action latency). Existing previously pending Docs fallback command also completed with verified receipt, 165ms command duration. Broad path/native capability still blocked on actual device, no parity claim."
     }
   ],
   "edges": [
@@ -2564,6 +2569,46 @@
       "source": "evidence:registered-renewal-admission-corrected-installer",
       "target": "component:registered-owner-reviewed-abandonment",
       "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-actual-live-repair",
+      "target": "component:registered-renewal-admission-cursor-isolation",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-actual-live-repair",
+      "target": "component:registered-owner-reviewed-abandonment",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-actual-live-repair",
+      "target": "component:registered-direct-admission-freshness",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-actual-live-repair",
+      "target": "component:https-registered-only",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-actual-live-repair",
+      "target": "component:bridge-managed-registered-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-actual-live-repair",
+      "target": "component:docs-receipt-inventory",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-actual-live-repair",
+      "target": "evidence:registered-renewal-admission-corrected-installer",
+      "type": "refines"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-actual-live-repair",
+      "target": "evidence:managed-registered-transport-live-admission",
+      "type": "refines"
     }
   ]
 }

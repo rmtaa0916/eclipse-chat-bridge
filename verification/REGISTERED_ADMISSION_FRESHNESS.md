@@ -65,3 +65,18 @@ The correction snapshots bounded proposal metadata, releases the cursor, materia
 [Focused regression CI 51742560879](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51742560879), exact staged source `ebb88c0f927d2b6d195eb16362fc5eec6c8d6a0d`: 32 executed tests each native ARM64 and x86, no failures; an unrelated standalone filter matched zero tests and is not counted. The registered exact fixture intentionally waits for the genuine next clock second, requires successful admission and verifies the durable signed renewal clock floor advanced with no auth Busy. Existing exact negative actions, independent Git receipt/hold, renewal, worker polling and dashboard tests passed; key binaries compiled. An inherited invalid old workflow YAML did not run tests; the new focused workflow completed successfully.
 
 [Re-pinned guarded installer 51742618956](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51742618956), exact helper `873657e0b1f60e130c4bb69ed9696f89fc35a3f5`, SHA256 `d2ee3d27a011b22e6dfa4eba4b327bbec40f715d404286a1822c3a01de7eabcf`: 9/9 focused helper tests and optimized build both native ARM64/x86. Owner-local actual regression preflight and exact reviewed recovery/drain remain mandatory, previous launcher and scope retained. Actual corrected installation and live terminal receipt remain unverified.
+
+## Subsequent verified actual tablet repair and registered execution
+
+Later actual device evidence supersedes the pending installation notes above. The latest corrected registered-only core `ebb88c0f927d2b6d195eb16362fc5eec6c8d6a0d` is active. Authenticated signed status explicitly returned `expired_unadmitted` for the earlier unadmitted proposal and `owner_reviewed_abandoned_no_replay` for the distinct prior consumed-permit hold. These remain non-success outcomes, not execution receipts or replay authority.
+
+A new distinct authorized registered Git-version request then returned an independently verified actual terminal HTTPS receipt, exit 0. A previously pending Docs fallback command also returned a verified actual receipt. Measured values are distinct execution and network observations, not an end-to-end benchmark:
+
+| Observed step | Duration |
+|---|---:|
+| Registered HTTPS Git command, terminal receipt | 212 ms |
+| Encrypted HTTPS submission response | 5.328 s |
+| Receipt-status polling response | 7.293 s |
+| Existing Docs fallback command, terminal receipt | 165 ms |
+
+This actual result verifies the repaired registered-only HTTPS admission/receipt path and an existing Docs fallback receipt. It does not establish full feature parity, broad path or native-artifact execution on Android PRoot, or exactly-once external side effects. Previously demonstrated kernel confinement and sealed-execution restrictions remain unchanged. No private request identifiers, fingerprints, endpoint, profile pins, local paths, log content or separate service internals are included. No extra job was sent as part of this documentation sync.
