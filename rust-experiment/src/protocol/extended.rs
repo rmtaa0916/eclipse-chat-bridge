@@ -57,7 +57,7 @@ pub fn parse_extended_request(p: Protocol, raw: &str) -> Result<ExtendedRequest,
             let raw=string(&m,"capability_json")?;if raw.len()>16384{return Err(Error::RequestTooLarge)}
             let StrictTree(inner)=serde_json::from_str::<StrictTree>(raw).map_err(|_|Error::InvalidField)?;
             let inner=object(&inner)?;let provider=match p{Protocol::Chatgpt=>"chatgpt",Protocol::Gemini=>"gemini"};
-            if inner["id"].as_str()!=Some(id.as_str())||inner["provider"].as_str()!=Some(provider)||inner["schema_version"].as_u64()!=Some(1){return Err(Error::InvalidField)}
+            if inner.get("id").and_then(Value::as_str)!=Some(id.as_str())||inner.get("provider").and_then(Value::as_str)!=Some(provider)||inner.get("schema_version").and_then(Value::as_u64)!=Some(1){return Err(Error::InvalidField)}
             ExtendedAction::RunCapability{capability_json:raw.into()}
         }
         "run"=>{
