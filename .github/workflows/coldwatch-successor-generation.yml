@@ -1,0 +1,27 @@
+name: Coldwatch successor generation
+on:
+  push:
+    branches: [experiment/coldwatch-successor-generation-20261225]
+    paths: ['.github/workflows/coldwatch-successor-generation.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9e2eb56ef5c2334df63fbc835a96d9abd8de99b9
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --lib successor_exact_fixed_tools_and_root_aliases
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib additive_coldwatch_registry_preserves_scope_exact_readonly_rules_and_expiry
+        working-directory: rust-experiment
+      - run: cargo test --locked --lib generation_owner_review
+        working-directory: rust-experiment
+      - run: cargo check --locked --bin production_registered_enroll --bin production_registered_release_check --bin production_bridge_visual --bin coldwatch_checkpoint_guard
+        working-directory: rust-experiment
