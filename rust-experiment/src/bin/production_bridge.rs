@@ -6,7 +6,7 @@ fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{auth::{AuthProvider,GoogleRefresh},global_admission::{HistoryBinding,Scope},
  production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization,ApprovalQueue},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,DirectPriority,timing_log::TimingLog},
  production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,protocol::Protocol,
- android_notifications::{NativeConfig,Notifier,Event,TOAST_PATH,NOTIFICATION_PATH},visual_dashboard::{LiveView,ViewRole,Notice}};
+ android_notifications::{NativeConfig,activate_execution_notifications,TOAST_PATH,NOTIFICATION_PATH},visual_dashboard::{LiveView,ViewRole,Notice}};
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
  use sha2::{Digest,Sha256};
  let a:Vec<_>=env::args().skip(1).collect();
@@ -85,7 +85,7 @@ fn run()->Result<(),String>{
  static STOP:AtomicBool=AtomicBool::new(false);
  extern "C" fn stop(_:libc::c_int){STOP.store(true,Ordering::Release)}
  unsafe{libc::signal(libc::SIGINT,stop as *const () as libc::sighandler_t);libc::signal(libc::SIGTERM,stop as *const () as libc::sighandler_t);}
- let notifier=NativeConfig::reviewed(Some(Path::new(TOAST_PATH)),Some(Path::new(NOTIFICATION_PATH))).and_then(Notifier::native).ok();
+ let notifier=NativeConfig::reviewed(Some(Path::new(TOAST_PATH)),Some(Path::new(NOTIFICATION_PATH))).and_then(activate_execution_notifications).ok();
  println!("Eclipse Bridge • Rust\nRunning • background jobs only\nWaiting for locally approved requests.");
  let mut delivered=0u64;let mut prior=None;let mut dashboard=None;let mut failures=0u8;
  let mut standing=standing_config;
@@ -110,6 +110,7 @@ fn run()->Result<(),String>{
  ui.transport(Some(transport_state));if !ui.active(){println!("{}",transport_state.label());}
  let registry_path=profile_parent.map(|p|p.join("registered-recipes.json"));
  while !STOP.load(Ordering::Acquire){
+  if let Some(n)=&notifier{let missed=n.take_missed();if missed>0{log::warn!("Bridge notifications unavailable for {missed} execution events");}}
   if let Some(v)=transport.as_mut(){let state=v.state();if state!=transport_state{transport_state=state;ui.transport(Some(state));if !ui.active(){println!("{}",state.label());}}}
   let ingress_stamp=ingress.as_ref().and_then(|v|v.wake_stamp().ok());
   drain.assert_fence_intact().map_err(|e|e.code())?;
@@ -195,9 +196,9 @@ fn run()->Result<(),String>{
   match cycle_result{
    Ok(c)=>{
     failures=0;
-    match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified result delivered. Completed: {delivered}.");}if let Some(n)=&notifier{let _=n.submit(Event::Completed);}},
-     Cycle::DirectReady=>{if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified direct result ready.");}if let Some(n)=&notifier{let _=n.submit(Event::Completed);}},
-     Cycle::UncertainHold=>{if let Some(n)=&notifier{let _=n.submit(Event::Failed);}return Err("A job requires receipt recovery. No new work started; legacy hold retained.".into())},
+    match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified result delivered. Completed: {delivered}.");}},
+     Cycle::DirectReady=>{if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified direct result ready.");}},
+     Cycle::UncertainHold=>{return Err("A job requires receipt recovery. No new work started; legacy hold retained.".into())},
      _ if prior!=Some(c)=>{if ui.active(){ui.notice(Notice::Waiting)}else{println!("Waiting for approved requests.");}},_=>()}
     prior=Some(c);
    }
@@ -216,7 +217,7 @@ fn run()->Result<(),String>{
  }
  drop(transport);
  drop(ui);
- if let Some(n)=notifier{let _=n.shutdown();}
+ if let Some(n)=notifier{let missed=n.take_missed();if missed>0{eprintln!("Bridge notifications unavailable for {missed} execution events.");}if let Ok(n)=std::sync::Arc::try_unwrap(n){let _=n.shutdown();}}
  println!("Rust worker stopped. Persistent legacy hold remains; use reviewed rollback preparation before starting Python again. Verified deliveries: {delivered}.");
  Ok(())
 }
