@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c31758a518974b8d65e1c0499afad2a37bffc113
+          ref: e5afc7ed5df45c7eeaa33f392cc0f00ddd30838e
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
