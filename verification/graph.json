@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "1a29213e5cd5d56cf83ec604fa22a4c1a3dda2b9",
-    "incremental_method": "Append public source-only PRoot layout and exact TTY prompt focused verification plus bounded review reader inconsistency. Production repair pending; no private operational details."
+    "incremental_from": "81671c0766b8c24af312508a73cbce781930e781",
+    "incremental_method": "Append verified public source-only renderer correction and focused CI; no private operational details."
   },
   "nodes": [
     {
@@ -1759,6 +1759,13 @@
       "source_commit": "92dfed3d494ba727bd87f2e4bb6859959d1cbc46",
       "workflow_run": 51834970323,
       "result": "Focused guard and real Linux flock inheritance tests passed. Exact locked file descriptions retained across child lifetime, fresh signed challenge, terminal inventory binds original receipt digests. No replay and no claim about uncertain previous execution. Actual device guarded retirement and explicit review pending."
+    },
+    {
+      "id": "evidence:script-expansion-renderer-route-fix",
+      "type": "evidence",
+      "source_commit": "f9f057e303b6575c3cf5ce965d9fd6c5f5b7a8b7",
+      "workflow_run": 51858473563,
+      "result": "Explicit script expansion template mode now enters the same exact native-capability launcher renderer as renewal; both command-routing matches corrected. Focused ARM64 CI passed existing additive policy tests and release-check/visual compilation. This does not itself activate new scope or verify live execution."
     }
   ],
   "edges": [
@@ -3681,6 +3688,11 @@
       "source": "evidence:guarded-outer-retirement-linux-pass",
       "target": "decision:transport-renewal-distinct-from-action-scope",
       "type": "qualifies"
+    },
+    {
+      "source": "evidence:script-expansion-renderer-route-fix",
+      "target": "evidence:script-scope-expansion-integrated-pass",
+      "type": "extends"
     }
   ]
 }
