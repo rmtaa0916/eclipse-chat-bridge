@@ -1,0 +1,25 @@
+name: Same-rights owner scope renewal
+on:
+  push:
+    branches: [experiment/same-rights-owner-renewal-generation-20261226]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: rust-experiment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: |
+          cargo test --locked --lib same_rights
+          cargo test --locked --lib generation
+          cargo test --locked --lib reusable
+          cargo test --locked --lib https_transport_renewal
+          cargo test --locked --bin production_registered_release_check
+          cargo check --locked --bin production_bridge_visual --bin stage_owner_scope_renewal --bin production_registered_release_check

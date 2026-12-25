@@ -249,6 +249,27 @@ impl RegisteredRegistry{
   Ok(Self{path:path.into(),file,digest:format!("{:x}",Sha256::digest(&raw))})
  }
  pub fn digest(&self)->&str{&self.digest}
+ /// A renewal candidate is never executable merely because it was staged.
+ /// Preserve byte-equivalent exact rules and provider/profile/root identities,
+ /// with new issuance/expiry only, and never overwrite the old registry.
+ pub fn verify_same_rights_renewal(&self,candidate:&Self,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,expiry:u64)->Result<()>{
+  self.exact_live(routes,policy)?;candidate.exact_live(routes,policy)?;
+  if self.path==candidate.path||self.digest==candidate.digest||candidate.file.expires_at!=expiry||expiry<=self.file.expires_at||candidate.file.issued_at<self.file.issued_at||self.file.rules!=candidate.file.rules{return Err(Error::GrantMismatch)}
+  for rule in &candidate.file.rules{rule.load_recipe()?;policy.recipe_production_root(&rule.root_alias,&rule.profile_digest).map_err(|_|Error::GrantMismatch)?;}Ok(())
+ }
+ pub fn stage_same_rights_renewal(&self,destination:&Path,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,issued:u64,expiry:u64)->Result<String>{
+  use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::{MetadataExt,OpenOptionsExt}};
+  self.exact_live(routes,policy)?;let n=runtime_profile::unix_now()?;
+  if issued>n||n.saturating_sub(issued)>300||expiry<=self.file.expires_at||expiry<=n||expiry.checked_sub(issued).is_none_or(|v|v>7*86400)||destination==self.path{return Err(Error::GrantMismatch)}
+  let parent=destination.parent().ok_or(Error::UnsafePath)?;let m=fs::symlink_metadata(parent).map_err(|_|Error::UnsafePath)?;
+  if !destination.is_absolute()||parent.canonicalize().map_err(|_|Error::UnsafePath)?!=parent||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=0o700{return Err(Error::UnsafePath)}
+  let mut file=self.file.clone();file.issued_at=issued;file.expires_at=expiry;Self::validate(&file,routes,policy)?;
+  for r in &file.rules{r.load_recipe()?;policy.recipe_production_root(&r.root_alias,&r.profile_digest).map_err(|_|Error::GrantMismatch)?;}
+  let raw=serde_json::to_vec(&file).map_err(|_|Error::InvalidRequest)?;
+  let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(destination).map_err(|_|Error::UnsafeState)?;
+  f.write_all(&raw).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;File::open(parent).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  let candidate=Self::load(destination,routes,policy)?;self.verify_same_rights_renewal(&candidate,routes,policy,expiry)?;Ok(candidate.digest)
+ }
  /// Preflight only: immutable existing scope, exact new three read-only
  /// Coldwatch selectors and no implicit extension of existing grant expiry.
  pub fn verify_coldwatch_successor(&self,candidate:&Self,routes:&crate::production_review::LocalReviewRoutes,
@@ -567,6 +588,7 @@ mod tests{
   let a=root.join("prior-registry.json");let b=root.join("candidate-registry.json");write_json(&a,&registry(&old_policy,vec![prior_rule],now+600));write_json(&b,&registry(&new_policy,new_rules.clone(),now+500));
   let prior=RegisteredRegistry::load(&a,&routes,&old_policy).unwrap();let candidate=RegisteredRegistry::load(&b,&routes,&new_policy).unwrap();
   assert_eq!(prior.verify_additive_coldwatch(&candidate,&routes,&old_policy,&new_policy).unwrap(),profile);
+  let renewed_path=root.join("registry-renewed.json");let renewed_sha=prior.stage_same_rights_renewal(&renewed_path,&routes,&old_policy,now,now+1200).unwrap();let renewed=RegisteredRegistry::load(&renewed_path,&routes,&old_policy).unwrap();assert_eq!(renewed.digest(),renewed_sha);assert!(prior.verify_same_rights_renewal(&renewed,&routes,&old_policy,now+1200).is_ok());assert!(prior.verify_same_rights_renewal(&candidate,&routes,&old_policy,now+500).is_err());assert!(prior.stage_same_rights_renewal(&renewed_path,&routes,&old_policy,now,now+1200).is_err());
   // Production generation queue uses the exact candidate registry and
   // retained identity set; ordinary opening cannot bypass either.
   let qroot=root.join("rust-prod-review-generation-coldwatch");

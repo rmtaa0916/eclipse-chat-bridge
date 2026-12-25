@@ -106,7 +106,7 @@ pub fn owner_command(mode:&str,root:&Path,routes_path:&Path,policy_path:&Path)->
  pub struct GenerationTransportIdleGuard{_publisher:PublisherState,_listener:std::net::TcpListener}
  pub fn acquire_generation_transport_idle(prior_root:&Path,routes:&LocalReviewRoutes,prior_policy:&RootPolicy)->Result<GenerationTransportIdleGuard,String>{
   let owner=prior_root.parent().ok_or("Prior owner root missing")?;
-  if prior_root!=owner.join("rust-https-ingress-owner"){return Err("Exact existing ingress root required".into())}
+  if prior_root!=owner.join("rust-https-ingress-owner")&&!generation_root(prior_root){return Err("Exact existing ingress root required".into())}
   let(_ingress,cfg,b,marker)=context(prior_root,routes,prior_policy)?;
   // The lock/port protects even an explicitly disabled automatic startup;
   // never reinterpret that state as authorization to start a new service.
@@ -117,7 +117,7 @@ pub fn owner_command(mode:&str,root:&Path,routes_path:&Path,policy_path:&Path)->
  }
 pub fn materialize_generation_autostart(prior_root:&Path,active_root:&Path,routes:&LocalReviewRoutes,prior_policy:&RootPolicy,candidate_policy:&RootPolicy,manifest_sha:&str,candidate_registry:&crate::installed_recipes::RegisteredRegistry)->Result<(),String>{
   let parent=prior_root.parent().ok_or("Prior transport parent missing")?;
-  if prior_root!=parent.join("rust-https-ingress-owner")||active_root.parent()!=Some(parent)||!generation_root(active_root){return Err("Distinct exact sibling generation required".into())}
+  if (prior_root!=parent.join("rust-https-ingress-owner")&&!generation_root(prior_root))||active_root.parent()!=Some(parent)||prior_root==active_root||!generation_root(active_root){return Err("Distinct exact sibling generation required".into())}
   if revoked(parent)?||!exists(&parent.join(MARKER))?{return Ok(())}
   let(prior,_,old,old_marker)=context(prior_root,routes,prior_policy)?;
   if !enabled(&old_marker,&old)?{return Ok(())}
@@ -129,6 +129,21 @@ pub fn materialize_generation_autostart(prior_root:&Path,active_root:&Path,route
   private_new(&new_marker.join(MARKER),&serde_json::to_vec(&signed).map_err(|_|"Generation marker encoding refused")?)?;
   Ok(())
  }
+/// Existing owner-enabled autostart only. Explicit signed same-rights
+/// renewal review is the sole exception to the old lease horizon ceiling.
+pub fn materialize_same_rights_renewal_autostart(prior_root:&Path,active_root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,manifest_sha:&str,candidate_registry:&crate::installed_recipes::RegisteredRegistry,preview:&serde_json::Value,review:&serde_json::Value,approval:&serde_json::Value)->Result<(),String>{
+ let parent=prior_root.parent().ok_or("Prior transport parent missing")?;
+ if !generation_root(prior_root)||active_root.parent()!=Some(parent)||prior_root==active_root||!generation_root(active_root){return Err("Distinct exact sibling renewal generation required".into())}
+ if revoked(parent)?||!exists(&parent.join(MARKER))?{return Ok(())}
+ let(prior,_,old,old_marker)=context(prior_root,routes,policy)?;if !enabled(&old_marker,&old)?{return Ok(())}
+ let(active,_,new,new_marker)=context(active_root,routes,policy)?;
+ active.verify_active_generation(&prior,manifest_sha,candidate_registry).map_err(|_|"Renewal generation signature or lease refused")?;
+ let pin=old.server_public_key.as_str();crate::https_ingress::verify_generation_owner_review(approval,pin,crate::approved_runner::unix_now().map_err(|_|"Clock unavailable")?,true).map_err(|_|"Exact renewal approval refused")?;
+ let review_sha=sha(&serde_json::to_vec(review).map_err(|_|"Renewal review encoding refused")?);
+ if preview["same_rights_renewal"]!=true||review["capability_scope_preview"]!=*preview||approval["body"]["review_sha256"]!=review_sha||approval["body"]["generation_manifest_sha256"]!=manifest_sha||approval["body"]["prior_scope_digest"]!=old.transport_scope_digest||approval["body"]["new_scope_digest"]!=new.transport_scope_digest||preview["expiry"].as_u64()!=Some(new.standing_expires_at)||new.standing_expires_at<=old.standing_expires_at||old.config_sha256!=new.config_sha256||old.server_public_key!=new.server_public_key||revoked(&new_marker)?{return Err("Exact same-rights autostart renewal binding differs".into())}
+ let signed=sign(new.clone(),&active.server_key().map_err(|_|"Server key refused")?)?;
+ verify(&signed,&new)?;private_new(&new_marker.join(MARKER),&serde_json::to_vec(&signed).map_err(|_|"Renewal marker encoding refused")?)?;Ok(())
+}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum TransportState{Off,Starting,Online,Reconnecting,Unavailable}
 impl TransportState{

@@ -10,7 +10,7 @@ use std::{fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal,BufRead},o
 const PREFIX:&str="rust-prod-review-";const DB:&str="background-review.sqlite";const MAX_FILE:usize=65536;const MAX_ROOTS:usize=32;const MAX_GRANTS:i64=512;const MAX_TTL:u64=300;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Error{LocalFile,Root,Route,Unsupported,InvalidRequest,Expired,ClockRollback,Confirmation,Conflict,Busy,Storage,Missing,Consumed,Capacity}
 pub type Result<T>=std::result::Result<T,Error>;
-impl From<rusqlite::Error> for Error{fn from(_:rusqlite::Error)->Self{Self::Storage}}
+impl From<rusqlite::Error> for Error{fn from(e:rusqlite::Error)->Self{status_db(e)}}
 fn uid()->u32{unsafe{libc::geteuid()}}
 fn now()->Result<u64>{unix_now().map_err(|_|Error::ClockRollback)}
 fn sha(s:&[u8])->String{format!("{:x}",Sha256::digest(s))}
@@ -410,11 +410,30 @@ impl ApprovalQueue{
  /// local proof before admission/claim. No manual arbitrary file can grant it.
  pub(crate) fn approve_native_capability(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest)->Result<bool>{self.approve_reusable_capability(policy,request,false)}
  pub(crate) fn approve_reviewed_tool_capability(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest)->Result<bool>{self.approve_reusable_capability(policy,request,true)}
+ /// Typed expiry check for the exact canonical request only; clock rollback,
+ /// identity changes and a changed/revoked owner policy remain independent faults.
+ fn reusable_request_expiry(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest)->Result<()>{
+  let ExtendedAction::RunCapability{capability_json}=&request.action else{return Err(Error::Unsupported)};
+  let r=crate::owner_capabilities::CapabilityRequest::parse(capability_json.as_bytes()).map_err(|_|Error::InvalidRequest)?;
+  if r.id!=request.id||r.provider!=code(request.protocol)||r.policy_sha256!=policy.digest()||r.fingerprint().map_err(|_|Error::InvalidRequest)?!=request.fingerprint{return Err(Error::Confirmation)}
+  let n=self.clock()?;
+  if r.expires_at<=n&&n<policy.expires_at(){return Err(Error::Expired)}Ok(())
+ }
+ fn check_reusable_authorization_error(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest,e:crate::owner_capabilities::Error)->Error{
+  // A previously authenticated proposal may expire during an independent
+  // recheck. Only actual request expiry is inert; no revocation/storage
+  // failure is reclassified as expiration.
+  if e==crate::owner_capabilities::Error::Scope{if let Err(x)=self.reusable_request_expiry(policy,request){return x}}
+  Error::Confirmation
+ }
  fn approve_reusable_capability(&mut self,policy:&crate::owner_capabilities::CapabilityPolicy,request:&ExtendedRequest,tool:bool)->Result<bool>{
   self.check_identity()?;
   if self.retired.as_ref().is_some_and(|v|v.request_ids.contains(&request.id)){return Ok(false)}
   if self.generation_registry.is_some()&&self.generation_capabilities.as_ref().is_none_or(|p|p.digest()!=policy.digest()){return Err(Error::Confirmation)}
-  let approved=if tool{let a=policy.authorize_tool_extended(request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Unsupported)}a}else{policy.authorize_native_extended(request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?};
+  self.reusable_request_expiry(policy,request)?;
+  let approval=if tool{policy.authorize_tool_extended(request,&self.routes,&self.policy)}else{policy.authorize_native_extended(request,&self.routes,&self.policy)};
+  let approved=match approval{Ok(v)=>v,Err(e)=>return Err(self.check_reusable_authorization_error(policy,request,e))};
+  if tool&&!crate::reviewed_tool_execution::supports(&approved){return Err(Error::Unsupported)}
   if approved.fingerprint()!=request.fingerprint{return Err(Error::Confirmation)}
   let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&request.id],|row|row.get(0))?;if exists{return Ok(false)}
   let n=self.clock()?;let expiry=approved.request().expires_at;
@@ -423,16 +442,24 @@ impl ApprovalQueue{
   let file=self.root.join(format!("capability-draft-{nonce}.json"));let value=serde_json::json!({"schema_version":1,"provider":code(request.protocol),"doc_id":self.routes.doc_for(request.protocol),"grant_id":format!("capability-{}-{nonce}",&policy.digest()[..12]),"root_alias":approved.request().root_alias,"profile_digest":null,"issued_at":n,"expires_at":expiry,"request_json":request.payload.to_string(),"registered_registry_digest":null});
   let mut f=new_file(&file)?;f.write_all(&serde_json::to_vec(&value).map_err(|_|Error::InvalidRequest)?).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;drop(f);
   let result=(||{let fresh=self.review_file(&file)?;
-   let rechecked=if tool{policy.authorize_tool_extended(&fresh.request,&self.routes,&self.policy)}else{policy.authorize_native_extended(&fresh.request,&self.routes,&self.policy)}.map_err(|_|Error::Confirmation)?;
+   self.reusable_request_expiry(policy,&fresh.request)?;
+   let result=if tool{policy.authorize_tool_extended(&fresh.request,&self.routes,&self.policy)}else{policy.authorize_native_extended(&fresh.request,&self.routes,&self.policy)};
+   let rechecked=match result{Ok(v)=>v,Err(e)=>return Err(self.check_reusable_authorization_error(policy,&fresh.request,e))};
    if fresh.request!=*request||rechecked.fingerprint()!=approved.fingerprint()||rechecked.rule()!=approved.rule(){return Err(Error::Confirmation)}
    let confirmed=self.clock()?;self.persist_authorized(fresh,confirmed)?;Ok(true)})();
-  let cleanup=fs::remove_file(&file).map_err(|_|Error::Storage);match result{Err(e)=>Err(e),Ok(v)=>{cleanup?;Ok(v)}}
+  let cleanup=fs::remove_file(&file).map_err(|_|Error::Storage);cleanup?;result
  }
  fn persist_authorized(&mut self,fresh:ReviewCandidate,confirmed_at:u64)->Result<BackgroundProof>{
   if self.retired.as_ref().is_some_and(|r|r.contains(&fresh.binding.request_id,&fresh.binding.grant_id)){return Err(Error::Conflict)}
-  if let Some(registry)=&self.generation_registry{
-   if matches!(fresh.request.action,ExtendedAction::RunCapability{..}){let p=self.generation_capabilities.as_ref().ok_or(Error::Unsupported)?;if p.authorize_native_extended(&fresh.request,&self.routes,&self.policy).is_err(){let a=p.authorize_tool_extended(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?;if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Unsupported)}};}
-   else{
+  if self.generation_registry.is_some()&&matches!(fresh.request.action,ExtendedAction::RunCapability{..}){
+   let p=self.generation_capabilities.clone().ok_or(Error::Unsupported)?;
+   self.reusable_request_expiry(&p,&fresh.request)?;
+   if p.authorize_native_extended(&fresh.request,&self.routes,&self.policy).is_err(){
+    let a=match p.authorize_tool_extended(&fresh.request,&self.routes,&self.policy){Ok(v)=>v,Err(e)=>return Err(self.check_reusable_authorization_error(&p,&fresh.request,e))};
+    if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Unsupported)}
+   }
+  }else if let Some(registry)=&self.generation_registry{
+   {
    let rule=registry.standing_scope(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?.ok_or(Error::Unsupported)?;
    if rule.root_alias!=fresh.binding.root_alias||Some(rule.profile_digest.as_str())!=fresh.binding.profile_digest.as_deref()||fresh.binding.registered_registry_digest.as_deref()!=Some(registry.digest()){return Err(Error::Confirmation)}
    }

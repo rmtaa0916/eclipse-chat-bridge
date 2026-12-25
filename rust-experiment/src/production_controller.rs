@@ -336,12 +336,24 @@ pub fn cycle_receipt_recovery_timed<T:RefreshTransport>(paths:&WorkerPaths,route
  let result=cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,https,None,generation,issuer,capabilities,true,|_|Ok(None),&mut timing);
  timing.total_ms=elapsed_ms(start);(result,timing)
 }
+/// A typed transient ingress refusal never creates a new approval or permit.
+ /// Stop this cycle before admission/dispatch; other errors preserve fail-closed
+ /// behavior and identify their exact stage without logging payloads.
+fn capability_admission_deferred(result:std::result::Result<bool,crate::https_ingress::Error>,stage:&'static str,timing:&mut CycleTiming)->Result<bool>{
+ use crate::https_ingress::Error as I;
+ match result{
+  Ok(_)=>Ok(false),
+  Err(I::Busy)=>{timing.direct_admission=Some("capability_admission_busy");Ok(true)},
+  Err(I::Expired)=>{timing.direct_admission=Some("capability_admission_expired");Ok(true)},
+  Err(e)=>{timing.direct_admission=Some(stage);eprintln!("Approval stage {stage}: {e:?}");Err(Error::Approval)}
+ }
+}
 fn cycle_inner<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
  mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,https:Option<&crate::https_ingress::Ingress>,standing:Option<&StandingAuthorization>,generation:Option<&GenerationReviewSelection>,native_fs:Option<&crate::production_native_fs::NativeFsIssuer>,capabilities:Option<&crate::owner_capabilities::CapabilityPolicy>,receipt_only:bool,mut load_profile:F,timing:&mut CycleTiming)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let prepare_started=std::time::Instant::now();
  if https.is_some(){timing.registered_scope_available=Some(registry.is_some());}
- let Some(mut q)=open_review_for_worker(paths,routes,policy,generation)? else{if https.is_some(){timing.direct_admission=Some("review_queue_busy");}return Ok(Cycle::Deferred)};
+ let Some(mut q)=open_review_for_worker(paths,routes,policy,generation).map_err(|e|{eprintln!("Approval stage open_worker_review: {e:?}");e})? else{if https.is_some(){timing.direct_admission=Some("review_queue_busy");}return Ok(Cycle::Deferred)};
  if let Some(capabilities)=capabilities{q.install_generation_capabilities(capabilities);}
  let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
  let mut d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
@@ -354,11 +366,11 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   if let Some(chain)=&selected.chain{
    if let Some(verified)=chain.historical_delivery(paths,routes,scope,history,&j)?.into_iter().next(){let mut session=Session::open(routes,verified.request().protocol,mode,auth)?;session.deliver(&mut j,&verified)?;return Ok(Cycle::Recovered)}
   }else{
-  let mut old=selected.open_retained_for_recovery()?;
-  for proof in old.list_reserved().map_err(|_|Error::Approval)?{
+  let mut old=selected.open_retained_for_recovery().map_err(|e|{eprintln!("Approval stage retained_review_open: {e:?}");e})?;
+  for proof in old.list_reserved().map_err(|e|{eprintln!("Approval stage retained_reserved_inventory: {e:?}");Error::Approval})?{
    let r=proof.request();
    if g.reviewed_abandoned_registered(&proof,&d).map_err(|_|Error::Receipt)?{
-    old.verify_reserved(&proof).map_err(|_|Error::Approval)?;
+    old.verify_reserved(&proof).map_err(|e|{eprintln!("Approval stage retained_reserved_verify: {e:?}");Error::Approval})?;
     j.verify_absent_for_reconciliation(&r.id).map_err(|_|Error::Receipt)?;continue
    }
    let verified=d.verified_publication(&proof,&mut old,&g).map_err(|_|Error::Receipt)?;
@@ -376,11 +388,11 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  }
  // Delivery/recovery takes priority. Never execute a reserved job again.
  for proof in q.list_reserved().map_err(|e|{eprintln!("Reserved approval inventory: {e:?}");Error::Approval})? {
-  let r=proof.request();let b=proof.global_binding(scope).map_err(|_|Error::Approval)?;
+  let r=proof.request();let b=proof.global_binding(scope).map_err(|e|{eprintln!("Approval stage global_binding: {e:?}");Error::Approval})?;
   if g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?.is_none(){
    if g.state(&r.id).map_err(|_|Error::History)?.as_deref()!=Some("UNCERTAIN_HOLD"){continue}
    if let NativeMode::Production{guard,..}=mode{let _=d.recover_native_fs_terminal(guard,&mut q,&proof,&g);}
-   let rec=match d.verified_terminal_receipt(proof.doc_id(),r,proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|_|Error::Approval)?){Ok(v)=>v,Err(_)=>continue};
+   let rec=match d.verified_terminal_receipt(proof.doc_id(),r,proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|e|{eprintln!("Approval stage global_binding_digest: {e:?}");Error::Approval})?){Ok(v)=>v,Err(_)=>continue};
    if !g.reconcile_production_receipt(&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{continue}
   }
   let verified=d.verified_publication(&proof,&mut q,&g).map_err(|_|Error::Receipt)?;
@@ -394,7 +406,10 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  if let (Some(ingress),NativeMode::Production{..})=(https,mode){
   // Only one owner-enrolled standing grant, and only when Docs has not
   // already placed an approved grant in this same queue.
-  if let (Some(c),Some(registry))=(capabilities,registry){ingress.admit_native_capability(registry,c,&mut q).map_err(|_|Error::Approval)?;if let Some(parent)=profile_parent{ingress.admit_reviewed_tool(registry,c,&mut q,parent).map_err(|_|Error::Approval)?;}}
+  if let (Some(c),Some(registry))=(capabilities,registry){
+   if capability_admission_deferred(ingress.admit_native_capability(registry,c,&mut q),"native_capability_admission",timing)?{return Ok(Cycle::Deferred)}
+   if let Some(parent)=profile_parent{if capability_admission_deferred(ingress.admit_reviewed_tool(registry,c,&mut q,parent),"reviewed_tool_admission",timing)?{return Ok(Cycle::Deferred)}}
+  }
   match ingress.admit_any_detailed(registry,standing,&mut q){
    Ok(report)=>{timing.direct_admission=Some(report.outcome);timing.expired_approvals=Some(report.expired_approvals);timing.direct_live_proposals=Some(report.live_proposals);timing.direct_refused_proposals=Some(report.refused_proposals);timing.direct_auth_busy=Some(report.auth_busy);timing.direct_auth_scope=Some(report.auth_scope);timing.direct_auth_expired=Some(report.auth_expired);timing.direct_auth_signature=Some(report.auth_signature);timing.direct_auth_other=Some(report.auth_other);timing.direct_standing_not_granted=Some(report.standing_not_granted);timing.direct_expired_after_scan=Some(report.expired_after_scan);},
    Err(crate::https_ingress::Error::Busy)=>{timing.direct_admission=Some("review_inventory_unavailable");},
@@ -411,8 +426,8 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
    if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
    let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
    let runner=crate::runtime_profile::ProfileRunner::open(&path,proof.doc_id(),proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)?;
-   let selected=recipe.selector(&proof.request().id).map_err(|_|Error::Approval)?;
-   let prepared=if recipe.native_selector(&selected).map_err(|_|Error::Approval)?.is_some(){
+   let selected=recipe.selector(&proof.request().id).map_err(|e|{eprintln!("Approval stage registered_selector: {e:?}");Error::Approval})?;
+   let prepared=if recipe.native_selector(&selected).map_err(|e|{eprintln!("Approval stage registered_native_selector: {e:?}");Error::Approval})?.is_some(){
     let issuer=native_fs.ok_or(Error::Scope)?;
     d.prepare_registered_native_fs(guard,reviewed_route_digest,&mut q,&proof,scope,policy,registry,runner,issuer)
    }else{d.prepare_registered_production(guard,reviewed_route_digest,&mut q,&proof,scope,policy,registry,runner)}.map_err(|e|{eprintln!("Registered preparation: {e:?}");Error::Approval})?;
@@ -427,8 +442,8 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   // Never begin a new execution when prior delivery for this lane is pending.
   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
   let pre=match registered{Some(p)=>p,None=>{
-   if matches!(proof.request().action,crate::protocol::extended::ExtendedAction::RunCapability{..}){let Some(c)=capabilities else{return Err(Error::Scope)};if let Ok(a)=c.authorize_tool_extended(proof.request(),routes,policy){if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Scope)}let parent=profile_parent.ok_or(Error::Profile)?;let plan=a.tool_plan().ok_or(Error::Approval)?;let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});let runner=crate::runtime_profile::ProfileRunner::open(&path,proof.doc_id(),&plan.profile_digest).map_err(|_|Error::Profile)?;d.preflight_reviewed_tool(&mut q,&proof,policy,c,runner).map_err(|_|Error::Approval)?}else{let issuer=native_fs.ok_or(Error::Scope)?;d.preflight_native_capability(&mut q,&proof,policy,c,issuer).map_err(|_|Error::Approval)?}}
-   else if let Some(issuer)=native_fs.filter(|i|i.matches_operation(&proof)){d.preflight_native_fs(&mut q,&proof,issuer).map_err(|_|Error::Approval)?}
+   if matches!(proof.request().action,crate::protocol::extended::ExtendedAction::RunCapability{..}){let Some(c)=capabilities else{return Err(Error::Scope)};if let Ok(a)=c.authorize_tool_extended(proof.request(),routes,policy){if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Scope)}let parent=profile_parent.ok_or(Error::Profile)?;let plan=a.tool_plan().ok_or_else(||{eprintln!("Approval stage capability_tool_plan: missing");Error::Approval})?;let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});let runner=crate::runtime_profile::ProfileRunner::open(&path,proof.doc_id(),&plan.profile_digest).map_err(|_|Error::Profile)?;d.preflight_reviewed_tool(&mut q,&proof,policy,c,runner).map_err(|e|{eprintln!("Approval stage reviewed_tool_preflight: {e:?}");Error::Approval})?}else{let issuer=native_fs.ok_or(Error::Scope)?;d.preflight_native_capability(&mut q,&proof,policy,c,issuer).map_err(|e|{eprintln!("Approval stage native_capability_preflight: {e:?}");Error::Approval})?}}
+   else if let Some(issuer)=native_fs.filter(|i|i.matches_operation(&proof)){d.preflight_native_fs(&mut q,&proof,issuer).map_err(|e|{eprintln!("Approval stage native_fs_preflight: {e:?}");Error::Approval})?}
    else{d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?}
   }};
   timing.prepare_ms=Some(elapsed_ms(prepare_started));let observed_at=std::time::Instant::now();
@@ -705,11 +720,30 @@ pub fn prepare_native_chain_successor(paths:&WorkerPaths,routes:&LocalReviewRout
 pub fn prepare_capability_chain_successor(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
  selected:&GenerationReviewSelection,current_args:&[String],current_policy:&RootPolicy,current_registry:&crate::installed_recipes::RegisteredRegistry,
  candidate_registry:&crate::installed_recipes::RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,current_ingress:&crate::https_ingress::Ingress,next_ingress_root:&Path,next_review_root:&Path,next_manifest_path:&Path,guard:&Interlock)->Result<(ScopeGenerationManifest,String,crate::generation_chain::ArchiveChainManifest,String)>{
+ prepare_capability_chain_successor_inner(paths,routes,scope,history,selected,current_args,current_policy,current_registry,candidate_registry,capabilities,issuer,current_ingress,next_ingress_root,next_review_root,next_manifest_path,guard,None)
+}
+/// Same-rights renewal is explicit and separately bound to exact old/new
+/// authority artifacts. Existing queue/receipt history is archived, not moved.
+pub fn prepare_same_rights_renewal_successor(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
+ selected:&GenerationReviewSelection,current_args:&[String],current_policy:&RootPolicy,current_registry:&crate::installed_recipes::RegisteredRegistry,
+ candidate_registry:&crate::installed_recipes::RegisteredRegistry,old_cap:&crate::owner_capabilities::CapabilityPolicy,new_cap:&crate::owner_capabilities::CapabilityPolicy,
+ old_issuer:&crate::production_native_fs::NativeFsIssuer,new_issuer:&crate::production_native_fs::NativeFsIssuer,expiry:u64,current_ingress:&crate::https_ingress::Ingress,next_ingress_root:&Path,next_review_root:&Path,next_manifest_path:&Path,guard:&Interlock)->Result<(ScopeGenerationManifest,String,crate::generation_chain::ArchiveChainManifest,String)>{
+ if !selected.capability_generation_authorized(old_cap.digest())||current_ingress.capability_policy_digest().map_err(|_|Error::Scope)?.as_deref()!=Some(old_cap.digest()){return Err(Error::Scope)}
+ current_registry.verify_same_rights_renewal(candidate_registry,routes,current_policy,expiry).map_err(|_|Error::Approval)?;
+ old_issuer.verify_same_rights_renewal(new_issuer,expiry).map_err(|_|Error::Approval)?;
+ old_cap.verify_same_rights_renewal(new_cap,old_issuer.policy_digest(),new_issuer.policy_digest(),routes,current_policy,expiry).map_err(|_|Error::Approval)?;
+ old_cap.verify_native_transport(old_issuer,routes,current_policy).map_err(|_|Error::Approval)?;
+ let binding=format!("{:x}",Sha256::digest(serde_json::to_vec(&("same-rights-renewal-v1",current_policy.digest(),current_registry.digest(),candidate_registry.digest(),old_cap.digest(),new_cap.digest(),old_issuer.policy_digest(),new_issuer.policy_digest(),expiry)).map_err(|_|Error::Scope)?));
+ prepare_capability_chain_successor_inner(paths,routes,scope,history,selected,current_args,current_policy,current_registry,candidate_registry,new_cap,new_issuer,current_ingress,next_ingress_root,next_review_root,next_manifest_path,guard,Some(&binding))
+}
+fn prepare_capability_chain_successor_inner(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
+ selected:&GenerationReviewSelection,current_args:&[String],current_policy:&RootPolicy,current_registry:&crate::installed_recipes::RegisteredRegistry,
+ candidate_registry:&crate::installed_recipes::RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer,current_ingress:&crate::https_ingress::Ingress,next_ingress_root:&Path,next_review_root:&Path,next_manifest_path:&Path,guard:&Interlock,renewal_binding:Option<&str>)->Result<(ScopeGenerationManifest,String,crate::generation_chain::ArchiveChainManifest,String)>{
  guard.assert_production_intact().map_err(|_|Error::Scope)?;
  if current_args.len()!=19||selected.base_review_root()!=paths.review||selected.new_policy.digest()!=current_policy.digest()||selected.candidate_registry.digest()!=current_registry.digest()||selected.routes.route_digest()!=routes.route_digest(){return Err(Error::Scope)}
  let actual_current=crate::https_ingress::Ingress::open(Path::new(&current_args[12]),routes,current_policy).map_err(|_|Error::Scope)?;
  if actual_current.registered_only_public_setup().map_err(|_|Error::Scope)?!=current_ingress.registered_only_public_setup().map_err(|_|Error::Scope)?||actual_current.retained_generation_inventory().map_err(|_|Error::Receipt)?!=current_ingress.retained_generation_inventory().map_err(|_|Error::Receipt)?||generation_manifest_digest(&selected.manifest)?!=current_args[14]||next_ingress_root.parent()!=Path::new(&current_args[12]).parent()||next_ingress_root==Path::new(&current_args[12])||!next_ingress_root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-"))||next_manifest_path.file_name().and_then(|n|n.to_str())!=Some("generation-manifest.json"){return Err(Error::Scope)}
- if current_registry.digest()!=candidate_registry.digest(){return Err(Error::Scope)}
+ if renewal_binding.is_none()&&current_registry.digest()!=candidate_registry.digest(){return Err(Error::Scope)}
  capabilities.verify_native_transport(issuer,routes,current_policy).map_err(|_|Error::Approval)?;
  verify_generation_drained_release(paths,routes,scope,history,selected)?;
  let old_review=&selected.manifest.active_review_root;
@@ -728,7 +762,7 @@ pub fn prepare_capability_chain_successor(paths:&WorkerPaths,routes:&LocalReview
  }
  let next=crate::production_review::ApprovalReadSnapshot::open(next_review_root,routes,current_policy).map_err(|_|Error::Approval)?;
  if next.generation_approval_count().map_err(|_|Error::Approval)?!=0{return Err(Error::Hold)}
- let preview=ScopeGenerationPreview{schema_version:1,prior_policy_digest:current_policy.digest().into(),candidate_policy_digest:current_policy.digest().into(),prior_registry_digest:current_registry.digest().into(),candidate_registry_digest:candidate_registry.digest().into(),new_root_digest:format!("{:x}",Sha256::digest(format!("capability-policy-no-new-root-v1\n{}\n{}",current_policy.digest(),capabilities.digest()).as_bytes())),prior_queue_identity_digest:retention.identity_digest,prior_queue_inventory_digest:retention.inventory_digest,expired_approvals:retention.expired_approvals,reserved_approvals:retention.reserved_approvals,verified_terminal:terminals,verified_abandoned:abandoned,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_digest:history.sha256.clone(),owner_review_and_drain_required:true};
+ let preview=ScopeGenerationPreview{schema_version:1,prior_policy_digest:current_policy.digest().into(),candidate_policy_digest:current_policy.digest().into(),prior_registry_digest:current_registry.digest().into(),candidate_registry_digest:candidate_registry.digest().into(),new_root_digest:renewal_binding.map(str::to_owned).unwrap_or_else(||format!("{:x}",Sha256::digest(format!("capability-policy-no-new-root-v1\n{}\n{}",current_policy.digest(),capabilities.digest()).as_bytes()))),prior_queue_identity_digest:retention.identity_digest,prior_queue_inventory_digest:retention.inventory_digest,expired_approvals:retention.expired_approvals,reserved_approvals:retention.reserved_approvals,verified_terminal:terminals,verified_abandoned:abandoned,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_digest:history.sha256.clone(),owner_review_and_drain_required:true};
  let m=ScopeGenerationManifest{schema_version:1,preview_digest:format!("{:x}",Sha256::digest(serde_json::to_vec(&preview).map_err(|_|Error::Scope)?)),preview,prior_review_root:old_review.clone(),active_review_root:next_review_root.into(),active_queue_identity_digest:next.generation_identity_digest().map_err(|_|Error::Approval)?,prior_inbox_inventory_digest:inbox,retired_id_count:local_ids.request_ids.len()};
  let digest=generation_manifest_digest(&m)?;
  let mut links=if let Some(chain)=&selected.chain{chain.archive_links()}else{vec![crate::generation_chain::ArchiveLink{manifest_path:PathBuf::from(&current_args[13]),manifest_sha256:current_args[14].clone(),prior_policy_path:PathBuf::from(&current_args[15]),prior_ingress_root:PathBuf::from(&current_args[18]),active_ingress_root:PathBuf::from(&current_args[12])}]};
@@ -1227,5 +1261,16 @@ mod cycle_lock_tests{
   let policy=RootPolicy::load_private(&rp).unwrap();let routes=LocalReviewRoutes::new("synthetic-resume-chat-route","synthetic-resume-gem-route").unwrap();let paths=WorkerPaths::under(&root).unwrap();
   let q=ApprovalQueue::create(&paths.review,&routes,&policy).unwrap();assert!(open_cycle_queue(&paths,&routes,&policy).unwrap().is_none());
   drop(q);assert!(open_cycle_queue(&paths,&routes,&policy).unwrap().is_some());
+ }
+}
+
+#[cfg(test)]mod typed_capability_admission_tests{
+ use super::*;use crate::https_ingress::Error as I;
+ #[test]fn busy_and_expired_admission_defer_without_permit_and_faults_stop(){
+  let mut t=CycleTiming::default();
+  assert_eq!(capability_admission_deferred(Err(I::Busy),"native_capability_admission",&mut t),Ok(true));assert_eq!(t.direct_admission,Some("capability_admission_busy"));
+  assert_eq!(capability_admission_deferred(Err(I::Expired),"reviewed_tool_admission",&mut t),Ok(true));assert_eq!(t.direct_admission,Some("capability_admission_expired"));
+  for e in [I::Storage,I::Scope,I::Authentication,I::Conflict,I::Malformed,I::Capacity]{assert_eq!(capability_admission_deferred(Err(e),"native_capability_admission",&mut t),Err(Error::Approval));assert_eq!(t.direct_admission,Some("native_capability_admission"))}
+  assert_eq!(capability_admission_deferred(Ok(false),"native_capability_admission",&mut t),Ok(false));
  }
 }

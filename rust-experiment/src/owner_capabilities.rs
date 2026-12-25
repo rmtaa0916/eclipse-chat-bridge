@@ -201,6 +201,32 @@ impl CapabilityPolicy{
  }
  pub fn digest(&self)->&str{&self.digest}
  pub fn expires_at(&self)->u64{self.policy.expires_at}
+ fn same_rights_native_rotation(&self,old_native:&str,new_native:&str,issued:u64,expiry:u64)->R<Policy>{
+  if !hex(old_native)||!hex(new_native)||old_native==new_native||issued<self.policy.issued_at||expiry<=self.policy.expires_at||expiry.checked_sub(issued).is_none_or(|v|v>7*86400){return Err(Error::Scope)}
+  let mut next=self.policy.clone();next.issued_at=issued;next.expires_at=expiry;let mut count=0;
+  for r in &mut next.rules{
+   let digest=match &mut r.class{CapabilityClass::NativeRead{native_policy_sha256,..}|CapabilityClass::NativeList{native_policy_sha256,..}|CapabilityClass::NativeCreateNew{native_policy_sha256,..}=>native_policy_sha256,_=>continue};
+   if digest.as_str()!=old_native{return Err(Error::Scope)}*digest=new_native.into();count+=1;
+  }
+  if count==0{return Err(Error::Scope)}Ok(next)
+ }
+ /// Pure structural comparison, with live owner-private file/expiry checks.
+ /// No changed capabilities, destinations, credential scope or trusted code.
+ pub fn verify_same_rights_renewal(&self,candidate:&Self,old_native:&str,new_native:&str,routes:&LocalReviewRoutes,roots:&RootPolicy,expiry:u64)->R<()>{
+  let old=Self::load(&self.path,&self.digest,routes,roots)?;let new=Self::load(&candidate.path,&candidate.digest,routes,roots)?;
+  if old.path==new.path||old.digest==new.digest||new.policy.expires_at!=expiry||old.same_rights_native_rotation(old_native,new_native,new.policy.issued_at,expiry)?!=new.policy{return Err(Error::Scope)}Ok(())
+ }
+ pub fn stage_same_rights_renewal(&self,destination:&Path,old_native:&str,new_native:&str,routes:&LocalReviewRoutes,roots:&RootPolicy,issued:u64,expiry:u64)->R<String>{
+  let old=Self::load(&self.path,&self.digest,routes,roots)?;let n=now()?;
+  if issued>n||n.saturating_sub(issued)>300||expiry<=n||destination==old.path{return Err(Error::Scope)}
+  let p=old.same_rights_native_rotation(old_native,new_native,issued,expiry)?;Self::validate(&p,routes,roots,n)?;
+  let parent=destination.parent().ok_or(Error::Scope)?;let m=fs::symlink_metadata(parent).map_err(|_|Error::Scope)?;
+  if !destination.is_absolute()||parent.canonicalize().map_err(|_|Error::Scope)?!=parent||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=0o700{return Err(Error::Scope)}
+  let raw=serde_json::to_vec(&p).map_err(|_|Error::Invalid)?;if raw.len()>MAX_POLICY{return Err(Error::Invalid)}
+  let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(destination).map_err(|_|Error::Storage)?;
+  f.write_all(&raw).and_then(|_|f.sync_all()).map_err(|_|Error::Storage)?;File::open(parent).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  let digest=sha(&raw);let new=Self::load(destination,&digest,routes,roots)?;old.verify_same_rights_renewal(&new,old_native,new_native,routes,roots,expiry)?;Ok(digest)
+ }
  pub(crate) fn verify_native_transport(&self,issuer:&crate::production_native_fs::NativeFsIssuer,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<()>{
   self.native_bindings(routes,roots)?;
   for r in &self.policy.rules{use crate::production_native_fs::wire::Operation;
@@ -270,6 +296,19 @@ impl CapabilityPolicy{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn same_rights_renewal_changes_only_native_policy_reference_and_expiry(){
+  use std::os::unix::fs::DirBuilderExt;
+  let mut nonce=[0;8];getrandom::getrandom(&mut nonce).unwrap();let base=std::env::temp_dir().canonicalize().unwrap().join(format!("renew-capability-{}",sha(&nonce)));fs::DirBuilder::new().mode(0o700).create(&base).unwrap();struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(base.clone());
+  let root=base.join("project");fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  let write=|p:&Path,raw:&[u8]|OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).unwrap().write_all(raw).unwrap();
+  let rp=base.join("roots.json");write(&rp,&serde_json::to_vec(&serde_json::json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":root,"virtual_root":"/root/projects/project","profile_digests":[]}]})).unwrap());
+  let roots=RootPolicy::load_private(&rp).unwrap();let routes=LocalReviewRoutes::new("synthetic-renewal-chat-doc","synthetic-renewal-gemini-doc").unwrap();let n=now().unwrap();
+  let old_native="a".repeat(64);let new_native="b".repeat(64);
+  let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+300,rules:vec![CapabilityRule{capability_id:"read-fixture".into(),provider:"chatgpt".into(),root_alias:"fixture-root".into(),class:CapabilityClass::NativeRead{native_policy_sha256:old_native.clone(),prefixes:vec!["approved".into()],max_lines:20,max_output_bytes:2048}}]};
+  let a=base.join("old.json");let raw=serde_json::to_vec(&p).unwrap();write(&a,&raw);let prior=CapabilityPolicy::load(&a,&sha(&raw),&routes,&roots).unwrap();
+  let b=base.join("new.json");let digest=prior.stage_same_rights_renewal(&b,&old_native,&new_native,&routes,&roots,n,n+900).unwrap();let candidate=CapabilityPolicy::load(&b,&digest,&routes,&roots).unwrap();assert!(prior.verify_same_rights_renewal(&candidate,&old_native,&new_native,&routes,&roots,n+900).is_ok());assert!(prior.verify_same_rights_renewal(&candidate,&"c".repeat(64),&new_native,&routes,&roots,n+900).is_err());
+  let mut changed=candidate.policy.clone();if let CapabilityClass::NativeRead{prefixes,..}=&mut changed.rules[0].class{prefixes.push("extra".into());}let bad=base.join("bad.json");let raw=serde_json::to_vec(&changed).unwrap();write(&bad,&raw);let bad=CapabilityPolicy::load(&bad,&sha(&raw),&routes,&roots).unwrap();assert!(prior.verify_same_rights_renewal(&bad,&old_native,&new_native,&routes,&roots,n+900).is_err());
+ }
  #[test]fn reusable_reviewed_tool_scope_authenticates_exact_plan(){
   use crate::capability_tool_adapters::{ToolScope,ToolCategory,ToolOperation};
   use std::os::unix::fs::DirBuilderExt;

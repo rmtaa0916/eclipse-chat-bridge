@@ -87,7 +87,7 @@ fn invariant(r:&LeaseRow,a:&Authority,h:&str)->R<()>{
 }
 fn active(r:&LeaseRow,a:&Authority,n:u64)->R<()>{
  if r.revoked{return Err(Error::Scope)}
- if n<r.clock||n<r.issued||n<a.authorized_at{return Err(Error::Expired)}
+ if n<r.clock||n<r.issued||n<a.authorized_at{return Err(Error::Conflict)}
  if n>=r.expires||n>=a.standing_expires_at{return Err(Error::Expired)}Ok(())
 }
 /// Grants created once; renewal updates only times/generation/clock. Opening
@@ -177,7 +177,7 @@ impl Ingress{
   let(anchor,digest)=self.parity_anchor()?;let n=now()?;let c=self.db_mode(true)?;let has=table(&c)?;
   let Some(g)=marker(self)? else{if has{return Err(Error::Scope)}return Ok(serde_json::json!({"enabled":false,"opt_in":false,"lease_expires_at":anchor.expires_at,"transport_mode":if anchor.registered_only.is_some(){"registered-only"}else{"parity"}}))};
   if !has{return Err(Error::Scope)}
-  let h=verify_grant(self,&anchor,&digest,&g,true)?;let r=row(&c)?;invariant(&r,&g.authority,&h)?;if n<r.clock{return Err(Error::Expired)}
+  let h=verify_grant(self,&anchor,&digest,&g,true)?;let r=row(&c)?;invariant(&r,&g.authority,&h)?;if n<r.clock{return Err(Error::Conflict)}
   let mut result=status_value(&g,&r,n);result["transport_mode"]=serde_json::json!(if anchor.registered_only.is_some(){"registered-only"}else{"parity"});Ok(result)
  }
  pub fn revoke_transport_renewal(&self)->R<serde_json::Value>{
@@ -197,7 +197,7 @@ impl Ingress{
 }
 fn revoke(ingress:&Ingress,g:&Grant,h:&str,n:u64)->R<()>{
  let mut c=ingress.db()?;let t=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
- let r=row(&t)?;invariant(&r,&g.authority,h)?;if n<r.clock{return Err(Error::Expired)}
+ let r=row(&t)?;invariant(&r,&g.authority,h)?;if n<r.clock{return Err(Error::Conflict)}
  let signature=sign_lease(ingress,&g.authority,h,r.issued,r.expires,r.generation,n,true)?;
  if t.execute("UPDATE transport_renewal SET revoked=1,clock_floor=?1,signature=?2 WHERE singleton=1 AND authority_digest=?3",params![n,signature,h]).map_err(db)?!=1{return Err(Error::Conflict)}
  t.commit().map_err(db)
@@ -274,7 +274,7 @@ pub(super) fn bind_client(setup:&serde_json::Value,certificate:&serde_json::Valu
  #[test]fn expired_lease_cannot_be_resurrected_and_clock_rollback_refused(){
   let f=fixture();let _=installed(&f);let expiry=effective(&f.ingress,&f.anchor,&f.digest,f.n).unwrap();
   assert_eq!(effective(&f.ingress,&f.anchor,&f.digest,f.n+10).unwrap(),expiry);
-  assert_eq!(effective(&f.ingress,&f.anchor,&f.digest,f.n+9),Err(Error::Expired));
+  assert_eq!(effective(&f.ingress,&f.anchor,&f.digest,f.n+9),Err(Error::Conflict));
   assert_eq!(effective(&f.ingress,&f.anchor,&f.digest,expiry),Err(Error::Expired));
   assert_eq!(row(&f.ingress.db().unwrap()).unwrap().generation,2);
  }
