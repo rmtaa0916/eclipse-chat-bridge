@@ -226,6 +226,17 @@ impl ProductionGate{
   event(&tx,&r.id,"EXACT_PRODUCTION_RECEIPT_COMPLETED",now)?;tx.commit()?;Ok(true)
  }
  /// Receipt-only recovery, never dispatch. Exact lease may have expired.
+ /// Exact receipt-only witness for native filesystem pickup after a lost
+ /// response/worker restart. Never consumes a new permit or changes a row.
+ pub(crate) fn verify_native_fs_recovery_permit(&self,proof:&BackgroundProof,dispatcher_root:&str)->Result<bool>{
+  let(b,_)=self.stored_binding(proof,Some(dispatcher_root))?;let r=proof.request();
+  let Some(current)=row(&self.inner.conn,&r.id)?else{return Ok(false)};
+  let bd=b.digest()?;
+  if current.state!="UNCERTAIN_HOLD"||!current.matches(&b.doc_id,r)||current.digest.as_deref()!=Some(bd.as_str()){return Ok(false)}
+  let p:Option<String>=self.inner.conn.query_row("SELECT root_digest FROM dispatch_permits WHERE id=?1",[&r.id],|r|r.get(0)).optional()?;
+  let clean:bool=self.inner.conn.query_row("SELECT receipt_digest IS NULL AND lease_token IS NULL AND lease_expires IS NULL FROM requests WHERE id=?1",[&r.id],|r|r.get(0))?;
+  Ok(clean&&p.as_deref()==Some(dispatcher_root))
+ }
  pub fn reconcile_production_receipt(&mut self,proof:&BackgroundProof,queue:&mut ApprovalQueue,dispatcher:&ProductionDispatcher,expected_receipt_digest:&str,now:u64)->Result<bool>{
   self.check_root()?;self.inner.observe_trusted_clock(now)?;
   let (b,root,state,rd)=self.verified_receipt(proof,queue,dispatcher,expected_receipt_digest)?;
