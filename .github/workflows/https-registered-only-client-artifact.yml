@@ -4,6 +4,9 @@ on:
     branches: [experiment/https-registered-only-client-artifact-20261225]
 permissions:
   contents: read
+concurrency:
+  group: registered-only-client-artifact
+  cancel-in-progress: true
 jobs:
   client:
     runs-on: ubuntu-24.04
@@ -24,7 +27,7 @@ jobs:
         working-directory: rust-experiment
         run: |
           test "$(git rev-parse HEAD)" = "7b287c71411b8acb3d058217b294d711a1944ac5"
-          cargo test --locked --lib https_transport_renewal -- --test-threads=1
+          cargo test --locked --lib https_ingress::renewal::tests -- --test-threads=1
           cargo test --locked --lib encrypted_registered_only_exact_dispatch_and_negative_actions -- --test-threads=1
           cargo build --locked --release --bin https_ingress_client
           mkdir -m 700 "$RUNNER_TEMP/eclipse-exact-client"
