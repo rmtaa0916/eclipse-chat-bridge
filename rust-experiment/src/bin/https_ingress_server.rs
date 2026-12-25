@@ -5,6 +5,14 @@ fn run()->Result<(),String>{
  
  use std::{path::Path,io::{self,IsTerminal},sync::atomic::{AtomicBool,Ordering}};
  let a:Vec<String>=std::env::args().skip(1).collect();
+ if a.first().is_some_and(|s|s=="registered-only-public-setup"){
+  if a.len()!=4{return Err("registered-only-public-setup ROOT ROUTES ROOT_POLICY".into())}
+  let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Routes refused")?;
+  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Root policy refused")?;
+  let ingress=Ingress::open(Path::new(&a[1]),&routes,&policy).map_err(|_|"Ingress root refused")?;
+  let result=ingress.registered_only_public_setup().map_err(|_|"Restricted public setup unavailable")?;
+  println!("{}",serde_json::to_string(&result).map_err(|_|"Public setup encoding refused")?);return Ok(())
+ }
  if a.first().is_some_and(|s|matches!(s.as_str(),"renewal-enable"|"renewal-status"|"renewal-revoke")){
   let enable=a[0]=="renewal-enable";
   if (enable&&a.len()!=5)||(!enable&&a.len()!=4){return Err("renewal-enable ROOT ROUTES ROOT_POLICY STANDING_HOURS(1..2160) | renewal-status ROOT ROUTES ROOT_POLICY | renewal-revoke ROOT ROUTES ROOT_POLICY".into())}

@@ -396,7 +396,7 @@ impl ProductionDispatcherStatusReader{
   write(&registry_file,&json!({"schema_version":1,"route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"issued_at":n,"expires_at":n+600,"rules":[{"provider":"chatgpt","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"recipe_file":recipe_file,"root_alias":"fixture-root","profile_digest":digest,"standing":true}]}));
   let registry=RegisteredRegistry::load(&registry_file,&routes,&policy).unwrap();
   let (ingress,key,setup)=https_ingress::test_registered_only_setup(&t.0.join("rust-https-ingress-restricted"),&routes,&policy,&registry,&profiles,p);
-  assert!(ingress.registered_only_mode().unwrap());assert_eq!(setup["scope"]["registered_only"]["registry_digest"],registry.digest());
+  assert!(ingress.registered_only_mode().unwrap());assert_eq!(setup,ingress.registered_only_public_setup().unwrap());assert_eq!(setup["scope"]["registered_only"]["registry_digest"],registry.digest());
   let routes_file=t.0.join("restricted-routes.json");write(&routes_file,&json!({"schema_version":1,"mode":"owner_local_only","chat_doc":routes.doc_for(Protocol::Chatgpt),"gemini_doc":routes.doc_for(Protocol::Gemini)}));
   let renewal=https_ingress::test_enable_registered_renewal(&ingress,&routes_file,&roots);
   assert_eq!(renewal["transport_mode"],"registered-only");assert!(renewal["lease_expires_at"].as_u64().unwrap()>registry.https_expiry());

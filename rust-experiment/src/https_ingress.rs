@@ -270,6 +270,12 @@ impl Ingress{
  /// Distinct encrypted registered-only root. Never replaces or relabels an
  /// existing ingress; v1 owner policy is deliberately invalid even if setup
  /// stops halfway. Transport expiry is independent of action registry expiry.
+ /// Read back the exact public-only setup after separate local enrollment.
+ pub fn registered_only_public_setup(&self)->R<serde_json::Value>{
+  let(owner,scope)=self.parity_anchor()?;
+  if owner.registered_only.is_none(){return Err(Error::Scope)}
+  Ok(serde_json::json!({"scope":owner,"transport_scope_digest":scope,"server_public_key":public_key(&self.server_key()?)}))
+ }
  pub fn enroll_registered_only(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,profile_parent:&Path,clients:&[(String,String)],duration_hours:u64)->R<serde_json::Value>{
   if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::Scope)}
   let owner=Self::restricted_policy(routes,policy,registry,profile_parent,clients,duration_hours)?;
