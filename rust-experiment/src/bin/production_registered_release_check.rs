@@ -72,9 +72,44 @@ fn render_coldwatch_generation_template(a:&[String])->Result<(),String>{
  let p=stage.join("bridge-launch.generation-plan.sh");let mut out=OpenOptions::new().write(true).create_new(true).mode(0o700).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&p).map_err(|_|"Existing launcher candidate retained")?;out.write_all(&bytes).and_then(|_|out.sync_all()).map_err(|_|"Stage launcher write refused")?;File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Stage launcher sync refused")?;
  println!("COLDWATCH_GENERATION_TEMPLATE_PREPARED {:x}\nCandidate only; no launcher or worker changed.",Sha256::digest(&bytes));Ok(())
 }
+
+#[cfg(target_os="linux")]
+const NATIVE_RECEIPT_FIELDS:&[&str]=&["old_deployment","new_deployment","old_config_path","old_config_sha256","new_config_path","new_config_sha256","candidate_binary_path","candidate_binary_sha256","activation_commit_path","native_pending_path","old_run_sha256","new_run_sha256","worker_lock_path","worker_lock_dev","worker_lock_ino","managed_old_launcher_sha256"];
+#[cfg(target_os="linux")]
+fn verify_native_receipt_fields(receipt:&serde_json::Value,plan:&serde_json::Value)->Result<(),String>{
+ for key in NATIVE_RECEIPT_FIELDS{if !plan.get(*key).is_some_and(|v|receipt.get(*key)==Some(v)){return Err(format!("Native staged receipt differs at {key}"))}}Ok(())
+}
+#[cfg(target_os="linux")]
+fn publish_activation_commit(temp:&std::path::Path,final_path:&std::path::Path,expected:&[u8])->Result<(),String>{
+ use eclipse_bridge_rust_experiment::tunnel_discovery_state;use std::{fs::{self,File},io};
+ let parent=final_path.parent().ok_or("Activation commit parent missing")?;
+ if temp.parent()!=Some(parent)||temp==final_path||!generation_safe_path(temp)||!generation_safe_path(final_path)||tunnel_discovery_state::private_dir(parent).is_err(){return Err("Activation commit staging refused".into())}
+ if !matches!(fs::symlink_metadata(final_path),Err(e) if e.kind()==io::ErrorKind::NotFound){return Err("Activation commit already exists; never overwrite".into())}
+ if tunnel_discovery_state::read_private(temp,32*1024).map_err(|_|"Staged signed commit unavailable")?!=expected{return Err("Staged signed commit changed; no final marker".into())}
+ fs::hard_link(temp,final_path).map_err(|_|"Activation marker refused; launcher remains fail-closed")?;
+ fs::remove_file(temp).map_err(|_|"Activation marker exists; verify exact commit before restart")?;
+ File::open(parent).and_then(|f|f.sync_all()).map_err(|_|"Activation marker exists; verify exact durable commit before restart")?;
+ if tunnel_discovery_state::read_private(final_path,32*1024).map_err(|_|"Activation marker exists; exact readback unavailable")?!=expected{return Err("Activation marker exists; do not retry or rollback without receipt reconciliation".into())}Ok(())
+}
 #[cfg(all(target_os="linux",test))]
 mod generation_preview_tests{
  use super::*;
+
+ #[test]fn native_receipt_critical_fields_exact(){
+  let mut p=serde_json::Map::new();for k in NATIVE_RECEIPT_FIELDS{p.insert((*k).into(),serde_json::json!(k));}
+  let p=serde_json::Value::Object(p);let mut r=p.clone();assert!(verify_native_receipt_fields(&r,&p).is_ok());r["new_run_sha256"]=serde_json::json!("substituted");assert!(verify_native_receipt_fields(&r,&p).is_err());let mut r=p.clone();r.as_object_mut().unwrap().remove("old_config_path");assert!(verify_native_receipt_fields(&r,&p).is_err());
+ }
+ #[test]fn signed_commit_create_new_no_overwrite(){
+  use std::{fs::{self,OpenOptions},io::Write,os::unix::fs::{DirBuilderExt,OpenOptionsExt}};
+  let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).unwrap();
+  let mut name=String::from("generation-commit-test-");for x in nonce{name.push_str(&format!("{x:02x}"));}
+  let root=std::env::temp_dir().canonicalize().unwrap().join(name);fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  struct Remove(std::path::PathBuf);impl Drop for Remove{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Remove(root.clone());
+  let tmp=root.join("pending.json");let final_path=root.join("activation-commit.json");
+  let put=|p:&std::path::Path,b:&[u8]|{let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).unwrap();f.write_all(b).unwrap();f.sync_all().unwrap();};
+  put(&tmp,b"exact");assert!(!final_path.exists());assert!(publish_activation_commit(&tmp,&final_path,b"wrong").is_err());assert!(!final_path.exists());
+  publish_activation_commit(&tmp,&final_path,b"exact").unwrap();assert_eq!(fs::read(&final_path).unwrap(),b"exact");assert!(!tmp.exists());put(&tmp,b"other");assert!(publish_activation_commit(&tmp,&final_path,b"other").is_err());assert_eq!(fs::read(&final_path).unwrap(),b"exact");
+ }
  #[test]fn canonical_launcher_refuses_nonbinary_target_and_has_exact_modes(){let p=std::path::Path::new("/root/private");let b=p.join("production_bridge_visual");let v=canonical_generation_launcher(p,&b,p,p,"production-demo",p,p,p,p).unwrap();let txt=std::str::from_utf8(&v).unwrap();assert_eq!(txt.matches(" resume-generation ").count(),1);assert_eq!(txt.matches(" status-watch-generation ").count(),1);assert_eq!(txt.matches("@GENERATION_MANIFEST_PATH@").count(),2);assert!(canonical_generation_launcher(p,p,p,p,"production-demo",p,p,p,p).is_err());}
  #[test]fn exact_placeholder_counts_and_paths(){let raw=b"@GENERATION_MANIFEST_PATH@ @GENERATION_MANIFEST_SHA@\n@GENERATION_MANIFEST_PATH@ @GENERATION_MANIFEST_SHA@";
  assert!(render_generation_plan(raw,std::path::Path::new("/root/project/manifest.json"),&"a".repeat(64)).is_ok());
@@ -262,7 +297,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let receipt_raw=tunnel_discovery_state::read_private(receipt_path,128*1024).map_err(|_|"Native staged receipt unavailable")?;
  let receipt:Value=serde_json::from_slice(&receipt_raw).map_err(|_|"Native staged receipt malformed")?;
  if receipt["schema_version"]!=1||receipt["state"]!="v3-staged"||receipt["native_plan_sha256"]!=native_plan_sha||receipt["native_pending_sha256"]!=hash(&pending_raw)||receipt["v3_plan_path"]!=v3_plan_path.to_str().ok_or("V3 plan path refused")?||receipt["v3_plan_sha256"]!=v3_plan_sha||receipt["approval_path"]!=approval_path.to_str().ok_or("Approval path refused")?||receipt["approval_sha256"]!=hash(&approval_raw){return Err("Native staged receipt does not bind pending exact approval".into())}
- for key in ["old_deployment","new_deployment","old_config_path","old_config_sha256","new_config_path","new_config_sha256","candidate_binary_path","candidate_binary_sha256","activation_commit_path","native_pending_path","old_run_sha256","new_run_sha256","worker_lock_path","worker_lock_dev","worker_lock_ino","managed_old_launcher_sha256"]{if !v3_plan.get(key).is_some_and(|v|receipt.get(key)==Some(v)){return Err(format!("Native staged receipt differs at {key}"))}}
+ verify_native_receipt_fields(&receipt,&v3_plan)?;
  let new_setup_raw=tunnel_discovery_state::read_private(Path::new(field("new_setup_path")?),128*1024).map_err(|_|"New V3 setup unavailable")?;
  let new_marker_raw=tunnel_discovery_state::read_private(Path::new(field("new_marker_path")?),32*1024).map_err(|_|"New V3 marker unavailable")?;
  let new_config_raw=tunnel_discovery_state::read_private(Path::new(field("new_config_path")?),32*1024).map_err(|_|"New V3 config unavailable")?;
@@ -296,10 +331,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  native_locks_unchanged()?;if owned_script(active_launcher)?!=final_plan||hash(&owned_script(active_run)?)!=field("new_run_sha256")?||unix_now().map_err(|_|"Clock unavailable")?>ap["expires_at"].as_u64().ok_or("Signed approval expiry missing")?{return Err("Launcher readback or approval expiry failed; no commit; do not start generation".into())}
  // create-new final marker via hard link; remove temporary link before
  // any startup can verify single-link private record. No overwrite.
- fs::hard_link(&commit_tmp,&commit_path).map_err(|_|"Activation marker refused; launcher remains fail-closed")?;
- fs::remove_file(&commit_tmp).map_err(|_|"Activation marker exists; verify exact commit before any restart")?;
- File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Activation marker exists; verify exact durable commit before restart")?;
- if tunnel_discovery_state::read_private(&commit_path,32*1024).map_err(|_|"Activation marker exists; exact readback unavailable")?!=commit_raw{return Err("Activation marker exists; do not retry or rollback without receipt reconciliation".into())}
+ publish_activation_commit(&commit_tmp,&commit_path,&commit_raw)?;
  println!("COLDWATCH_GENERATION_COMMIT_INSTALLED {}\nBoth startup paths now require this exact signed marker. No worker started by this command; native coordinator must verify ingress readiness and live receipt.",hash(&commit_raw));Ok(())
 
 }
