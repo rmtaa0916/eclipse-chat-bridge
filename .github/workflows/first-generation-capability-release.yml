@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a1a8fb57dc42fbaafe0cf50a5d4e4ce08bd0008d
+          ref: bc63407c1b5279eef7f159facc46910bd4024201
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -25,11 +25,11 @@ jobs:
         working-directory: rust-experiment
       - run: cargo test --locked --lib two_generation_chain_routes_old_terminal_receipts_and_fences_ids
         working-directory: rust-experiment
-      - run: cargo test --locked --lib delivery_ack
+      - run: cargo test --locked --lib native_registered_selectors_signed_transport_and_gate
         working-directory: rust-experiment
-      - run: cargo test --locked --lib checkpoint
+      - run: cargo test --locked --lib capability_tool_adapters::tests
         working-directory: rust-experiment
       - run: cargo test --locked --bin production_registered_release_check
         working-directory: rust-experiment
-      - run: cargo test --locked --manifest-path native-fs-dispatch/Cargo.toml
+      - run: cargo test --locked --lib reviewed_tool_execution::tests
         working-directory: rust-experiment
