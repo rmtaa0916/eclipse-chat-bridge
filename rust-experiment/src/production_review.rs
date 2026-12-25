@@ -91,7 +91,7 @@ impl RootPolicy{
   if mapping.is_empty()||mapping.iter().any(|(a,b)|!digest_ok(a)||!digest_ok(b))||mapping.values().collect::<std::collections::BTreeSet<_>>().len()!=mapping.len()||self.roots.len().checked_add(2)!=Some(candidate.roots.len())||self.digest==candidate.digest{return Err(Error::Root)}
   for previous in &self.roots{
    previous.verify()?;let mut expected=previous.clone();
-   expected.profile_digests=previous.profile_digests.iter().map(|d|mapping.get(d).cloned().ok_or(Error::Root)).collect::<Result<Vec<_>>>()?;expected.profile_digests.sort();
+   expected.profile_digests=previous.profile_digests.iter().map(|d|mapping.get(d).cloned().unwrap_or_else(||d.clone())).collect::<Vec<_>>();expected.profile_digests.sort();if expected.profile_digests.windows(2).any(|w|w[0]==w[1]){return Err(Error::Root)}
    let next=candidate.root(&previous.alias)?;next.verify()?;if &expected!=next{return Err(Error::Root)}
   }
   let mut hashes=Vec::new();
