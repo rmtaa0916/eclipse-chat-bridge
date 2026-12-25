@@ -6,6 +6,9 @@ fn run()->Result<(),String>{
  let a=std::env::args().skip(1).collect::<Vec<_>>();
  if a.first().map(String::as_str)==Some("issuer-prepare"){return issuer_prepare(&a)}
  if a.first().map(String::as_str)==Some("stage-initial"){return stage_initial(&a)}
+ if a.first().map(String::as_str)==Some("fixture-location"){return fixture_location(&a)}
+ if a.first().map(String::as_str)==Some("native-plan"){return scope_plans(&a,false)}
+ if a.first().map(String::as_str)==Some("capability-plan"){return scope_plans(&a,true)}
  if a.as_slice()==["--help"]{println!("owner_capabilities enroll ROUTES ROOTS OWNER_PRIVATE_PLAN NEW_PRIVATE_POLICY\nowner_capabilities preflight ROUTES ROOTS POLICY SHA256\nowner_capabilities issuer-prepare ROUTES ROOTS PRIVATE_STAGE\nowner_capabilities stage-initial ROUTES ROOTS PRIVATE_STAGE NATIVE_POLICY NATIVE_SHA CAPABILITY_POLICY CAP_SHA");return Ok(())}
  if a.len()!=5{return Err("Use --help. Explicit private local paths required.".into())}
  let routes=LocalReviewRoutes::load_private(Path::new(&a[1])).map_err(|e|format!("Routes refused: {e:?}"))?;
@@ -54,6 +57,103 @@ fn stage_initial(a:&[String])->Result<(),String>{
  let out=stage.join("native-generation-input.json");let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&out).map_err(|_|"Existing native generation input retained")?;
  f.write_all(&body).and_then(|_|f.sync_all()).map_err(|_|"Native generation input write refused")?;File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Native generation stage sync refused")?;
  println!("INITIAL_CAPABILITY_INPUT_STAGED; no active change");Ok(())
+}
+#[cfg(target_os="linux")]
+fn scope_plans(a:&[String],with_capabilities:bool)->Result<(),String>{
+ use eclipse_bridge_rust_experiment::{production_review::{LocalReviewRoutes,RootPolicy},tunnel_discovery_state};
+ use ring::signature::{Ed25519KeyPair,KeyPair};
+ use std::{fs::{self,File,OpenOptions},io::Write,os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf}};
+ use serde_json::{json,Value};use sha2::{Digest,Sha256};
+ let hash=|b:&[u8]|format!("{:x}",Sha256::digest(b));
+ if a.len()!=if with_capabilities{9}else{7}{return Err("native-plan ROUTES ROOTS PRIVATE_STAGE BACKING_ROOT DURATION_HOURS CANDIDATE_REGISTRY; capability-plan SAME_ARGS NATIVE_POLICY NATIVE_SHA".into())}
+ let routes=LocalReviewRoutes::load_private(Path::new(&a[1])).map_err(|_|"Candidate routes unavailable")?;
+ let roots=RootPolicy::load_private(Path::new(&a[2])).map_err(|_|"Candidate roots unavailable")?;
+ let stage=Path::new(&a[3]);let sm=fs::symlink_metadata(stage).map_err(|_|"Private stage unavailable")?;
+ if !stage.is_absolute()||stage.canonicalize().map_err(|_|"Private stage canonical path unavailable")?!=stage||!sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o777!=0o700{return Err("Owner-only candidate stage required".into())}
+ let backing=Path::new(&a[4]);let expected=Path::new("/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian");
+ if backing!=expected||backing.canonicalize().map_err(|_|"Existing Debian backing root unavailable")?!=backing{return Err("Exact existing Debian backing root refused".into())}
+ let duration=a[5].parse::<u64>().ok().filter(|x|(1..=168).contains(x)).ok_or("Scope duration refused")?;
+ let registry_path=Path::new(&a[6]);if registry_path!=stage.join("registered-recipes.unapproved-candidate.json"){return Err("Exact staged registry required".into())}
+ let registry_raw=tunnel_discovery_state::read_private(registry_path,128*1024).map_err(|_|"Candidate registry unavailable")?;
+ let registry:Value=serde_json::from_slice(&registry_raw).map_err(|_|"Candidate registry malformed")?;
+ let _verified=eclipse_bridge_rust_experiment::installed_recipes::RegisteredRegistry::load(registry_path,&routes,&roots).map_err(|_|"Candidate registry refused")?;
+ let profile=registry["rules"].as_array().ok_or("Candidate rules missing")?.iter().find(|r|r["provider"]=="chatgpt"&&r["recipe_id"]=="registered-git-version").and_then(|r|r["profile_digest"].as_str()).ok_or("Existing Git profile unavailable")?;
+ let raw_key=tunnel_discovery_state::read_private(&stage.join("native-issuer-key.pkcs8"),8192).map_err(|_|"Issuer key unavailable")?;
+ let kp=Ed25519KeyPair::from_pkcs8(&raw_key).map_err(|_|"Issuer key refused")?;
+ let issuer_public=kp.public_key().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+ let aliases:[(&str,&[&str]);5]=[
+ ("fixture-root",&["eclipse-native-fixture"]),
+ ("eclipse-chat-bridge",&["rust-experiment/src","rust-experiment/tests","verification"]),
+ ("tbhiv-hub",&["src","tests","test"]),
+ ("coldwatch-capture",&["src","tests","coldwatch"]),
+ ("coldwatch-spatial",&["webapp/coldwatch/spatial/src","webapp/coldwatch/spatial/tests","webapp/coldwatch/spatial/package.json","webapp/coldwatch/spatial/package-lock.json"])];
+ let mut mappings=vec![];let mut plans=vec![];let mut tool_aliases=vec![];
+ for (alias,prefixes) in aliases{
+  let (logical,dev,ino,profiles)=roots.owner_scope_root_metadata(alias).map_err(|_|format!("Expected enrolled alias {alias} unavailable"))?;
+  let physical=backing.join(logical.strip_prefix("/").map_err(|_|"Root path refused")?);
+  let native=fs::symlink_metadata(&physical).map_err(|_|format!("Backing path unavailable for {alias}"))?;
+  if physical.canonicalize().map_err(|_|"Backing canonical path unavailable")?!=physical||!native.is_dir()||native.dev()!=dev||native.ino()!=ino{return Err(format!("Cross-ABI root identity mismatch for {alias}"))}
+  let mut selected=vec![];for prefix in prefixes{
+   let local=logical.join(prefix);let translated=physical.join(prefix);
+   if let(Ok(a),Ok(b))=(fs::symlink_metadata(&local),fs::symlink_metadata(&translated)){
+    if (a.is_dir()||a.is_file())&&a.dev()==b.dev()&&a.ino()==b.ino()&&local.canonicalize().ok().as_deref()==Some(local.as_path())&&translated.canonicalize().ok().as_deref()==Some(translated.as_path()){selected.push(prefix.to_string())}
+   }
+  }
+  if alias=="fixture-root"&&selected.is_empty(){return Err("Native fixture staging directory must first be prepared on the exact harmless fixture root".into())}
+  if !selected.is_empty(){
+   let ops=if alias=="fixture-root"{vec!["native_read","native_list","native_create_new"]}else{vec!["native_read","native_list"]};
+   plans.push(json!({"alias":alias,"physical":physical,"providers":["chatgpt"],"operations":ops}));
+   mappings.push(json!({"alias":alias,"physical":physical,"dev":dev,"ino":ino,"prefixes":selected,"operations":ops}));
+  }
+  if alias!="fixture-root"&&profiles.iter().any(|p|p==profile){tool_aliases.push(alias)}
+ }
+ let scope_draft=json!({"schema_version":1,"route_digest":routes.route_digest(),"bridge_root_policy_digest":roots.digest(),"candidate_registry_sha256":hash(&registry_raw),"duration_hours":duration,"issuer_public_key":issuer_public,"mappings":mappings,"tool_aliases":tool_aliases,"git_profile_digest":profile});
+ let bytes=serde_json::to_vec(&scope_draft).map_err(|_|"Native draft encoding refused")?;
+ let create=|path:&Path,b:&[u8]|->Result<(),String>{let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|_|"Existing scope draft retained")?;f.write_all(b).and_then(|_|f.sync_all()).map_err(|_|"Scope draft write refused".into())};
+ if !with_capabilities{
+  let now=eclipse_bridge_rust_experiment::approved_runner::unix_now().map_err(|_|"Clock unavailable")?;
+  let expires=now.checked_add(duration*3600).ok_or("Expiry overflow")?.min(registry["expires_at"].as_u64().ok_or("Registry expiry missing")?);
+  if expires<=now{return Err("Prior registry expiry does not permit new scope".into())}
+  let native_plan=json!({"schema_version":1,"issuer_public_key":issuer_public,"route_digest":routes.route_digest(),"bridge_root_policy_digest":roots.digest(),"expires_at":expires,"roots":plans});
+  create(&stage.join("native-scope-draft.json"),&bytes)?;create(&stage.join("native-owner-plan.json"),&serde_json::to_vec(&native_plan).map_err(|_|"Native plan encoding refused")?)?;
+  File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Native plan sync refused")?;
+  println!("NATIVE_OWNER_PLAN_STAGED; exact local scope still requires owner enrollment");return Ok(())
+ }
+ let prior=tunnel_discovery_state::read_private(&stage.join("native-scope-draft.json"),128*1024).map_err(|_|"Original scope draft unavailable")?;
+ if prior!=bytes{return Err("Native scope mapping changed after draft".into())}
+ let np=tunnel_discovery_state::read_private(Path::new(&a[7]),128*1024).map_err(|_|"Enrolled native policy unavailable")?;
+ if hash(&np)!=a[8]{return Err("Enrolled native policy hash differs".into())}
+ let v:Value=serde_json::from_slice(&np).map_err(|_|"Enrolled native policy malformed")?;
+ if v["issuer_public_key"]!=issuer_public||v["route_digest"]!=routes.route_digest()||v["bridge_root_policy_digest"]!=roots.digest(){return Err("Enrolled native scope differs from exact draft".into())}
+ let native_rules=v["rules"].as_array().ok_or("Native rules missing")?;if native_rules.len()!=mappings.len(){return Err("Native policy rule count differs".into())}
+ let mut rules=vec![];
+ for m in &mappings{
+  let alias=m["alias"].as_str().ok_or("Root alias missing")?;
+  let r=native_rules.iter().find(|r|r["alias"]==alias).ok_or("Native rule alias missing")?;
+  if r["pin"]["physical"]!=m["physical"]||r["pin"]["dev"]!=m["dev"]||r["pin"]["ino"]!=m["ino"]||r["providers"]!=json!(["chatgpt"])||r["operations"]!=m["operations"]{return Err("Native owner rule identity differs".into())}
+  rules.push(json!({"capability_id":format!("{alias}-read"),"provider":"chatgpt","root_alias":alias,"class":{"class":"native_read","native_policy_sha256":a[8],"prefixes":m["prefixes"],"max_lines":200,"max_output_bytes":2048}}));
+  rules.push(json!({"capability_id":format!("{alias}-list"),"provider":"chatgpt","root_alias":alias,"class":{"class":"native_list","native_policy_sha256":a[8],"prefixes":m["prefixes"],"max_output_bytes":2048}}));
+  if alias=="fixture-root"{rules.push(json!({"capability_id":"fixture-create","provider":"chatgpt","root_alias":alias,"class":{"class":"native_create_new","native_policy_sha256":a[8],"prefixes":m["prefixes"],"extensions":["txt","json","md"],"max_text_bytes":2048}}));}
+ }
+ for alias in tool_aliases{let categories=if alias=="eclipse-chat-bridge"{json!(["git_history","git_stage","git_commit"])}else{json!(["git_history"])};
+  rules.push(json!({"capability_id":format!("{alias}-git"),"provider":"chatgpt","root_alias":alias,"class":{"class":"reviewed_tool","scope":{"execution_boundary":"trusted_user_level","build_checkpoints":[],"root_alias":alias,"profile_digest":profile,"categories":categories,"git_destination":null,"clasp_destination":null,"build_tasks":[]},"credentials":{"github":null,"clasp":null}}}));
+ }
+ let plan=json!({"schema_version":1,"duration_hours":duration,"rules":rules});create(&stage.join("owner-capability-plan.json"),&serde_json::to_vec(&plan).map_err(|_|"Capability plan encoding refused")?)?;
+ File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Capability plan sync refused")?;
+ println!("OWNER_CAPABILITY_PLAN_STAGED; no grants or execution until owner review");Ok(())
+}
+#[cfg(target_os="linux")]
+fn fixture_location(a:&[String])->Result<(),String>{
+ use eclipse_bridge_rust_experiment::production_review::{LocalReviewRoutes,RootPolicy};
+ use std::{fs,path::Path,os::unix::fs::MetadataExt};
+ if a.len()!=4{return Err("fixture-location ROUTES CANDIDATE_ROOTS BACKING_ROOT".into())}
+ let _routes=LocalReviewRoutes::load_private(Path::new(&a[1])).map_err(|_|"Routes unavailable")?;
+ let roots=RootPolicy::load_private(Path::new(&a[2])).map_err(|_|"Candidate roots unavailable")?;
+ let backing=Path::new(&a[3]);if backing!=Path::new("/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian")||backing.canonicalize().map_err(|_|"Backing root unavailable")?!=backing{return Err("Exact backing root refused".into())}
+ let(path,dev,ino,_)=roots.owner_scope_root_metadata("fixture-root").map_err(|_|"Enrolled harmless fixture root unavailable")?;
+ let physical=backing.join(path.strip_prefix("/").map_err(|_|"Fixture path refused")?);let m=fs::symlink_metadata(&physical).map_err(|_|"Native fixture root unavailable")?;
+ if !m.is_dir()||physical.canonicalize().map_err(|_|"Fixture canonical path unavailable")?!=physical||m.dev()!=dev||m.ino()!=ino{return Err("Native fixture identity differs".into())}
+ println!("{}",serde_json::json!({"alias":"fixture-root","physical":physical,"dev":dev,"ino":ino,"staging_dir":"eclipse-native-fixture"}));Ok(())
 }
 #[cfg(not(target_os="linux"))]fn run()->Result<(),String>{Err("Linux only".into())}
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
