@@ -23,3 +23,6 @@ jobs:
       - name: Typed project tool argument policy
         working-directory: rust-experiment
         run: cargo test --locked --lib capability_tool_adapters::tests -- --nocapture
+      - name: Authenticated reusable tool scope integration
+        working-directory: rust-experiment
+        run: cargo test --locked --lib owner_capabilities::tests::reusable_reviewed_tool_scope_authenticates_exact_plan
