@@ -256,7 +256,7 @@ fn build(state:&Path)->Result<PathBuf,String>{
  lifecycle_probe(&repo,state,&bin.join("rustc"))?;
  println!("Running exact synthetic encrypted registered-only parity, existing owner authority, receipt, OAuth recovery and continuous tunnel checks on this tablet.");
  for (filter,min,label) in [
-  ("managed_transport::tests",1,"Managed transport ownership, opt-in and child cleanup"),
+  ("managed_transport::tests",4,"Managed transport ownership, opt-in and child cleanup"),
   ("encrypted_registered_only_exact_dispatch_and_negative_actions",1,"Restricted encrypted Git dispatch, negative broad requests and exact one-use receipts"),
   ("https_ingress_crypto::tests",5,"Authenticated encryption, tamper, expiry, replay and session bounds"),
   ("direct_registered_manual_and_standing_selectors_use_existing_exact_registry",1,"Existing exact registered owner authority"),
@@ -337,6 +337,11 @@ fn new_launcher()->Result<String,String>{exact_launcher(&release(),&ingress())}
 // proposal, receipt, or discovery ledger bytes exposed or rewritten here.
 #[derive(PartialEq,Eq)]
 struct ConfigWitness{public_files:Vec<Vec<u8>>,keys:Vec<(u64,u64,u32,u64,u32,u64,i64,i64,i64,i64)>}
+fn check_anchor_binding(anchor:&str,registry_hash:&str,marker:&str,suffix:&str)->Result<(),String>{
+ if !anchor.contains("\"registered_only\":")||!anchor.contains(&format!("\"registry_digest\":\"{registry_hash}\"")){return Err("Restricted owner transport anchor differs from existing command registry".into())}
+ if !marker.starts_with(&format!("source={PRIOR}\n"))||!marker.ends_with(suffix){return Err("Existing registered-only enrollment differs from original owner-local binding".into())}
+ Ok(())
+}
 fn registered_anchor_witness()->Result<ConfigWitness,String>{
  private_dir(&owner())?;private_dir(&ingress())?;private_dir(&owner().join("discovery-state"))?;
  // The reviewed restricted anchor and disabled V1 policy are immutable.
@@ -350,11 +355,10 @@ fn registered_anchor_witness()->Result<ConfigWitness,String>{
  let text=std::str::from_utf8(&raw).map_err(|_|"Restricted owner scope refused")?;
  let registry=Path::new(CUT).join("rust-production-profiles-main/registered-recipes.json");
  let hash=digest(&registry)?;
- if !text.contains("\"registered_only\":")||!text.contains(&format!("\"registry_digest\":\"{hash}\"")){return Err("Restricted owner transport anchor differs from existing command registry".into())}
  let suffix=format!("policy_sha256={}\nsetup_sha256={}\nconfig_sha256={}\n",digest(&policy)?,digest(&setup)?,digest(&config)?);
  let binding=read_private(&marker,1024)?;
  let value=std::str::from_utf8(&binding).map_err(|_|"Original enrollment binding refused")?;
- if !value.starts_with(&format!("source={PRIOR}\n"))||!value.ends_with(&suffix){return Err("Existing registered-only enrollment differs from original owner-local binding".into())}
+ check_anchor_binding(text,&hash,value,&suffix)?;
  let mut keys=Vec::new();
  for p in [ingress().join("server-key.pk8"),owner().join("discovery-state/discovery-key.pk8")]{
   let m=private_file(&p,4096)?;
@@ -425,18 +429,25 @@ fn managed_command(candidate:&Path,cut:&Path,verb:&str)->Command{
  c.arg(verb).arg(ingress()).arg(cut.join("routes.json")).arg(cut.join("roots.json"));c
 }
 fn managed_enabled(response:&str,now:u64)->Result<bool,String>{
- const PREFIX:&str="Registered HTTPS autostart: enabled | existing transport horizon Unix ";
- let horizon=response.strip_prefix(PREFIX).ok_or("Managed transport opt-in status refused")?.parse::<u64>().map_err(|_|"Managed transport horizon invalid")?;
- if horizon<=now{return Err("Existing transport horizon expired; no autostart activation or grant extension".into())}Ok(true)
+ const ENABLED:&str="Registered HTTPS autostart: enabled | existing transport horizon Unix ";
+ const DISABLED:&str="Registered HTTPS autostart: disabled | existing transport horizon Unix ";
+ let (enabled,raw)=if let Some(v)=response.strip_prefix(ENABLED){(true,v)}else if let Some(v)=response.strip_prefix(DISABLED){(false,v)}else{return Err("Managed transport opt-in status refused".into())};
+ let horizon=raw.parse::<u64>().map_err(|_|"Managed transport horizon invalid")?;
+ if horizon.to_string()!=raw||horizon<=now{return Err("Existing transport horizon invalid or expired; no autostart activation or grant extension".into())}
+ Ok(enabled)
 }
 fn autostart_status(candidate:&Path,cut:&Path)->Result<bool,String>{
  let marker=owner().join("bridge-transport-autostart.json");
  let tombstone=owner().join("bridge-transport-autostart-revoked");
  match fs::symlink_metadata(&tombstone){Ok(_)=>return Err("Owner revoked existing automatic transport opt-in; no automatic re-enable".into()),Err(e)if e.kind()==io::ErrorKind::NotFound=>(),Err(_)=>return Err("Revocation marker status unavailable".into())}
- match fs::symlink_metadata(&marker){Ok(_)=>{let _=private_file(&marker,8192)?;},Err(e)if e.kind()==io::ErrorKind::NotFound=>return Ok(false),Err(_)=>return Err("Managed transport marker status unavailable".into())}
+ let present=match fs::symlink_metadata(&marker){Ok(_)=>{let _=private_file(&marker,8192)?;true},Err(e)if e.kind()==io::ErrorKind::NotFound=>false,Err(_)=>return Err("Managed transport marker status unavailable".into())};
  let response=capture(&mut managed_command(candidate,cut,"transport-autostart-status"),"Existing managed transport opt-in")?;
  let n=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|"Owner clock unavailable")?.as_secs();
- managed_enabled(&response,n)
+ let enabled=managed_enabled(&response,n)?;
+ if enabled!=present{return Err("Managed opt-in marker and independently verified status disagree; no write".into())}
+ // Detect a concurrent owner revocation between status check and return.
+ match fs::symlink_metadata(&tombstone){Ok(_)=>return Err("Owner revoked automatic transport opt-in".into()),Err(e)if e.kind()==io::ErrorKind::NotFound=>(),Err(_)=>return Err("Revocation marker status unavailable".into())}
+ Ok(enabled)
 }
 fn activate()->Result<(),String>{
  let cut=Path::new(CUT);private_dir(cut)?;
@@ -447,6 +458,7 @@ fn activate()->Result<(),String>{
  if existing!=old.as_bytes(){return Err("Existing launcher differs from exact reviewed prior version; no change".into())}
  verify_prior(&prior())?;let witness=registered_anchor_witness()?;
  restricted_transport_status(&candidate,cut)?;
+ let _=autostart_status(&candidate,cut)?;
  let enroll=candidate.join("production_registered_enroll");
  run(Command::new(enroll).arg("preflight").arg(cut.join("routes.json")).arg(cut.join("roots.json")).arg(cut.join("rust-production-profiles-main")),"Existing exact registered profile preflight")?;
  consent("Reviewed managed encrypted REGISTERED-ONLY transport on normal BRIDGE. Actual tablet lifecycle, registered-only Git and managed cleanup fixtures passed. Existing dedicated discovery, keys, command registry/expiry, receipts, history and Docs fallback retained. Type ACTIVATE MANAGED REGISTERED TRANSPORT to switch the existing launcher; Enter cancels.")?;
@@ -526,10 +538,22 @@ fn main(){if let Err(e)=go(){let report=format!("HTTPS_MANAGED_TRANSPORT_STOPPED
   drop(another);fs::remove_dir_all(root).unwrap();
  }
 
+ #[test]fn original_restricted_anchor_binding_refuses_scope_or_marker_change(){
+  let hash="11".repeat(32);let anchor=format!("{{\"registered_only\":{{\"registry_digest\":\"{hash}\"}}}}");
+  let suffix="policy_sha256=fixture\nsetup_sha256=fixture\nconfig_sha256=fixture\n";
+  let marker=format!("source={PRIOR}\n{suffix}");
+  assert!(check_anchor_binding(&anchor,&hash,&marker,suffix).is_ok());
+  assert!(check_anchor_binding(&anchor,&"22".repeat(32),&marker,suffix).is_err());
+  assert!(check_anchor_binding("{}", &hash,&marker,suffix).is_err());
+  assert!(check_anchor_binding(&anchor,&hash,&marker,"different").is_err());
+  assert!(check_anchor_binding(&anchor,&hash,"source=unknown",suffix).is_err());
+ }
  #[test]fn managed_status_only_exact_local_optin(){
   assert_eq!(managed_enabled("Registered HTTPS autostart: enabled | existing transport horizon Unix 1000",999).unwrap(),true);
   assert!(managed_enabled("Registered HTTPS autostart: enabled | existing transport horizon Unix 1000",1000).is_err());
+  assert_eq!(managed_enabled("Registered HTTPS autostart: disabled | existing transport horizon Unix 1000",999).unwrap(),false);
   assert!(managed_enabled("Registered HTTPS autostart: disabled",0).is_err());
+  assert!(managed_enabled("Registered HTTPS autostart: enabled | existing transport horizon Unix 01000",999).is_err());
   assert!(managed_enabled("unexpected: Registered HTTPS autostart: enabled | existing transport horizon Unix 1000",999).is_err());
  }
  #[test]fn actual_gates_require_nonzero_test_count_and_exact_probe_success(){
