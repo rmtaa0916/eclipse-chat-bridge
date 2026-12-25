@@ -59,10 +59,22 @@ impl RootPolicy{
   if meta.dev()!=root.device||meta.ino()!=root.inode{return Err(Error::Root)}
   Ok(sha(format!("registered-recipe-workspace-v1\n{}\n{}\n{}",self.digest(),root.digest()?,profile).as_bytes()))
  }
+ /// Pin an already owner-enrolled root for installed-tool production
+ /// recipes. A distinct digest domain prevents use of a fixture scope.
+ pub(crate) fn recipe_production_root(&self,alias:&str,profile:&str)->Result<(String,File)>{
+  let root=self.root(alias)?;
+  if !root.profile_digests.iter().any(|d|d==profile){return Err(Error::Root)}
+  let pinned=crate::read_actions::production_pin_root(&root.path,root.device,root.inode).map_err(|_|Error::Root)?;
+  Ok((sha(format!("registered-production-root-v1\n{}\n{}\n{}",self.digest(),root.digest()?,profile).as_bytes()),pinned))
+ }
+ /// Owner-local enrollment helper: inventory only, no private root paths.
+ pub fn recipe_profile_roots(&self,profile:&str)->Vec<String>{
+  self.roots.iter().filter(|r|r.profile_digests.iter().any(|d|d==profile)&&r.verify().is_ok()).map(|r|r.alias.clone()).collect()
+ }
  fn root(&self,alias:&str)->Result<&RootIdentity>{let r=self.roots.iter().find(|r|r.alias==alias).ok_or(Error::Root)?;r.verify()?;Ok(r)}
 }
-#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct RequestFile{schema_version:u32,provider:String,doc_id:String,grant_id:String,root_alias:String,profile_digest:Option<String>,issued_at:u64,expires_at:u64,request_json:String}
-#[derive(Clone,Serialize,Deserialize,PartialEq,Eq)]#[serde(deny_unknown_fields)]struct Binding{schema_version:u32,route_digest:String,root_policy_digest:String,root_alias:String,root_digest:String,target_relative:Option<String>,provider:String,doc_id:String,request_id:String,fingerprint:String,grant_id:String,profile_digest:Option<String>,issued_at:u64,expires_at:u64,request_json:String,file_digest:String}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct RequestFile{schema_version:u32,provider:String,doc_id:String,grant_id:String,root_alias:String,profile_digest:Option<String>,issued_at:u64,expires_at:u64,request_json:String,#[serde(default)]registered_registry_digest:Option<String>}
+#[derive(Clone,Serialize,Deserialize,PartialEq,Eq)]#[serde(deny_unknown_fields)]struct Binding{schema_version:u32,route_digest:String,root_policy_digest:String,root_alias:String,root_digest:String,target_relative:Option<String>,provider:String,doc_id:String,request_id:String,fingerprint:String,grant_id:String,profile_digest:Option<String>,issued_at:u64,expires_at:u64,request_json:String,file_digest:String,#[serde(default,skip_serializing_if="Option::is_none")]registered_registry_digest:Option<String>}
 impl Binding{fn digest(&self)->Result<String>{Ok(sha(&serde_json::to_vec(self).map_err(|_|Error::InvalidRequest)?))}}
 fn inspect_request(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&str>)->Result<Option<String>>{
  if r.device_requirement!=DeviceRequirement::Background||deceptive_text(&r.payload.to_string()){return Err(Error::Unsupported)}
@@ -188,7 +200,7 @@ pub struct ReviewBatch{dir:PathBuf,files:Vec<PathBuf>,candidates:Vec<ReviewCandi
 impl ReviewBatch{pub fn candidates(&self)->&[ReviewCandidate]{&self.candidates}}
 impl Drop for ReviewBatch{fn drop(&mut self){for p in &self.files{let _=fs::remove_file(p);}let _=fs::remove_dir(&self.dir);}}
 #[derive(Clone)]pub struct BackgroundProof{binding:Binding,request:ExtendedRequest,proof_digest:String,queue_root_digest:String,nonce:String}
-impl BackgroundProof{pub fn request(&self)->&ExtendedRequest{&self.request}pub fn doc_id(&self)->&str{&self.binding.doc_id}pub fn issued_at(&self)->u64{self.binding.issued_at}pub fn route_digest(&self)->&str{&self.binding.route_digest}pub fn global_binding(&self,scope:&crate::global_admission::Scope)->Result<crate::global_admission::ApprovalBinding>{crate::global_admission::ApprovalBinding::reviewed(scope,&self.binding.doc_id,&self.request,&self.binding.grant_id,self.binding.profile_digest.as_deref(),self.binding.issued_at,self.binding.expires_at).map_err(|_|Error::InvalidRequest)}pub fn grant_id(&self)->&str{&self.binding.grant_id}pub fn expires_at(&self)->u64{self.binding.expires_at}pub fn profile_digest(&self)->Option<&str>{self.binding.profile_digest.as_deref()}pub fn root_digest(&self)->&str{&self.binding.root_digest}pub(crate) fn root_policy_digest(&self)->&str{&self.binding.root_policy_digest}pub fn root_alias(&self)->&str{&self.binding.root_alias}pub fn target_relative(&self)->Option<&str>{self.binding.target_relative.as_deref()}pub fn proof_digest(&self)->&str{&self.proof_digest}pub fn queue_root_digest(&self)->&str{&self.queue_root_digest}}
+impl BackgroundProof{pub fn request(&self)->&ExtendedRequest{&self.request}pub fn doc_id(&self)->&str{&self.binding.doc_id}pub fn issued_at(&self)->u64{self.binding.issued_at}pub fn route_digest(&self)->&str{&self.binding.route_digest}pub fn global_binding(&self,scope:&crate::global_admission::Scope)->Result<crate::global_admission::ApprovalBinding>{crate::global_admission::ApprovalBinding::reviewed(scope,&self.binding.doc_id,&self.request,&self.binding.grant_id,self.binding.profile_digest.as_deref(),self.binding.issued_at,self.binding.expires_at).map_err(|_|Error::InvalidRequest)}pub fn grant_id(&self)->&str{&self.binding.grant_id}pub fn expires_at(&self)->u64{self.binding.expires_at}pub fn profile_digest(&self)->Option<&str>{self.binding.profile_digest.as_deref()}pub fn root_digest(&self)->&str{&self.binding.root_digest}pub(crate) fn root_policy_digest(&self)->&str{&self.binding.root_policy_digest}pub fn root_alias(&self)->&str{&self.binding.root_alias}pub fn target_relative(&self)->Option<&str>{self.binding.target_relative.as_deref()}pub fn registered_registry_digest(&self)->Option<&str>{self.binding.registered_registry_digest.as_deref()}pub fn proof_digest(&self)->&str{&self.proof_digest}pub fn queue_root_digest(&self)->&str{&self.queue_root_digest}}
 pub struct ApprovalQueue{root:PathBuf,conn:Connection,routes:LocalReviewRoutes,policy:RootPolicy,identity_digest:String,_lock:File}
 impl ApprovalQueue{
  fn root_identity(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<String>{private_dir(root)?;if !root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(PREFIX)){return Err(Error::Root)}let m=fs::symlink_metadata(root).map_err(|_|Error::Root)?;Ok(format!("rust-production-background-review-v1\n{}\n{}\n{}\n{}\n{}\n",routes.route_digest(),policy.digest(),m.dev(),m.ino(),sha(root.as_os_str().as_encoded_bytes())))}
@@ -198,24 +210,24 @@ impl ApprovalQueue{
  pub fn open(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Self>{let id=Self::root_identity(root,routes,policy)?;let lock=Self::lock(root,false)?;if read_local(&root.join("identity"))?!=id.as_bytes(){return Err(Error::Root)}let conn=Self::open_db(root)?;let n:i64=conn.query_row("SELECT count(*) FROM identity WHERE marker=?1",[&id],|r|r.get(0))?;let all:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;if n!=1||all!=1{return Err(Error::Root)}Ok(Self{root:root.into(),conn,routes:routes.clone(),policy:policy.clone(),identity_digest:sha(id.as_bytes()),_lock:lock})}
  fn check_identity(&self)->Result<()> {let id=Self::root_identity(&self.root,&self.routes,&self.policy)?;if sha(id.as_bytes())!=self.identity_digest||read_local(&self.root.join("identity"))?!=id.as_bytes(){return Err(Error::Root)}Ok(())}
  fn clock(&mut self)->Result<u64>{self.check_identity()?;let t=now()?;let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;let floor:u64=tx.query_row("SELECT clock_floor FROM identity",[],|r|r.get(0))?;if t<floor{return Err(Error::ClockRollback)}tx.execute("UPDATE identity SET clock_floor=?1",[t])?;tx.commit()?;Ok(t)}
- pub fn review_file(&self,path:&Path)->Result<ReviewCandidate>{self.check_identity()?;let raw=read_local(path)?;let f:RequestFile=serde_json::from_slice(&raw).map_err(|_|Error::InvalidRequest)?;let t=now()?;if f.schema_version!=1||!protocol::valid_id(&f.grant_id)||f.issued_at>t||f.expires_at<=f.issued_at||f.expires_at-f.issued_at>MAX_TTL{return Err(Error::InvalidRequest)}if t>=f.expires_at{return Err(Error::Expired)}let p=provider(&f.provider)?;if self.routes.doc_for(p)!=f.doc_id{return Err(Error::Route)}let r=extended::parse_review_transport_request(p,&f.request_json).map_err(|_|Error::InvalidRequest)?;if matches!(r.action,ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..})&&f.grant_id.starts_with("policy-"){return Err(Error::Unsupported)}let root=self.policy.root(&f.root_alias)?;let target=inspect_request(&r,root,f.profile_digest.as_deref())?;let binding=Binding{schema_version:1,route_digest:self.routes.route_digest().into(),root_policy_digest:self.policy.digest().into(),root_alias:f.root_alias,root_digest:root.digest()?,target_relative:target,provider:f.provider,doc_id:f.doc_id,request_id:r.id.clone(),fingerprint:r.fingerprint.clone(),grant_id:f.grant_id,profile_digest:f.profile_digest,issued_at:f.issued_at,expires_at:f.expires_at,request_json:r.payload.to_string(),file_digest:sha(&raw)};Ok(ReviewCandidate{binding,request:r,request_file:path.into(),physical_root:root.path.clone()})}
+ pub fn review_file(&self,path:&Path)->Result<ReviewCandidate>{self.check_identity()?;let raw=read_local(path)?;let f:RequestFile=serde_json::from_slice(&raw).map_err(|_|Error::InvalidRequest)?;let t=now()?;if f.schema_version!=1||!protocol::valid_id(&f.grant_id)||f.issued_at>t||f.expires_at<=f.issued_at||f.expires_at-f.issued_at>MAX_TTL{return Err(Error::InvalidRequest)}if t>=f.expires_at{return Err(Error::Expired)}let p=provider(&f.provider)?;if self.routes.doc_for(p)!=f.doc_id{return Err(Error::Route)}let r=extended::parse_review_transport_request(p,&f.request_json).map_err(|_|Error::InvalidRequest)?;if matches!(r.action,ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..})&&f.grant_id.starts_with("policy-"){return Err(Error::Unsupported)}if f.registered_registry_digest.as_deref().is_some_and(|d|!digest_ok(d)||!f.grant_id.starts_with("registered-")||!matches!(&r.action,ExtendedAction::RunRegistered{..}))||f.grant_id.starts_with("registered-")!=f.registered_registry_digest.is_some(){return Err(Error::Unsupported)}let root=self.policy.root(&f.root_alias)?;let target=inspect_request(&r,root,f.profile_digest.as_deref())?;let binding=Binding{schema_version:1,route_digest:self.routes.route_digest().into(),root_policy_digest:self.policy.digest().into(),root_alias:f.root_alias,root_digest:root.digest()?,target_relative:target,provider:f.provider,doc_id:f.doc_id,request_id:r.id.clone(),fingerprint:r.fingerprint.clone(),grant_id:f.grant_id,profile_digest:f.profile_digest,issued_at:f.issued_at,expires_at:f.expires_at,request_json:r.payload.to_string(),file_digest:sha(&raw),registered_registry_digest:f.registered_registry_digest};Ok(ReviewCandidate{binding,request:r,request_file:path.into(),physical_root:root.path.clone()})}
  /// Prepare exact selected remote PROPOSALS as private temporary local files.
  /// Explicit operator root/profile selection, no approval until TTY confirms.
  /// This method accepts neither arbitrary file paths nor a remote root policy.
  pub fn prepare_remote_review_batch(&self,p:Protocol,root_alias:&str,profile:Option<&str>,requests:&[ExtendedRequest])->Result<ReviewBatch>{
-    self.prepare_review_batch(p,root_alias,profile,requests,None)
+    self.prepare_review_batch(p,root_alias,profile,requests,None,false)
  }
- fn prepare_review_batch(&self,p:Protocol,root_alias:&str,profile:Option<&str>,requests:&[ExtendedRequest],standing:Option<&str>)->Result<ReviewBatch>{
+ fn prepare_review_batch(&self,p:Protocol,root_alias:&str,profile:Option<&str>,requests:&[ExtendedRequest],standing:Option<&str>,registered:bool)->Result<ReviewBatch>{
     self.check_identity()?;if requests.is_empty()||requests.len()>8{return Err(Error::Capacity)}
     let root=self.policy.root(root_alias)?;let mut ids=std::collections::HashSet::new();let mut manifests=Vec::new();let t=now()?;
     let mut any_run=false;
     for r in requests{
       if p!=r.protocol||!ids.insert(&r.id)||extended::parse_review_transport_request(p,&r.payload.to_string()).map_err(|_|Error::InvalidRequest)?!=*r{return Err(Error::InvalidRequest)}
-      let selected_profile=match &r.action{ExtendedAction::Run{timeout_seconds:1..=60,..}=>{any_run=true;Some(profile.ok_or(Error::Unsupported)?)},ExtendedAction::RunRegistered{..}|ExtendedAction::RunRust{timeout_seconds:1..=60,..} if standing.is_none()=>{any_run=true;Some(profile.ok_or(Error::Unsupported)?)},ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..})=>None,_=>return Err(Error::Unsupported)};
+      let selected_profile=match &r.action{ExtendedAction::Run{timeout_seconds:1..=60,..}=>{any_run=true;Some(profile.ok_or(Error::Unsupported)?)},ExtendedAction::RunRegistered{..} if standing.is_none()||registered=>{any_run=true;Some(profile.ok_or(Error::Unsupported)?)},ExtendedAction::RunRust{timeout_seconds:1..=60,..} if standing.is_none()=>{any_run=true;Some(profile.ok_or(Error::Unsupported)?)},ExtendedAction::Existing(Action::ReadFile{..}|Action::ListFiles{..})=>None,_=>return Err(Error::Unsupported)};
       inspect_request(r,root,selected_profile)?;
       let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&r.id],|row|row.get(0))?;if exists{return Err(Error::Conflict)}
       let mut rng=[0u8;16];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let grant=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();
-      manifests.push(serde_json::json!({"schema_version":1,"provider":code(p),"doc_id":self.routes.doc_for(p),"grant_id":match standing{Some(d)=>format!("policy-{}-{grant}",&d[..12]),None=>format!("local-{grant}")},"root_alias":root_alias,"profile_digest":selected_profile,"issued_at":t,"expires_at":t.checked_add(if standing.is_some(){60}else{MAX_TTL}).ok_or(Error::Expired)?,"request_json":r.payload.to_string()}));
+      manifests.push(serde_json::json!({"schema_version":1,"provider":code(p),"doc_id":self.routes.doc_for(p),"grant_id":match standing{Some(d) if registered=>format!("registered-{}-{grant}",&d[..12]),Some(d)=>format!("policy-{}-{grant}",&d[..12]),None=>format!("local-{grant}")},"root_alias":root_alias,"profile_digest":selected_profile,"issued_at":t,"expires_at":t.checked_add(if standing.is_some(){60}else{MAX_TTL}).ok_or(Error::Expired)?,"request_json":r.payload.to_string(),"registered_registry_digest":if registered{standing}else{None}}));
     }
     if profile.is_some()&&!any_run{return Err(Error::Unsupported)}
     let mut rng=[0u8;16];getrandom::getrandom(&mut rng).map_err(|_|Error::Storage)?;let nonce=rng.iter().map(|b|format!("{b:02x}")).collect::<String>();
@@ -235,10 +247,26 @@ impl ApprovalQueue{
    let Some((root,profile))=authorization.matching_rule(request,&self.routes,&self.policy)? else{return Ok(false)};
    let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&request.id],|row|row.get(0))?;
    if exists{return Ok(false)}
-   let draft=self.prepare_review_batch(request.protocol,&root,profile.as_deref(),&[request.clone()],Some(&authorization.digest))?;
+   let draft=self.prepare_review_batch(request.protocol,&root,profile.as_deref(),&[request.clone()],Some(&authorization.digest),false)?;
    let candidate=&draft.candidates()[0];
    let fresh=self.review_file(&candidate.request_file)?;
    if fresh.binding!=candidate.binding||fresh.request!=candidate.request||authorization.matching_rule(&fresh.request,&self.routes,&self.policy)?.as_ref()!=Some(&(root.clone(),profile.clone())){return Err(Error::Confirmation)}
+   let confirmed_at=self.clock()?;
+   self.persist_authorized(fresh,confirmed_at)?;
+   Ok(true)
+ }
+ /// Separate exact owner-enrolled registered standing policy. It grants
+ /// one selector ID only; old shell standing rules gain no new authority.
+ pub fn approve_registered_standing(&mut self,registry:&crate::installed_recipes::RegisteredRegistry,request:&ExtendedRequest)->Result<bool>{
+   self.check_identity()?;
+   let Some(rule)=registry.standing_scope(request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)? else{return Ok(false)};
+   let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1)",[&request.id],|row|row.get(0))?;
+   if exists{return Ok(false)}
+   let draft=self.prepare_review_batch(request.protocol,&rule.root_alias,Some(&rule.profile_digest),&[request.clone()],Some(registry.digest()),true)?;
+   let candidate=&draft.candidates()[0];
+   let fresh=self.review_file(&candidate.request_file)?;
+   if fresh.binding!=candidate.binding||fresh.request!=candidate.request||
+      registry.standing_scope(&fresh.request,&self.routes,&self.policy).map_err(|_|Error::Confirmation)?.as_ref()!=Some(&rule){return Err(Error::Confirmation)}
    let confirmed_at=self.clock()?;
    self.persist_authorized(fresh,confirmed_at)?;
    Ok(true)

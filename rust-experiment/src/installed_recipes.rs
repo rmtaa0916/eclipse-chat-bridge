@@ -95,8 +95,150 @@ impl OwnerRecipe{
   let(request,scope)=self.verify_scope(runner,policy,alias,s,b)?;
   runner.verify_scoped_recipe_terminal(doc,&b.grant_id,&request,&self.digest,&scope)
  }
+ /// Distinct production scope: exact already-enrolled physical root and
+ /// the reviewed recipe's relative cwd. No policy roots are added.
+ pub(crate) fn prepare_scoped_production(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,grant:&str,s:&RecipeSelector,expires:u64)->Result<ScopedRecipeBinding>{
+  let request=self.bind(s)?;let(scope,cwd)=runner.production_recipe_scope(policy,alias,&request)?;
+  match runner.verify_scoped_recipe_approved(doc,grant,&request,&self.digest,&scope,expires){
+   Ok(())=>{},
+   Err(Error::MissingApproval)=>runner.approve_production_recipe(grant,&request,expires,&self.digest,&scope,cwd)?,
+   Err(e)=>return Err(e),
+  }
+  let binding=ScopedRecipeBinding{request_id:s.id.clone(),recipe_digest:self.digest.clone(),scope_digest:scope,grant_id:grant.into()};
+  self.verify_production_ready(runner,policy,alias,doc,s,&binding,expires)?;Ok(binding)
+ }
+ pub(crate) fn verify_production_ready(&self,runner:&ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding,expires:u64)->Result<()>{
+  let request=self.bind(s)?;let(scope,_)=runner.production_recipe_scope(policy,alias,&request)?;
+  if b.request_id!=s.id||b.recipe_digest!=self.digest||b.scope_digest!=scope||!valid_id(&b.grant_id){return Err(Error::GrantMismatch)}
+  runner.verify_scoped_recipe_approved(doc,&b.grant_id,&request,&self.digest,&scope,expires)
+ }
+ pub(crate) fn execute_production_local(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding)->Result<ToolReceipt>{
+  let request=self.bind(s)?;let(scope,cwd)=runner.production_recipe_scope(policy,alias,&request)?;
+  if b.request_id!=s.id||b.recipe_digest!=self.digest||b.scope_digest!=scope||!valid_id(&b.grant_id){return Err(Error::GrantMismatch)}
+  runner.execute_production_recipe(doc,&b.grant_id,&request,&self.digest,&scope,cwd)
+ }
+ /// Receipt-only; a revocation after legitimate dispatch cannot invalidate
+ /// a durable terminal receipt. Never use this method for execution.
+ pub(crate) fn verify_production_terminal(&self,runner:&ProfileRunner,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding)->Result<ToolReceipt>{
+  if self.selector(&s.id)?!=*s||b.request_id!=s.id||b.recipe_digest!=self.digest{return Err(Error::GrantMismatch)}
+  runner.verify_scoped_recipe_terminal(doc,&b.grant_id,&self.initial.request(&s.id)?,&self.digest,&b.scope_digest)
+ }
  pub fn execute_local(&self,runner:&mut ProfileRunner,doc:&str,s:&RecipeSelector)->Result<ToolReceipt>{
   runner.execute_recipe_local(doc,&self.bind(s)?,&self.digest)
+ }
+}
+/// Explicitly local owner-authored registry. It may authorize an exact
+/// immutable recipe selector for either provider, not arbitrary argv or cwd.
+#[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredRule{
+ pub provider:String,pub recipe_id:String,pub recipe_digest:String,pub recipe_file:PathBuf,
+ pub root_alias:String,pub profile_digest:String,pub standing:bool
+}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+struct RegistryInput{schema_version:u32,duration_hours:u64,rules:Vec<RegisteredRule>}
+#[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
+struct RegistryFile{schema_version:u32,route_digest:String,root_policy_digest:String,issued_at:u64,expires_at:u64,rules:Vec<RegisteredRule>}
+#[derive(Clone)]
+pub struct RegisteredRegistry{path:PathBuf,file:RegistryFile,digest:String}
+impl RegisteredRule{
+ fn protocol(&self)->Result<crate::protocol::Protocol>{match self.provider.as_str(){"chatgpt"=>Ok(crate::protocol::Protocol::Chatgpt),"gemini"=>Ok(crate::protocol::Protocol::Gemini),_=>Err(Error::InvalidRequest)}}
+ fn load_recipe(&self)->Result<OwnerRecipe>{
+  let r=OwnerRecipe::load_private(&self.recipe_file)?;
+  if r.digest!=self.recipe_digest||r.initial.recipe_id!=self.recipe_id||r.initial.profile_digest!=self.profile_digest||r.initial.timeout_seconds>60{return Err(Error::GrantMismatch)}
+  Ok(r)
+ }
+}
+impl RegisteredRegistry{
+ fn validate(file:&RegistryFile,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<()>{
+  let now=runtime_profile::unix_now()?;
+  if file.schema_version!=1||file.route_digest!=routes.route_digest()||file.root_policy_digest!=policy.digest()||
+      file.issued_at>now||file.expires_at<=now||file.expires_at.checked_sub(file.issued_at).is_none_or(|n|n>7*86400)||
+      !(1..=16).contains(&file.rules.len()){return Err(Error::InvalidRequest)}
+  let mut seen=std::collections::BTreeSet::new();
+  for r in &file.rules{
+   r.protocol()?;
+   if !valid_id(&r.recipe_id)||!valid_id(&r.root_alias)||!digest_ok(&r.recipe_digest)||!digest_ok(&r.profile_digest)||
+      !r.recipe_file.is_absolute()||!seen.insert((r.provider.clone(),r.recipe_id.clone())){return Err(Error::InvalidRequest)}
+  }
+  Ok(())
+ }
+ pub fn load(path:&Path,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<Self>{
+  let raw=runtime_profile::read_owner_recipe(path)?;
+  let file=serde_json::from_slice(&raw).map_err(|_|Error::InvalidRequest)?;
+  Self::validate(&file,routes,policy)?;
+  Ok(Self{path:path.into(),file,digest:format!("{:x}",Sha256::digest(&raw))})
+ }
+ pub fn digest(&self)->&str{&self.digest}
+ fn exact_live(&self,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<()>{
+  let live=Self::load(&self.path,routes,policy)?;
+  if live.digest!=self.digest||live.file!=self.file{return Err(Error::GrantMismatch)}
+  Ok(())
+ }
+ fn scope(&self,r:&crate::protocol::extended::ExtendedRequest,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<Option<RegisteredRule>>{
+  use crate::protocol::extended::{self,ExtendedAction,DeviceRequirement};
+  self.exact_live(routes,policy)?;
+  if r.device_requirement!=DeviceRequirement::Background||extended::parse_review_transport_request(r.protocol,&r.payload.to_string()).map_err(|_|Error::InvalidRequest)?!=*r{return Err(Error::InvalidRequest)}
+  let ExtendedAction::RunRegistered{recipe_id,recipe_digest}=&r.action else{return Ok(None)};
+  let Some(rule)=self.file.rules.iter().find(|v|v.protocol().ok()==Some(r.protocol)&&v.recipe_id==*recipe_id&&v.recipe_digest==*recipe_digest)else{return Ok(None)};
+  rule.load_recipe()?;
+  policy.recipe_production_root(&rule.root_alias,&rule.profile_digest).map_err(|_|Error::GrantMismatch)?;
+  Ok(Some(rule.clone()))
+ }
+ pub fn standing_scope(&self,r:&crate::protocol::extended::ExtendedRequest,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<Option<RegisteredRule>>{
+  if !r.id.starts_with("auto-"){return Ok(None)}
+  Ok(self.scope(r,routes,policy)?.filter(|v|v.standing))
+ }
+ pub(crate) fn recipe_for_proof(&self,proof:&crate::production_review::BackgroundProof,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<OwnerRecipe>{
+  let r=proof.request();
+  let rule=self.scope(r,routes,policy)?.ok_or(Error::GrantMismatch)?;
+  if proof.doc_id()!=routes.doc_for(r.protocol)||proof.root_policy_digest()!=policy.digest()||
+      proof.root_alias()!=rule.root_alias||proof.profile_digest()!=Some(rule.profile_digest.as_str())||
+      proof.registered_registry_digest().is_some_and(|d|d!=self.digest||!rule.standing||!r.id.starts_with("auto-"))||
+      proof.grant_id().starts_with("registered-")!=proof.registered_registry_digest().is_some(){return Err(Error::GrantMismatch)}
+  rule.load_recipe()
+ }
+ /// Owner-selected private input; validates and shows exact executable
+ /// aliases, arguments, cwd, timeout and local root before one TTY consent.
+ /// Never reads an input from Docs or changes the existing root policy.
+ pub fn enroll(input:&Path,destination:&Path,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,profile_parent:&Path)->Result<()>{
+  use std::{fs::{File,OpenOptions},io::{self,Write,BufRead,Read,IsTerminal},os::unix::fs::{MetadataExt,OpenOptionsExt}};
+  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::InvalidRequest)}
+  let raw=runtime_profile::read_owner_recipe(input)?;
+  let i:RegistryInput=serde_json::from_slice(&raw).map_err(|_|Error::InvalidRequest)?;
+  if i.schema_version!=1||!(1..=168).contains(&i.duration_hours){return Err(Error::InvalidRequest)}
+  let now=runtime_profile::unix_now()?;
+  let file=RegistryFile{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:policy.digest().into(),issued_at:now,expires_at:now+i.duration_hours*3600,rules:i.rules};
+  Self::validate(&file,routes,policy)?;
+  let validate=||->Result<Vec<serde_json::Value>>{
+   let mut review=Vec::new();
+   for rule in &file.rules{
+    let recipe=rule.load_recipe()?;
+    let provider=rule.protocol()?;
+    let runner=ProfileRunner::open(&profile_parent.join(if provider==crate::protocol::Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"}),routes.doc_for(provider),&rule.profile_digest)?;
+    runner.production_recipe_scope(policy,&rule.root_alias,&recipe.initial.request("recipe-enrollment-check")?)?;
+    runner.verify_reviewed_tool_hash(&recipe.initial.tool)?;
+    review.push(serde_json::json!({"scope":rule,"exact_recipe":recipe.initial}));
+   }
+   Ok(review)
+  };
+  let view=validate()?;
+  let bytes=serde_json::to_vec(&file).map_err(|_|Error::InvalidRequest)?;
+  let digest=format!("{:x}",Sha256::digest(&bytes));
+  println!("Registered installed recipes, local owner enrollment, until Unix {}.\n{}\nOnly these exact recipe selectors, provider, root and profile are allowed. Standing scope covers exact auto- IDs only. An enrolled executable is trusted installed code, not a filesystem sandbox. Type ENABLE {digest} to enroll once; Enter cancels.",file.expires_at,serde_json::to_string_pretty(&view).map_err(|_|Error::InvalidRequest)?);
+  io::stdout().flush().map_err(|_|Error::Storage)?;
+  let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|Error::Storage)?;
+  if line.trim_end_matches(['\r','\n'])!=format!("ENABLE {digest}"){return Err(Error::GrantMismatch)}
+  Self::validate(&file,routes,policy)?;
+  if runtime_profile::read_owner_recipe(input)?!=raw||validate()?!=view{return Err(Error::Changed)}
+  let parent=destination.parent().ok_or(Error::UnsafeState)?;
+  let m=std::fs::symlink_metadata(parent).map_err(|_|Error::UnsafeState)?;
+  if !destination.is_absolute()||!m.is_dir()||m.mode()&0o777!=0o700||m.uid()!=unsafe{libc::geteuid()}||parent.canonicalize().map_err(|_|Error::UnsafeState)?!=parent{return Err(Error::UnsafeState)}
+  let mut out=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(destination).map_err(|_|Error::UnsafeState)?;
+  out.write_all(&bytes).and_then(|_|out.sync_all()).map_err(|_|Error::Storage)?;
+  File::open(parent).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  println!("Registered recipe registry enrolled; no action executed.");
+  Ok(())
  }
 }
 #[cfg(test)]

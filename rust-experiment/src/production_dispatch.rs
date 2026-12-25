@@ -3,7 +3,7 @@
 //! single-use permits are mandatory. No live launcher or remote authority.
 #![cfg(target_os="linux")]
 use crate::{action_dispatch::DispatchReceipt,approved_runner::{self,ExecutionRequest,PreparedProductionRun,Reason},global_admission::{ApprovalBinding,ExecutionLease,ProductionGate,Scope},production_docs_read::ProductionReviewedObservation,production_review::{ApprovalQueue,BackgroundProof,LocalReviewRoutes},protocol::{Action,Protocol,extended::{self,ExtendedRequest,ExtendedAction,DeviceRequirement}},read_actions,runtime_profile::{self,RuntimeProfile,NativeSelection,PreparedProductionNative,Stop}};
-use crate::installed_recipes::{OwnerRecipe,RecipeSelector,ScopedRecipeBinding};
+use crate::installed_recipes::{OwnerRecipe,RecipeSelector,ScopedRecipeBinding,RegisteredRegistry};
 use crate::runtime_profile::ProfileRunner;
 use crate::production_review::RootPolicy;
 use rusqlite::{params,Connection,OpenFlags,OptionalExtension,TransactionBehavior};use sha2::{Digest,Sha256};
@@ -27,7 +27,7 @@ struct Row{grant:String,provider:String,doc:String,fp:String,action:String,globa
 fn row(c:&Connection,id:&str)->Result<Row>{c.query_row("SELECT grant_id,provider,doc,fingerprint,action,global_digest,local_digest,queue_root,work_root,profile_digest,expires,state,receipt FROM grants WHERE id=?1",[id],|r|Ok(Row{grant:r.get(0)?,provider:r.get(1)?,doc:r.get(2)?,fp:r.get(3)?,action:r.get(4)?,global_digest:r.get(5)?,local_digest:r.get(6)?,queue_root:r.get(7)?,work_root:r.get(8)?,profile:r.get(9)?,expires:r.get(10)?,state:r.get(11)?,receipt:r.get(12)?})).optional()?.ok_or(Error::Approval)}
 /// Prepared action pins exact root and profile before fresh observation.
 pub struct PreparedAction{root:File,relative:String,proof_digest:String,global_digest:String,dispatcher_root:String,prepared_at:Instant,run:Option<PreparedProductionRun>,native:Option<PreparedProductionNative>,registered:Option<PreparedRegistered>}
-struct PreparedRegistered{recipe:OwnerRecipe,runner:ProfileRunner,policy:RootPolicy,selector:RecipeSelector,binding:ScopedRecipeBinding}
+struct PreparedRegistered{recipe:OwnerRecipe,runner:ProfileRunner,policy:RootPolicy,selector:RecipeSelector,binding:ScopedRecipeBinding,registry:Option<RegisteredRegistry>}
 /// Only constructed after all durable one-use claims; no generic script route.
 pub(crate) struct RunPermit{selection:ExecutionRequest,profile:String}
 impl RunPermit{pub(crate) fn matches(&self,s:&ExecutionRequest,p:&str)->bool{self.selection==*s&&self.profile==p}}
@@ -70,20 +70,48 @@ impl ProductionDispatcher{
   self.conn.execute("INSERT INTO registered_bindings VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",params![r.id,binding.scope_digest(),recipe_digest,proof.grant_id(),runner.profile_digest()])?;
   let stored:(String,String,String,String)=self.conn.query_row("SELECT scope_digest,recipe_digest,grant_id,profile_digest FROM registered_bindings WHERE id=?1",[&r.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
   if stored!=(binding.scope_digest().into(),recipe_digest.clone(),proof.grant_id().into(),runner.profile_digest().into()){return Err(Error::Conflict)}
-  Ok(PreparedAction{root,relative:proof.target_relative().ok_or(Error::Root)?.into(),proof_digest:proof.proof_digest().into(),global_digest:b.digest().map_err(|_|Error::Approval)?,dispatcher_root:self.dispatch_root_digest()?,prepared_at:Instant::now(),run:None,native:None,registered:Some(PreparedRegistered{recipe,runner,policy:policy.clone(),selector,binding})})
+  Ok(PreparedAction{root,relative:proof.target_relative().ok_or(Error::Root)?.into(),proof_digest:proof.proof_digest().into(),global_digest:b.digest().map_err(|_|Error::Approval)?,dispatcher_root:self.dispatch_root_digest()?,prepared_at:Instant::now(),run:None,native:None,registered:Some(PreparedRegistered{recipe,runner,policy:policy.clone(),selector,binding,registry:None})})
+ }
+ /// Actual registered production preparation. The old DB is migrated
+ /// additively only while the reviewed production interlock is held.
+ pub fn prepare_registered_production(&mut self,interlock:&crate::production_interlock::Interlock,reviewed_route_digest:&str,queue:&mut ApprovalQueue,proof:&BackgroundProof,scope:&Scope,policy:&RootPolicy,registry:&RegisteredRegistry,runner:ProfileRunner)->Result<PreparedAction>{
+  interlock.assert_production_intact().map_err(|_|Error::Scope)?;
+  if reviewed_route_digest!=proof.route_digest(){return Err(Error::Scope)}
+  self.prepare_registered_production_inner(queue,proof,scope,policy,registry,runner)
+ }
+ fn prepare_registered_production_inner(&mut self,queue:&mut ApprovalQueue,proof:&BackgroundProof,scope:&Scope,policy:&RootPolicy,registry:&RegisteredRegistry,mut runner:ProfileRunner)->Result<PreparedAction>{
+  let r=proof.request();let ExtendedAction::RunRegistered{recipe_id,recipe_digest}=&r.action else{return Err(Error::Unsupported)};
+  if proof.root_policy_digest()!=policy.digest()||proof.profile_digest()!=Some(runner.profile_digest())||runner.document_id()!=proof.doc_id(){return Err(Error::Profile)}
+  let recipe=registry.recipe_for_proof(proof,&self.routes,policy).map_err(|_|Error::Approval)?;
+  let selector=RecipeSelector{id:r.id.clone(),recipe_id:recipe_id.clone(),recipe_digest:recipe_digest.clone()};
+  if recipe.selector(&r.id).map_err(|_|Error::Profile)?!=selector{return Err(Error::Conflict)}
+  let profile=runner.reviewed_profile().map_err(|_|Error::Profile)?;
+  let root=queue.pin_dispatch_root(proof).map_err(|_|Error::Approval)?;
+  self.dispatch_root_digest()?;
+  self.conn.execute_batch("CREATE TABLE IF NOT EXISTS registered_bindings(id TEXT PRIMARY KEY,scope_digest TEXT NOT NULL,recipe_digest TEXT NOT NULL,grant_id TEXT NOT NULL,profile_digest TEXT NOT NULL);")?;
+  let binding=recipe.prepare_scoped_production(&mut runner,policy,proof.root_alias(),proof.doc_id(),proof.grant_id(),&selector,proof.expires_at()).map_err(|_|Error::Approval)?;
+  recipe.verify_production_ready(&runner,policy,proof.root_alias(),proof.doc_id(),&selector,&binding,proof.expires_at()).map_err(|_|Error::Approval)?;
+  let b=self.prepare_local_inner(queue,proof,scope,Some(&profile))?;
+  self.conn.execute("INSERT INTO registered_bindings VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",params![r.id,binding.scope_digest(),recipe_digest,proof.grant_id(),runner.profile_digest()])?;
+  let stored:(String,String,String,String)=self.conn.query_row("SELECT scope_digest,recipe_digest,grant_id,profile_digest FROM registered_bindings WHERE id=?1",[&r.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+  if stored!=(binding.scope_digest().into(),recipe_digest.clone(),proof.grant_id().into(),runner.profile_digest().into()){return Err(Error::Conflict)}
+  // Ensure registry remains live and identical before exposing preparation
+  // to the global one-use gate. No grant minted by the remote selector.
+  registry.recipe_for_proof(proof,&self.routes,policy).map_err(|_|Error::Approval)?;
+  Ok(PreparedAction{root,relative:proof.target_relative().ok_or(Error::Root)?.into(),proof_digest:proof.proof_digest().into(),global_digest:b.digest().map_err(|_|Error::Approval)?,dispatcher_root:self.dispatch_root_digest()?,prepared_at:Instant::now(),run:None,native:None,registered:Some(PreparedRegistered{recipe,runner,policy:policy.clone(),selector,binding,registry:Some(registry.clone())})})
  }
  /// Hash profile and pin owner-approved working root before new observation.
  pub fn preflight(&self,queue:&mut ApprovalQueue,proof:&BackgroundProof,profile:Option<&RuntimeProfile>)->Result<PreparedAction>{if matches!(proof.request().action,ExtendedAction::RunRegistered{..}){return Err(Error::Unsupported)}let b=self.binding(proof)?;self.verify_prepared_binding(proof,&b)?;let r=proof.request();profile_ok(r,proof,profile)?;let root=queue.pin_dispatch_root(proof).map_err(|_|Error::Approval)?;let relative=proof.target_relative().ok_or(Error::Root)?.to_owned();let run=if let ExtendedAction::Run{script,..}=&r.action{let cwd=read_actions::production_pin_dir(&root,&relative).map_err(|_|Error::Root)?;let selection=ExecutionRequest::from_request(proof.grant_id(),r).map_err(|_|Error::InvalidRequest)?;Some(approved_runner::prepare_production_run(proof.doc_id(),selection,script,cwd,profile.ok_or(Error::Profile)?,proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)?)}else{None};let native=if matches!(&r.action,ExtendedAction::RunRust{..}){let cwd=read_actions::production_pin_dir(&root,&relative).map_err(|_|Error::Root)?;let selection=NativeSelection::from_request(proof.grant_id(),r,proof.profile_digest().ok_or(Error::Profile)?,&relative).map_err(|_|Error::InvalidRequest)?;Some(runtime_profile::prepare_production_native(selection,cwd,profile.ok_or(Error::Profile)?).map_err(|_|Error::Profile)?)}else{None};if now()?>=proof.expires_at(){return Err(Error::Expired)}Ok(PreparedAction{root,relative,proof_digest:proof.proof_digest().into(),global_digest:b.digest().map_err(|_|Error::Approval)?,dispatcher_root:self.dispatch_root_digest()?,prepared_at:Instant::now(),run,native,registered:None})}
  /// Actual execution is possible only through the genuine production lock
  /// or an explicitly isolated, marker-checked private test route.
  pub fn dispatch_production(&mut self,interlock:&crate::production_interlock::Interlock,reviewed_route_digest:&str,queue:&mut ApprovalQueue,proof:&BackgroundProof,gate:&mut ProductionGate,lease:&ExecutionLease,observation:&ProductionReviewedObservation,prepared:PreparedAction)->Result<DispatchReceipt>{
-  if matches!(proof.request().action,ExtendedAction::RunRegistered{..}){return Err(Error::Unsupported)}
+  if matches!(proof.request().action,ExtendedAction::RunRegistered{..})&&prepared.registered.as_ref().and_then(|p|p.registry.as_ref()).is_none(){return Err(Error::Unsupported)}
   interlock.assert_production_intact().map_err(|_|Error::Scope)?;
   if reviewed_route_digest!=proof.route_digest()||!observation.is_native()||observation.is_private_fixture(){return Err(Error::Observation)}
   self.dispatch_checked(queue,proof,gate,lease,observation,prepared)
  }
  pub fn dispatch_private_test(&mut self,queue:&mut ApprovalQueue,proof:&BackgroundProof,gate:&mut ProductionGate,lease:&ExecutionLease,observation:&ProductionReviewedObservation,prepared:PreparedAction)->Result<DispatchReceipt>{
-  if !observation.is_native()||!observation.is_private_fixture(){return Err(Error::Observation)}
+  if !observation.is_native()||!observation.is_private_fixture()||prepared.registered.as_ref().is_some_and(|p|p.registry.is_some()){return Err(Error::Observation)}
   self.dispatch_checked(queue,proof,gate,lease,observation,prepared)
  }
  #[cfg(test)]pub(crate) fn dispatch_fixture(&mut self,queue:&mut ApprovalQueue,proof:&BackgroundProof,gate:&mut ProductionGate,lease:&ExecutionLease,observation:&ProductionReviewedObservation,prepared:PreparedAction)->Result<DispatchReceipt>{if observation.is_native(){return Err(Error::Observation)}self.dispatch_checked(queue,proof,gate,lease,observation,prepared)}
@@ -97,7 +125,10 @@ impl ProductionDispatcher{
    (ExtendedAction::RunRegistered{recipe_digest,..},Some(p))=>{
     let stored:(String,String,String,String)=self.conn.query_row("SELECT scope_digest,recipe_digest,grant_id,profile_digest FROM registered_bindings WHERE id=?1",[&r.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
     if stored!=(p.binding.scope_digest().into(),recipe_digest.clone(),proof.grant_id().into(),proof.profile_digest().ok_or(Error::Profile)?.into()){return Err(Error::Conflict)}
-    p.recipe.verify_scoped_ready(&p.runner,&p.policy,proof.root_alias(),proof.doc_id(),&p.selector,&p.binding,proof.expires_at()).map_err(|_|Error::Approval)?;
+    if let Some(registry)=&p.registry{
+     registry.recipe_for_proof(proof,&self.routes,&p.policy).map_err(|_|Error::Approval)?;
+     p.recipe.verify_production_ready(&p.runner,&p.policy,proof.root_alias(),proof.doc_id(),&p.selector,&p.binding,proof.expires_at()).map_err(|_|Error::Approval)?;
+    }else{p.recipe.verify_scoped_ready(&p.runner,&p.policy,proof.root_alias(),proof.doc_id(),&p.selector,&p.binding,proof.expires_at()).map_err(|_|Error::Approval)?;}
    },(ExtendedAction::RunRegistered{..},None)|(_,Some(_))=>return Err(Error::Conflict),_=>{}
   }
   if !observation.is_fresh(proof)||prepared.prepared_at.elapsed()>AGE||now()?>=proof.expires_at(){return Err(Error::Observation)}
@@ -110,8 +141,15 @@ impl ProductionDispatcher{
   if self.conn.execute("UPDATE grants SET state='RUNNING' WHERE id=?1 AND state='APPROVED'",[&r.id])?!=1{return Err(Error::Held)}
   let start=Instant::now();let(status,result)=match(&r.action,prepared.run,selection,prepared.native,native_selection){(ExtendedAction::RunRegistered{..},None,None,None,None)=>{
     let mut p=prepared.registered.ok_or(Error::Held)?;
-    let mut x=p.recipe.execute_scoped_local(&mut p.runner,&p.policy,proof.root_alias(),proof.doc_id(),&p.selector,&p.binding).map_err(|_|Error::Held)?;
-    if p.recipe.verify_scoped_terminal(&p.runner,&p.policy,proof.root_alias(),proof.doc_id(),&p.selector,&p.binding).map_err(|_|Error::Held)?!=x||x.cleanup_incomplete||x.stop==Stop::SupervisionError{return Err(Error::Held)}
+    let (mut x,terminal)=if let Some(registry)=&p.registry{
+     registry.recipe_for_proof(proof,&self.routes,&p.policy).map_err(|_|Error::Held)?;
+     let receipt=p.recipe.execute_production_local(&mut p.runner,&p.policy,proof.root_alias(),proof.doc_id(),&p.selector,&p.binding).map_err(|_|Error::Held)?;
+     let terminal=p.recipe.verify_production_terminal(&p.runner,proof.doc_id(),&p.selector,&p.binding).map_err(|_|Error::Held)?;(receipt,terminal)
+    }else{
+     let receipt=p.recipe.execute_scoped_local(&mut p.runner,&p.policy,proof.root_alias(),proof.doc_id(),&p.selector,&p.binding).map_err(|_|Error::Held)?;
+     let terminal=p.recipe.verify_scoped_terminal(&p.runner,&p.policy,proof.root_alias(),proof.doc_id(),&p.selector,&p.binding).map_err(|_|Error::Held)?;(receipt,terminal)
+    };
+    if terminal!=x||x.cleanup_incomplete||x.stop==Stop::SupervisionError{return Err(Error::Held)}
     let status=if x.stop==Stop::Completed&&x.exit_code==Some(0){"completed"}else{"failed"};
     x.truncated|=clip_utf8(&mut x.stdout,768)|clip_utf8(&mut x.stderr,768);
     let mut value=serde_json::to_value(x).map_err(|_|Error::Receipt)?;
@@ -201,6 +239,58 @@ impl ProductionDispatcher{
    let displayed=crate::legacy_docs_compat::local_display(&route,&terminal).unwrap().to_string();
    assert!(displayed.contains(&recipe_digest)&&displayed.contains(&proof.request().fingerprint));
    assert!(q.lookup(p,proof.doc_id(),&proof.request().id).is_err());
+  }
+ }
+ #[test]fn production_registered_registry_exact_root_migration_recovery_and_one_use(){
+  let(t,routes,scope,_old_policy,_old_queue,mut d,mut g,_old_profile)=prepare();
+  // Simulate the existing pre-registered production dispatcher schema.
+  d.conn.execute_batch("DROP TABLE registered_bindings;").unwrap();
+  let git=Path::new("/usr/bin/git");
+  let project=t.0.join("project");let cwd=project.join("trial");
+  assert!(std::process::Command::new(git).env_clear().args(["init","--quiet"]).current_dir(&cwd).status().unwrap().success());
+  let review=|p:&Path|ReviewedPath{path:p.to_owned(),canonical:p.canonicalize().unwrap()};
+  let profile=RuntimeProfile::review_local("registered-production-git",&[review(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:review(git)}]).unwrap();
+  let digest=profile.digest().unwrap();
+  let root_file=t.0.join("registered-production-roots.json");
+  write(&root_file,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":[digest]}]}));
+  let policy=RootPolicy::load_private(&root_file).unwrap();
+  let mut q=ApprovalQueue::create(&t.0.join("rust-prod-review-registered-production"),&routes,&policy).unwrap();
+  for p in [Protocol::Chatgpt,Protocol::Gemini]{
+   let provider=code(p);let runner_path=t.0.join(format!("rust-runtime-prod-recipe-{provider}"));
+   let runner=ProfileRunner::create(&runner_path,routes.doc_for(p),profile.clone()).unwrap();
+   assert_ne!(runner.workspace(),project);
+   let recipe_file=t.0.join(format!("production-owner-recipe-{provider}.json"));
+   write(&recipe_file,&json!({"schema_version":1,"recipe_id":"registered-git-root","profile_digest":digest,"tool":"git","argv":["rev-parse","--show-toplevel"],"cwd":"trial","timeout_seconds":5}));
+   let recipe=OwnerRecipe::load_private(&recipe_file).unwrap();let recipe_digest=recipe.digest().to_owned();
+   let registry_file=t.0.join(format!("production-owner-registry-{provider}.json"));
+   let n=now().unwrap();
+   write(&registry_file,&json!({"schema_version":1,"route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"issued_at":n,"expires_at":n+600,"rules":[{"provider":provider,"recipe_id":"registered-git-root","recipe_digest":recipe_digest,"recipe_file":recipe_file,"root_alias":"fixture-root","profile_digest":digest,"standing":true}]}));
+   let registry=RegisteredRegistry::load(&registry_file,&routes,&policy).unwrap();
+   let parse=|id:&str,dig:&str,provider:Protocol|extended::parse_review_transport_request(provider,&json!({"id":id,"action":"run_registered","recipe_id":"registered-git-root","recipe_digest":dig,"device_requirement":"background"}).to_string()).unwrap();
+   let other=if p==Protocol::Chatgpt{Protocol::Gemini}else{Protocol::Chatgpt};
+   assert!(!q.approve_registered_standing(&registry,&parse("auto-registered-wrong-provider",&recipe_digest,other)).unwrap());
+   assert!(!q.approve_registered_standing(&registry,&parse("auto-registered-wrong-digest",&"f".repeat(64),p)).unwrap());
+   let r=parse(&format!("auto-registered-production-{provider}"),&recipe_digest,p);
+   assert!(q.approve_registered_standing(&registry,&r).unwrap());
+   assert!(!q.approve_registered_standing(&registry,&r).unwrap());
+   let proof=q.lookup(p,routes.doc_for(p),&r.id).unwrap();
+   assert_eq!(proof.registered_registry_digest(),Some(registry.digest()));
+   assert!(d.prepare_local(&mut q,&proof,&scope,None).is_err());
+   let prep=d.prepare_registered_production_inner(&mut q,&proof,&scope,&policy,&registry,runner).unwrap();
+   assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);
+   assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
+   let obs=observation(&routes,&proof);
+   let Claim::Granted(lease)=g.claim_background(&proof,"registered-production-test",now().unwrap(),120).unwrap()else{panic!("claim")};
+   // Only the test-only mock observation dispatcher; genuine live interlock
+   // and authenticated route checks are still required in production.
+   let receipt=d.dispatch_fixture(&mut q,&proof,&mut g,&lease,&obs,prep).unwrap();
+   assert_eq!(receipt.status,"completed");assert_eq!(receipt.result["stdout"].as_str().unwrap().trim(),cwd.to_str().unwrap());
+   assert!(!g.consume_production_dispatch_permit(&lease,&proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));
+   let rd=sha(&serde_json::to_vec(&receipt).unwrap());assert!(g.finish_uncertain(&lease,now().unwrap()).unwrap());
+   fs::remove_file(&registry_file).unwrap();fs::remove_file(&recipe_file).unwrap();
+   assert!(registry.recipe_for_proof(&proof,&routes,&policy).is_err());
+   assert!(g.reconcile_production_receipt(&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
+   assert_eq!(d.verified_publication(&proof,&mut q,&g).unwrap().receipt(),&receipt);
   }
  }
  #[test]fn real_reads_lists_both_providers_and_receipt_recovery(){let(t,routes,scope,_policy,mut q,mut d,mut g,_profile)=prepare();let read=approve(&t.0,&mut q,Protocol::Chatgpt,"actual-read-test-001",json!({"action":"read_file","path":"demo.txt","start_line":2,"line_count":1}),None);let receipt=execute(&routes,&scope,&mut q,&mut d,&mut g,&read,None,false);assert_eq!(receipt.result["content"],"2: second line");let list=approve(&t.0,&mut q,Protocol::Gemini,"actual-list-test-002",json!({"action":"list_files","path":"/root/projects/fixture-root"}),None);let receipt=execute(&routes,&scope,&mut q,&mut d,&mut g,&list,None,true);assert_eq!(receipt.result["entries"],json!(["demo.txt","trial/"]));}

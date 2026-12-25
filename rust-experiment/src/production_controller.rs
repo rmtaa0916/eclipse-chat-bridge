@@ -111,7 +111,20 @@ pub fn resume_witness(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,
 /// Execute at most one locally approved job, or recover one exact receipt.
 /// Reopen per cycle to allow the owner to review another job separately.
 pub fn cycle<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
- mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,mut load_profile:F)->Result<Cycle>
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,load_profile:F)->Result<Cycle>
+where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,None,None,load_profile)
+}
+/// Optional owner-enrolled registry for genuine live operation only. Ordinary
+/// V1 work and reserved receipt recovery continue when no registry exists.
+pub fn cycle_with_registry<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,load_profile:F)->Result<Cycle>
+where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
+ if !matches!(mode,NativeMode::Production{..}){return Err(Error::Scope)}
+ cycle_inner(paths,routes,scope,history,policy,mode,auth,registry,profile_parent,load_profile)
+}
+fn cycle_inner<T,F>(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,
+ mode:&NativeMode<'_>,auth:&mut AuthProvider<T>,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,mut load_profile:F)->Result<Cycle>
 where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile>> {
  let Some(mut q)=open_cycle_queue(paths,routes,policy)? else{return Ok(Cycle::Deferred)};
  let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
@@ -134,14 +147,25 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  for proof in q.list_approved().map_err(|e|{eprintln!("Available approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){continue}
   if g.state(&r.id).map_err(|_|Error::History)?.as_deref().is_some_and(|s|s!="APPROVED"&&s!="QUEUED"){continue}
-  let profile=load_profile(&proof)?;
-  d.prepare_local(&mut q,&proof,scope,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preparation: {e:?}");Error::Approval})?;
+  let (profile,registered)=if matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){
+   let (Some(registry),Some(parent),NativeMode::Production{guard,reviewed_route_digest})=(registry,profile_parent,mode)else{continue};
+   if registry.recipe_for_proof(&proof,routes,policy).is_err(){continue}
+   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
+   let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
+   let runner=crate::runtime_profile::ProfileRunner::open(&path,proof.doc_id(),proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)?;
+   let prepared=d.prepare_registered_production(guard,reviewed_route_digest,&mut q,&proof,scope,policy,registry,runner).map_err(|e|{eprintln!("Registered preparation: {e:?}");Error::Approval})?;
+   (None,Some(prepared))
+  }else{
+   let profile=load_profile(&proof)?;
+   d.prepare_local(&mut q,&proof,scope,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preparation: {e:?}");Error::Approval})?;
+   (profile,None)
+  };
   if !matches!(g.approve_background(&proof,&mut q,&d,now()?).map_err(|e|{eprintln!("Global approval: {e:?}");Error::Approval})?,Decision::Approved|Decision::Duplicate){continue}
   if !matches!(g.admit_background(&proof,now()?).map_err(|e|{eprintln!("Global admission: {e:?}");Error::Approval})?,Decision::Queued|Decision::Duplicate){continue}
   // Never begin a new execution when prior delivery for this lane is pending.
   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
   let mut session=Session::open(routes,r.protocol,mode,auth)?;
-  let pre=d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?;
+  let pre=match registered{Some(p)=>p,None=>d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?};
   let observation=match session.observe(&proof){Ok(o)=>o,Err(Error::Remote)=>return Ok(Cycle::Deferred),Err(e)=>return Err(e)};
   let Claim::Granted(lease)=g.claim_background(&proof,"native-background-worker",now()?,120).map_err(|_|Error::Lease)? else{continue};
   let rec=match session.dispatch(&mut d,&mut q,&proof,&mut g,&lease,&observation,pre){Ok(v)=>v,Err(_)=>{let _=g.finish_uncertain(&lease,now()?);return Ok(Cycle::UncertainHold)}};

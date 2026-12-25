@@ -83,15 +83,22 @@ fn run()->Result<(),String>{
  let mut seen:[Option<String>;2]=[None,None];let mut next_provider=0usize;let mut last_intake=std::time::Instant::now()-Duration::from_secs(10);
  if standing.is_some(){println!("Standing authorization enabled in this worker. No second policy session needed.");}
 
+ let mut registry_seen:Option<String>=None;
+ let profile_parent=a.get(10).map(|p|Path::new(p));
+ let registry_path=profile_parent.map(|p|p.join("registered-recipes.json"));
  while !STOP.load(Ordering::Acquire){
   drain.assert_fence_intact().map_err(|e|e.code())?;
   interlock.assert_production_intact().map_err(|_|"Production interlock lost")?;
-  if standing.is_some()&&last_intake.elapsed()>=Duration::from_secs(10){
+  let registry=registry_path.as_ref().and_then(|p|eclipse_bridge_rust_experiment::installed_recipes::RegisteredRegistry::load(p,&routes,&policy).ok());
+  let live_digest=registry.as_ref().map(|v|v.digest().to_owned());
+  if live_digest!=registry_seen{seen=[None,None];registry_seen=live_digest;}
+  if (standing.is_some()||registry.is_some())&&last_intake.elapsed()>=Duration::from_secs(10){
    last_intake=std::time::Instant::now();
-   if let Some(authz)=standing.as_ref(){
+   {
+    if standing.is_some()&&a.get(11).and_then(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).ok()).is_none(){
+      standing=None;println!("Old standing authorization expired or revoked. Manual review remains available.");
+    }
     let attempt=(||->Result<(),String>{
-     let path=Path::new(a.get(11).ok_or("Standing policy path missing")?);
-     StandingAuthorization::load(path,&routes,&policy).map_err(|_|"Standing policy expired or revoked")?;
      // One grant immediately before dispatch. Waiting behind a slow profiled
      // command must not consume the next provider's authorization lifetime.
      { let mut q=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(v)=>v,Err(_)=>return Ok(())};
@@ -104,7 +111,12 @@ fn run()->Result<(),String>{
       if seen[i].as_ref()==Some(&revision){continue}
       let pending=reader.standing_candidates().map_err(|_|"Standing request read refused")?;
       let mut queue=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(q)=>q,Err(e)=>{eprintln!("Standing queue retry: {e:?}");continue}};
-      let mut granted=false;for request in pending{if queue.approve_standing(authz,&request).map_err(|e|format!("Standing review refused: {e:?}"))?{granted=true;break}}
+      let mut granted=false;for request in pending{
+       let allowed=if matches!(request.action,eclipse_bridge_rust_experiment::protocol::extended::ExtendedAction::RunRegistered{..}){
+        match registry.as_ref(){Some(r)=>queue.approve_registered_standing(r,&request).map_err(|e|format!("Registered standing review refused: {e:?}"))?,None=>false}
+       }else{match standing.as_ref(){Some(authz)=>queue.approve_standing(authz,&request).map_err(|e|format!("Standing review refused: {e:?}"))?,None=>false}};
+       if allowed{granted=true;break}
+      }
       if granted{println!("Automatically authorized the next enrolled request.");next_provider=(i+1)%2;seen[i]=None;break}
       seen[i]=Some(revision);
      }
@@ -113,7 +125,7 @@ fn run()->Result<(),String>{
     if let Err(e)=attempt {eprintln!("{e}"); if e=="Standing policy expired or revoked"{standing=None;println!("Standing authorization disabled. Manual review remains available.");}}
    }
   }
-  match production_controller::cycle(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,|proof|{
+  match production_controller::cycle_with_registry(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,|proof|{
    match proof.profile_digest(){None=>Ok(None),Some(d)=>{let parent=a.get(10).ok_or(Error::Profile)?;
     let p=Path::new(parent).join(if proof.request().protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
     ProfileRunner::open(&p,proof.doc_id(),d).and_then(|v|v.reviewed_profile()).map(Some).map_err(|_|Error::Profile)}}

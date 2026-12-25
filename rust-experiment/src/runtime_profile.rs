@@ -505,6 +505,18 @@ impl ProfileRunner{
         File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
         Ok(Self{root:root.to_owned(),doc:expected_doc.into(),digest,profile,conn})
     }
+    /// Owner-local existing profile discovery; no remote profile selection.
+    pub fn open_existing(root:&Path,expected_doc:&str)->Result<Self>{
+        if !valid_doc(expected_doc){return Err(Error::WrongDocument)}
+        private_dir(root)?;
+        let raw=read_private(&root.join("identity"),512)?;
+        let text=std::str::from_utf8(&raw).map_err(|_|Error::InvalidProfile)?;
+        let mut lines=text.lines();
+        if lines.next()!=Some(MARKER)||lines.next()!=Some(expected_doc){return Err(Error::WrongDocument)}
+        let digest=lines.next().ok_or(Error::InvalidProfile)?;
+        if !valid_hash(digest)||lines.next().is_some(){return Err(Error::InvalidProfile)}
+        Self::open(root,expected_doc,digest)
+    }
     pub fn open(root:&Path,expected_doc:&str,expected_digest:&str)->Result<Self>{
         if !valid_doc(expected_doc)||!valid_hash(expected_digest){return Err(Error::WrongDocument)}
         private_dir(root)?;
@@ -561,9 +573,13 @@ impl ProfileRunner{
         self.approve_bound(grant_id,reviewed,expires_at,None,None,None)
     }
     fn approve_bound(&mut self,grant_id:&str,reviewed:&ToolRequest,expires_at:u64,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>)->Result<()>{
+        self.approve_bound_cwd(grant_id,reviewed,expires_at,native_hash,recipe_digest,scope,None)
+    }
+    fn approve_bound_cwd(&mut self,grant_id:&str,reviewed:&ToolRequest,expires_at:u64,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>)->Result<()>{
         let now=unix_now()?;let fp=bound_fingerprint(reviewed,native_hash,recipe_digest,scope)?;
         if !valid_id(grant_id)||reviewed.profile_digest!=self.digest||expires_at<=now||expires_at-now>MAX_TTL{return Err(Error::InvalidRequest)}
-        self.checked_profile()?;self.profile.tool_pin(&reviewed.tool)?;self.cwd_pin(&reviewed.cwd)?;
+        self.checked_profile()?;self.profile.tool_pin(&reviewed.tool)?;
+        let cwd=match external{Some(c)=>{exact_cwd(&c,&c)?;c},None=>self.cwd_pin(&reviewed.cwd)?};drop(cwd);
         let payload=serde_json::to_string(reviewed).map_err(|_|Error::Storage)?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let used:i64=tx.query_row("SELECT count(*) FROM grants",[],|r|r.get(0))?;
@@ -626,6 +642,29 @@ impl ProfileRunner{
         let bound=policy.recipe_workspace_binding(alias,&workspace,&self.digest).map_err(|_|Error::GrantMismatch)?;
         Ok(sha(format!("registered-recipe-runner-v1\n{}\n{}\n{}\n{}\n{}\n{}",self.doc,self.digest,bound,root.dev(),root.ino(),self.root.display()).as_bytes()))
     }
+    /// The live route binds an already enrolled physical root, not a new
+    /// workspace. This separate domain cannot consume an old fixture grant.
+    pub(crate) fn production_recipe_scope(&self,policy:&crate::production_review::RootPolicy,alias:&str,request:&ToolRequest)->Result<(String,File)>{
+        private_dir(&self.root)?;
+        if read_private(&self.root.join("identity"),512)?!=format!("{MARKER}\n{}\n{}\n",self.doc,self.digest).as_bytes()||request.profile_digest!=self.digest{return Err(Error::Changed)}
+        self.checked_profile()?;request.fingerprint()?;
+        if request.timeout_seconds>60{return Err(Error::InvalidRequest)}
+        let root=fs::symlink_metadata(&self.root).map_err(|_|Error::UnsafeState)?;
+        let (bound,pinned)=policy.recipe_production_root(alias,&self.digest).map_err(|_|Error::GrantMismatch)?;
+        let relative=if request.cwd=="."{""}else{request.cwd.as_str()};
+        let cwd=crate::read_actions::production_pin_dir(&pinned,relative).map_err(|_|Error::UnsafePath)?;
+        let md=cwd.metadata().map_err(|_|Error::UnsafePath)?;
+        let scope=sha(format!("registered-production-recipe-runner-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",self.doc,self.digest,bound,root.dev(),root.ino(),self.root.display(),md.dev(),md.ino()).as_bytes());
+        Ok((scope,cwd))
+    }
+    pub(crate) fn approve_production_recipe(&mut self,grant:&str,request:&ToolRequest,expires:u64,digest:&str,scope:&str,cwd:File)->Result<()>{
+        self.approve_bound_cwd(grant,request,expires,None,Some(digest),Some(scope),Some(cwd))
+    }
+    pub(crate) fn execute_production_recipe(&mut self,doc:&str,grant:&str,request:&ToolRequest,digest:&str,scope:&str,cwd:File)->Result<ToolReceipt>{
+        let expected:String=self.conn.query_row("SELECT grant_id FROM grants WHERE id=?1",[&request.id],|r|r.get(0)).optional()?.ok_or(Error::MissingApproval)?;
+        if expected!=grant{return Err(Error::GrantMismatch)}
+        self.execute_bound_cwd(doc,request,None,Some(digest),Some(scope),Some(cwd))
+    }
     pub(crate) fn approve_scoped_recipe(&mut self,grant:&str,request:&ToolRequest,expires:u64,digest:&str,scope:&str)->Result<()>{
         self.approve_bound(grant,request,expires,None,Some(digest),Some(scope))
     }
@@ -660,6 +699,9 @@ impl ProfileRunner{
         self.execute_bound(doc,request,None,None,None)
     }
     fn execute_bound(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>)->Result<ToolReceipt>{
+        self.execute_bound_cwd(doc,request,native_hash,recipe_digest,scope,None)
+    }
+    fn execute_bound_cwd(&mut self,doc:&str,request:&ToolRequest,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>)->Result<ToolReceipt>{
         if doc!=self.doc{return Err(Error::WrongDocument)}
         let fp=bound_fingerprint(request,native_hash,recipe_digest,scope)?;
         if request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
@@ -667,7 +709,7 @@ impl ProfileRunner{
         let (tool,pin)=self.profile.tool_pin(&request.tool)?;
         let sealed=native_hash.map(|expected|seal_native_image(tool,&pin,expected)).transpose()?;
         let exec=sealed.as_ref().unwrap_or(&pin);
-        let cwd=self.cwd_pin(&request.cwd)?;
+        let cwd=match external{Some(c)=>{exact_cwd(&c,&c)?;c},None=>self.cwd_pin(&request.cwd)?};
         let now=unix_now()?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous:Option<(String,String,String,u64,String)>=tx.query_row("SELECT grant_id,fingerprint,request,expires,state FROM grants WHERE id=?1",[&request.id],
