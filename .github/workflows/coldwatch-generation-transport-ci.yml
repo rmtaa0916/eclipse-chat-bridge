@@ -1,0 +1,22 @@
+name: Generation transport integrated
+on:
+  push:
+    branches: ["experiment/coldwatch-generation-transport-20261225"]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8e5c23a349b137fc755054c76a5597974336a210
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib registered_selector_tests
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib https_ingress::renewal
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib generation
+      - run: cargo check --locked --manifest-path rust-experiment/Cargo.toml --bin production_bridge --bin production_bridge_visual --bin production_background_worker --bin https_ingress_client
