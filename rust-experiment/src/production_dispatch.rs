@@ -387,6 +387,61 @@ impl ProductionDispatcherStatusReader{
  fn approve(t:&Path,q:&mut ApprovalQueue,p:Protocol,id:&str,action:serde_json::Value,profile:Option<&str>)->BackgroundProof{let mut r=json!({"id":id});r.as_object_mut().unwrap().extend(action.as_object().unwrap().clone());let n=now().unwrap();let file=t.join(format!("{id}.json"));write(&file,&json!({"schema_version":1,"provider":code(p),"doc_id":if p==Protocol::Chatgpt{CHAT}else{GEM},"grant_id":format!("grant-{id}"),"root_alias":"fixture-root","profile_digest":profile,"issued_at":n,"expires_at":n+90,"request_json":r.to_string()}));let c=q.review_file(&file).unwrap();q.approve_local(&c,confirm_fixture_local(&c)).unwrap()}
  fn observation(routes:&LocalReviewRoutes,proof:&BackgroundProof)->ProductionReviewedObservation{let r=proof.request();let route=Route::new(Some(CHAT),Some(GEM),proof.doc_id(),r.protocol).unwrap();let(a,b)=r.protocol.markers();let latest=if r.protocol==Protocol::Chatgpt{format!("{CHAT_START}\n{{}}\n{CHAT_END}\n")}else{format!("{GEM_START}\nLATEST DIAGNOSTIC RESULT\n<<<ECLIPSE_GEMINI_RESPONSE_V1>>>\n{}\n<<<END_ECLIPSE_GEMINI_RESPONSE_V1>>>\n{GEM_END}\n",crate::legacy_docs_transport::fixture_previous(Protocol::Gemini).unwrap())};let text=format!("{MANAGED_START}\nProvider: {}\nSynthetic only\n{MANAGED_END}\n{latest}{a}\n{}\n{b}\n",code(r.protocol),r.payload);let doc=Snapshot{id:proof.doc_id().into(),title:route.expected_title().into(),revision:"synthetic-production-revision".into(),runs:vec![TextRun{start:1,end:1+text.encode_utf16().count(),text}]};mock_reviewed_observation(routes,&doc,proof).unwrap()}
  fn execute(routes:&LocalReviewRoutes,scope:&Scope,q:&mut ApprovalQueue,d:&mut ProductionDispatcher,g:&mut ProductionGate,proof:&BackgroundProof,profile:Option<&RuntimeProfile>,recover:bool)->DispatchReceipt{d.prepare_local(q,proof,scope,profile).unwrap();assert_eq!(g.approve_background(proof,q,d,now().unwrap()).unwrap(),Decision::Approved);assert_eq!(g.admit_background(proof,now().unwrap()).unwrap(),Decision::Queued);let prep=d.preflight(q,proof,profile).unwrap();let o=observation(routes,proof);let Claim::Granted(lease)=g.claim_background(proof,"synthetic-fixture-worker",now().unwrap(),120).unwrap()else{panic!("claim")};assert!(!g.verify_production_execution_lease(&lease,proof,&"f".repeat(64),now().unwrap()).unwrap_or(false));let receipt=d.dispatch_fixture(q,proof,g,&lease,&o,prep).unwrap();assert!(!g.consume_production_dispatch_permit(&lease,proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));assert!(q.lookup(proof.request().protocol,proof.doc_id(),&proof.request().id).is_err());let rd=sha(&serde_json::to_vec(&receipt).unwrap());assert!(!g.finish_prepermit_refused(&lease,proof,d,now().unwrap()).unwrap());assert!(d.verified_publication(proof,q,g).is_err());if recover{assert!(g.finish_uncertain(&lease,now().unwrap()).unwrap());assert!(g.reconcile_production_receipt(proof,q,d,&rd,now().unwrap()).unwrap());}else{assert!(g.finish_production_receipt(&lease,proof,q,d,&rd,now().unwrap()).unwrap());}let verified=d.verified_publication(proof,q,g).unwrap();assert_eq!(verified.receipt(),&receipt);assert_eq!(verified.receipt_digest(),rd);assert_eq!(q.lookup_reserved(proof.request().protocol,proof.doc_id(),&proof.request().id).unwrap().proof_digest(),proof.proof_digest());receipt}
+ #[test]fn two_generation_chain_routes_old_terminal_receipts_and_fences_ids(){
+  use crate::{https_ingress::{self,Operation},generation_chain::{ArchiveChainManifest,ArchiveLink,RetainedGenerationChain},production_controller::{ScopeGenerationPreview,ScopeGenerationManifest,WorkerPaths},production_review::{ApprovalReadSnapshot,RetiredIdentities},production_receipts::ProductionReceiptJournal};
+  let(t,routes,scope,_old_policy,_old_q,mut d,mut g,_profile)=prepare();let project=t.0.join("project");
+  let rp=|p:&Path|ReviewedPath{path:p.into(),canonical:p.canonicalize().unwrap()};
+  let profile=RuntimeProfile::review_local("generation-chain-fixture",&[rp(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:rp(Path::new("/usr/bin/git"))}]).unwrap();let pd=profile.digest().unwrap();
+  let roots=t.0.join("archive-roots.json");write(&roots,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":[pd]}]}));
+  let policy=RootPolicy::load_private(&roots).unwrap();let profiles=t.0.join("chain-profiles");fs::DirBuilder::new().mode(0o700).create(&profiles).unwrap();
+  let runner_root=profiles.join("rust-runtime-chatgpt");drop(ProfileRunner::create(&runner_root,routes.doc_for(Protocol::Chatgpt),profile).unwrap());
+  let recipe=t.0.join("chain-git.json");write(&recipe,&json!({"schema_version":1,"recipe_id":"registered-git-version","profile_digest":pd,"tool":"git","argv":["--version"],"cwd":".","timeout_seconds":5}));let digest=OwnerRecipe::load_private(&recipe).unwrap().digest().to_owned();
+  let rule=json!({"provider":"chatgpt","recipe_id":"registered-git-version","recipe_digest":digest,"recipe_file":recipe,"root_alias":"fixture-root","profile_digest":pd,"standing":true});
+  let n=now().unwrap();let reg=|idx:u64|{let path=t.0.join(format!("chain-registry-{idx}.json"));write(&path,&json!({"schema_version":1,"route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"issued_at":n,"expires_at":n+600-idx*30,"rules":[rule]}));RegisteredRegistry::load(&path,&routes,&policy).unwrap()};
+  let regs=[reg(0),reg(1),reg(2)];
+  let queues=[t.0.join("rust-prod-review-chain-base"),t.0.join("rust-prod-review-generation-chain-one"),t.0.join("rust-prod-review-generation-chain-two")];
+  let ingresses=[t.0.join("rust-https-ingress-chain-base"),t.0.join("rust-https-ingress-generation-chain-one"),t.0.join("rust-https-ingress-generation-chain-two")];
+  let jroot=t.0.join("rust-prod-receipts-chain");fs::DirBuilder::new().mode(0o700).create(&jroot).unwrap();let mut j=ProductionReceiptJournal::create(&jroot,&routes).unwrap();
+  let hpath=t.0.join("rust-stage-history-rehearsal-prod-fixture/history-rehearsal.sqlite");let history=HistoryBinding::new(&hpath,&sha(&fs::read(&hpath).unwrap())).unwrap();
+  let paths=WorkerPaths{review:queues[0].clone(),dispatcher:t.0.join("rust-prod-dispatch-fixture"),gate:t.0.join("rust-global-admission-production-fixture"),receipts:jroot};
+  let(mut ingress,client,mut setup)=https_ingress::test_registered_only_setup(&ingresses[0],&routes,&policy,&regs[0],&profiles,Protocol::Chatgpt);
+  let mut prior_ids=RetiredIdentities::default();let mut archived=Vec::new();let mut links=Vec::new();
+  let mut q=ApprovalQueue::create(&queues[0],&routes,&policy).unwrap();
+  for index in 0..2{
+   let req=json!({"id":format!("auto-chain-job-{index}"),"action":"run_registered","recipe_id":"registered-git-version","recipe_digest":digest,"device_requirement":"background"});
+   let env=https_ingress::sign_parity(&setup,&client,"chatgpt","fixture-root",Some(&pd),Some(regs[index].digest()),&req,Operation::Submit).unwrap();
+   let v=ingress.submit_parity(Some(&regs[index]),&env).unwrap();assert!(ingress.admit_any(Some(&regs[index]),None,&mut q).unwrap());let proof=q.lookup(Protocol::Chatgpt,routes.doc_for(Protocol::Chatgpt),&v.request().id).unwrap();
+   let runner=ProfileRunner::open(&runner_root,proof.doc_id(),&pd).unwrap();let prep=d.prepare_registered_production_inner(&mut q,&proof,&scope,&policy,&regs[index],runner).unwrap();
+   assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
+   let o=ProductionReviewedObservation::from_https(ingress.observe_any(Some(&regs[index]),&proof).unwrap().unwrap());j.mark_https_origin(&proof,&o).unwrap();
+   let Claim::Granted(lease)=g.claim_background(&proof,"chain-fixture-worker",now().unwrap(),120).unwrap()else{panic!("claim")};
+   let receipt=d.dispatch_https_fixture(&mut q,&proof,&mut g,&lease,&o,prep).unwrap();
+   let rd=sha(&serde_json::to_vec(&receipt).unwrap());assert!(g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd,now().unwrap()).unwrap());assert!(j.direct_only(&proof).unwrap());archived.push((req,rd));
+   drop(q);
+   ApprovalQueue::create_generation_candidate(&queues[index+1],&routes,&policy).unwrap();
+   let snapshot=ApprovalReadSnapshot::open(&queues[index],&routes,&policy).unwrap();let (retained,mut layer_ids)=snapshot.retained_identity_set().unwrap();
+   let(inbox,old_ids)=ingress.retained_generation_inventory().unwrap();layer_ids.request_ids.extend(old_ids);
+   let preview=ScopeGenerationPreview{schema_version:1,prior_policy_digest:policy.digest().into(),candidate_policy_digest:policy.digest().into(),prior_registry_digest:regs[index].digest().into(),candidate_registry_digest:regs[index+1].digest().into(),new_root_digest:"a".repeat(64),prior_queue_identity_digest:retained.identity_digest,prior_queue_inventory_digest:retained.inventory_digest,expired_approvals:0,reserved_approvals:1,verified_terminal:1,verified_abandoned:0,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_digest:history.sha256.clone(),owner_review_and_drain_required:true};
+   let next_snapshot=ApprovalReadSnapshot::open(&queues[index+1],&routes,&policy).unwrap();
+   let manifest=ScopeGenerationManifest{schema_version:1,preview_digest:sha(&serde_json::to_vec(&preview).unwrap()),preview,prior_review_root:queues[index].clone(),active_review_root:queues[index+1].clone(),active_queue_identity_digest:next_snapshot.generation_identity_digest().unwrap(),prior_inbox_inventory_digest:inbox,retired_id_count:layer_ids.request_ids.len()};
+   let stage=t.0.join(format!("chain-stage-{index}"));fs::DirBuilder::new().mode(0o700).create(&stage).unwrap();let manifest_path=stage.join("generation-manifest.json");let raw=serde_json::to_vec(&manifest).unwrap();create_file(&manifest_path).unwrap().write_all(&raw).unwrap();let msha=sha(&raw);
+   let(next,next_setup)=https_ingress::test_chain_rebind(&ingress,&ingresses[index+1],&routes,&policy,&regs[index+1],&msha,&stage);
+   links.push(ArchiveLink{manifest_path,manifest_sha256:msha,prior_policy_path:roots.clone(),prior_ingress_root:ingresses[index].clone(),active_ingress_root:ingresses[index+1].clone()});
+   prior_ids.request_ids.extend(layer_ids.request_ids);prior_ids.grant_ids.extend(layer_ids.grant_ids);
+   q=ApprovalQueue::open_generation(&queues[index+1],&routes,&policy,prior_ids.clone(),&regs[index+1]).unwrap();ingress=next;setup=next_setup;
+  }
+  drop(q);drop(j);drop(d);drop(g);
+  let chain_path=t.0.join("archive-chain.json");let manifest=ArchiveChainManifest{schema_version:1,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_sha256:history.sha256.clone(),links};
+  let raw=serde_json::to_vec(&manifest).unwrap();create_file(&chain_path).unwrap().write_all(&raw).unwrap();
+  let chain=RetainedGenerationChain::load(&chain_path,&sha(&raw),&paths,&routes,&scope,&history,&policy,&ingresses[2],&queues[2]).unwrap();
+  assert_eq!(chain.retired_request_count(),2);let mut active=ApprovalQueue::open_generation(&queues[2],&routes,&policy,chain.retired_identities(),&regs[2]).unwrap();
+  for(req,rd) in archived{
+   let status=https_ingress::sign_parity(&setup,&client,"chatgpt","fixture-root",Some(&pd),Some(regs[2].digest()),&req,Operation::Status).unwrap();
+   let v=ingress.authenticate_parity(Some(&regs[2]),Operation::Status,&status).unwrap();let result=chain.retained_status(&paths,&routes,&scope,&history,&ingress,&v).unwrap().unwrap();
+   assert_eq!(result["status"],"completed");assert_eq!(result["receipt_digest"],rd);assert!(!active.approve_registered_standing(&regs[2],v.request()).unwrap());
+  }
+  assert!(RetainedGenerationChain::load(&chain_path,&"0".repeat(64),&paths,&routes,&scope,&history,&policy,&ingresses[2],&queues[2]).is_err());
+ }
  #[test]fn native_registered_selectors_signed_transport_and_gate(){
   use crate::{production_native_fs::{NativeFsIssuer,wire},https_ingress::{self,Operation}};
   use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
