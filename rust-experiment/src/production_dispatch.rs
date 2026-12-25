@@ -189,6 +189,7 @@ impl ProductionDispatcher{
  pub fn dispatch_production(&mut self,interlock:&crate::production_interlock::Interlock,reviewed_route_digest:&str,queue:&mut ApprovalQueue,proof:&BackgroundProof,gate:&mut ProductionGate,lease:&ExecutionLease,observation:&ProductionReviewedObservation,prepared:PreparedAction)->Result<DispatchReceipt>{
   if matches!(proof.request().action,ExtendedAction::RunRegistered{..})&&prepared.registered.as_ref().and_then(|p|p.registry.as_ref()).is_none(){return Err(Error::Unsupported)}
   interlock.assert_production_intact().map_err(|_|Error::Scope)?;
+  if prepared.native_fs.is_some()&&observation.is_https(){return Err(Error::Observation)}
   if observation.is_https()&&!observation.is_parity_https()&&!matches!(proof.request().action,ExtendedAction::RunRegistered{..}){return Err(Error::Observation)}
   if reviewed_route_digest!=proof.route_digest()||!observation.is_native()||observation.is_private_fixture(){return Err(Error::Observation)}
   self.dispatch_checked(queue,proof,gate,lease,observation,prepared)
