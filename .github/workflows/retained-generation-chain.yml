@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 66adfce1c76b8f42391570f991e75882db76e5ff
+          ref: 888510fb5465c9f3bb2699fc33ecc311b5dab5ff
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -20,4 +20,7 @@ jobs:
       - run: cargo test --locked --lib generation_chain_rejects_duplicate_requests_or_grants_and_routes_two_layers
         working-directory: rust-experiment
       - run: cargo test --locked --lib two_generation_chain_routes_old_terminal_receipts_and_fences_ids
+        working-directory: rust-experiment
+
+      - run: cargo check --locked --bin production_bridge_visual --bin production_background_worker
         working-directory: rust-experiment
