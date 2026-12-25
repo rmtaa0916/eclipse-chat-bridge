@@ -457,6 +457,13 @@ mod tests{
  struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
  fn review(p:&Path)->ReviewedPath{ReviewedPath{path:p.into(),canonical:p.canonicalize().unwrap()}}
  fn write(path:&Path,v:&Recipe){let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).open(path).unwrap();f.write_all(&serde_json::to_vec(v).unwrap()).unwrap();}
+ #[test]fn successor_exact_fixed_tools_and_root_aliases(){
+ let mut ids=std::collections::BTreeSet::new();for id in COLDWATCH_SUCCESSOR_IDS{assert!(ids.insert(id));let(alias,tool,args,cwd,ttl,task)=coldwatch_successor_recipe(id).unwrap();assert!((1..=60).contains(&ttl));
+ if id.starts_with("coldwatch-capture-"){assert_eq!(alias,"coldwatch-capture");assert_eq!(tool,"git");assert!(task.is_none());assert_eq!(cwd,".");}
+ else{assert_eq!(alias,"coldwatch-spatial");if let Some(t)=task{assert_eq!(tool,"node");assert_eq!(args,t.literal_argv());assert_eq!(cwd,"webapp/coldwatch/spatial");}else{assert_eq!(tool,"git");assert_eq!(cwd,".");}}
+ }
+ assert_eq!(ids.len(),8);assert!(coldwatch_successor_recipe("coldwatch-arbitrary-shell").is_none());assert!(coldwatch_successor_recipe("npm-install").is_none());assert!(coldwatch_successor_recipe("coldwatch-restart").is_none());
+ }
  #[test]fn checkpoint_recipe_v1_bytes_unchanged_and_v2_exact_selector(){
   let raw=format!(r#"{{"schema_version":1,"recipe_id":"registered-git-version","profile_digest":"{}","tool":"git","argv":["--version"],"cwd":".","timeout_seconds":5}}"#,"a".repeat(64));
   let r:Recipe=serde_json::from_str(&raw).unwrap();assert_eq!(serde_json::to_string(&r).unwrap(),raw);
