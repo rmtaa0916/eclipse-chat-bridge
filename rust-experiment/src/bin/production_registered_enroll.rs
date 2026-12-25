@@ -93,10 +93,10 @@ fn run()->Result<(),String>{
 
  // Owner review writes an enrolled-form candidate only to the independent
  // draft directory. The running worker continues using its original registry.
- fn review_coldwatch_candidate(routes:&LocalReviewRoutes,old_policy:&RootPolicy,root_file:&Path,profile_parent:&Path,stage:&Path)->Result<(),String>{
+ fn review_coldwatch_candidate(routes:&LocalReviewRoutes,old_policy:&RootPolicy,root_file:&Path,profile_parent:&Path,stage:&Path,owner_review:bool)->Result<(),String>{
   use serde_json::Value;use eclipse_bridge_rust_experiment::tunnel_discovery_state;
   fn read(path:&Path,max:u64)->Result<Value,String>{let raw=tunnel_discovery_state::read_private(path,max).map_err(|_|"Private candidate input unavailable")?;serde_json::from_slice(&raw).map_err(|_|"Private candidate JSON refused".into())}
-  if !std::io::stdin().is_terminal()||!std::io::stdout().is_terminal(){return Err("Owner local terminal required".into())}
+  if owner_review&&(!std::io::stdin().is_terminal()||!std::io::stdout().is_terminal()){return Err("Owner local terminal required".into())}
   let sm=fs::symlink_metadata(stage).map_err(|_|"Candidate directory missing")?;
   if !stage.is_absolute()||stage.canonicalize().map_err(|_|"Candidate directory unavailable")?!=stage||!sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o777!=0o700||stage.starts_with(profile_parent)||profile_parent.starts_with(stage){return Err("Candidate directory refused".into())}
   let physical=Path::new("/root/projects/Freezer-Monitor");
@@ -133,6 +133,25 @@ fn run()->Result<(),String>{
   let draft_input=read(&stage.join("registry.candidate-input.json"),128*1024)?;
   if draft_input["rules"]!=json!(expected){return Err("Candidate rule set changed".into())}
   let now=eclipse_bridge_rust_experiment::runtime_profile::unix_now().map_err(|_|"Local clock unavailable")?;
+
+  if !owner_review{
+   // A canonical, private draft is needed for exact migration preflight and
+   // one final owner review. It is deliberately not at the active registry
+   // path, no launcher/consent marker is written, and no action can execute.
+   #[derive(serde::Serialize)]
+   struct CanonicalDraft<'a>{schema_version:u32,route_digest:&'a str,root_policy_digest:&'a str,issued_at:u64,expires_at:u64,rules:Vec<eclipse_bridge_rust_experiment::installed_recipes::RegisteredRule>}
+   if expires<=now.saturating_add(120)||expires.saturating_sub(now)>7*86400||expected.len()>16{return Err("Prior scope expiry/capacity unavailable".into())}
+   let rules=expected.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<_>,_>>().map_err(|_|"Candidate rule encoding refused")?;
+   let wire=CanonicalDraft{schema_version:1,route_digest:routes.route_digest(),root_policy_digest:new_policy.digest(),issued_at:now,expires_at:expires,rules};
+   let bytes=serde_json::to_vec(&wire).map_err(|_|"Canonical candidate encoding refused")?;
+   let candidate=stage.join("registered-recipes.unapproved-candidate.json");
+   let mut out=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&candidate).map_err(|_|"Prior candidate retained; no overwrite")?;
+   out.write_all(&bytes).and_then(|_|out.sync_all()).map_err(|_|"Canonical candidate write refused")?;drop(out);
+   let check=RegisteredRegistry::load(&candidate,routes,&new_policy).map_err(|e|format!("Canonical candidate readback refused: {e:?}"))?;
+   if tunnel_discovery_state::read_private(&candidate,128*1024).map_err(|_|"Canonical draft reread refused")?!=bytes{return Err("Canonical candidate changed".into())}
+   File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Canonical candidate sync refused")?;
+   println!("COLDWATCH_SCOPE_UNAPPROVED_PREVIEW {}\nStaged only, exact previous expiry preserved. Owner activation approval still required.",check.digest());return Ok(())
+  }
   // Hold an extra 120s margin for local validation before the enrollment
   // function takes its trusted issuance timestamp; never extend old grants.
   let hours=remaining_candidate_hours(now.saturating_add(120),expires,prior_count).ok_or("Remaining prior authorization too short")?;
@@ -151,17 +170,18 @@ fn run()->Result<(),String>{
   println!("{report}");clipboard(&report);Ok(())
  }
  let a:Vec<String>=env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("production_registered_enroll enroll ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_INPUT\nproduction_registered_enroll git-version ROUTES ROOT_POLICY PROFILE_PARENT APPROVED_ROOT_ALIAS\nproduction_registered_enroll preflight ROUTES ROOT_POLICY PROFILE_PARENT\nproduction_registered_enroll prepare-coldwatch ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_EMPTY_STAGE /root/projects/Freezer-Monitor\nproduction_registered_enroll review-coldwatch-candidate ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_STAGE\nNo existing registry or root policy is modified.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("production_registered_enroll enroll ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_INPUT\nproduction_registered_enroll git-version ROUTES ROOT_POLICY PROFILE_PARENT APPROVED_ROOT_ALIAS\nproduction_registered_enroll preflight ROUTES ROOT_POLICY PROFILE_PARENT\nproduction_registered_enroll prepare-coldwatch ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_EMPTY_STAGE /root/projects/Freezer-Monitor\nproduction_registered_enroll review-coldwatch-candidate ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_STAGE\nproduction_registered_enroll stage-coldwatch-canonical ROUTES ROOT_POLICY PROFILE_PARENT PRIVATE_STAGE\nNo existing registry or root policy is modified.");return Ok(())}
  let preflight=a.first().map(String::as_str)==Some("preflight");
  let prepare=a.first().map(String::as_str)==Some("prepare-coldwatch");
  let review_candidate=a.first().map(String::as_str)==Some("review-coldwatch-candidate");
- if !((preflight&&a.len()==4)||(prepare&&a.len()==6)||(review_candidate&&a.len()==5)||(!preflight&&!prepare&&!review_candidate&&a.len()==5&&matches!(a[0].as_str(),"enroll"|"git-version"))){return Err("Use --help. Explicit local config required.".into())}
+ let stage_canonical=a.first().map(String::as_str)==Some("stage-coldwatch-canonical");
+ if !((preflight&&a.len()==4)||(prepare&&a.len()==6)||((review_candidate||stage_canonical)&&a.len()==5)||(!preflight&&!prepare&&!review_candidate&&!stage_canonical&&a.len()==5&&matches!(a[0].as_str(),"enroll"|"git-version"))){return Err("Use --help. Explicit local config required.".into())}
  let routes=LocalReviewRoutes::load_private(Path::new(&a[1])).map_err(|e|format!("Production routes refused: {e:?}"))?;
  let policy=RootPolicy::load_private(Path::new(&a[2])).map_err(|e|format!("Production roots refused: {e:?}"))?;
  let parent=Path::new(&a[3]);let m=fs::symlink_metadata(parent).map_err(|_|"Private profile parent missing")?;
  if !parent.is_absolute()||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700||parent.canonicalize().map_err(|_|"Private profile path refused")?!=parent{return Err("Private profile parent refused".into())}
  if prepare{return prepare_coldwatch(&routes,&policy,Path::new(&a[2]),parent,Path::new(&a[4]),Path::new(&a[5]))}
- if review_candidate{return review_coldwatch_candidate(&routes,&policy,Path::new(&a[2]),parent,Path::new(&a[4]))}
+ if review_candidate||stage_canonical{return review_coldwatch_candidate(&routes,&policy,Path::new(&a[2]),parent,Path::new(&a[4]),review_candidate)}
  let lanes=[("chatgpt",Protocol::Chatgpt),("gemini",Protocol::Gemini)];
  let mut profiles=Vec::new();
  for (name,p) in lanes{
