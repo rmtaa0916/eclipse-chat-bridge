@@ -245,10 +245,18 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let mut exact_added_recipes=Vec::new();for rule in staged_registry["rules"].as_array().ok_or("Staged rules unavailable")?.iter().filter(|r|!original_rules.contains(r)){
   let p=Path::new(rule["recipe_file"].as_str().ok_or("Added recipe file missing")?);if p.parent()!=Some(stage){return Err("Added recipe path outside stage".into())}
   let checked=eclipse_bridge_rust_experiment::installed_recipes::OwnerRecipe::load_private(p).map_err(|e|format!("Exact added recipe unavailable: {e:?}"))?;
-  if rule["recipe_digest"]!=checked.digest()||rule["root_alias"]!="coldwatch"{return Err("Added recipe rule binding changed".into())}
+  if rule["recipe_digest"]!=checked.digest()||!matches!(rule["root_alias"].as_str(),Some("coldwatch"|"coldwatch-capture"|"coldwatch-spatial")){return Err("Added recipe rule binding changed".into())}
   let raw=tunnel_discovery_state::read_private(p,128*1024).map_err(|_|"Added recipe unavailable")?;let recipe:Value=serde_json::from_slice(&raw).map_err(|_|"Added recipe malformed")?;exact_added_recipes.push(recipe);
  }
- if exact_added_recipes.len()!=3{return Err("Expected exactly three reviewed metadata recipes".into())}
+ if exact_added_recipes.len()!=3&&exact_added_recipes.len()!=eclipse_bridge_rust_experiment::installed_recipes::COLDWATCH_SUCCESSOR_IDS.len(){return Err("Exact reviewed successor recipe count changed".into())}
+ if exact_added_recipes.len()==eclipse_bridge_rust_experiment::installed_recipes::COLDWATCH_SUCCESSOR_IDS.len(){
+  let bindings=exact_added_recipes.iter().filter_map(|v|v.get("checkpoint")).collect::<Vec<_>>();
+  let first=bindings.first().ok_or("Checkpoint binding missing")?;
+  let file=Path::new(first["manifest_file"].as_str().ok_or("Checkpoint manifest missing")?);let lock=Path::new(first["lock_file"].as_str().ok_or("Checkpoint lock missing")?);
+  if file.parent()!=Some(stage)||lock.parent()!=Some(stage)||bindings.len()!=3{return Err("Checkpoint paths must be in owner stage".into())}
+  let m=eclipse_bridge_rust_experiment::checkpoint_guard::CheckpointManifest::read_owner_manifest(file,first["manifest_sha256"].as_str().ok_or("Checkpoint digest missing")?)?;
+  if is_approve||is_commit{let _verified=m.lock_and_verify(lock)?;}
+ }
  let native_locks_unchanged=||->Result<(),String>{
   if !same(&cm,&fs::symlink_metadata(&cutover_lock_path).map_err(|_|"Native cutover lock changed")?)||!same(&cm,&_native_lock.metadata().map_err(|_|"Native cutover lock descriptor changed")?)||!same(&lm,&fs::symlink_metadata(lock_path).map_err(|_|"Native worker lock changed")?)||!same(&lm,&v3_lock.metadata().map_err(|_|"Native worker lock descriptor changed")?){return Err("Native lock identity changed; no activation".into())}
   Ok(())
