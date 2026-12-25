@@ -540,8 +540,7 @@ pub struct ScopeGenerationPreview{
 }
 pub fn preview_coldwatch_scope_generation(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
  old_policy:&RootPolicy,new_policy:&RootPolicy,prior:&crate::installed_recipes::RegisteredRegistry,candidate:&crate::installed_recipes::RegisteredRegistry)->Result<(ScopeGenerationPreview,String)>{
- let profile=prior.verify_additive_coldwatch(candidate,routes,old_policy,new_policy).map_err(|_|Error::Approval)?;
- let added=old_policy.verify_single_additive_root(new_policy,"coldwatch",Path::new("/root/projects/Freezer-Monitor"),"/root/projects/Freezer-Monitor",&profile).map_err(|_|Error::Scope)?;
+ let (added,_)=prior.generation_delta(candidate,routes,old_policy,new_policy).map_err(|_|Error::Approval)?;
  let q=crate::production_review::ApprovalReadSnapshot::open(&paths.review,routes,old_policy).map_err(|_|Error::Approval)?;
  let (retained,proofs)=q.retained_generation().map_err(|_|Error::Hold)?;
  let gate=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
