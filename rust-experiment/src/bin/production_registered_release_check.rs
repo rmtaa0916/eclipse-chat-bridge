@@ -6,14 +6,14 @@ fn run()->Result<(),String>{
  use std::{env,path::Path,io::{self,IsTerminal,BufRead,Read,Write}};
  let a:Vec<_>=env::args().skip(1).collect();
  if a.as_slice()==["--help"]{println!("production_registered_release_check activate|rollback ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\\nreconcile-prepermit-incident ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH MANIFEST MANIFEST_SHA PROFILE_PARENT\nreview-abandoned-registered ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH MANIFEST MANIFEST_SHA PROFILE_PARENT ID FINGERPRINT\npreview-coldwatch-generation ROOT ROUTES OLD_POLICY HISTORY_DB HISTORY_SHA EPOCH DRAIN_MANIFEST DRAIN_SHA PROFILE_PARENT OLD_REGISTRY CANDIDATE_POLICY CANDIDATE_REGISTRY OLD_INGRESS NEW_INGRESS PRIVATE_STAGE ACTIVE_REVIEW_ROOT ACTIVE_LAUNCHER LAUNCHER_TEMPLATE OLD_LAUNCHER_SHA SOURCE_SHA DURATION_HOURS EXPECTED_NEW_BINARY_SHA\nrender-coldwatch-generation-template ROOT ROUTES HISTORY_DB EPOCH CANDIDATE_POLICY CANDIDATE_REGISTRY OLD_INGRESS NEW_INGRESS PRIVATE_STAGE CANDIDATE_BINARY_PATH\napprove-coldwatch-generation SAME_PREVIEW_ARGUMENTS V3_PLAN\ncommit-coldwatch-generation SAME_PREVIEW_ARGUMENTS V3_PLAN V3_RECEIPT");return Ok(())}
- if matches!(a.first().map(String::as_str),Some("render-coldwatch-generation-template"|"render-capability-generation-template")){return render_coldwatch_generation_template(&a)}
- if !(((a.len()==23&&matches!(a[0].as_str(),"preview-coldwatch-generation"|"preview-capability-generation"))||(a.len()==24&&matches!(a[0].as_str(),"approve-coldwatch-generation"|"approve-capability-generation"))||(a.len()==25&&matches!(a[0].as_str(),"commit-coldwatch-generation"|"commit-capability-generation")))||(a.len()==7&&matches!(a[0].as_str(),"activate"|"rollback"))||(a.len()==10&&a[0]=="reconcile-prepermit-incident")||(a.len()==12&&a[0]=="review-abandoned-registered")){return Err("Explicit local release configuration required.".into())}
+ if matches!(a.first().map(String::as_str),Some("render-coldwatch-generation-template"|"render-capability-generation-template"|"render-initial-capability-generation-template")){return render_coldwatch_generation_template(&a)}
+ if !(((a.len()==23&&matches!(a[0].as_str(),"preview-coldwatch-generation"|"preview-capability-generation"|"preview-initial-capability-generation"))||(a.len()==24&&matches!(a[0].as_str(),"approve-coldwatch-generation"|"approve-capability-generation"|"approve-initial-capability-generation"))||(a.len()==25&&matches!(a[0].as_str(),"commit-coldwatch-generation"|"commit-capability-generation"|"commit-initial-capability-generation")))||(a.len()==7&&matches!(a[0].as_str(),"activate"|"rollback"))||(a.len()==10&&a[0]=="reconcile-prepermit-incident")||(a.len()==12&&a[0]=="review-abandoned-registered")){return Err("Explicit local release configuration required.".into())}
  let paths=WorkerPaths::under(Path::new(&a[1])).map_err(|e|format!("Worker path refused: {e:?}"))?;
  let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|e|format!("Routes refused: {e:?}"))?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|e|format!("Roots refused: {e:?}"))?;
  let history=HistoryBinding::new(Path::new(&a[4]),&a[5]).map_err(|e|format!("History refused: {e:?}"))?;
  let scope=Scope::new(&a[6],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|e|format!("Epoch refused: {e:?}"))?;
- if matches!(a[0].as_str(),"preview-coldwatch-generation"|"approve-coldwatch-generation"|"commit-coldwatch-generation"|"preview-capability-generation"|"approve-capability-generation"|"commit-capability-generation"){return preview_coldwatch_generation(&a,&paths,&routes,&policy,&history,&scope)}
+ if matches!(a[0].as_str(),"preview-coldwatch-generation"|"approve-coldwatch-generation"|"commit-coldwatch-generation"|"preview-capability-generation"|"preview-initial-capability-generation"|"approve-capability-generation"|"approve-initial-capability-generation"|"commit-capability-generation"|"commit-initial-capability-generation"){return preview_coldwatch_generation(&a,&paths,&routes,&policy,&history,&scope)}
  if matches!(a[0].as_str(),"reconcile-prepermit-incident"|"review-abandoned-registered"){
   use eclipse_bridge_rust_experiment::{production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now};
   if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner terminal required; no changes".into())}
@@ -71,15 +71,15 @@ impl CapabilityGenerationInput{
   use eclipse_bridge_rust_experiment::tunnel_discovery_state;use std::path::Path;
   let raw=tunnel_discovery_state::read_private(&stage.join("native-generation-input.json"),32*1024).map_err(|_|"Exact owner-local native configuration unavailable")?;
   let v:Self=serde_json::from_slice(&raw).map_err(|_|"Native generation input malformed")?;
-  if serde_json::to_vec(&v).map_err(|_|"Native input encoding refused")?!=raw||v.schema_version!=1||v.current_args.len()!=19||v.current_args[0]!="resume-generation"||v.current_args[11]!="-"||
-  [&v.native_policy_path,&v.native_issuer_key_path,&v.capability_policy_path,&v.current_args[3],&v.current_args[17]].iter().any(|p|!generation_safe_path(Path::new(p)))||
+  if serde_json::to_vec(&v).map_err(|_|"Native input encoding refused")?!=raw||v.schema_version!=1||(!v.current_args.is_empty()&&(v.current_args.len()!=19||v.current_args[0]!="resume-generation"||v.current_args[11]!="-"))||
+  [&v.native_policy_path,&v.native_issuer_key_path,&v.capability_policy_path].iter().any(|p|!generation_safe_path(Path::new(p)))||(!v.current_args.is_empty()&&[&v.current_args[3],&v.current_args[17]].iter().any(|p|!generation_safe_path(Path::new(p))))||
   [&v.native_policy_sha256,&v.capability_policy_sha256].iter().any(|s|s.len()!=64||!s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){return Err("Native input refused".into())}Ok(v)
  }
  fn launcher(&self,base:&[u8])->Result<Vec<u8>,String>{
   let p=std::str::from_utf8(base).map_err(|_|"Template UTF8 refused")?;
   let old="\"$C/roots.json\" \"$C/rust-production-profiles-main/registered-recipes.json\"";
   if p.matches(old).count()!=2{return Err("Expected exact previous scope selectors".into())}
-  let next=p.replace(old,&format!("\"{}\" \"{}\"",self.current_args[3],self.current_args[17]));
+  let next=if self.current_args.is_empty(){p.to_owned()}else{p.replace(old,&format!("\"{}\" \"{}\"",self.current_args[3],self.current_args[17]))};
   let mut output=String::new();let mut count=0;
   for l in next.lines(){output.push_str(l);if l.starts_with(" exec \"$B\" resume-generation "){count+=1;output.push_str(&format!(" --native-fs \"{}\" {} \"{}\" --capability-policy \"{}\" {}",self.native_policy_path,self.native_policy_sha256,self.native_issuer_key_path,self.capability_policy_path,self.capability_policy_sha256));}output.push('\n');}
   if count!=1{return Err("Exact capability resume line unavailable".into())}Ok(output.into_bytes())
@@ -92,11 +92,22 @@ fn render_coldwatch_generation_template(a:&[String])->Result<(),String>{
  let root=Path::new(&a[1]);let routes=Path::new(&a[2]);let history=Path::new(&a[3]);let epoch=&a[4];let policy=Path::new(&a[5]);let registry=Path::new(&a[6]);let old=Path::new(&a[7]);let new=Path::new(&a[8]);let stage=Path::new(&a[9]);let binary=Path::new(&a[10]);
  let c=routes.parent().ok_or("Routes parent unavailable")?;let m=fs::symlink_metadata(stage).map_err(|_|"Private stage missing")?;
  if !generation_safe_path(stage)||stage.canonicalize().map_err(|_|"Stage canonical path unavailable")?!=stage||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700||routes!=c.join("routes.json")||policy!=stage.join("roots.candidate.json")||registry!=stage.join("registered-recipes.unapproved-candidate.json")||new.parent()!=old.parent()||new==old||!new.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-")){return Err("Exact staged launcher inputs refused".into())}
- let bytes=canonical_generation_launcher(c,binary,root,history,epoch,policy,registry,new,old)?;let bytes=if a[0]=="render-capability-generation-template"{CapabilityGenerationInput::load(stage)?.launcher(&bytes)?}else{bytes};
+ let bytes=canonical_generation_launcher(c,binary,root,history,epoch,policy,registry,new,old)?;let bytes=if matches!(a[0].as_str(),"render-capability-generation-template"|"render-initial-capability-generation-template"){let n=CapabilityGenerationInput::load(stage)?;if n.current_args.is_empty()!=(a[0]=="render-initial-capability-generation-template"){return Err("Generation template predecessor mismatch".into())}n.launcher(&bytes)?}else{bytes};
  let p=stage.join("bridge-launch.generation-plan.sh");let mut out=OpenOptions::new().write(true).create_new(true).mode(0o700).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&p).map_err(|_|"Existing launcher candidate retained")?;out.write_all(&bytes).and_then(|_|out.sync_all()).map_err(|_|"Stage launcher write refused")?;File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Stage launcher sync refused")?;
  println!("COLDWATCH_GENERATION_TEMPLATE_PREPARED {:x}\nCandidate only; no launcher or worker changed.",Sha256::digest(&bytes));Ok(())
 }
 
+#[cfg(target_os="linux")]
+fn validate_successor_checkpoint_bindings<'a>(recipes:&'a [serde_json::Value],stage:&std::path::Path)->Result<&'a serde_json::Value,String>{
+ use std::path::Path;
+let bindings=recipes.iter().filter_map(|v|v.get("checkpoint")).collect::<Vec<_>>();
+let first=bindings.first().ok_or("Checkpoint binding missing")?;
+let file=Path::new(first["manifest_file"].as_str().ok_or("Checkpoint manifest missing")?);let lock=Path::new(first["lock_file"].as_str().ok_or("Checkpoint lock missing")?);
+let tasks=bindings.iter().map(|b|b["task"].as_str()).collect::<Option<std::collections::BTreeSet<_>>>().ok_or("Checkpoint task missing")?;
+let expected=["git_head","git_status","git_files","unit_tests","model_tests","vite_bundle"].into_iter().collect::<std::collections::BTreeSet<_>>();
+if file.parent()!=Some(stage)||lock.parent()!=Some(stage)||bindings.len()!=6||tasks!=expected||bindings.iter().any(|b|b["manifest_file"]!=first["manifest_file"]||b["manifest_sha256"]!=first["manifest_sha256"]||b["lock_file"]!=first["lock_file"]){return Err("Six exact spatial checkpoint bindings must share one owner stage manifest and lock".into())}
+ Ok(*first)
+}
 #[cfg(target_os="linux")]
 const NATIVE_RECEIPT_FIELDS:&[&str]=&["old_deployment","new_deployment","old_config_path","old_config_sha256","new_config_path","new_config_sha256","candidate_binary_path","candidate_binary_sha256","activation_commit_path","native_pending_path","old_run_sha256","new_run_sha256","worker_lock_path","worker_lock_dev","worker_lock_ino","managed_old_launcher_sha256"];
 #[cfg(target_os="linux")]
@@ -119,6 +130,15 @@ fn publish_activation_commit(temp:&std::path::Path,final_path:&std::path::Path,e
 mod generation_preview_tests{
  use super::*;
 
+ #[test]fn six_successor_spatial_checkpoint_bindings_mandatory(){
+  let stage=std::path::Path::new("/root/private/stage");
+  let mut recipes=vec![serde_json::json!({"recipe_id":"capture-head"}),serde_json::json!({"recipe_id":"capture-status"})];
+  for task in ["git_head","git_status","git_files","unit_tests","model_tests","vite_bundle"]{recipes.push(serde_json::json!({"checkpoint":{"task":task,"manifest_file":stage.join("manifest.json"),"lock_file":stage.join("lock"),"manifest_sha256":"a".repeat(64)}}));}
+  assert!(validate_successor_checkpoint_bindings(&recipes,stage).is_ok());
+  let mut three=recipes.clone();for r in &mut three[2..5]{r.as_object_mut().unwrap().remove("checkpoint");}assert!(validate_successor_checkpoint_bindings(&three,stage).is_err());
+  let mut bad=recipes.clone();bad[7]["checkpoint"]["manifest_sha256"]=serde_json::json!("b".repeat(64));assert!(validate_successor_checkpoint_bindings(&bad,stage).is_err());
+  let mut dupe=recipes;dupe[7]["checkpoint"]["task"]=serde_json::json!("unit_tests");assert!(validate_successor_checkpoint_bindings(&dupe,stage).is_err());
+ }
  #[test]fn native_receipt_critical_fields_exact(){
   let mut p=serde_json::Map::new();for k in NATIVE_RECEIPT_FIELDS{p.insert((*k).into(),serde_json::json!(k));}
   let p=serde_json::Value::Object(p);let mut r=p.clone();assert!(verify_native_receipt_fields(&r,&p).is_ok());r["new_run_sha256"]=serde_json::json!("substituted");assert!(verify_native_receipt_fields(&r,&p).is_err());let mut r=p.clone();r.as_object_mut().unwrap().remove("old_config_path");assert!(verify_native_receipt_fields(&r,&p).is_err());
@@ -148,7 +168,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  use eclipse_bridge_rust_experiment::{production_controller::{self,GenerationReviewSelection},production_review::{RootPolicy,ApprovalQueue},installed_recipes::RegisteredRegistry,production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,https_ingress::Ingress,tunnel_discovery_state};
  use std::{path::Path,fs::{self,File,OpenOptions,Metadata},io::{self,Read,Write,IsTerminal},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}}};
  use sha2::{Digest,Sha256};use serde_json::{json,Value};
- let cap_mode=a[0].ends_with("-capability-generation");let is_preview=a[0].starts_with("preview-");let is_approve=a[0].starts_with("approve-");let is_commit=a[0].starts_with("commit-");
+ let cap_mode=a[0].ends_with("-capability-generation");let first_cap=a[0].contains("-initial-capability-generation");let chain_cap=cap_mode&&!first_cap;let is_preview=a[0].starts_with("preview-");let is_approve=a[0].starts_with("approve-");let is_commit=a[0].starts_with("commit-");
  fn hash(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
  fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 
@@ -161,7 +181,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
 
  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner local terminal required; no generation state written".into())}
  let stage=Path::new(&a[15]);let sm=fs::symlink_metadata(stage).map_err(|_|"Private candidate stage missing")?;if !generation_safe_path(stage)||stage.canonicalize().map_err(|_|"Private candidate stage unavailable")?!=stage||!sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o777!=0o700{return Err("Private candidate stage refused".into())}
- let native_input=if cap_mode{Some(CapabilityGenerationInput::load(stage)?)}else{None};
+ let native_input=if cap_mode{let n=CapabilityGenerationInput::load(stage)?;if n.current_args.is_empty()!=first_cap{return Err("Explicit predecessor mismatch".into())}Some(n)}else{None};
  let candidate_policy_path=Path::new(&a[11]);let candidate_registry_path=Path::new(&a[12]);
  if candidate_policy_path!=stage.join("roots.candidate.json")||candidate_registry_path!=stage.join("registered-recipes.unapproved-candidate.json"){return Err("Require exact nonactive candidate policy+registry within private stage".into())}
  let active_launcher=Path::new(&a[17]);let launch_plan=Path::new(&a[18]);let prior_launcher=owned_script(active_launcher)?;let plan=owned_script(launch_plan)?;
@@ -174,7 +194,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let new_ingress=Path::new(&a[14]);if !generation_safe_path(new_ingress)||new_ingress==Path::new(&a[13])||new_ingress.parent()!=Path::new(&a[13]).parent()||!new_ingress.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-"))||(!is_commit&&!matches!(fs::symlink_metadata(new_ingress),Err(e) if e.kind()==io::ErrorKind::NotFound)){return Err("New ingress must be distinct and unused before approval".into())}
 
  let cut=active_launcher.parent().ok_or("Launcher parent missing")?;
- if Path::new(&a[2])!=cut.join("routes.json")||(!cap_mode&&Path::new(&a[3])!=cut.join("roots.json"))||Path::new(&a[7])!=cut.join("fence-manifest.json")||Path::new(&a[9])!=cut.join("rust-production-profiles-main")||(!cap_mode&&old_registry_path!=cut.join("rust-production-profiles-main/registered-recipes.json")){return Err("Existing launcher paths do not match current cutover".into())}
+ if Path::new(&a[2])!=cut.join("routes.json")||(!chain_cap&&Path::new(&a[3])!=cut.join("roots.json"))||Path::new(&a[7])!=cut.join("fence-manifest.json")||Path::new(&a[9])!=cut.join("rust-production-profiles-main")||(!chain_cap&&old_registry_path!=cut.join("rust-production-profiles-main/registered-recipes.json")){return Err("Existing launcher paths do not match current cutover".into())}
  let plan_text=std::str::from_utf8(&plan).map_err(|_|"Launcher plan not UTF8")?;
  let candidate_binary=std::path::PathBuf::from(plan_text.lines().find_map(|l|l.strip_prefix("B=")).ok_or("Candidate binary missing in exact template")?);
  let canonical=canonical_generation_launcher(cut,&candidate_binary,Path::new(&a[1]),Path::new(&a[4]),&a[6],candidate_policy_path,candidate_registry_path,new_ingress,Path::new(&a[13]))?;
@@ -183,14 +203,14 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let candidate_binary_sha=binary_hash(&candidate_binary)?;if !hex(&a[22],64)||candidate_binary_sha!=a[22]{return Err("Candidate binary does not match verified installer artifact".into())}
  let queue=Path::new(&a[16]);if !generation_safe_path(queue)||queue==paths.review||queue.parent()!=paths.review.parent()||!queue.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-prod-review-generation-")){return Err("Generation queue path refused".into())}
  // The actual legacy lock, drained worker state and interlock are mandatory.
- let old_selection=if let Some(n)=&native_input{
+ let old_selection=if let Some(n)=native_input.as_ref().filter(|_|chain_cap){
   for (i,j) in [(1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(8,7),(9,8),(10,9),(12,13),(17,10)]{if n.current_args[i]!=a[j]{return Err("Prior current generation configuration differs".into())}}
   if candidate_policy.digest()!=old_policy.digest()||candidate.digest()!=prior.digest(){return Err("Capability generation cannot alter existing roots or registry".into())}
   Some(production_controller::generation_from_launch_args(paths,routes,scope,history,old_policy,&n.current_args).map_err(|e|format!("Prior active generation refused: {e:?}"))?)
  }else{None};
  let native_context=if let Some(n)=&native_input{
   let issuer=eclipse_bridge_rust_experiment::production_native_fs::NativeFsIssuer::load(Path::new(&n.native_policy_path),&n.native_policy_sha256,Path::new(&n.native_issuer_key_path)).map_err(|e|format!("Native issuer refused: {e:?}"))?;
-  let capabilities=eclipse_bridge_rust_experiment::owner_capabilities::CapabilityPolicy::load(Path::new(&n.capability_policy_path),&n.capability_policy_sha256,routes,old_policy).map_err(|e|format!("Owner capability scope refused: {e:?}"))?;
+  let capabilities=eclipse_bridge_rust_experiment::owner_capabilities::CapabilityPolicy::load(Path::new(&n.capability_policy_path),&n.capability_policy_sha256,routes,&candidate_policy).map_err(|e|format!("Owner capability scope refused: {e:?}"))?;
   Some((issuer,capabilities))
  }else{None};
  let witness=if let Some(selected)=&old_selection{selected.resume_witness(paths,scope,history)}else{production_controller::resume_witness(paths,routes,scope,history,old_policy)}.map_err(|e|format!("Prior installation refused: {e:?}"))?;
@@ -217,17 +237,17 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  let mb=serde_json::to_vec(&manifest).map_err(|_|"Generation manifest encoding refused")?;
  if hash(&mb)!=manifest_sha{return Err("Generation manifest bytes disagree".into())}
  let manifest_path=stage.join("generation-manifest.json");if is_preview{create(&manifest_path,&mb,0o600)?;}else if tunnel_discovery_state::read_private(&manifest_path,128*1024).map_err(|_|"Existing generation manifest unavailable")?!=mb{return Err("Generation review no longer matches exact retained state".into())}
- if !cap_mode{GenerationReviewSelection::load(&manifest_path,&manifest_sha,paths,routes,scope,history,old_policy,&candidate_policy,&prior,&candidate,&prior_ingress).map_err(|e|format!("Generation selector readback refused: {e:?}"))?;}
+ if !chain_cap{GenerationReviewSelection::load(&manifest_path,&manifest_sha,paths,routes,scope,history,old_policy,&candidate_policy,&prior,&candidate,&prior_ingress).map_err(|e|format!("Generation selector readback refused: {e:?}"))?;}
  let old_review_path=stage.join("generation-review.unapproved.json");
  let prior_review_raw=if is_preview{Vec::new()}else{tunnel_discovery_state::read_private(&old_review_path,256*1024).map_err(|_|"Generation review unavailable")?};
  let prior_review:Value=if is_preview{Value::Null}else{serde_json::from_slice(&prior_review_raw).map_err(|_|"Generation review JSON refused")?};
- let transport=if let Some((issuer,capabilities))=&native_context{if is_preview{prior_ingress.preview_capability_scope(&prior,capabilities,issuer).map_err(|e|format!("Native capability preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_capability_scope_preview(&prior,capabilities,issuer,&v).map_err(|e|format!("Recorded native scope preview changed: {e:?}"))?;}v}}else if is_preview{prior_ingress.preview_registered_generation(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration).map_err(|e|format!("Signed scope generation preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_registered_generation_preview(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,&v).map_err(|e|format!("Recorded scope preview changed: {e:?}"))?;}v};
+ let transport=if let Some((issuer,capabilities))=native_context.as_ref().filter(|_|first_cap){if is_preview{prior_ingress.preview_initial_capability_generation(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration,capabilities,issuer).map_err(|e|format!("Initial capability scope preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_initial_capability_generation(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,capabilities,issuer,&v).map_err(|e|format!("Recorded initial capability preview changed: {e:?}"))?;}v}}else if let Some((issuer,capabilities))=&native_context{if is_preview{prior_ingress.preview_capability_scope(&prior,capabilities,issuer).map_err(|e|format!("Native capability preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_capability_scope_preview(&prior,capabilities,issuer,&v).map_err(|e|format!("Recorded native scope preview changed: {e:?}"))?;}v}}else if is_preview{prior_ingress.preview_registered_generation(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration).map_err(|e|format!("Signed scope generation preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_registered_generation_preview(&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,&v).map_err(|e|format!("Recorded scope preview changed: {e:?}"))?;}v};
 
  let final_plan=render_generation_plan(&plan,&manifest_path,&manifest_sha)?;let final_plan_path=stage.join("bridge-launch.generation-final.sh");if is_preview{create(&final_plan_path,&final_plan,0o700)?;}else if owned_script(&final_plan_path)?!=final_plan{return Err("Final launcher plan changed".into())}
  let candidate_summary=tunnel_discovery_state::read_private(&stage.join("candidate-review.json"),128*1024).map_err(|_|"Candidate summary unavailable")?;
  let candidate_measured=serde_json::from_slice::<serde_json::Value>(&candidate_summary).map_err(|_|"Candidate summary invalid")?;
  let mut review=json!({"schema_version":1,"candidate_only":true,"source_commit":a[20],"candidate_binary_path":candidate_binary,"candidate_binary_sha256":candidate_binary_sha,"previous_policy_digest":old_policy.digest(),"candidate_policy_digest":candidate_policy.digest(),"previous_registry_digest":prior.digest(),"candidate_registry_digest":candidate.digest(),"manifest_sha256":manifest_sha,"manifest_path":manifest_path,"old_launcher_sha256":hash(&prior_launcher),"new_launcher_sha256":hash(&final_plan),"launcher_plan_path":final_plan_path,"active_launcher":active_launcher,"new_ingress_root":new_ingress,"transport":transport,"candidate":candidate_measured,"activation_requires_v3_rebind":true});
- if let (Some(n),Some(chain_sha))=(&native_input,&archive_chain_sha){review["archive_chain_sha256"]=json!(chain_sha);review["native_generation_input"]=json!(n);}
+ if let Some(chain_sha)=&archive_chain_sha{review["archive_chain_sha256"]=json!(chain_sha);}if let Some(n)=&native_input{review["native_generation_input"]=json!(n);}
  let rb=serde_json::to_vec(&review).map_err(|_|"Generation review encoding refused")?;
  if is_preview{create(&old_review_path,&rb,0o600)?;}else if rb!=prior_review_raw{return Err("Prior review does not match current verified generation".into())}File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Generation draft sync refused")?;
  guard.assert_production_intact().map_err(|_|"Production interlock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;
@@ -282,6 +302,25 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
  if pending_raw!=pending_expected.as_bytes(){return Err("Native pending marker differs from exact plan".into())}
  let active_run=Path::new("/data/data/com.termux/files/home/.eclipse-services/eclipse-execution/run");
  if hash(&owned_script(&deployment.join("old-run"))?)!=field("old_run_sha256")?||hash(&owned_script(&deployment.join("new-run"))?)!=field("new_run_sha256")?||hash(&owned_script(active_run)?)!=field(if is_approve{"old_run_sha256"}else{"new_run_sha256"})?{return Err("Native run plan/current launcher differs".into())}
+ let native_binding_review=if let Some(n)=&native_input{
+  let binding_path=deployment.join("native-adapter.binding");
+  let binding=tunnel_discovery_state::read_private(&binding_path,8192).map_err(|_|"Native adapter binding unavailable")?;
+  let txt=std::str::from_utf8(&binding).map_err(|_|"Native adapter binding malformed")?;
+  let v=txt.lines().collect::<Vec<_>>();if v.len()!=12||!txt.ends_with('\n')||v[0]!="schema=1"||v[1]!=field("new_deployment")?||v[4]!=n.native_policy_path||v[5]!=n.native_policy_sha256||!hex(v[3],64)||!hex(v[7],64){return Err("Native adapter binding differs from requested owner scope".into())}
+  let run=owned_script(&deployment.join("new-run"))?;
+  let run_txt=std::str::from_utf8(&run).map_err(|_|"Native run malformed")?;
+  let expected=format!("exec /data/data/com.termux/files/home/.eclipse-execution-pilot/rust-v3-release/github_v3_release run-worker-native {} {}",v[1],hash(&binding));
+  if run_txt.lines().filter(|line|*line==expected).count()!=1{return Err("Exact signed new native run does not bind the adapter".into())}
+  let adapter=Path::new(v[2]);let policy_file=Path::new(v[4]);let receipt_key=Path::new(v[6]);
+  if !generation_safe_path(adapter)||!generation_safe_path(policy_file)||!generation_safe_path(receipt_key)||receipt_key!=policy_file.parent().ok_or("Native policy parent missing")?.join("receipt-key.pkcs8")||binary_hash(adapter)?!=v[3]{return Err("Native adapter executable or key identity differs".into())}
+  if hash(&tunnel_discovery_state::read_private(receipt_key,8192).map_err(|_|"Native receipt key unavailable")?)!=v[7]{return Err("Native receipt key digest differs".into())}
+  let raw=tunnel_discovery_state::read_private(policy_file,128*1024).map_err(|_|"Native owner policy unavailable")?;
+  if hash(&raw)!=v[5]{return Err("Native owner policy digest differs".into())}
+  let policy:Value=serde_json::from_slice(&raw).map_err(|_|"Native owner policy malformed")?;
+  let ipc=Path::new(v[8]);let im=fs::symlink_metadata(ipc).map_err(|_|"Native IPC root unavailable")?;
+  if !generation_safe_path(ipc)||!im.is_dir()||im.mode()&0o777!=0o700||im.dev()!=v[9].parse::<u64>().map_err(|_|"IPC dev invalid")?||im.ino()!=v[10].parse::<u64>().map_err(|_|"IPC ino invalid")?||im.uid()!=unsafe{libc::geteuid()}||policy["ipc"]["physical"]!=v[8]||policy["ipc"]["dev"]!=im.dev()||policy["ipc"]["ino"]!=im.ino()||policy["ipc"]["uid"]!=v[11].parse::<u32>().map_err(|_|"Native IPC uid invalid")?{return Err("Native IPC identity differs from native owner policy".into())}
+  Some(json!({"binding_sha256":hash(&binding),"adapter_binary_sha256":v[3],"native_policy_sha256":v[5],"native_owner_policy":policy,"ipc":{"path":v[8],"dev":im.dev(),"ino":im.ino(),"native_uid":v[11].parse::<u32>().map_err(|_|"Native IPC uid invalid")?}}))
+ }else{None};
  if binary_hash(Path::new(field("candidate_binary_path")?))?!=field("candidate_binary_sha256")?||binary_hash(&native_release.join("github_v3_release"))?!=field("native_helper_sha256")?{return Err("Native candidate/helper artifact differs".into())}
 
  let original_registry:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(old_registry_path,128*1024).map_err(|_|"Original registry unavailable")?).map_err(|_|"Original registry malformed")?;
@@ -293,13 +332,11 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
   if rule["recipe_digest"]!=checked.digest()||!matches!(rule["root_alias"].as_str(),Some("coldwatch"|"coldwatch-capture"|"coldwatch-spatial")){return Err("Added recipe rule binding changed".into())}
   let raw=tunnel_discovery_state::read_private(p,128*1024).map_err(|_|"Added recipe unavailable")?;let recipe:Value=serde_json::from_slice(&raw).map_err(|_|"Added recipe malformed")?;exact_added_recipes.push(recipe);
  }
- if cap_mode&&!exact_added_recipes.is_empty(){return Err("Capability generation must not add exact recipes".into())}
- if !cap_mode&&exact_added_recipes.len()!=3&&exact_added_recipes.len()!=eclipse_bridge_rust_experiment::installed_recipes::COLDWATCH_SUCCESSOR_IDS.len(){return Err("Exact reviewed successor recipe count changed".into())}
+ if chain_cap&&!exact_added_recipes.is_empty(){return Err("Capability generation must not add exact recipes".into())}
+ if !chain_cap&&exact_added_recipes.len()!=3&&exact_added_recipes.len()!=eclipse_bridge_rust_experiment::installed_recipes::COLDWATCH_SUCCESSOR_IDS.len(){return Err("Exact reviewed successor recipe count changed".into())}
  if exact_added_recipes.len()==eclipse_bridge_rust_experiment::installed_recipes::COLDWATCH_SUCCESSOR_IDS.len(){
-  let bindings=exact_added_recipes.iter().filter_map(|v|v.get("checkpoint")).collect::<Vec<_>>();
-  let first=bindings.first().ok_or("Checkpoint binding missing")?;
+  let first=validate_successor_checkpoint_bindings(&exact_added_recipes,stage)?;
   let file=Path::new(first["manifest_file"].as_str().ok_or("Checkpoint manifest missing")?);let lock=Path::new(first["lock_file"].as_str().ok_or("Checkpoint lock missing")?);
-  if file.parent()!=Some(stage)||lock.parent()!=Some(stage)||bindings.len()!=3{return Err("Checkpoint paths must be in owner stage".into())}
   let m=eclipse_bridge_rust_experiment::checkpoint_guard::CheckpointManifest::read_owner_manifest(file,first["manifest_sha256"].as_str().ok_or("Checkpoint digest missing")?)?;
   if is_approve||is_commit{let _verified=m.lock_and_verify(lock)?;}
  }
@@ -308,7 +345,8 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
   Ok(())
  };
  let mut activation_review=json!({"schema_version":1,"generation_review":review,"generation_review_sha256":hash(&rb),"exact_added_recipes":exact_added_recipes,"v3_plan":v3_plan,"v3_plan_sha256":v3_plan_sha});
- if let (Some(n),Some(chain_sha))=(&native_input,&archive_chain_sha){activation_review["archive_chain_sha256"]=json!(chain_sha);activation_review["capability_scope_preview"]=transport.clone();activation_review["capability_policy_sha256"]=json!(n.capability_policy_sha256);let cp=tunnel_discovery_state::read_private(Path::new(&n.capability_policy_path),128*1024).map_err(|_|"Exact owner capability policy unavailable")?;if hash(&cp)!=n.capability_policy_sha256{return Err("Capability file digest changed".into())}activation_review["exact_capability_policy"]=serde_json::from_slice(&cp).map_err(|_|"Capability policy review malformed")?;}
+ if let Some(chain_sha)=&archive_chain_sha{activation_review["archive_chain_sha256"]=json!(chain_sha);}if let Some(n)=&native_input{activation_review["capability_scope_preview"]=transport.clone();activation_review["capability_policy_sha256"]=json!(n.capability_policy_sha256);let cp=tunnel_discovery_state::read_private(Path::new(&n.capability_policy_path),128*1024).map_err(|_|"Exact owner capability policy unavailable")?;if hash(&cp)!=n.capability_policy_sha256{return Err("Capability file digest changed".into())}activation_review["exact_capability_policy"]=serde_json::from_slice(&cp).map_err(|_|"Capability policy review malformed")?;}
+ if let Some(native_binding)=&native_binding_review{activation_review["native_adapter_binding"]=native_binding.clone();}
  let ar=serde_json::to_vec(&activation_review).map_err(|_|"Combined review encoding refused")?;if ar.len()>64*1024{return Err("Combined review exceeds native verifier bound".into())}let review_sha=hash(&ar);
  let ar_path=stage.join("activation-review.unapproved.json");let approval_path=stage.join("activation-review.approved.json");
  if is_approve{
@@ -327,7 +365,7 @@ fn preview_coldwatch_generation(a:&[String],paths:&eclipse_bridge_rust_experimen
   let body=json!({"schema_version":1,"review_sha256":review_sha,"generation_manifest_sha256":manifest_sha,"prior_scope_digest":old_scope,"new_scope_digest":new_scope,"server_public_key":server,"v3_plan_sha256":v3_plan_sha,"launcher_sha256":hash(&final_plan),"candidate_binary_sha256":candidate_binary_sha,"candidate_source_sha":a[20],"approved_at":approved_at,"expires_at":expires_at});
   let approval=prior_ingress.sign_generation_owner_review(&body).map_err(|e|format!("Signed owner review refused: {e:?}"))?;
   let approval_raw=serde_json::to_vec(&approval).map_err(|_|"Signed approval encoding refused")?;create(&approval_path,&approval_raw,0o600)?;
-  let setup=if let (Some((issuer,capabilities)),Some(chain_sha))=(&native_context,&archive_chain_sha){prior_ingress.materialize_capability_scope_generation(new_ingress,&candidate,capabilities,issuer,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}else{prior_ingress.materialize_registered_generation(new_ingress,&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,&transport)}.map_err(|e|format!("Generation ingress materialization refused: {e:?}"))?;
+  let setup=if let Some((issuer,capabilities))=native_context.as_ref().filter(|_|first_cap){prior_ingress.materialize_initial_capability_generation(new_ingress,&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,capabilities,issuer,&transport,&activation_review,&approval)}else if let (Some((issuer,capabilities)),Some(chain_sha))=(&native_context,&archive_chain_sha){prior_ingress.materialize_capability_scope_generation(new_ingress,&candidate,capabilities,issuer,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}else{prior_ingress.materialize_registered_generation(new_ingress,&candidate_policy,&prior,&candidate,Path::new(&a[9]),Path::new(&a[2]),candidate_policy_path,&manifest_sha,&transport)}.map_err(|e|format!("Generation ingress materialization refused: {e:?}"))?;
   eclipse_bridge_rust_experiment::https_ingress::verify_generation_rebind(&prior_ingress.registered_only_public_setup().map_err(|_|"Prior setup refused")?,&setup,&manifest_sha).map_err(|e|format!("Signed generation descriptor refused: {e:?}"))?;
   eclipse_bridge_rust_experiment::managed_transport::materialize_generation_autostart(Path::new(&a[13]),new_ingress,routes,old_policy,&candidate_policy,&manifest_sha,&candidate)?;
   let setup_raw=serde_json::to_vec(&setup).map_err(|_|"Generation setup encoding refused")?;create(&stage.join("generation-public-setup.json"),&setup_raw,0o600)?;
