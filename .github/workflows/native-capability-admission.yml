@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ef95f5efee7b607e11fbb5be4ae1bbbf769daab6
+          ref: afa0944307ff8f4c6a16334f5bb9a84860b54e64
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -20,4 +20,7 @@ jobs:
       - run: cargo check --locked --bin production_bridge_visual --bin https_ingress_client
         working-directory: rust-experiment
       - run: cargo test --locked --lib owner_capabilities::tests
+        working-directory: rust-experiment
+
+      - run: cargo test --locked --lib native_reusable_capability_classes_authenticated_admission_and_gate
         working-directory: rust-experiment
