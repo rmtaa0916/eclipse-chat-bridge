@@ -65,11 +65,122 @@ fn configured_https_proxy()->Result<Option<ureq::Proxy>,String>{
   std::env::var_os(k).is_some_and(|v|!v.is_empty()));
  select_https_proxy(std::env::var_os("HTTPS_PROXY"),std::env::var_os("https_proxy"),other)
 }
-fn network_agent(proxy:Option<ureq::Proxy>)->ureq::Agent{
+// Fixed Linux distribution trust file. The managed cloud maps system owner
+// IDs (not necessarily UID 0), so bind all path components to /etc's system
+// owner, refuse writable/symlink components and refuse an unprivileged
+// process-owned anchor. No URI, payload, environment CA override or remote
+// certificate can supply trust material.
+const OS_CA_FILE:&str="/etc/ssl/certs/ca-certificates.crt";
+const MAX_CA_BYTES:usize=8*1024*1024;
+const MAX_CA_ROOTS:usize=1024;
+fn read_system_ca_bundle()->Result<Vec<u8>,String>{
+ use std::{fs::{self,OpenOptions},os::unix::fs::{MetadataExt,OpenOptionsExt}};
+ let denied=||"Established OS CA bundle unavailable or unsafe; no network action".to_owned();
+ let etc=fs::symlink_metadata("/etc").map_err(|_|denied())?;
+ let owner=etc.uid();
+ if owner!=0&&owner==unsafe{libc::geteuid()}{return Err(denied())}
+ for path in ["/etc","/etc/ssl","/etc/ssl/certs"]{
+  let m=fs::symlink_metadata(path).map_err(|_|denied())?;
+  if !m.is_dir()||m.uid()!=owner||m.mode()&0o022!=0{return Err(denied())}
+ }
+ let path=Path::new(OS_CA_FILE);
+ if path.canonicalize().map_err(|_|denied())?!=path{return Err(denied())}
+ let before=fs::symlink_metadata(path).map_err(|_|denied())?;
+ if !before.is_file()||before.uid()!=owner||before.mode()&0o022!=0||before.len()==0||before.len()>MAX_CA_BYTES as u64{return Err(denied())}
+ let mut file=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|_|denied())?;
+ let signature=|m:&fs::Metadata|(m.dev(),m.ino(),m.uid(),m.mode(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+ let fd=file.metadata().map_err(|_|denied())?;
+ if signature(&before)!=signature(&fd){return Err(denied())}
+ let mut bytes=Vec::with_capacity(before.len() as usize);
+ (&mut file).take((MAX_CA_BYTES+1) as u64).read_to_end(&mut bytes).map_err(|_|denied())?;
+ let after=file.metadata().map_err(|_|denied())?;let current=fs::symlink_metadata(path).map_err(|_|denied())?;
+ if bytes.len()!=before.len() as usize||signature(&before)!=signature(&after)||signature(&after)!=signature(&current){return Err(denied())}
+ Ok(bytes)
+}
+fn tls_roots_from_pem(bytes:&[u8])->Result<rustls::RootCertStore,String>{
+ use rustls::pki_types::{CertificateDer,pem::PemObject};
+ let denied=||"Established OS CA bundle cannot be parsed; no network action".to_owned();
+ if bytes.is_empty()||bytes.len()>MAX_CA_BYTES{return Err(denied())}
+ let mut roots=rustls::RootCertStore::empty();
+ for parsed in CertificateDer::pem_slice_iter(bytes){
+  if roots.len()>=MAX_CA_ROOTS{return Err(denied())}
+  roots.add(parsed.map_err(|_|denied())?).map_err(|_|denied())?;
+ }
+ if roots.is_empty(){return Err(denied())}
+ Ok(roots)
+}
+fn tls_config(roots:rustls::RootCertStore)->Result<std::sync::Arc<rustls::ClientConfig>,String>{
+ let config=rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+  .with_protocol_versions(&[&rustls::version::TLS12,&rustls::version::TLS13])
+  .map_err(|_|"TLS protocol configuration refused")?
+  .with_root_certificates(roots).with_no_client_auth();
+ Ok(std::sync::Arc::new(config))
+}
+fn native_system_tls()->Result<std::sync::Arc<rustls::ClientConfig>,String>{
+ // Ordinary WebPKI chain/hostname/time/signature verification remains
+ // active. Only the already-installed Linux CA bundle is the trust store.
+ // Do not follow SSL_CERT_FILE or SSL_CERT_DIR environment overrides.
+ tls_config(tls_roots_from_pem(&read_system_ca_bundle()?)?)
+}
+fn network_agent(proxy:Option<ureq::Proxy>,tls:Option<std::sync::Arc<rustls::ClientConfig>>)->ureq::Agent{
  let builder=ureq::AgentBuilder::new().try_proxy_from_env(false).https_only(true).redirects(0)
    .timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(12))
    .timeout_write(Duration::from_secs(12)).timeout(Duration::from_secs(22));
+ let builder=match tls{Some(tls)=>builder.tls_config(tls),None=>builder};
  match proxy{Some(proxy)=>builder.proxy(proxy).build(),None=>builder.build()}
+}
+
+
+// The underlying Transport Display and Debug include the URL and may include
+// proxy details. Emit only closed, typed category labels and fixed phase.
+// Never print source strings, certificate data, hostnames, headers or bodies.
+fn tls_category(error:&rustls::Error)->&'static str{
+ match error{
+  rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)=>"tls_unknown_issuer",
+  rustls::Error::InvalidCertificate(_)=>"tls_certificate_rejected",
+  _=>"tls_peer_rejected"
+ }
+}
+fn transport_category(error:&ureq::Transport)->&'static str{
+ use std::error::Error as _;
+ use ureq::ErrorKind;
+ match error.kind(){
+  ErrorKind::ProxyUnauthorized=>return "proxy_authentication_refused",
+  ErrorKind::ProxyConnect=>return "proxy_connect_refused",
+  ErrorKind::InvalidProxyUrl=>return "proxy_configuration_refused",
+  ErrorKind::Dns=>return "dns_failed",
+  ErrorKind::InvalidUrl|ErrorKind::UnknownScheme|ErrorKind::InsecureRequestHttpsOnly|ErrorKind::TooManyRedirects=>return "transport_policy_refused",
+  ErrorKind::BadStatus|ErrorKind::BadHeader=>return "http_protocol_invalid",
+  _=>()
+ }
+ let mut cursor=error.source();let mut io_kind=None;
+ for _ in 0..8{
+  let Some(source)=cursor else{break};
+  if let Some(tls)=source.downcast_ref::<rustls::Error>(){return tls_category(tls)}
+  if let Some(io)=source.downcast_ref::<std::io::Error>(){
+   if let Some(tls)=io.get_ref().and_then(|inner|inner.downcast_ref::<rustls::Error>()){return tls_category(tls)}
+   io_kind=Some(io.kind());
+  }
+  cursor=source.source();
+ }
+ if matches!(io_kind,Some(std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock)){return "transport_timeout"}
+ // Pinned upstream ureq uses this static label for TLS init errors. It is
+ // compared for equality, never output (nor are any other dynamic strings).
+ if error.message()==Some("tls connection init failed")||error.message()==Some("tls connection creation failed"){return "tls_handshake_failed"}
+ match io_kind{
+  Some(std::io::ErrorKind::ConnectionRefused)=>"connection_refused",
+  Some(std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted|std::io::ErrorKind::BrokenPipe|std::io::ErrorKind::UnexpectedEof)=>"connection_interrupted",
+  _=>if error.kind()==ErrorKind::ConnectionFailed{"connection_failed"}else{"transport_io"}
+ }
+}
+fn sanitized_transport_failure(path:&str,error:&ureq::Transport)->String{
+ let phase=match path{"/v2/hello"=>"hello","/v2/submit"=>"submit","/v2/status"=>"status",_=>"unknown"};
+ let consequence=match phase{
+  "hello"=>"No command submitted by this handshake attempt; prior execution state may remain unknown.",
+  "status"=>"Status-only attempt; prior execution state remains unknown.",
+  _=>"Execution state unknown."
+ };
+ format!("Encrypted HTTPS transport unavailable (phase={phase}, category={}); {consequence} Use fresh same-ID status only.",transport_category(error))
 }
 
 fn post(agent:&ureq::Agent,origin:&str,path:&str,raw:&[u8],cap:usize)->Result<(u16,Vec<u8>),String>{
@@ -78,7 +189,7 @@ fn post(agent:&ureq::Agent,origin:&str,path:&str,raw:&[u8],cap:usize)->Result<(u
  if !matches!(path,"/v2/hello"|"/v2/submit"|"/v2/status"){return Err("Unexpected encrypted endpoint".into())}
  let response=match agent.post(&format!("{origin}{path}")).set("Content-Type","application/json")
   .set("Accept","application/json").send_bytes(raw){
-    Ok(v)=>v,Err(ureq::Error::Status(_,r))=>r,Err(_)=>return Err("Encrypted HTTPS transport unavailable; execution state unknown. Do not choose a replacement ID.".into())
+    Ok(v)=>v,Err(ureq::Error::Status(_,r))=>r,Err(ureq::Error::Transport(error))=>return Err(sanitized_transport_failure(path,&error))
  };
  let status=response.status();
  if !(200..600).contains(&status)||(300..400).contains(&status){return Err("Redirect refused".into())}
@@ -118,12 +229,14 @@ pub fn exchange(setup_path:&Path,key_path:&Path,signed_input_path:&Path,operatio
  let origin=state.verify_and_persist(&signed,t).map_err(|_|"Discovery record stale, conflicting or revoked")?.ok_or("No currently verified origin")?;
  drop(state);
  if expiry<=t||signed.record.expires_at<=t{return Err("Request or discovery expired".into())}
- let agent=network_agent(configured_https_proxy()?);
+ let proxy=configured_https_proxy()?;
+ let tls=if proxy.is_some(){Some(native_system_tls()?)}else{None};
+ let agent=network_agent(proxy,tls);
  let (hello,pending)=ClientPending::begin(provider,operation,&key,t).map_err(|_|"Client hello refused")?;
  let hello_bytes=serde_json::to_vec(&hello).map_err(|_|"Client hello encoding refused")?;
  debug_assert!(hello_bytes.len()<=MAX_HELLO_BYTES);
  let (status,response)=post(&agent,&origin,"/v2/hello",&hello_bytes,MAX_HELLO_BYTES)?;
- if status!=200{return Err("Authenticated handshake refused".into())}
+ if status!=200{return Err(format!("Authenticated handshake refused (HTTP {status}); no command submitted by this attempt"))}
  let reply=ServerHello::parse(&response).map_err(|_|"Server hello refused")?;
  let t=now()?;if expiry<=t||signed.record.expires_at<=t{return Err("Request or discovery expired during handshake; no command submitted".into())}
  let session=pending.finish(&reply,&server_public,t).map_err(|_|"Server handshake signature, transcript or freshness refused")?;
@@ -181,8 +294,11 @@ mod proxy_tests{
    assert!(!text.contains("synthetic-private-request"));
    stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
   });
-  let agent=network_agent(config(Some(&format!("http://127.0.0.1:{port}")),None,false).unwrap());
-  assert!(agent.post(&format!("https://127.0.0.1:{dest}/v2/hello")).send_bytes(b"synthetic-private-request").is_err());
+  let agent=network_agent(config(Some(&format!("http://127.0.0.1:{port}")),None,false).unwrap(),None);
+  let error=agent.post(&format!("https://127.0.0.1:{dest}/v2/hello")).send_bytes(b"synthetic-private-request").unwrap_err().into_transport().unwrap();
+  assert_eq!(transport_category(&error),"proxy_authentication_refused");
+  let diagnostic=sanitized_transport_failure("/v2/status",&error);
+  assert!(diagnostic.contains("phase=status")&&diagnostic.contains("proxy_authentication_refused")&&!diagnostic.contains("127.0.0.1")&&!diagnostic.contains("synthetic-private-request"));
   worker.join().unwrap();
   assert!(matches!(origin.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
  }
@@ -198,9 +314,72 @@ mod proxy_tests{
    assert_eq!(tls[0],0x16);assert_eq!(tls[1],3); // TLS handshake record, not plaintext application data.
    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").unwrap();
   });
-  let agent=network_agent(config(Some(&format!("http://127.0.0.1:{port}")),None,false).unwrap());
+  let agent=network_agent(config(Some(&format!("http://127.0.0.1:{port}")),None,false).unwrap(),None);
   assert!(agent.post(&format!("https://127.0.0.1:{dest}/v2/hello")).send_bytes(b"synthetic-private-request").is_err());
   worker.join().unwrap();
   assert!(matches!(origin.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
  }
+ #[test]fn malformed_or_empty_ca_bundle_is_refused(){
+  for bytes in [b"".as_slice(),b"arbitrary untrusted bytes".as_slice(),b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".as_slice()]{
+   assert!(tls_roots_from_pem(bytes).is_err());
+  }
+  assert!(tls_roots_from_pem(&vec![0;MAX_CA_BYTES+1]).is_err());
+ }
+ fn fixture_server(cert:&Path,key:&Path)->std::sync::Arc<rustls::ServerConfig>{
+  use rustls::pki_types::{CertificateDer,PrivateKeyDer,pem::PemObject};
+  let certs=CertificateDer::pem_file_iter(cert).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+  let key=PrivateKeyDer::from_pem_file(key).unwrap();
+  std::sync::Arc::new(rustls::ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+    .with_protocol_versions(&[&rustls::version::TLS12,&rustls::version::TLS13]).unwrap()
+    .with_no_client_auth().with_single_cert(certs,key).unwrap())
+ }
+ fn fixture_chain_through_connect(server:std::sync::Arc<rustls::ServerConfig>,client:std::sync::Arc<rustls::ClientConfig>,host:&'static str,expected:Option<&'static str>){
+  let origin=TcpListener::bind("127.0.0.1:0").unwrap();origin.set_nonblocking(true).unwrap();let dest=origin.local_addr().unwrap().port();
+  let proxy=TcpListener::bind("127.0.0.1:0").unwrap();let port=proxy.local_addr().unwrap().port();
+  let worker=thread::spawn(move||{
+   let mut stream=accept_bounded(&proxy);let header=read_head(&mut stream);
+   assert!(std::str::from_utf8(&header).unwrap().starts_with(&format!("CONNECT {host}:{dest} HTTP/1.1\r\n")));
+   stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+   stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+   let mut conn=rustls::ServerConnection::new(server).unwrap();
+   let handshake=conn.complete_io(&mut stream);
+   if expected.is_some(){assert!(handshake.is_err(),"client unexpectedly trusted the synthetic peer");return}
+   handshake.unwrap();
+   let mut tls=rustls::StreamOwned::new(conn,stream);
+   let mut header=Vec::new();let mut byte=[0u8;1];
+   while !header.ends_with(b"\r\n\r\n")&&header.len()<8192{tls.read_exact(&mut byte).unwrap();header.push(byte[0]);}
+   assert!(std::str::from_utf8(&header).unwrap().starts_with("POST /v2/hello HTTP/1.1\r\n"));
+   let mut payload=[0u8;4];tls.read_exact(&mut payload).unwrap();assert_eq!(&payload,b"test");
+   tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+   tls.flush().unwrap();
+  });
+  let agent=network_agent(config(Some(&format!("http://127.0.0.1:{port}")),None,false).unwrap(),Some(client));
+  let result=agent.post(&format!("https://{host}:{dest}/v2/hello")).send_bytes(b"test");
+  if let Some(category)=expected{
+   let error=result.unwrap_err().into_transport().unwrap();
+   assert_eq!(transport_category(&error),category);
+   let diagnostic=sanitized_transport_failure("/v2/hello",&error);
+   assert!(diagnostic.contains(category)&&diagnostic.contains("phase=hello")&&!diagnostic.contains(host));
+  }else{
+   let reply=result.unwrap();assert_eq!(reply.status(),200);assert_eq!(reply.into_string().unwrap(),"{}");
+  }
+  worker.join().unwrap();assert!(matches!(origin.accept(),Err(e)if e.kind()==std::io::ErrorKind::WouldBlock));
+ }
+ /// CI generates disposable localhost certificates; no production/private
+ /// credentials in the repository. Ordinary tests do not need those files.
+ #[test]#[ignore="requires isolated synthetic OpenSSL-generated TLS fixture"]
+ fn synthetic_proxy_tls_trust_and_hostname_categories(){
+  let path=|name:&str|std::path::PathBuf::from(std::env::var_os(name).expect("synthetic CI fixture required"));
+  let ca=std::fs::read(path("ECLIPSE_TLS_FIXTURE_CA")).unwrap();
+  let wrong_ca=std::fs::read(path("ECLIPSE_TLS_FIXTURE_WRONG_CA")).unwrap();
+  let cert=path("ECLIPSE_TLS_FIXTURE_CERT");let key=path("ECLIPSE_TLS_FIXTURE_KEY");
+  // Also prove the installed fixed OS CA file parses on the actual CI host.
+  assert!(native_system_tls().is_ok());
+  let server=fixture_server(&cert,&key);
+  let trusted=||tls_config(tls_roots_from_pem(&ca).unwrap()).unwrap();
+  fixture_chain_through_connect(server.clone(),trusted(),"localhost",None);
+  fixture_chain_through_connect(server.clone(),trusted(),"127.0.0.1",Some("tls_certificate_rejected"));
+  fixture_chain_through_connect(server,tls_config(tls_roots_from_pem(&wrong_ca).unwrap()).unwrap(),"localhost",Some("tls_unknown_issuer"));
+ }
+
 }
