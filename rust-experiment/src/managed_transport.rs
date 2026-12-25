@@ -202,7 +202,7 @@ pub fn child(args:&[String])->Result<(),String>{
   let exe=std::env::current_exe().unwrap();
   let mut helper=Command::new(exe).args(["--exact","managed_transport::tests::managed_death_fixture","--nocapture"]).env("ECLIPSE_MANAGED_DEATH_FIXTURE","1").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
   let output=helper.stdout.take().unwrap();let(tx,rx)=std::sync::mpsc::sync_channel(1);
-  let r=thread::spawn(move||{for line in io::BufReader::new(output).lines().map_while(Result::ok){if let Some(v)=line.strip_prefix("MANAGED_FIXTURE_PID="){if let Ok(pid)=v.parse::<u32>(){let _=tx.send(pid);break}}}});
+  let r=thread::spawn(move||{for line in io::BufReader::new(output).lines().map_while(Result::ok){if let Some((_,v))=line.split_once("MANAGED_FIXTURE_PID="){if let Ok(pid)=v.trim().parse::<u32>(){let _=tx.send(pid);break}}}});
   let pid=match rx.recv_timeout(Duration::from_secs(5)){Ok(v)=>v,Err(e)=>{let _=helper.kill();let _=helper.wait();let _=r.join();panic!("Managed child fixture unavailable: {e}")}};
   helper.kill().unwrap();helper.wait().unwrap();let _=r.join();
   let until=Instant::now()+Duration::from_secs(3);loop{
