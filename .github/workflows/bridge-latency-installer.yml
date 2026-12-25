@@ -1,0 +1,24 @@
+name: Latency owner installer checks
+on:
+  push:
+    branches: [experiment/bridge-latency-owner-install]
+permissions:
+  contents: read
+jobs:
+  helper:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and test exact owner helper
+        run: |
+          rustc --version
+          rustc --edition=2024 --test rust-experiment/tools/registered_latency_upgrade.rs -o "$RUNNER_TEMP/latency-installer-tests"
+          "$RUNNER_TEMP/latency-installer-tests"
+          sha256sum rust-experiment/tools/registered_latency_upgrade.rs
