@@ -228,6 +228,47 @@ impl RuntimeProfile{
         profile.verify_identities()?;
         Ok(profile)
     }
+    /// Owner-local successor candidate only. The prior serialized digest is
+    /// checked without treating stale tool metadata as executable authority.
+    /// Only the observed Gemini replacement and first PATH timestamp drift
+    /// are permitted in this proposed successor; old grants remain untouched.
+    pub fn prepare_exact_gemini_refresh(root:&Path,doc:&str)->Result<(Self,serde_json::Value)>{
+        if !valid_doc(doc){return Err(Error::WrongDocument)}
+        private_dir(root)?;
+        let raw=read_private(&root.join("identity"),512)?;
+        let mut lines=std::str::from_utf8(&raw).map_err(|_|Error::InvalidProfile)?.lines();
+        if lines.next()!=Some(MARKER)||lines.next()!=Some(doc){return Err(Error::WrongDocument)}
+        let old_digest=lines.next().ok_or(Error::InvalidProfile)?;
+        if !valid_hash(old_digest)||lines.next().is_some(){return Err(Error::InvalidProfile)}
+        let old:Self=serde_json::from_slice(&read_private(&root.join("profile.json"),MAX_PROFILE)?).map_err(|_|Error::InvalidProfile)?;
+        if old.version!=VERSION||old.digest()?!=old_digest{return Err(Error::Changed)}
+        let review=|p:&BoundPath|ReviewedPath{path:p.path.clone(),canonical:p.canonical.clone()};
+        let paths=old.path.iter().map(review).collect::<Vec<_>>();
+        let py=old.pythonpath.iter().map(review).collect::<Vec<_>>();
+        let venv=old.venv.as_ref().map(|v|review(&v.root));
+        let tools=old.tools.iter().map(|t|ReviewedTool{alias:t.alias.clone(),executable:review(&t.file)}).collect::<Vec<_>>();
+        let mut fresh=Self::review_local(&old.id,&paths,&py,venv.as_ref(),&tools)?;
+        fresh.isolated_home=old.isolated_home.clone();
+        fresh.verify_identities()?;
+        if fresh.pythonpath!=old.pythonpath||fresh.venv!=old.venv||fresh.path.len()!=old.path.len()||fresh.tools.len()!=old.tools.len(){return Err(Error::Changed)}
+        let mut first_path_changed=false;
+        for (i,(a,b)) in old.path.iter().zip(&fresh.path).enumerate(){
+            if a==b{continue}
+            let (x,y)=(&a.identity,&b.identity);
+            if i!=0||a.path!=b.path||a.canonical!=b.canonical||(x.dev,x.ino,x.len,x.mode,x.uid,x.nlink)!=(y.dev,y.ino,y.len,y.mode,y.uid,y.nlink){return Err(Error::Changed)}
+            first_path_changed=true;
+        }
+        let mut gemini=serde_json::Value::Null;
+        for (a,b) in old.tools.iter().zip(&fresh.tools){
+            if a==b{continue}
+            let (x,y)=(&a.file.identity,&b.file.identity);
+            if a.alias!="gemini"||b.alias!="gemini"||a.file.path!=b.file.path||a.file.canonical!=b.file.canonical||(x.dev,x.mode,x.uid,x.nlink)!=(y.dev,y.mode,y.uid,y.nlink){return Err(Error::Changed)}
+            gemini=serde_json::json!({"alias":"gemini","path":a.file.path,"canonical":a.file.canonical,"prior_sha256":a.sha256,"candidate_sha256":b.sha256,"prior_identity":x,"candidate_identity":y});
+        }
+        let new_digest=fresh.digest()?;
+        let report=serde_json::json!({"prior_profile_digest":old_digest,"candidate_profile_digest":new_digest,"same_reviewed_tool_aliases":true,"first_path_timestamp_changed":first_path_changed,"first_path":old.path.first().map(|p|&p.path),"gemini_change":gemini});
+        Ok((fresh,report))
+    }
     /// Opt in to explicit freshly created empty private HOME and config
     /// directories, for separately authorized version-only trial tools.
     /// Default profiles retain env_clear without HOME/XDG inheritance.
@@ -978,6 +1019,26 @@ mod tests{
     fn request(r:&ProfileRunner,id:&str,arg:&str)->ToolRequest{
         ToolRequest{id:id.into(),profile_digest:r.profile_digest().into(),tool:"fake".into(),
             args:vec![arg.into()],cwd:".".into(),timeout_seconds:5}
+    }
+
+    #[test]
+    fn exact_gemini_refresh_preserves_prior_profile_and_refuses_other_tool_drift(){
+        let tmp=Temp::new();let bin=tmp.mkdir("refresh-bin");
+        let gemini=tmp.executable("refresh-bin/gemini","#!/bin/sh\nprintf old\n");
+        let git=tmp.executable("refresh-bin/git","#!/bin/sh\nprintf git\n");
+        let profile=RuntimeProfile::review_local("refresh-test",&[review(&bin)],&[],None,&[
+          ReviewedTool{alias:"gemini".into(),executable:review(&gemini)},ReviewedTool{alias:"git".into(),executable:review(&git)}]).unwrap();
+        let old_hash=profile.digest().unwrap();let r=tmp.runner(profile);let old_root=r.root.clone();drop(r);
+        let before=fs::read(old_root.join("profile.json")).unwrap();
+        fs::write(&gemini,b"#!/bin/sh\nprintf updated-gemini\n").unwrap();
+        let (fresh,report)=RuntimeProfile::prepare_exact_gemini_refresh(&old_root,DOC).unwrap();
+        assert_ne!(fresh.digest().unwrap(),old_hash);assert!(report["gemini_change"]["candidate_sha256"].is_string());
+        let next=ProfileRunner::create(&tmp.0.join("rust-runtime-successor"),DOC,fresh).unwrap();
+        assert_eq!(fs::read(old_root.join("profile.json")).unwrap(),before);
+        assert!(matches!(ProfileRunner::open_existing(&old_root,DOC),Err(Error::Changed)));
+        assert!(next.verify_reviewed_tool_hash("git").is_ok());
+        fs::write(&git,b"#!/bin/sh\nprintf changed-other-tool\n").unwrap();
+        assert!(matches!(RuntimeProfile::prepare_exact_gemini_refresh(&old_root,DOC),Err(Error::Changed)));
     }
 
     // The child executable is the Rust test harness itself: no /bin/bash,
