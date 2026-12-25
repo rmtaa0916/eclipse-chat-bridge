@@ -41,7 +41,7 @@ fn validate_request(r:&ExtendedRequest)->Result<()> {
   ExtendedAction::ContextSnapshot{project,goal}=>!path_sensitive(project)&&!sensitive_text(goal),
   ExtendedAction::ContextOverview{root,query,..}|ExtendedAction::ContextSearch{root,query,..}=>!path_sensitive(root)&&query.as_ref().is_none_or(|q|!sensitive_text(q)),
   ExtendedAction::Run{cwd,timeout_seconds,script}=>!path_sensitive(cwd)&&*timeout_seconds<=60&&!sensitive_text(script),
-  ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..}=>false, // production owner-local review only
+  ExtendedAction::RunRust{..}|ExtendedAction::RunRegistered{..}|ExtendedAction::RunCapability{..}=>false, // production owner-local review only
  };
  if !allowed{return Err(Error::Unsupported)}Ok(())
 }
