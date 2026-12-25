@@ -291,6 +291,33 @@ mod tests {
         assert!(fs::read_dir(&f.0).unwrap().next().is_none());
         fs::remove_dir_all(old).unwrap();
     }
+    #[test] fn concurrent_create_exactly_one_visible_file(){
+        let f=Fixture::new();let root=std::sync::Arc::new(f.root());
+        let gate=std::sync::Arc::new(std::sync::Barrier::new(4));
+        let threads=(0..4).map(|i|{
+            let root=root.clone(); let gate=gate.clone();
+            std::thread::spawn(move|| {
+                let bytes=format!("fixture {i}");gate.wait();
+                (i,root.create_text("race.txt",bytes.as_bytes()))
+            })
+        }).collect::<Vec<_>>();
+        let results=threads.into_iter().map(|t|t.join().unwrap()).collect::<Vec<_>>();
+        let winners=results.iter().filter(|(_,outcome)|outcome.is_ok()).collect::<Vec<_>>();
+        assert_eq!(winners.len(),1);
+        assert_eq!(results.iter().filter(|(_,outcome)|*outcome==Err(Error::AlreadyExists)).count(),3);
+        let expected=format!("fixture {}",winners[0].0);
+        assert_eq!(root.read_text("race.txt",100).unwrap(),expected.as_bytes());
+        assert_eq!(fs::read_dir(&f.0).unwrap().count(),1);
+    }
+    #[test] fn rejects_symlink_root_and_wrong_identity(){
+        let f=Fixture::new();let g=Fixture::new();
+        let identity=RootIdentity::from(&fs::metadata(&f.0).unwrap());
+        let link=g.0.join("fixture");
+        symlink(&f.0,&link).unwrap();
+        assert!(NativeRoot::open(&link,identity).is_err());
+        let mut wrong=identity;wrong.inode=wrong.inode.wrapping_add(1);
+        assert!(NativeRoot::open(&f.0,wrong).is_err());
+    }
     #[test] fn rejects_fifo_without_blocking(){
         let f=Fixture::new();let r=f.root();
         let name=cstr(f.0.join("pipe").as_os_str().as_bytes()).unwrap();
