@@ -1,0 +1,21 @@
+name: Exact native owner backing plan
+on:
+  push:
+    branches: [experiment/first-generation-capability-release-20261225]
+    paths: ['.github/workflows/owner-backing-plan.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c1c236d982a8e699f5d1ac595e7908dcacfd63f2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - run: cargo test --locked --bin owner_capabilities
+        working-directory: rust-experiment
