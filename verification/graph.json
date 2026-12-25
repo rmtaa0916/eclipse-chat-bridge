@@ -1738,6 +1738,27 @@
       "id": "evidence:renewed-scope-https-live",
       "type": "evidence",
       "result": "Actual renewed generation signed rebind and activation certificate verified. Rights unchanged, renewed registered command and native fixture read both completed and delivery ACK exact. No manual execution for those live commands. General scripts not yet enrolled."
+    },
+    {
+      "id": "evidence:trusted-inline-rust-focused-pass",
+      "type": "evidence",
+      "source_commit": "4e1344587d7c88e725b93a3138976f56fe8ff11d",
+      "workflow_run": 51834514460,
+      "result": "Focused ARM64 shared-gate runtime passed: reviewed compiler, sealed source stdin, bounded compile/run, exact executable digest and terminal failure without execution. Fixed local compiler compatibility probe, same-user execution, no filesystem/network sandbox claim. Actual reviewed tablet compiler must pass before adding Rust authority."
+    },
+    {
+      "id": "evidence:script-scope-expansion-integrated-pass",
+      "type": "evidence",
+      "source_commit": "fa918a5d30bb4a08290e1332c34f1d04e52e6735",
+      "workflow_run": 51834879397,
+      "result": "Focused additive script scope gate passed. Preserves old profile and exact registered/native rules, existing expiry and historical status evidence; only actually reviewed interpreter aliases are eligible. Rust is added only after fixed local compiler compatibility probe. Separate owner-signed approval and device build pending; no active expansion."
+    },
+    {
+      "id": "evidence:guarded-outer-retirement-linux-pass",
+      "type": "evidence",
+      "source_commit": "92dfed3d494ba727bd87f2e4bb6859959d1cbc46",
+      "workflow_run": 51834970323,
+      "result": "Focused guard and real Linux flock inheritance tests passed. Exact locked file descriptions retained across child lifetime, fresh signed challenge, terminal inventory binds original receipt digests. No replay and no claim about uncertain previous execution. Actual device guarded retirement and explicit review pending."
     }
   ],
   "edges": [
@@ -3640,6 +3661,26 @@
       "source": "evidence:renewed-scope-https-live",
       "target": "evidence:same-rights-owner-renewal-focused",
       "type": "supports"
+    },
+    {
+      "source": "evidence:trusted-inline-rust-focused-pass",
+      "target": "evidence:trusted-owner-workspace-scripts-focused-pass",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:script-scope-expansion-integrated-pass",
+      "target": "evidence:trusted-inline-rust-focused-pass",
+      "type": "depends_on"
+    },
+    {
+      "source": "evidence:script-scope-expansion-integrated-pass",
+      "target": "component:owner-reusable-capability-classes",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:guarded-outer-retirement-linux-pass",
+      "target": "decision:transport-renewal-distinct-from-action-scope",
+      "type": "qualifies"
     }
   ]
 }
