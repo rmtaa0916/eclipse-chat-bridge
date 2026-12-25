@@ -29,3 +29,8 @@ jobs:
           rustc --edition=2024 -D warnings -O rust-experiment/tools/registered_receipt_hold_diagnostic.rs -o "$RUNNER_TEMP/registered-hold-diagnostic"
           printf 'bee89d3270dfcf02cba2fe164759f9209c419b70c63235ae98a1be1b4648d789  rust-experiment/tools/registered_receipt_hold_diagnostic.rs\n' | sha256sum -c -
           "$RUNNER_TEMP/registered-hold-diagnostic"
+          rustc --edition=2024 -D warnings -O rust-experiment/tools/registered_timing_upgrade.rs -o "$RUNNER_TEMP/registered-timing-upgrade"
+          printf '08e254b962bc8357bf907c3994f51e3fdd1318063091fd8a24e09b772aa84bc2  rust-experiment/tools/registered_timing_upgrade.rs\n' | sha256sum -c -
+          if "$RUNNER_TEMP/registered-timing-upgrade"; then exit 1; fi
+          rustc --edition=2024 -D warnings --test rust-experiment/tools/registered_timing_upgrade.rs -o "$RUNNER_TEMP/registered-timing-upgrade-tests"
+          "$RUNNER_TEMP/registered-timing-upgrade-tests"
