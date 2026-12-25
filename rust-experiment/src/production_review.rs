@@ -67,6 +67,25 @@ impl RootPolicy{
   let pinned=crate::read_actions::production_pin_root(&root.path,root.device,root.inode).map_err(|_|Error::Root)?;
   Ok((sha(format!("registered-production-root-v1\n{}\n{}\n{}",self.digest(),root.digest()?,profile).as_bytes()),pinned))
  }
+ /// Independently compare the exact canonical path and descriptor identity
+ /// before and after pinning. Do not rely on PRoot's openat2 flags alone.
+ pub(crate) fn recipe_production_cwd(&self,alias:&str,profile:&str,relative:&str)->Result<(String,File)>{
+  let root=self.root(alias)?;
+  let (bound,pinned)=self.recipe_production_root(alias,profile)?;
+  let resolve=||->Result<fs::Metadata>{
+   let joined=if relative.is_empty(){root.path.clone()}else{root.path.join(root.target(relative,true)?)};
+   if joined.canonicalize().map_err(|_|Error::Root)?!=joined{return Err(Error::Root)}
+   let m=fs::symlink_metadata(&joined).map_err(|_|Error::Root)?;
+   if !m.is_dir()||m.uid()!=uid()||m.mode()&0o022!=0{return Err(Error::Root)}
+   Ok(m)
+  };
+  let before=resolve()?;
+  let cwd=crate::read_actions::production_pin_dir(&pinned,relative).map_err(|_|Error::Root)?;
+  let f=cwd.metadata().map_err(|_|Error::Root)?;
+  let after=resolve()?;
+  if !f.is_dir()||f.uid()!=uid()||f.mode()&0o022!=0||(before.dev(),before.ino())!=(f.dev(),f.ino())||(after.dev(),after.ino())!=(f.dev(),f.ino()){return Err(Error::Root)}
+  Ok((bound,cwd))
+ }
  /// Owner-local enrollment helper: inventory only, no private root paths.
  pub fn recipe_profile_roots(&self,profile:&str)->Vec<String>{
   self.roots.iter().filter(|r|r.profile_digests.iter().any(|d|d==profile)&&r.verify().is_ok()).map(|r|r.alias.clone()).collect()

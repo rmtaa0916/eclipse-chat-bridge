@@ -650,9 +650,8 @@ impl ProfileRunner{
         request.fingerprint()?;
         if request.timeout_seconds>60{return Err(Error::InvalidRequest)}
         let root=fs::symlink_metadata(&self.root).map_err(|_|Error::UnsafeState)?;
-        let (bound,pinned)=policy.recipe_production_root(alias,&self.digest).map_err(|_|Error::GrantMismatch)?;
         let relative=if request.cwd=="."{""}else{request.cwd.as_str()};
-        let cwd=crate::read_actions::production_pin_dir(&pinned,relative).map_err(|_|Error::UnsafePath)?;
+        let (bound,cwd)=policy.recipe_production_cwd(alias,&self.digest,relative).map_err(|_|Error::GrantMismatch)?;
         let md=cwd.metadata().map_err(|_|Error::UnsafePath)?;
         let scope=sha(format!("registered-production-recipe-runner-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",self.doc,self.digest,bound,root.dev(),root.ino(),self.root.display(),md.dev(),md.ino()).as_bytes());
         Ok((scope,cwd))

@@ -262,6 +262,10 @@ impl ProductionDispatcher{
   let root_file=t.0.join("registered-production-roots.json");
   write(&root_file,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":[digest]}]}));
   let policy=RootPolicy::load_private(&root_file).unwrap();
+  std::os::unix::fs::symlink(&cwd,project.join("redirect")).unwrap();
+  assert!(policy.recipe_production_cwd("fixture-root",&digest,"redirect").is_err());
+  assert!(policy.recipe_production_cwd("fixture-root",&digest,"../project").is_err());
+  std::fs::remove_file(project.join("redirect")).unwrap();
   let mut q=ApprovalQueue::create(&t.0.join("rust-prod-review-registered-production"),&routes,&policy).unwrap();
   for p in [Protocol::Chatgpt,Protocol::Gemini]{
    let provider=code(p);let runner_path=t.0.join(format!("rust-runtime-prod-recipe-{provider}"));
