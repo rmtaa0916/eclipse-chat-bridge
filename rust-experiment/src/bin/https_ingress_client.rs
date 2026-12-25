@@ -21,7 +21,8 @@ fn run()->Result<(),String>{
  match args.as_slice(){
   ["bind-renewal",setup,certificate,output]=>{
    let setup=json(setup,64*1024)?;let certificate=json(certificate,8192)?;
-   let bound=https_ingress::bind_transport_renewal(&setup,&certificate).map_err(|e|format!("Owner-signed renewal certificate refused: {e:?}"))?;
+   let cert=certificate.get("transport_renewal").unwrap_or(&certificate);
+   let bound=https_ingress::bind_transport_renewal(&setup,cert).map_err(|e|format!("Owner-signed renewal certificate refused: {e:?}"))?;
    write_private(output,&serde_json::to_vec(&bound).map_err(|_|"Bound setup encoding refused")?)?;
    println!("Public-only renewal certificate bound to exact existing scope. No new action rights or network access.");Ok(())
   },

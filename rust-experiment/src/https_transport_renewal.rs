@@ -19,7 +19,7 @@ struct Certificate{body:CertificateBody,signature:String}
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant{authority:Authority,certificate:Certificate}
-struct LeaseRow{authority_digest:String,issued:u64,expires:u64,generation:u64,clock:u64,revoked:bool}
+struct LeaseRow{authority_digest:String,issued:u64,expires:u64,generation:u64,clock:u64,revoked:bool,signature:String}
 fn authority_digest(a:&Authority)->R<String>{Ok(sha(&serde_json::to_vec(a).map_err(|_|Error::Malformed)?))}
 fn cert_message(body:&CertificateBody)->R<Vec<u8>>{
  let mut bytes=format!("{CERT_DOMAIN}\n").into_bytes();bytes.extend(serde_json::to_vec(body).map_err(|_|Error::Malformed)?);Ok(bytes)
@@ -72,10 +72,18 @@ fn table(c:&Connection)->R<bool>{c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite
 fn row(c:&Connection)->R<LeaseRow>{
  let count:i64=c.query_row("SELECT count(*) FROM transport_renewal",[],|r|r.get(0)).map_err(db)?;
  if count!=1{return Err(Error::Scope)}
- c.query_row("SELECT authority_digest,lease_issued,lease_expires,generation,clock_floor,revoked FROM transport_renewal WHERE singleton=1",[],|r|Ok(LeaseRow{authority_digest:r.get(0)?,issued:r.get(1)?,expires:r.get(2)?,generation:r.get(3)?,clock:r.get(4)?,revoked:r.get(5)?})).map_err(db)
+ c.query_row("SELECT authority_digest,lease_issued,lease_expires,generation,clock_floor,revoked,signature FROM transport_renewal WHERE singleton=1",[],|r|Ok(LeaseRow{authority_digest:r.get(0)?,issued:r.get(1)?,expires:r.get(2)?,generation:r.get(3)?,clock:r.get(4)?,revoked:r.get(5)?,signature:r.get(6)?})).map_err(db)
+}
+fn lease_message(h:&str,issued:u64,expires:u64,generation:u64,clock:u64,revoked:bool)->String{
+ format!("ECLIPSE_HTTPS_TRANSPORT_LEASE_V1\n{h}\n{issued}\n{expires}\n{generation}\n{clock}\n{revoked}\n")
+}
+fn sign_lease(ingress:&Ingress,a:&Authority,h:&str,issued:u64,expires:u64,generation:u64,clock:u64,revoked:bool)->R<String>{
+ let key=ingress.server_key()?;if public_key(&key)!=a.server_public_key{return Err(Error::Scope)}
+ Ok(hex(key.sign(lease_message(h,issued,expires,generation,clock,revoked).as_bytes()).as_ref()))
 }
 fn invariant(r:&LeaseRow,a:&Authority,h:&str)->R<()>{
- if r.authority_digest!=h||r.generation==0||r.issued<a.authorized_at||r.expires<=r.issued||r.expires-r.issued>LEASE||r.expires>a.standing_expires_at||r.clock<r.issued{return Err(Error::Scope)}Ok(())
+ if r.authority_digest!=h||r.generation==0||r.issued<a.authorized_at||r.expires<=r.issued||r.expires-r.issued>LEASE||r.expires>a.standing_expires_at||r.clock<r.issued{return Err(Error::Scope)}
+ UnparsedPublicKey::new(&ED25519,decode::<32>(&a.server_public_key)?).verify(lease_message(h,r.issued,r.expires,r.generation,r.clock,r.revoked).as_bytes(),&decode::<64>(&r.signature)?).map_err(|_|Error::Authentication)?;Ok(())
 }
 fn active(r:&LeaseRow,a:&Authority,n:u64)->R<()>{
  if r.revoked{return Err(Error::Scope)}
@@ -101,7 +109,8 @@ pub(super) fn effective(ingress:&Ingress,anchor:&ParityPolicy,digest:&str,n:u64)
  let extend=old.expires-n<=RENEW_BEFORE&&candidate>old.expires;
  let (issued,expiry,generation)=if extend{(n,candidate,old.generation.checked_add(1).ok_or(Error::Capacity)?)}else{(old.issued,old.expires,old.generation)};
  if n>old.clock||extend{
-  if t.execute("UPDATE transport_renewal SET lease_issued=?1,lease_expires=?2,generation=?3,clock_floor=?4 WHERE singleton=1 AND authority_digest=?5 AND revoked=0 AND generation=?6 AND clock_floor=?7",params![issued,expiry,generation,n,h,old.generation,old.clock]).map_err(db)?!=1{return Err(Error::Conflict)}
+  let signature=sign_lease(ingress,a,&h,issued,expiry,generation,n,false)?;
+  if t.execute("UPDATE transport_renewal SET lease_issued=?1,lease_expires=?2,generation=?3,clock_floor=?4,signature=?5 WHERE singleton=1 AND authority_digest=?6 AND revoked=0 AND generation=?7 AND clock_floor=?8",params![issued,expiry,generation,n,signature,h,old.generation,old.clock]).map_err(db)?!=1{return Err(Error::Conflict)}
  }
  t.commit().map_err(db)?;Ok(expiry)
 }
@@ -125,9 +134,10 @@ fn install(ingress:&Ingress,anchor:&ParityPolicy,digest:&str,g:&Grant,n:u64)->R<
   Some(_)=>return Err(Error::Conflict),
   None=>{write_private(&ingress.root.join(MARKER),&raw)?;File::open(&ingress.root).and_then(|d|d.sync_all()).map_err(|_|Error::Storage)?;}
  }
- tx.execute_batch("CREATE TABLE transport_renewal(singleton INTEGER PRIMARY KEY CHECK(singleton=1),authority_digest TEXT NOT NULL,lease_issued INTEGER NOT NULL,lease_expires INTEGER NOT NULL,generation INTEGER NOT NULL,clock_floor INTEGER NOT NULL,revoked INTEGER NOT NULL CHECK(revoked IN(0,1)));").map_err(db)?;
+ tx.execute_batch("CREATE TABLE transport_renewal(singleton INTEGER PRIMARY KEY CHECK(singleton=1),authority_digest TEXT NOT NULL,lease_issued INTEGER NOT NULL,lease_expires INTEGER NOT NULL,generation INTEGER NOT NULL,clock_floor INTEGER NOT NULL,revoked INTEGER NOT NULL CHECK(revoked IN(0,1)),signature TEXT NOT NULL);").map_err(db)?;
  let expiry=anchor.expires_at.min(a.standing_expires_at);
- tx.execute("INSERT INTO transport_renewal VALUES(1,?1,?2,?3,1,?2,0)",params![h,n,expiry]).map_err(db)?;
+ let signature=sign_lease(ingress,a,&h,n,expiry,1,n,false)?;
+ tx.execute("INSERT INTO transport_renewal VALUES(1,?1,?2,?3,1,?2,0,?4)",params![h,n,expiry,signature]).map_err(db)?;
  tx.commit().map_err(db)?;Ok(())
 }
 fn status_value(g:&Grant,r:&LeaseRow,n:u64)->serde_json::Value{
@@ -174,7 +184,8 @@ impl Ingress{
 fn revoke(ingress:&Ingress,g:&Grant,h:&str,n:u64)->R<()>{
  let mut c=ingress.db()?;let t=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
  let r=row(&t)?;invariant(&r,&g.authority,h)?;if n<r.clock{return Err(Error::Expired)}
- if t.execute("UPDATE transport_renewal SET revoked=1,clock_floor=?1 WHERE singleton=1 AND authority_digest=?2",params![n,h]).map_err(db)?!=1{return Err(Error::Conflict)}
+ let signature=sign_lease(ingress,&g.authority,h,r.issued,r.expires,r.generation,n,true)?;
+ if t.execute("UPDATE transport_renewal SET revoked=1,clock_floor=?1,signature=?2 WHERE singleton=1 AND authority_digest=?3",params![n,signature,h]).map_err(db)?!=1{return Err(Error::Conflict)}
  t.commit().map_err(db)
 }
 /// Client-side certificate proves only that the owner opted into renewal of
@@ -273,6 +284,12 @@ pub(super) fn bind_client(setup:&serde_json::Value,certificate:&serde_json::Valu
   fs::write(&f.routes,&changed).unwrap();assert_eq!(effective(&f.ingress,&f.anchor,&f.digest,f.n),Err(Error::Scope));
   fs::write(&f.routes,&old).unwrap();assert!(effective(&f.ingress,&f.anchor,&f.digest,f.n).is_ok());
   fs::remove_file(f.ingress.root.join(MARKER)).unwrap();assert_eq!(effective(&f.ingress,&f.anchor,&f.digest,f.n),Err(Error::Scope));
+ }
+ #[test]fn committed_lease_time_or_generation_tampering_refused(){
+  let f=fixture();let _=installed(&f);let expiry=effective(&f.ingress,&f.anchor,&f.digest,f.n).unwrap();
+  let c=f.ingress.db().unwrap();c.execute("UPDATE transport_renewal SET generation=generation+1,lease_expires=?1",[expiry-1]).unwrap();drop(c);
+  assert_eq!(effective(&f.ingress,&f.anchor,&f.digest,f.n),Err(Error::Authentication));
+  assert!(f.ingress.transport_renewal_status().is_err());
  }
  #[test]fn certificate_tamper_wrong_server_and_standing_duration_refused(){
   let f=fixture();assert!(create_grant(&f.ingress,&f.anchor,&f.digest,&f.routes,&f.roots,2161,f.n).is_err());
