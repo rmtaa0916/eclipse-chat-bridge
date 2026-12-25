@@ -398,6 +398,65 @@ impl ProductionDispatcherStatusReader{
  fn approve(t:&Path,q:&mut ApprovalQueue,p:Protocol,id:&str,action:serde_json::Value,profile:Option<&str>)->BackgroundProof{let mut r=json!({"id":id});r.as_object_mut().unwrap().extend(action.as_object().unwrap().clone());let n=now().unwrap();let file=t.join(format!("{id}.json"));write(&file,&json!({"schema_version":1,"provider":code(p),"doc_id":if p==Protocol::Chatgpt{CHAT}else{GEM},"grant_id":format!("grant-{id}"),"root_alias":"fixture-root","profile_digest":profile,"issued_at":n,"expires_at":n+90,"request_json":r.to_string()}));let c=q.review_file(&file).unwrap();q.approve_local(&c,confirm_fixture_local(&c)).unwrap()}
  fn observation(routes:&LocalReviewRoutes,proof:&BackgroundProof)->ProductionReviewedObservation{let r=proof.request();let route=Route::new(Some(CHAT),Some(GEM),proof.doc_id(),r.protocol).unwrap();let(a,b)=r.protocol.markers();let latest=if r.protocol==Protocol::Chatgpt{format!("{CHAT_START}\n{{}}\n{CHAT_END}\n")}else{format!("{GEM_START}\nLATEST DIAGNOSTIC RESULT\n<<<ECLIPSE_GEMINI_RESPONSE_V1>>>\n{}\n<<<END_ECLIPSE_GEMINI_RESPONSE_V1>>>\n{GEM_END}\n",crate::legacy_docs_transport::fixture_previous(Protocol::Gemini).unwrap())};let text=format!("{MANAGED_START}\nProvider: {}\nSynthetic only\n{MANAGED_END}\n{latest}{a}\n{}\n{b}\n",code(r.protocol),r.payload);let doc=Snapshot{id:proof.doc_id().into(),title:route.expected_title().into(),revision:"synthetic-production-revision".into(),runs:vec![TextRun{start:1,end:1+text.encode_utf16().count(),text}]};mock_reviewed_observation(routes,&doc,proof).unwrap()}
  fn execute(routes:&LocalReviewRoutes,scope:&Scope,q:&mut ApprovalQueue,d:&mut ProductionDispatcher,g:&mut ProductionGate,proof:&BackgroundProof,profile:Option<&RuntimeProfile>,recover:bool)->DispatchReceipt{d.prepare_local(q,proof,scope,profile).unwrap();assert_eq!(g.approve_background(proof,q,d,now().unwrap()).unwrap(),Decision::Approved);assert_eq!(g.admit_background(proof,now().unwrap()).unwrap(),Decision::Queued);let prep=d.preflight(q,proof,profile).unwrap();let o=observation(routes,proof);let Claim::Granted(lease)=g.claim_background(proof,"synthetic-fixture-worker",now().unwrap(),120).unwrap()else{panic!("claim")};assert!(!g.verify_production_execution_lease(&lease,proof,&"f".repeat(64),now().unwrap()).unwrap_or(false));let receipt=d.dispatch_fixture(q,proof,g,&lease,&o,prep).unwrap();assert!(!g.consume_production_dispatch_permit(&lease,proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));assert!(q.lookup(proof.request().protocol,proof.doc_id(),&proof.request().id).is_err());let rd=sha(&serde_json::to_vec(&receipt).unwrap());assert!(!g.finish_prepermit_refused(&lease,proof,d,now().unwrap()).unwrap());assert!(d.verified_publication(proof,q,g).is_err());if recover{assert!(g.finish_uncertain(&lease,now().unwrap()).unwrap());assert!(g.reconcile_production_receipt(proof,q,d,&rd,now().unwrap()).unwrap());}else{assert!(g.finish_production_receipt(&lease,proof,q,d,&rd,now().unwrap()).unwrap());}let verified=d.verified_publication(proof,q,g).unwrap();assert_eq!(verified.receipt(),&receipt);assert_eq!(verified.receipt_digest(),rd);assert_eq!(q.lookup_reserved(proof.request().protocol,proof.doc_id(),&proof.request().id).unwrap().proof_digest(),proof.proof_digest());receipt}
+ #[test]fn native_reusable_capability_classes_authenticated_admission_and_gate(){
+  use crate::{production_native_fs::{NativeFsIssuer,wire},https_ingress::{self,Operation}};
+  use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
+  let(t,routes,scope,_old_policy,_old_q,mut d,mut g,_profile)=prepare();
+  let project=t.0.join("project");let review=|p:&Path|ReviewedPath{path:p.to_owned(),canonical:p.canonicalize().unwrap()};
+  let profile=RuntimeProfile::review_local("native-selector-fixture",&[review(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:review(Path::new("/usr/bin/git"))}]).unwrap();let pd=profile.digest().unwrap();
+  let roots=t.0.join("native-selector-roots.json");write(&roots,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":[pd]}]}));
+  let policy=RootPolicy::load_private(&roots).unwrap();let profiles=t.0.join("native-selector-profiles");fs::DirBuilder::new().mode(0o700).create(&profiles).unwrap();
+  let runner_root=profiles.join("rust-runtime-chatgpt");drop(ProfileRunner::create(&runner_root,routes.doc_for(Protocol::Chatgpt),profile).unwrap());
+  let mk=||Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();let ik=mk();let rk=mk();
+  let ikey=Ed25519KeyPair::from_pkcs8(ik.as_ref()).unwrap();let peer=Ed25519KeyPair::from_pkcs8(rk.as_ref()).unwrap();
+  let key=t.0.join("selector-issuer.key");create_file(&key).unwrap().write_all(ik.as_ref()).unwrap();
+  let ipc=t.0.join("native-selector-ipc");let journal=t.0.join("native-selector-journal");for p in [&ipc,&journal]{fs::DirBuilder::new().mode(0o700).create(p).unwrap();}
+  let pin=|p:&Path|{let m=fs::symlink_metadata(p).unwrap();json!({"physical":p,"dev":m.dev(),"ino":m.ino(),"uid":m.uid()})};
+  let pk=wire::hex(ikey.public_key().as_ref());let rp=wire::hex(peer.public_key().as_ref());let n=now().unwrap();
+  let file=t.0.join("selector-native-policy.json");write(&file,&json!({"schema_version":1,"issuer_public_key":pk,"receipt_public_key":rp,"route_digest":routes.route_digest(),"bridge_root_policy_digest":policy.digest(),"expires_at":n+600,"journal":pin(&journal),"ipc":pin(&ipc),"rules":[{"alias":"fixture-root","pin":pin(&project),"providers":["chatgpt"],"operations":["native_read","native_list","native_create_new"]}]}));
+  let native_sha=sha(&fs::read(&file).unwrap());let issuer=NativeFsIssuer::load(&file,&native_sha,&key).unwrap();
+  let make=|id:&str,recipe:serde_json::Value|{let path=t.0.join(format!("{id}.json"));write(&path,&recipe);let digest=OwnerRecipe::load_private(&path).unwrap().digest().to_owned();
+   json!({"provider":"chatgpt","recipe_id":id,"recipe_digest":digest,"recipe_file":path,"root_alias":"fixture-root","profile_digest":pd,"standing":true})};
+  let git=make("registered-git-version",json!({"schema_version":1,"recipe_id":"registered-git-version","profile_digest":pd,"tool":"git","argv":["--version"],"cwd":".","timeout_seconds":5}));
+  use crate::owner_capabilities::{self,CapabilityRule,CapabilityClass,CapabilityRequest,CapabilityAction};
+  let rules=vec![
+   CapabilityRule{capability_id:"project-read".into(),provider:"chatgpt".into(),root_alias:"fixture-root".into(),class:CapabilityClass::NativeRead{native_policy_sha256:native_sha.clone(),prefixes:vec!["approved".into()],max_lines:20,max_output_bytes:2048}},
+   CapabilityRule{capability_id:"project-list".into(),provider:"chatgpt".into(),root_alias:"fixture-root".into(),class:CapabilityClass::NativeList{native_policy_sha256:native_sha.clone(),prefixes:vec!["approved".into()],max_output_bytes:2048}},
+   CapabilityRule{capability_id:"project-create".into(),provider:"chatgpt".into(),root_alias:"fixture-root".into(),class:CapabilityClass::NativeCreateNew{native_policy_sha256:native_sha.clone(),prefixes:vec!["approved".into()],extensions:vec!["txt".into()],max_text_bytes:128}}];
+  let cap_file=t.0.join("owner-capability-fixture.json");let cap=owner_capabilities::test_enroll(&cap_file,&routes,&policy,rules);
+  let registry_file=profiles.join("registered-recipes.json");write(&registry_file,&json!({"schema_version":1,"route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"issued_at":n,"expires_at":n+600,"rules":[git]}));
+  let registry=RegisteredRegistry::load(&registry_file,&routes,&policy).unwrap();let(old,client,_)=https_ingress::test_registered_only_setup(&t.0.join("rust-https-ingress-cap-prior"),&routes,&policy,&registry,&profiles,Protocol::Chatgpt);
+  let(ingress,setup)=https_ingress::test_capability_scope(&t.0.join("rust-https-ingress-cap-next"),&old,&routes,&policy,&registry,&cap,&issuer);
+  let qroot=t.0.join("rust-prod-review-capability");let mut q=ApprovalQueue::create(&qroot,&routes,&policy).unwrap();
+  let actions=[("project-read",CapabilityAction::NativeRead{relative:"approved/one.txt".into(),start_line:1,line_count:5}),("project-read",CapabilityAction::NativeRead{relative:"approved/two.txt".into(),start_line:2,line_count:4}),("project-list",CapabilityAction::NativeList{relative:"approved".into()}),("project-create",CapabilityAction::NativeCreateNew{relative:"approved/new.txt".into(),text:"synthetic".into(),content_sha256:wire::hash(b"synthetic")})];
+  for (i,(class,action)) in actions.into_iter().enumerate(){
+   let request=CapabilityRequest{schema_version:1,id:format!("auto-native-cap-{i}"),provider:"chatgpt".into(),root_alias:"fixture-root".into(),policy_sha256:cap.digest().into(),capability_id:class.into(),issued_at:now().unwrap(),expires_at:now().unwrap()+120,action};
+   let admitted=cap.authorize(Protocol::Chatgpt,&request,&routes,&policy).unwrap();let expected=admitted.native_action().unwrap().1;
+   let req=json!({"id":request.id,"action":"run_capability","capability_json":serde_json::to_string(&request).unwrap(),"device_requirement":"background"});
+   let env=https_ingress::sign_parity(&setup,&client,"chatgpt","fixture-root",None,Some(registry.digest()),&req,Operation::Submit).unwrap();
+   let validated=ingress.submit_parity(Some(&registry),&env).unwrap();assert_eq!(validated.request().fingerprint,admitted.fingerprint());assert!(ingress.admit_native_capability(&registry,&cap,&mut q).unwrap());
+   let proof=q.lookup(Protocol::Chatgpt,routes.doc_for(Protocol::Chatgpt),&validated.request().id).unwrap();assert!(proof.grant_id().starts_with("capability-"));d.prepare_local(&mut q,&proof,&scope,None).unwrap();
+   assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
+   let prep=d.preflight_native_capability(&mut q,&proof,&policy,&cap,&issuer).unwrap();let o=ProductionReviewedObservation::from_https(ingress.observe_any(Some(&registry),&proof).unwrap().unwrap());
+   let Claim::Granted(lease)=g.claim_background(&proof,"capability-fixture-worker",now().unwrap(),120).unwrap()else{panic!("claim")};
+   let ipc=ipc.clone();let pk=pk.clone();let peer_ref=&peer;
+   std::thread::scope(|threads|{
+    let receiver=threads.spawn(move||{let start=Instant::now();loop{for e in fs::read_dir(&ipc).unwrap().flatten(){let p=e.path();if !p.file_name().unwrap().to_str().unwrap().starts_with("request-"){continue}
+      let raw=fs::read(&p).unwrap();let Ok(grant)=serde_json::from_slice::<wire::SignedGrant>(&raw)else{continue};if grant.grant.request_id!=format!("auto-native-cap-{i}"){continue}
+      assert!(grant.verify(&pk));assert_eq!(grant.grant.action,expected);
+      let receipt=wire::Receipt::for_grant(&grant.grant,wire::Status::Completed,"OK",json!({"operation_verified":true})).unwrap();let signed=wire::SignedReceipt::sign(receipt,peer_ref).unwrap();
+      let out=ipc.join(format!("response-{}.json",wire::hash(&raw)));let tmp=ipc.join(".test-cap-response");let mut f=create_file(&tmp).unwrap();f.write_all(&serde_json::to_vec(&signed).unwrap()).unwrap();f.sync_all().unwrap();drop(f);fs::rename(tmp,out).unwrap();return;
+    }assert!(start.elapsed()<Duration::from_secs(5));std::thread::sleep(Duration::from_millis(20));}});
+    let receipt=d.dispatch_https_fixture(&mut q,&proof,&mut g,&lease,&o,prep).unwrap();receiver.join().unwrap();let rd=sha(&serde_json::to_vec(&receipt).unwrap());assert!(g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd,now().unwrap()).unwrap());assert_eq!(d.verified_publication(&proof,&mut q,&g).unwrap().receipt(),&receipt);
+    assert!(!g.consume_production_dispatch_permit(&lease,&proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));
+   });
+  }
+  let denied=CapabilityRequest{schema_version:1,id:"auto-native-cap-denied".into(),provider:"chatgpt".into(),root_alias:"fixture-root".into(),policy_sha256:cap.digest().into(),capability_id:"project-read".into(),issued_at:now().unwrap(),expires_at:now().unwrap()+120,action:CapabilityAction::NativeRead{relative:"unapproved/private.txt".into(),start_line:1,line_count:1}};
+  let req=json!({"id":denied.id,"action":"run_capability","capability_json":serde_json::to_string(&denied).unwrap(),"device_requirement":"background"});
+  let env=https_ingress::sign_parity(&setup,&client,"chatgpt","fixture-root",None,Some(registry.digest()),&req,Operation::Submit).unwrap();let _=ingress.submit_parity(Some(&registry),&env).unwrap();
+  assert!(!ingress.admit_native_capability(&registry,&cap,&mut q).unwrap());assert!(q.lookup(Protocol::Chatgpt,routes.doc_for(Protocol::Chatgpt),&denied.id).is_err());
+  assert_eq!(g.state(&denied.id).unwrap(),None);
+ }
  #[test]fn native_registered_selectors_signed_transport_and_gate(){
   use crate::{production_native_fs::{NativeFsIssuer,wire},https_ingress::{self,Operation}};
   use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
