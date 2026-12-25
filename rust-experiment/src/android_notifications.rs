@@ -15,6 +15,8 @@ const EXACT_HISTORY:usize=512;
 const CHANNEL_PATH:&str="/data/data/com.termux/files/usr/bin/termux-notification-channel";
 const EXEC_CHANNEL:&str="eclipse-bridge-execution";
 const EXEC_CHANNEL_NAME:&str="BridgeExecution";
+const EXEC_NOTIFICATION_SLOTS:usize=8;
+#[derive(Clone,Copy)]struct QueuedEvent{event:Event,key:Option<[u8;32]>}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event { Received, Completed, Failed, ExecutionStarted, ExecutionCompleted, ExecutionFailed }
@@ -68,19 +70,33 @@ impl NativeConfig {
 }
 
 trait Backend: Send + 'static {
-    fn show(&mut self, event: Event) -> Outcome;
+    fn show(&mut self, event: Event,key:Option<[u8;32]>) -> Outcome;
 }
 
-struct NativeBackend { config:NativeConfig, channel:Option<bool> }
-fn execution_notification_id(event:Event)->&'static str{
- if event==Event::ExecutionStarted{"eclipse-rust-bridge-execution-start"}else{"eclipse-rust-bridge-execution-end"}
+struct NativeBackend { config:NativeConfig, channel:Option<bool>,slots:ExecutionNotificationSlots }
+#[derive(Default)]
+struct ExecutionNotificationSlots{entries:VecDeque<([u8;32],usize,bool)>}
+impl ExecutionNotificationSlots{
+ fn slot(&mut self,key:[u8;32],event:Event)->Option<usize>{
+  let terminal=event!=Event::ExecutionStarted;
+  if let Some(i)=self.entries.iter().position(|(k,_,_)|*k==key){
+   let (_,slot,done)=self.entries.remove(i)?;
+   self.entries.push_back((key,slot,done||terminal));return Some(slot)
+  }
+  let first=key[0]as usize%EXEC_NOTIFICATION_SLOTS;
+  let slot=(0..EXEC_NOTIFICATION_SLOTS).map(|i|(first+i)%EXEC_NOTIFICATION_SLOTS)
+    .find(|v|!self.entries.iter().any(|(_,s,_)|s==v))
+    .or_else(||{let i=self.entries.iter().position(|(_,_,done)|*done)?;self.entries.remove(i).map(|(_,s,_)|s)})?;
+  self.entries.push_back((key,slot,terminal));Some(slot)
+ }
 }
-fn execution_notification_args(event:Event,channel:bool)->Vec<&'static str>{
- let mut a=vec!["--id",execution_notification_id(event),"-t","Bridge","-c",event.message(),"--priority","high"];
+fn execution_notification_id(slot:usize)->String{format!("eclipse-rust-bridge-execution-{slot}")}
+fn execution_notification_args<'a>(event:Event,id:&'a str,channel:bool)->Vec<&'a str>{
+ let mut a=vec!["--id",id,"-t","Bridge","-c",event.message(),"--priority","high"];
  if channel{a.extend(["--channel",EXEC_CHANNEL]);}a
 }
 impl Backend for NativeBackend {
-    fn show(&mut self, event: Event) -> Outcome {
+    fn show(&mut self, event: Event,key:Option<[u8;32]>) -> Outcome {
         let toast_args = ["-s", "-g", "top", event.message()];
         if event.lifecycle(){
             // Separate owner-adjustable execution channel; no wake-lock,
@@ -91,11 +107,17 @@ impl Backend for NativeBackend {
                     invoke(Some(Path::new(CHANNEL_PATH)),&[EXEC_CHANNEL,EXEC_CHANNEL_NAME])==HelperResult::Accepted);
             }
             let channel=self.channel==Some(true);
-            let args=execution_notification_args(event,channel);
-            let mut notification=invoke(self.config.notification.as_deref(),&args);
-            if channel&&notification!=HelperResult::Accepted{
-                self.channel=Some(false);
-                notification=invoke(self.config.notification.as_deref(),&execution_notification_args(event,false));
+            // Hash-derived bounded local slots, collision-resolved while active.
+            // The same job's start and finish update only its own slot. Eight
+            // replaceable IDs stay bounded even across process restarts.
+            let mut notification=HelperResult::Unavailable;
+            if let Some(slot)=key.and_then(|k|self.slots.slot(k,event)){
+                let id=execution_notification_id(slot);
+                notification=invoke(self.config.notification.as_deref(),&execution_notification_args(event,&id,channel));
+                if channel&&notification!=HelperResult::Accepted{
+                    self.channel=Some(false);
+                    notification=invoke(self.config.notification.as_deref(),&execution_notification_args(event,&id,false));
+                }
             }
             // Background Android notification is attempted first, because a
             // successful toast helper is not proof of visible display.
@@ -199,7 +221,7 @@ fn invoke_with_timeout(path: Option<&Path>, args: &[&str], timeout: Duration) ->
 }
 
 pub struct Notifier {
-    tx: Option<SyncSender<Event>>,
+    tx: Option<SyncSender<QueuedEvent>>,
     worker: Option<thread::JoinHandle<()>>,
     outcomes: Mutex<Receiver<Outcome>>,
     last: Mutex<[Option<Instant>; 6]>,
@@ -208,7 +230,7 @@ pub struct Notifier {
     stop: Arc<AtomicBool>,
 }
 impl Notifier {
-    pub fn native(config: NativeConfig) -> io::Result<Self> { Self::start(NativeBackend{config,channel:None}) }
+    pub fn native(config: NativeConfig) -> io::Result<Self> { Self::start(NativeBackend{config,channel:None,slots:ExecutionNotificationSlots::default()}) }
     fn start(mut backend: impl Backend) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let (result_tx, result_rx) = mpsc::sync_channel(QUEUE * 2);
@@ -216,9 +238,9 @@ impl Notifier {
         let worker_stop = Arc::clone(&stop);
         let missed=Arc::new(AtomicU64::new(0));let worker_missed=Arc::clone(&missed);
         let worker = thread::Builder::new().name("bridge-native-notify".into()).spawn(move || {
-            while let Ok(event) = rx.recv() {
+            while let Ok(QueuedEvent{event,key}) = rx.recv() {
                 if worker_stop.load(Ordering::Acquire) { break; }
-                let outcome = backend.show(event);
+                let outcome = backend.show(event,key);
                 if event.lifecycle()&&outcome.toast!=HelperResult::Accepted&&outcome.notification!=HelperResult::Accepted{worker_missed.fetch_add(1,Ordering::Relaxed);}
                 let _ = result_tx.try_send(outcome);
             }
@@ -234,7 +256,7 @@ impl Notifier {
         let entry = &mut last[event.index()];
         if entry.is_some_and(|x| now.saturating_duration_since(x) < THROTTLE) { return Submit::Throttled; }
         let Some(tx) = &self.tx else { return Submit::Unavailable; };
-        match tx.try_send(event) {
+        match tx.try_send(QueuedEvent{event,key:None}) {
             Ok(()) => { *entry = Some(now); Submit::Queued }
             Err(TrySendError::Full(_)) => Submit::Busy,
             Err(TrySendError::Disconnected(_)) => Submit::Unavailable,
@@ -253,7 +275,7 @@ impl Notifier {
                 if let Some(i)=entries.iter().position(|(_,state)|*state&2!=0){entries.remove(i);}else{return Submit::Busy}
             }
             let Some(tx)=&self.tx else{return Submit::Unavailable};
-            match tx.try_send(event){
+            match tx.try_send(QueuedEvent{event,key:Some(key)}){
                 Ok(())=>{if let Some(i)=entries.iter().position(|(k,_)|*k==key){entries[i].1|=bit;}else{entries.push_back((key,bit));}Submit::Queued}
                 Err(TrySendError::Full(_))=>Submit::Busy,Err(TrySendError::Disconnected(_))=>Submit::Unavailable
             }
@@ -317,7 +339,7 @@ mod tests {
     use super::*;
     struct Fake(Arc<Mutex<Vec<Event>>>);
     impl Backend for Fake {
-        fn show(&mut self, event: Event) -> Outcome {
+        fn show(&mut self, event: Event,_key:Option<[u8;32]>) -> Outcome {
             self.0.lock().unwrap().push(event);
             Outcome { event, toast: HelperResult::Failed, notification: HelperResult::Accepted }
         }
@@ -392,7 +414,7 @@ mod tests {
     fn helper_stall_does_not_block_submit() {
         struct Stalled(Arc<AtomicBool>);
         impl Backend for Stalled {
-            fn show(&mut self, event: Event) -> Outcome {
+            fn show(&mut self, event: Event,_key:Option<[u8;32]>) -> Outcome {
                 while !self.0.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(5)); }
                 Outcome { event, toast: HelperResult::TimedOut, notification: HelperResult::Unavailable }
             }
@@ -422,7 +444,7 @@ mod tests {
     fn drop_cancels_queued_work_and_joins_current() {
         struct Blocking(Arc<AtomicBool>, Arc<AtomicBool>, Arc<Mutex<Vec<Event>>>);
         impl Backend for Blocking {
-            fn show(&mut self, event: Event) -> Outcome {
+            fn show(&mut self, event: Event,_key:Option<[u8;32]>) -> Outcome {
                 self.2.lock().unwrap().push(event);
                 self.0.store(true, Ordering::Release);
                 while !self.1.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(1)); }
@@ -474,7 +496,7 @@ mod tests {
     fn exact_lifecycle_queue_saturation_reports_misses_without_blocking(){
         struct Stalled(Arc<AtomicBool>);
         impl Backend for Stalled{
-            fn show(&mut self,event:Event)->Outcome{while !self.0.load(Ordering::Acquire){thread::sleep(Duration::from_millis(1));}Outcome{event,toast:HelperResult::Accepted,notification:HelperResult::Accepted}}
+            fn show(&mut self,event:Event,_key:Option<[u8;32]>)->Outcome{while !self.0.load(Ordering::Acquire){thread::sleep(Duration::from_millis(1));}Outcome{event,toast:HelperResult::Accepted,notification:HelperResult::Accepted}}
         }
         let release=Arc::new(AtomicBool::new(false));let n=Notifier::start(Stalled(release.clone())).unwrap();
         let t=Instant::now();let mut missed=0;
@@ -484,11 +506,23 @@ mod tests {
     }
     #[test]
     fn lifecycle_native_arguments_separate_status_and_no_persistent_or_sensitive_data(){
-        let a=execution_notification_args(Event::ExecutionStarted,true);
-        let b=execution_notification_args(Event::ExecutionCompleted,true);
-        assert!(a.contains(&EXEC_CHANNEL)&&b.contains(&EXEC_CHANNEL));assert_ne!(a[1],b[1]);
+        let id=execution_notification_id(0);
+        let a=execution_notification_args(Event::ExecutionStarted,&id,true);
+        let b=execution_notification_args(Event::ExecutionCompleted,&id,true);
+        assert!(a.contains(&EXEC_CHANNEL)&&b.contains(&EXEC_CHANNEL));assert_eq!(a[1],b[1]);assert_ne!(a[5],b[5]);
         assert!(!a.contains(&"--ongoing")&&!a.contains(&"--sound")&&!a.contains(&"--action"));
-        assert!(!execution_notification_args(Event::ExecutionFailed,false).contains(&"--channel"));
+        assert!(!execution_notification_args(Event::ExecutionFailed,&id,false).contains(&"--channel"));
+    }
+    #[test]
+    fn notification_slots_are_distinct_for_overlapping_jobs_and_bounded(){
+        let mut slots=ExecutionNotificationSlots::default();let mut ids=Vec::new();
+        for i in 0..EXEC_NOTIFICATION_SLOTS{let mut key=[0u8;32];key[1]=i as u8;ids.push(slots.slot(key,Event::ExecutionStarted).unwrap());}
+        assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(),EXEC_NOTIFICATION_SLOTS);
+        assert!(slots.slot([255;32],Event::ExecutionStarted).is_none());
+        let mut key=[0u8;32];key[1]=3;
+        assert_eq!(slots.slot(key,Event::ExecutionCompleted),Some(ids[3]));
+        assert_eq!(slots.slot([255;32],Event::ExecutionStarted),Some(ids[3]));
+        assert_eq!(slots.entries.len(),EXEC_NOTIFICATION_SLOTS);
     }
     #[test]
     fn absent_helper_is_not_claimed_delivered() {
