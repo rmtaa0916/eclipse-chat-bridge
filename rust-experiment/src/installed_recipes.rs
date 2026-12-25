@@ -246,6 +246,30 @@ impl RegisteredRegistry{
   runner.verify_reviewed_tool_hash("git")?;
   Ok(checked)
  }
+
+ /// Existing registry rule plus the exact installed reviewed Git executable.
+ /// The caller must independently verify additive candidate registry scope.
+ pub(crate) fn https_generation_enrollment(&self,p:crate::protocol::Protocol,recipe_id:&str,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy,profile_parent:&Path)->Result<RegisteredRule>{
+  self.exact_live(routes,policy)?;
+  if !matches!(recipe_id,"registered-git-version"|"coldwatch-git-head"|"coldwatch-git-status"|"coldwatch-spatial-tracked-files"){return Err(Error::GrantMismatch)}
+  if recipe_id=="registered-git-version"{return self.https_git_enrollment(p,routes,policy,profile_parent)}
+  if p!=crate::protocol::Protocol::Chatgpt{return Err(Error::GrantMismatch)}
+  let rule=self.file.rules.iter().find(|r|r.protocol().ok()==Some(p)&&r.recipe_id==recipe_id).ok_or(Error::GrantMismatch)?;
+  let req=crate::protocol::extended::parse_review_transport_request(p,&serde_json::json!({"id":"auto-https-enrollment-check","action":"run_registered","recipe_id":rule.recipe_id,"recipe_digest":rule.recipe_digest,"device_requirement":"background"}).to_string()).map_err(|_|Error::InvalidRequest)?;
+  let checked=self.standing_scope(&req,routes,policy)?.ok_or(Error::GrantMismatch)?;
+  let recipe=checked.load_recipe()?;
+  let (argv,timeout):(&[&str],u64)=match recipe_id{
+   "coldwatch-git-head"=>(&["--no-optional-locks","--no-pager","rev-parse","--verify","HEAD"],5),
+   "coldwatch-git-status"=>(&["--no-optional-locks","--no-pager","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","status","--porcelain=v1","--untracked-files=no","--ignore-submodules=all"],10),
+   "coldwatch-spatial-tracked-files"=>(&["--no-optional-locks","--no-pager","ls-files","--","webapp/coldwatch/spatial"],5),
+   _=>return Err(Error::GrantMismatch)
+  };
+  if checked.root_alias!="coldwatch"||recipe.initial.tool!="git"||recipe.initial.cwd!="."||recipe.initial.timeout_seconds!=timeout||recipe.initial.argv.iter().map(String::as_str).ne(argv.iter().copied()){return Err(Error::GrantMismatch)}
+  let runner=ProfileRunner::open(&profile_parent.join("rust-runtime-chatgpt"),routes.doc_for(p),&checked.profile_digest)?;
+  runner.production_recipe_scope(policy,&checked.root_alias,&recipe.initial.request("https-enrollment-check")?)?;
+  runner.verify_reviewed_tool_hash("git")?;
+  Ok(checked)
+ }
  pub(crate) fn https_expiry(&self)->u64{self.file.expires_at}
  pub(crate) fn recipe_for_proof(&self,proof:&crate::production_review::BackgroundProof,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<OwnerRecipe>{
   let r=proof.request();
