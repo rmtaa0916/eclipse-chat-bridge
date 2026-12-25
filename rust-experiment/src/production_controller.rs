@@ -1000,11 +1000,23 @@ impl GenerationReviewSelection{
   let(retention,ids)=q.retained_identity_set().map_err(|_|Error::Hold)?;
   let(inbox_digest,inbox_ids)=active.retained_generation_inventory().map_err(|_|Error::Receipt)?;
   let gate=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),&self.routes).map_err(|_|Error::History)?;
+  let mut archive=std::collections::BTreeMap::new();
+  if let Some(chain)=&self.chain{for p in chain.retained_proofs(&self.routes)?{if archive.insert(p.request().id.clone(),p).is_some(){return Err(Error::Hold)}}}
   let mut states=std::collections::BTreeMap::new();
   for id in gate.generation_receipt_ids().map_err(|_|Error::History)?{
    let state=gate.state(&id).map_err(|_|Error::History)?.ok_or(Error::History)?;
    if !matches!(state.as_str(),"COMPLETED"|"FAILED"|"ABANDONED_HOLD"){return Err(Error::Hold)}
-   states.insert(id,state);
+   let mut found=archive.remove(&id);
+   for p in [Protocol::Chatgpt,Protocol::Gemini]{
+    let doc=self.routes.doc_for(p);
+    let proof=if ids.request_ids.contains(&id){q.lookup_any(p,doc,&id).map_err(|_|Error::Approval)?}
+     else if self.chain.is_none(){self.retained_proof(p,doc,&id)?}else{None};
+    if let Some(proof)=proof{if found.replace(proof).is_some(){return Err(Error::Hold)}}
+   }
+   let proof=found.ok_or(Error::Hold)?;
+   let terminal=gate.terminal_digest(proof.doc_id(),proof.request()).map_err(|_|Error::Receipt)?;
+   let receipt=if state=="ABANDONED_HOLD"{if terminal.is_some(){return Err(Error::Hold)}None}else{Some(terminal.ok_or(Error::Receipt)?.receipt_digest)};
+   states.insert(id,serde_json::json!({"state":state,"proof_digest":proof.proof_digest(),"receipt_digest":receipt}));
   }
   let snapshot=serde_json::json!({"schema_version":1,"manifest_sha256":generation_manifest_digest(&self.manifest)?,
    "history_sha256":history.sha256,"route_digest":self.routes.route_digest(),"root_policy_digest":self.new_policy.digest(),
