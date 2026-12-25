@@ -23,3 +23,14 @@ jobs:
           /tmp/https-registered-only-test --test-threads=1
           rustc --edition=2024 -O rust-experiment/tools/https_registered_only_upgrade.rs -o /tmp/https-registered-only-upgrade
           sha256sum rust-experiment/tools/https_registered_only_upgrade.rs
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Compile exact restricted owner setup and transport executable
+        working-directory: rust-experiment
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo check --locked --bin https_owner_setup --bin https_ingress_server --bin tunnel_discovery_stage
