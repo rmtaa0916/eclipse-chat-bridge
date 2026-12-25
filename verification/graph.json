@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "2326ac29c51b4f46c163478179a85de80ef35155",
-    "incremental_method": "Stable-ID append, exact CI/source comparison and actual owner-local metadata evidence; no claim of live activation or generated scan."
+    "incremental_from": "2ef681023a05e751ad307b2e9b413465e8acb316",
+    "incremental_method": "Stable-ID append of actual device preflight refusal, source-derived SQLite cursor race and deterministic native test evidence; no generated scan or live activation claim."
   },
   "nodes": [
     {
@@ -1224,6 +1224,34 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51740764742",
       "result": "Exact guarded helper c03dbb4c65c1ac6f77e5c0a198a687849bd41e3b SHA256 0686fff392912bbad7cb0189091d1c99c02ae435ca9a5623e75bd20ccf0e7932, 9/9 helper tests each ARM64/x86 and optimized compilation passed. Retains prior exact authenticated registry/autostart/renewal markers and artifacts, receipt history, genuine interlock, actual tablet gates, local exact abandonment confirmation and strict drain, atomic launcher cutover. No new scope; no replay. Owner received command; actual owner-local recovery, installation and live post-deployment receipt not yet verified."
+    },
+    {
+      "id": "evidence:registered-renewal-admission-tablet-regression",
+      "type": "evidence",
+      "result": "Actual owner-local combined installer preflight stopped on synthetic registered encrypted admission: accepted exact proposal, live pending hint, expected granted but observed no_eligible_proposal (3.10s). Existing production launcher unchanged. This confirms a device test failure, not a real job retry or terminal execution. Failure timing does not prove expiry; no grant, transport or TTL expansion made."
+    },
+    {
+      "id": "component:registered-renewal-admission-cursor-isolation",
+      "type": "component",
+      "risk": "critical",
+      "paths": [
+        "rust-experiment/src/https_ingress.rs",
+        "rust-experiment/src/production_controller.rs",
+        "rust-experiment/src/production_dispatch.rs"
+      ],
+      "result": "Identified concrete renewable transport locking race: inbox uses SQLite DELETE journal mode; pending scan retained a read cursor while per-proposal authentication could write the signed renewal clock floor on a second boundary. This self-blocks commit, previously silently counted as refused. Same-second fast path explains intermittent behavior; exact tablet failure's busy category was not recorded before patch and is inferred from source/race. Fix bounded metadata snapshot then short per-envelope exact read; close read cursors prior to authentication, revalidate exact identity/expiry and durable live presence; retain all auth/receipt/TTL/scope. Typed safe private counters distinguish auth busy/scope/expiry/signature/other, standing refusal and post-scan expiry."
+    },
+    {
+      "id": "evidence:registered-renewal-admission-clock-regression-ci",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51742560879",
+      "result": "Exact core ebb88c0f927d2b6d195eb16362fc5eec6c8d6a0d passed 32 focused executed tests each native ARM64/x86 (zero-match standalone filter not counted), deterministic real second boundary verified signed clock floor advances and encrypted registered proposal admits, exact receipt and negative actions, ingress renewal, worker polling, safe hold continuity and dashboard integration; key binaries compiled. Inherited unrelated old combined workflow YAML configuration failure did not run tests; current focused gate green. No actual repaired tablet result yet."
+    },
+    {
+      "id": "evidence:registered-renewal-admission-corrected-installer",
+      "type": "evidence",
+      "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51742618956",
+      "result": "Exact repinned helper 873657e0b1f60e130c4bb69ed9696f89fc35a3f5 SHA256 d2ee3d27a011b22e6dfa4eba4b327bbec40f715d404286a1822c3a01de7eabcf, both native ARM64/x86 9/9 tests and optimized compile; unchanged current owner guards, exact prior launcher, actual device preflight and local hold classification/drain before switch. No live installation, replay or terminal receipt verified."
     }
   ],
   "edges": [
@@ -2485,6 +2513,56 @@
     {
       "source": "evidence:registered-continuity-dashboard-guarded-installer",
       "target": "component:bridge-managed-registered-transport",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-tablet-regression",
+      "target": "component:registered-renewal-admission-cursor-isolation",
+      "type": "motivates"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-tablet-regression",
+      "target": "evidence:registered-continuity-dashboard-guarded-installer",
+      "type": "refines"
+    },
+    {
+      "source": "component:registered-renewal-admission-cursor-isolation",
+      "target": "component:https-transport-renewal",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-renewal-admission-cursor-isolation",
+      "target": "component:registered-direct-admission-freshness",
+      "type": "affects"
+    },
+    {
+      "source": "component:registered-renewal-admission-cursor-isolation",
+      "target": "component:authorization",
+      "type": "requires"
+    },
+    {
+      "source": "component:registered-renewal-admission-cursor-isolation",
+      "target": "component:worker",
+      "type": "affects"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-clock-regression-ci",
+      "target": "component:registered-renewal-admission-cursor-isolation",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-clock-regression-ci",
+      "target": "component:registered-safe-hold-continuity",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-corrected-installer",
+      "target": "evidence:registered-renewal-admission-clock-regression-ci",
+      "type": "requires"
+    },
+    {
+      "source": "evidence:registered-renewal-admission-corrected-installer",
+      "target": "component:registered-owner-reviewed-abandonment",
       "type": "supports"
     }
   ]
