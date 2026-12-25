@@ -598,6 +598,11 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51704384368",
       "result": "Installer b831e5a0d2c65a271e4c8e19103f008f7978c6d5, source SHA-256 ab7ebcde4b2dbe2d62bbdc8be6fce4945bc068c65740c7b436f4d5132201011a. 5/5 owner700 identity, symlink, mutation, exact launcher and mode tests each on x86-64 and ARM64. No activation or migration performed in CI."
+    },
+    {
+      "id": "evidence:bridge-adaptive-poll-live-smoke-20261225",
+      "type": "evidence",
+      "result": "2026-12-25 approximately 09:55–09:56 Manila. Owner reported completed activation of exact 951a1a48c release; installed binary path not independently read back. Two fresh unique owner-enrolled Git --version requests sent over the actual Docs routes, both successful exact registered receipts with exit 0. ChatGPT: ack-to-first-observed-receipt 9.216s (last absent 7.522s), pre-read 1.393s, CAS request write 0.715s, total measured 11.324s, dispatch 186ms; same prior single run upper observation 18.915s, observed reduction 51.3%. Gemini solo: 7.824s (last absent 5.254s), pre-read 0.563s, write 0.879s, total 9.266s, action 7ms. Receipt visibility is polling-bounded, not exact publication timing; only one new run per provider, not a median/SLA. No new approvals or known duplicate execution; no live battery/quota or internal stage journal measurements."
     }
   ],
   "edges": [
@@ -1148,6 +1153,16 @@
     },
     {
       "source": "evidence:bridge-adaptive-poll-release-ci",
+      "target": "evidence:bridge-adaptive-poll-design",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:bridge-adaptive-poll-live-smoke-20261225",
+      "target": "component:registered-production-worker",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:bridge-adaptive-poll-live-smoke-20261225",
       "target": "evidence:bridge-adaptive-poll-design",
       "type": "supports"
     }
