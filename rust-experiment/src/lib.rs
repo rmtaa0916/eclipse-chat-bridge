@@ -140,3 +140,11 @@ pub mod installed_tasks;
 pub mod installed_recipes;
 
 pub mod worker_poll;
+
+pub mod tunnel_discovery;
+#[cfg(target_os="linux")]
+pub mod tunnel_discovery_docs;
+#[cfg(target_os="linux")]
+pub mod tunnel_discovery_state;
+#[cfg(target_os="linux")]
+pub mod tunnel_supervisor;
