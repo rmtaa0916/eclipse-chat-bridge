@@ -295,11 +295,19 @@ impl Ingress{
  /// via their distinct recipe digest. Existing registered rules unchanged.
  /// No approval marker, inbox, key or active launcher is changed here.
  pub fn preview_native_selector_scope(&self,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profile_parent:&Path,issuer:&crate::production_native_fs::NativeFsIssuer)->R<serde_json::Value>{
+  self.preview_native_selector_scope_at(prior,candidate,profile_parent,issuer,now()?)
+ }
+ fn preview_native_selector_scope_at(&self,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profile_parent:&Path,issuer:&crate::production_native_fs::NativeFsIssuer,n:u64)->R<serde_json::Value>{
+  if n>now()?||now()?.saturating_sub(n)>600{return Err(Error::Expired)}
   let ids=prior.verify_additive_native_selectors(candidate,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
   let(old,old_digest)=self.parity_anchor()?;let previous=old.registered_only.as_ref().ok_or(Error::Scope)?;
   if previous.registry_digest!=prior.digest()||old.rules.iter().any(|r|r.actions!=["run_registered"]){return Err(Error::Scope)}
   let renewal=self.transport_renewal_status()?;
-  if renewal["opt_in"].as_bool()==Some(false){if old.expires_at<=now()?{return Err(Error::Expired)}}else if renewal["enabled"].as_bool()!=Some(true)||renewal["revoked"].as_bool()!=Some(false){return Err(Error::Scope)}
+  let (lease,horizon)=if renewal["opt_in"].as_bool()==Some(false){(old.expires_at,0)}else{
+   if renewal["enabled"].as_bool()!=Some(true)||renewal["revoked"].as_bool()!=Some(false)||renewal["transport_scope_digest"].as_str()!=Some(old_digest.as_str()){return Err(Error::Scope)}
+   (renewal["lease_expires_at"].as_u64().ok_or(Error::Scope)?,renewal["standing_expires_at"].as_u64().ok_or(Error::Scope)?)
+  };
+  let authority_expiry=issuer.enrollment_expiry().map_err(|_|Error::Scope)?.min(candidate.https_expiry());
   let mut rules=old.rules.clone();let mut bindings=previous.recipes.clone();
   for id in ids{
    let exact=candidate.native_transport_enrollment(&id,&self.routes,&self.policy,profile_parent,issuer).map_err(|_|Error::Scope)?;
@@ -307,10 +315,33 @@ impl Ingress{
    if old_rule.actions!=["run_registered"]{return Err(Error::Scope)}
    bindings.push(RegisteredBinding{provider:exact.provider,root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest,recipe_id:Some(id)});
   }
-  let n=now()?;let expires=old.expires_at.min(candidate.https_expiry());if expires<=n{return Err(Error::Expired)}
+  let expires=lease.min(authority_expiry);if expires<=now()?||expires<=n{return Err(Error::Expired)}
   let owner=ParityPolicy{schema_version:2,route_digest:old.route_digest,root_policy_digest:old.root_policy_digest,issued_at:n,expires_at:expires,rules:std::mem::take(&mut rules),registered_only:Some(RegisteredOnly{registry_digest:candidate.digest().into(),recipes:bindings})};
   let bytes=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;
-  Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&bytes),"prior_scope_digest":old_digest,"server_public_key":public_key(&self.server_key()?),"candidate_only":true}))
+  Ok(serde_json::json!({"scope":owner,"transport_scope_digest":sha(&bytes),"prior_scope_digest":old_digest,"server_public_key":public_key(&self.server_key()?),"candidate_only":true,"renewal_horizon":horizon.min(authority_expiry)}))
+ }
+ /// Native successor staging only. Existing signed owner transaction must
+ /// bind exact chain digest and transport preview; no activation by this API.
+ pub fn materialize_native_selector_generation(&self,new_root:&Path,prior:&RegisteredRegistry,candidate:&RegisteredRegistry,profile_parent:&Path,issuer:&crate::production_native_fs::NativeFsIssuer,routes_path:&Path,roots_path:&Path,manifest_sha:&str,chain_sha:&str,preview:&serde_json::Value,review:&serde_json::Value,approval:&serde_json::Value)->R<serde_json::Value>{
+  if new_root==self.root||new_root.exists()||new_root.parent()!=self.root.parent()||!new_root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-")){return Err(Error::Scope)}
+  decode::<32>(chain_sha)?;decode::<32>(manifest_sha)?;
+  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
+  if self.preview_native_selector_scope_at(prior,candidate,profile_parent,issuer,owner.issued_at)?!=*preview{return Err(Error::Conflict)}
+  let pin=public_key(&self.server_key()?);verify_generation_owner_review(approval,&pin,now()?,true)?;
+  if approval["body"]["review_sha256"]!=sha(&serde_json::to_vec(review).map_err(|_|Error::Malformed)?)||
+     approval["body"]["generation_manifest_sha256"]!=manifest_sha||
+     approval["body"]["prior_scope_digest"]!=preview["prior_scope_digest"]||approval["body"]["new_scope_digest"]!=preview["transport_scope_digest"]||
+     review["archive_chain_sha256"]!=chain_sha||review["native_scope_preview"]!=*preview{return Err(Error::Authentication)}
+  let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:candidate.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
+  let pkcs8=crate::runtime_profile::read_owner_recipe(&self.root.join("server-key.pk8")).map_err(|_|Error::Scope)?;
+  Self::init_with_key(new_root,&self.routes,&self.policy,&disabled,&pkcs8)?;
+  write_private(&new_root.join("owner-v2.json"),&serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?)?;
+  let active=Self::open(new_root,&self.routes,&self.policy)?;
+  let mut setup=active.registered_only_public_setup()?;let horizon=preview["renewal_horizon"].as_u64().ok_or(Error::Malformed)?;
+  if horizon>now()?{let renewal=renewal::install_generation_renewal(&active,routes_path,roots_path,horizon)?;setup["transport_renewal"]=renewal["transport_renewal"].clone();}
+  let body=serde_json::json!({"schema_version":1,"prior_scope_digest":preview["prior_scope_digest"],"new_scope_digest":setup["transport_scope_digest"],"generation_manifest_sha":manifest_sha,"server_public_key":setup["server_public_key"]});
+  let raw=serde_json::to_string(&body).map_err(|_|Error::Malformed)?;let sig=hex(active.server_key()?.sign(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{raw}\n").as_bytes()).as_ref());
+  setup["generation_rebind"]=serde_json::json!({"body":body,"signature":sig});write_private(&new_root.join("generation-public-setup.json"),&serde_json::to_vec(&setup).map_err(|_|Error::Malformed)?)?;File::open(new_root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(setup)
  }
  /// Preview only: verify the precise additive local registry and retain all
  /// already-bound client pins; no new server/client key or approval created.
