@@ -541,6 +541,16 @@
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/blob/89f881ccb8f474a963750a889f9ff47573cfbb49/rust-experiment/src/bin/production_bridge.rs#L102-L127",
       "result": "Legacy watch.run_script poll sleeps 250ms; legacy watcher intake defaults 5s minimum 3s, actual prior setting unverified. Rust standing registered intake min 10s, one grant per intake, rotates providers; 5s regular controller wait. Architecture/latency dominates live timing; no Python production-network claim."
+    },
+    {
+      "id": "evidence:registered-live-paired-benchmark",
+      "type": "evidence",
+      "result": "Actual tablet live 5 paired Git-version rounds, 10/10 completed. Docs ack-to-observed median ChatGPT 24.566s vs Gemini 10.787s; both same Rust engine, Gemini always first, one-grant 10s intake/round robin. Observation intervals not exact completion; no live Python comparison."
+    },
+    {
+      "id": "evidence:registered-pre-permit-hold",
+      "type": "evidence",
+      "result": "Solo trial ChatGPT 18.346s; Gemini no receipt in 45.836s. Exact local diagnostic: global UNCERTAIN_HOLD, no dispatch permit, dispatcher/profile APPROVED and no receipt/publication; CLAIMED 6s after queued. Strong timing hypothesis 5s prep freshness expires before remote observation; exact error unrecorded. No execution/replay; new V1 read-only receipt confirmed service recovery."
     }
   ],
   "edges": [
@@ -1037,6 +1047,16 @@
     {
       "source": "evidence:bridge-polling-source",
       "target": "check:rust-python-matched-benchmark",
+      "type": "refines"
+    },
+    {
+      "source": "evidence:registered-live-paired-benchmark",
+      "target": "evidence:bridge-polling-source",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:registered-pre-permit-hold",
+      "target": "component:registered-production-worker",
       "type": "refines"
     }
   ]
