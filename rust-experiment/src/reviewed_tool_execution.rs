@@ -32,7 +32,7 @@ impl PreflightKind{pub(crate) fn command(self)->(&'static str,Vec<String>){let a
 /// distinct unavailable route here. Additional write/build/deploy witnesses
 /// require implementation before their categories can be admitted.
 pub(crate) fn supports(admission:&CapabilityAdmission)->bool{let Some(p)=admission.tool_plan()else{return false};if !p.checks.contains(&RequiredCheck::TrustedUserLevelBoundary)||p.checks.contains(&RequiredCheck::ExecutionIsolation){return false}
- let CapabilityAction::ReviewedTool{operation}=&admission.request().action else{return false};
+ let CapabilityAction::ReviewedTool{operation}=&admission.request().action else{return matches!(admission.request().action,CapabilityAction::TrustedRustArtifact{..})&&p.category==crate::capability_tool_adapters::ToolCategory::TrustedRustArtifact};
  matches!(operation,ToolOperation::GitHead{}|ToolOperation::GitStatus{}|ToolOperation::GitLog{..}|ToolOperation::GitDiffStat{..}|ToolOperation::GitStage{..}|ToolOperation::GitCommit{..}|ToolOperation::GitFetch{}|ToolOperation::ClaspStatus{}|ToolOperation::ClaspDeployments{})}
 struct LocalReady{request:ToolRequest,plan_digest:String,binding:String,scope:String,cwd:File,env:BTreeMap<String,String>,config_sha:String,credentials:Option<(OwnerCredentialScope,CredentialInvocation)>,post_commit:Option<(String,String)>,prepared_at:Instant}
 fn ready(admission:&CapabilityAdmission,runner:&ProfileRunner,policy:&RootPolicy)->R<LocalReady>{
@@ -56,6 +56,8 @@ fn verify_checks(admission:&CapabilityAdmission,plan:&ToolPlan,runner:&ProfileRu
  RequiredCheck::SafeGitStagePaths{paths}=>safe_stage(cwd,paths)?,
  RequiredCheck::ExactIndexTree{oid:want}=>{let g=open_child(cwd,".git",true)?;let index=read_file(&g,"index",16*1024*1024)?;if crate::trusted_git_index::exact_index_tree(&index).map_err(|_|Error::Root)?!=*want{return Err(Error::Conflict)}},
  RequiredCheck::ApprovedGitHttpsDestination{..}=>{let(_,inv)=credentials.ok_or(Error::Approval)?;let account=inv.account_check().ok_or(Error::Approval)?;if initial{let who=runner.reviewed_tool_preflight(cwd,PreflightKind::GitHubAccount,env).map_err(|_|Error::Profile)?;if !account.matches_login(&who){return Err(Error::Approval)}}},
+ RequiredCheck::TrustedRustArtifactIdentity{artifact_path,artifact_sha256,source_sha256}=>{runner.verify_trusted_rust_artifact(&plan.tool,artifact_path,artifact_sha256).map_err(|_|Error::Profile)?;config=sha(format!("{artifact_sha256}\n{source_sha256}").as_bytes());},
+ RequiredCheck::SafeArtifactPaths{paths}=>safe_stage(cwd,paths)?,
  RequiredCheck::ClaspLocalScriptBinding{script_id,dialect}=>{if credentials.is_none(){return Err(Error::Approval)}config=clasp_binding(cwd,script_id)?;if initial{let v=runner.reviewed_tool_preflight(cwd,PreflightKind::ClaspVersion,&BTreeMap::new()).map_err(|_|Error::Profile)?;let major=v.trim_start_matches('v').split('.').next().unwrap_or("");if major!=match dialect{crate::capability_tool_adapters::ClaspDialect::V2=>"2",crate::capability_tool_adapters::ClaspDialect::V3=>"3"}{return Err(Error::Profile)}}},
  _=>return Err(Error::Unsupported)
  }}

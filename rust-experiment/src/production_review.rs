@@ -150,7 +150,7 @@ fn inspect_request_mode(r:&ExtendedRequest,root:&RootIdentity,profile:Option<&st
    let c=crate::owner_capabilities::CapabilityRequest::parse(capability_json.as_bytes()).map_err(|_|Error::InvalidRequest)?;
    if c.root_alias!=root.alias||profile.is_some()||c.id!=r.id||c.fingerprint().map_err(|_|Error::InvalidRequest)?!=r.fingerprint{return Err(Error::Unsupported)}
    use crate::owner_capabilities::CapabilityAction;
-   let relative=match &c.action{CapabilityAction::NativeRead{relative,..}|CapabilityAction::NativeList{relative}|CapabilityAction::NativeCreateNew{relative,..}=>relative,CapabilityAction::ReviewedTool{..}=>return Ok(Some(String::new())),_=>return Err(Error::Unsupported)};
+   let relative=match &c.action{CapabilityAction::NativeRead{relative,..}|CapabilityAction::NativeList{relative}|CapabilityAction::NativeCreateNew{relative,..}=>relative,CapabilityAction::ReviewedTool{..}|CapabilityAction::TrustedRustArtifact{..}=>return Ok(Some(String::new())),_=>return Err(Error::Unsupported)};
    if relative.is_empty(){if !matches!(c.action,CapabilityAction::NativeList{..}){return Err(Error::Root)}Some(String::new())}
    else if relative.starts_with('/'){return Err(Error::Root)}else{Some(root.relative_target(relative)?.to_str().ok_or(Error::Root)?.into())}
   },

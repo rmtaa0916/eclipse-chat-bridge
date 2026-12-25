@@ -24,6 +24,14 @@ fn relative(p:&str,empty:bool)->bool{
 fn prefix_matches(path:&str,prefix:&str)->bool{prefix.is_empty()||path==prefix||path.strip_prefix(prefix).is_some_and(|tail|tail.starts_with('/'))}
 fn prefixes_valid(v:&[String],allow_empty:bool)->bool{!v.is_empty()&&v.len()<=16&&v.iter().all(|p|relative(p,allow_empty))&&v.iter().collect::<BTreeSet<_>>().len()==v.len()}
 fn allowed_suffix(path:&str,exts:&[String])->bool{Path::new(path).extension().and_then(|s|s.to_str()).is_some_and(|s|exts.iter().any(|e|e==s))}
+fn reviewed_rust_source_sha(path:&Path)->R<String>{
+ let a=fs::symlink_metadata(path).map_err(|_|Error::Storage)?;if path.canonicalize().map_err(|_|Error::Scope)?!=path||!a.is_file()||a.uid()!=unsafe{libc::geteuid()}||a.nlink()!=1||a.mode()&0o7022!=0||a.len()==0||a.len()>2*1024*1024{return Err(Error::Scope)}
+ let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(path).map_err(|_|Error::Storage)?;
+ let stamp=|m:&fs::Metadata|(m.dev(),m.ino(),m.len(),m.uid(),m.nlink(),m.mode(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+ if stamp(&a)!=stamp(&f.metadata().map_err(|_|Error::Storage)?){return Err(Error::Scope)}
+ let mut b=vec![];(&f).take(2*1024*1024+1).read_to_end(&mut b).map_err(|_|Error::Storage)?;
+ if b.len()as u64!=a.len()||stamp(&a)!=stamp(&f.metadata().map_err(|_|Error::Storage)?)||stamp(&a)!=stamp(&fs::symlink_metadata(path).map_err(|_|Error::Storage)?){return Err(Error::Scope)}Ok(sha(&b))
+}
 fn local_private_bytes(path:&Path,limit:usize)->R<Vec<u8>>{
  let a=fs::symlink_metadata(path).map_err(|_|Error::Storage)?;
  if !path.is_absolute()||path.canonicalize().map_err(|_|Error::Scope)?!=path||!a.is_file()||a.mode()&0o777!=0o600||a.uid()!=unsafe{libc::geteuid()}||a.nlink()!=1||a.len()>limit as u64{return Err(Error::Scope)}
@@ -63,6 +71,7 @@ pub enum CapabilityClass{
  ReviewedBuild{profile_digest:String,checkpoint_file:PathBuf,checkpoint_sha256:String,guard_artifact_sha256:String,tasks:BTreeSet<ReviewedTask>,timeout_seconds:u64,max_output_bytes:u64},
  TrustedArtifact{profile_digest:String,artifact:String,artifact_sha256:String,cwd_prefixes:Vec<String>,arguments:Vec<ArgumentBound>,timeout_seconds:u64,max_output_bytes:u64},
  ReviewedTool{scope:crate::capability_tool_adapters::ToolScope,credentials:crate::provider_credential_scope::CredentialRefs},
+ TrustedRustArtifact{execution_boundary:crate::capability_tool_adapters::ExecutionBoundary,profile_digest:String,artifact:String,artifact_path:PathBuf,artifact_sha256:String,source_file:PathBuf,source_sha256:String,cwd_prefixes:Vec<String>,arguments:Vec<ArgumentBound>,timeout_seconds:u64},
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +91,7 @@ pub enum CapabilityAction{
  ReviewedBuild{task:ReviewedTask,timeout_seconds:u64},
  TrustedArtifact{relative_cwd:String,argv:Vec<String>,timeout_seconds:u64},
  ReviewedTool{operation:crate::capability_tool_adapters::ToolOperation},
+ TrustedRustArtifact{relative_cwd:String,argv:Vec<String>,timeout_seconds:u64},
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +113,7 @@ impl CapabilityClass{
    Self::ReviewedBuild{profile_digest,checkpoint_file,checkpoint_sha256,guard_artifact_sha256,tasks,timeout_seconds,max_output_bytes}=>profiles.contains(profile_digest)&&hex(profile_digest)&&checkpoint_file.is_absolute()&&hex(checkpoint_sha256)&&hex(guard_artifact_sha256)&&!tasks.is_empty()&&(1..=60).contains(timeout_seconds)&&(1..=24000).contains(max_output_bytes),
    Self::TrustedArtifact{profile_digest,artifact,artifact_sha256,cwd_prefixes,arguments,timeout_seconds,max_output_bytes}=>profiles.contains(profile_digest)&&hex(profile_digest)&&valid_name(artifact)&&hex(artifact_sha256)&&prefixes_valid(cwd_prefixes,true)&&arguments.len()<=16&&arguments.iter().all(ArgumentBound::valid)&&(1..=60).contains(timeout_seconds)&&(1..=24000).contains(max_output_bytes),
    Self::ReviewedTool{scope,credentials}=>profiles.contains(&scope.profile_digest)&&scope.validate().is_ok()&&credentials.valid_for(scope),
+   Self::TrustedRustArtifact{execution_boundary,profile_digest,artifact,artifact_path,artifact_sha256,source_file,source_sha256,cwd_prefixes,arguments,timeout_seconds}=>*execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel&&profiles.contains(profile_digest)&&hex(profile_digest)&&valid_name(artifact)&&artifact.starts_with("trusted-rust-")&&artifact_path.is_absolute()&&source_file.is_absolute()&&source_file.extension().and_then(|x|x.to_str())==Some("rs")&&hex(artifact_sha256)&&hex(source_sha256)&&prefixes_valid(cwd_prefixes,true)&&arguments.len()<=16&&arguments.iter().all(ArgumentBound::valid)&&(1..=60).contains(timeout_seconds),
   }
  }
  fn accepts(&self,action:&CapabilityAction)->bool{match(self,action){
@@ -112,6 +123,7 @@ impl CapabilityClass{
   (Self::ReviewedBuild{tasks,timeout_seconds,..},CapabilityAction::ReviewedBuild{task,timeout_seconds:t})=>tasks.contains(task)&&(1..=*timeout_seconds).contains(t),
   (Self::TrustedArtifact{cwd_prefixes,arguments,timeout_seconds,..},CapabilityAction::TrustedArtifact{relative_cwd,argv,timeout_seconds:t})=>relative(relative_cwd,true)&&cwd_prefixes.iter().any(|x|prefix_matches(relative_cwd,x))&&(1..=*timeout_seconds).contains(t)&&argv.len()==arguments.len()&&argv.iter().zip(arguments).all(|(arg,b)|arg.len()<=1024&&b.accepts(arg)),
   (Self::ReviewedTool{..},CapabilityAction::ReviewedTool{..})=>true,
+  (Self::TrustedRustArtifact{cwd_prefixes,arguments,timeout_seconds,..},CapabilityAction::TrustedRustArtifact{relative_cwd,argv,timeout_seconds:t})=>relative(relative_cwd,true)&&cwd_prefixes.iter().any(|x|prefix_matches(relative_cwd,x))&&(1..=*timeout_seconds).contains(t)&&argv.len()==arguments.len()&&argv.iter().zip(arguments).all(|(arg,b)|arg.len()<=1024&&b.accepts(arg)),
   _=>false
  }}
 }
@@ -155,7 +167,7 @@ impl CapabilityPolicy{
   if plan.schema_version!=1||!(1..=168).contains(&plan.duration_hours){return Err(Error::Invalid)}
   let n=now()?;let p=Policy{schema_version:1,route_digest:routes.route_digest().into(),root_policy_digest:roots.digest().into(),issued_at:n,expires_at:n+plan.duration_hours*3600,rules:plan.rules};
   Self::validate(&p,routes,roots,n)?;
-  for r in &p.rules{if let CapabilityClass::ReviewedTool{scope,credentials}=&r.class{if scope.execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel{println!("Trusted project/tool execution runs with the device user's access; it is not a filesystem sandbox.");}for label in credentials.review_for(scope,n).map_err(|_|Error::Scope)?{println!("Reviewed provider: {label}");}}}
+  for r in &p.rules{if let CapabilityClass::TrustedRustArtifact{source_file,source_sha256,..}=&r.class{if reviewed_rust_source_sha(source_file)?!=*source_sha256{return Err(Error::Scope)}println!("Trusted reviewed Rust artifact runs with the device user's access; not a filesystem sandbox.");}if let CapabilityClass::ReviewedTool{scope,credentials}=&r.class{if scope.execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel{println!("Trusted project/tool execution runs with the device user's access; it is not a filesystem sandbox.");}for label in credentials.review_for(scope,n).map_err(|_|Error::Scope)?{println!("Reviewed provider: {label}");}}}
   let raw=serde_json::to_vec(&p).map_err(|_|Error::Invalid)?;let digest=sha(&raw);if raw.len()>MAX_POLICY{return Err(Error::Invalid)}
   let parent=destination.parent().ok_or(Error::Scope)?;let m=fs::symlink_metadata(parent).map_err(|_|Error::Scope)?;
   if !destination.is_absolute()||!parent.is_dir()||parent.canonicalize().map_err(|_|Error::Scope)?!=parent||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700{return Err(Error::Scope)}
@@ -190,7 +202,7 @@ impl CapabilityPolicy{
  }
  pub(crate) fn reviewed_tool_bindings(&self,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<Vec<(String,String,String)>>{
   self.check_revoked()?;if sha(&local_private_bytes(&self.path,MAX_POLICY).map_err(|_|Error::Revoked)?)!=self.digest{return Err(Error::Revoked)}Self::validate(&self.policy,routes,roots,now()?)?;
-  Ok(self.policy.rules.iter().filter(|r|matches!(&r.class,CapabilityClass::ReviewedTool{scope,..}if scope.execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel)).map(|r|(r.provider.clone(),r.root_alias.clone(),r.capability_id.clone())).collect())
+  Ok(self.policy.rules.iter().filter(|r|matches!(&r.class,CapabilityClass::ReviewedTool{scope,..}if scope.execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel)||matches!(&r.class,CapabilityClass::TrustedRustArtifact{execution_boundary,..}if *execution_boundary==crate::capability_tool_adapters::ExecutionBoundary::TrustedUserLevel)).map(|r|(r.provider.clone(),r.root_alias.clone(),r.capability_id.clone())).collect())
  }
  pub(crate) fn authorize_native_extended(&self,r:&crate::protocol::extended::ExtendedRequest,routes:&LocalReviewRoutes,roots:&RootPolicy)->R<CapabilityAdmission>{
   let crate::protocol::extended::ExtendedAction::RunCapability{capability_json}=&r.action else{return Err(Error::Scope)};
@@ -219,7 +231,14 @@ impl CapabilityPolicy{
   // A build references exact reviewed bytes; existing checkpoint guard must
   // independently validate the full source/dependencies before actual run.
   if let CapabilityClass::ReviewedBuild{checkpoint_file,checkpoint_sha256,..}=&rule.class{if sha(&local_private_bytes(checkpoint_file,8*1024*1024)?)!=*checkpoint_sha256{return Err(Error::Scope)}}
-  let tool_plan=match (&rule.class,&r.action){(CapabilityClass::ReviewedTool{scope,..},CapabilityAction::ReviewedTool{operation})=>Some(scope.plan(&crate::capability_tool_adapters::ToolPlanRequest{id:r.id.clone(),root_alias:r.root_alias.clone(),operation:operation.clone()}).map_err(|_|Error::Scope)?),_=>None};
+  let tool_plan=match (&rule.class,&r.action){(CapabilityClass::ReviewedTool{scope,..},CapabilityAction::ReviewedTool{operation})=>Some(scope.plan(&crate::capability_tool_adapters::ToolPlanRequest{id:r.id.clone(),root_alias:r.root_alias.clone(),operation:operation.clone()}).map_err(|_|Error::Scope)?),
+ (CapabilityClass::TrustedRustArtifact{profile_digest,artifact,artifact_path,artifact_sha256,source_file,source_sha256,arguments,..},CapabilityAction::TrustedRustArtifact{relative_cwd,argv,timeout_seconds})=>{
+  if reviewed_rust_source_sha(source_file)?!=*source_sha256{return Err(Error::Scope)}
+  use crate::capability_tool_adapters::{ToolPlan,ToolCategory,Effect,RequiredCheck};
+  let paths=argv.iter().zip(arguments).filter_map(|(a,b)|matches!(b,ArgumentBound::RelativePath{..}).then_some(a.clone())).collect::<Vec<_>>();
+  let mut checks=vec![RequiredCheck::ProfileToolIdentity,RequiredCheck::RootIdentity,RequiredCheck::OwnerGrantAndExpiry,RequiredCheck::TrustedUserLevelBoundary,RequiredCheck::TrustedRustArtifactIdentity{artifact_path:artifact_path.clone(),artifact_sha256:artifact_sha256.clone(),source_sha256:source_sha256.clone()}];if !paths.is_empty(){checks.push(RequiredCheck::SafeArtifactPaths{paths})}
+  let plan=ToolPlan{id:r.id.clone(),root_alias:r.root_alias.clone(),profile_digest:profile_digest.clone(),scope_sha256:sha(&serde_json::to_vec(&rule.class).map_err(|_|Error::Invalid)?),category:ToolCategory::TrustedRustArtifact,tool:artifact.clone(),args:argv.clone(),cwd:if relative_cwd.is_empty(){".".into()}else{relative_cwd.clone()},timeout_seconds:*timeout_seconds,effect:Effect::ReviewedProjectCode,checks};plan.profile_request().map_err(|_|Error::Scope)?;Some(plan)
+ },_=>None};
   Ok(CapabilityAdmission{request:r.clone(),fingerprint:r.fingerprint()?,rule:rule.clone(),policy_expiry:self.policy.expires_at,tool_plan})
  }
 }
