@@ -103,15 +103,15 @@ fn run()->R<()>{
  if !drain.matches_history(&history){return Err("History changed".into())}let n=unix_now().map_err(|_|"Clock unavailable")?;let binding=drain.review_binding(n,n+300).map_err(|e|e.code())?;let digest=binding.digest().map_err(|_|"Drain digest unavailable")?;
  let guard=Interlock::acquire_production(&binding,&digest,||drain.observe().map(|x|x.0).map_err(|_|production_interlock::Error::DrainRequired)).map_err(|e|format!("Production lock refused: {e:?}"))?;
  let _prior_idle=eclipse_bridge_rust_experiment::managed_transport::acquire_generation_transport_idle(Path::new(&args[18]),&routes,&prior_policy)?;
- let _active_idle=eclipse_bridge_rust_experiment::managed_transport::acquire_generation_transport_idle(Path::new(&args[12]),&routes,&current)?;
  let vp=&review["v3_plan"];let vp_raw=serde_json::to_vec(vp).map_err(|_|"V3 plan encoding refused")?;let vp_sha=hash(&vp_raw);
  if vp_sha!=field(cb,"v3_plan_sha256")?||field(&review,"v3_plan_sha256")?!=vp_sha||path_field(vp,"activation_commit_path")?!=commit_path{return Err("Original V3 plan differs".into())}
  let native=Path::new("/data/data/com.termux/files/home/.eclipse-execution-pilot/rust-v3-release");let cutlock=native.join("cutover.lock");let worker=Path::new("/data/data/com.termux/files/home/.eclipse-execution-pilot/worker.lock");
  if path_field(vp,"native_lock_path")?!=cutlock||path_field(vp,"worker_lock_path")?!=worker{return Err("Native lock path differs".into())}
  let lock=Lock::take(&cutlock,None)?;let worker_lock=Lock::take(worker,Some((vp["worker_lock_dev"].as_u64().ok_or("Native worker dev")?,vp["worker_lock_ino"].as_u64().ok_or("Native worker ino")?)))?;
  let deployment=field(vp,"new_deployment")?;let old_deploy=field(vp,"old_deployment")?;if !hex(deployment,64)||!hex(old_deploy,64)||deployment==old_deploy{return Err("Native pending token refused".into())}
- let native_plan=native.join(format!("deployment-{deployment}/rebind-plan.json"));let pending=native.join("rebind-pending");let(np,np_sha,_)=canonical(&native_plan,128*1024)?;
+ let native_plan=native.join(format!("deployment-{deployment}/rebind-plan.json"));let pending=native.join("rebind-pending");let np_raw=private(&native_plan,128*1024)?;let np_sha=hash(&np_raw);let np:Value=serde_json::from_slice(&np_raw).map_err(|_|"Native pending plan JSON invalid")?;
  if path_field(vp,"native_pending_path")?!=pending||field(&np,"v3_plan_sha256")?!=vp_sha||path_field(&np,"approval_path")?!=approval_path||path_field(&np,"review_path")?!=review_path{return Err("Native pending scope differs".into())}
+ for k in ["old_deployment","new_deployment","old_config_path","old_config_sha256","new_config_path","new_config_sha256","candidate_binary_path","candidate_binary_sha256","activation_commit_path","new_setup_path","new_marker_path","native_pending_path","native_receipt_path","old_run_sha256","new_run_sha256","worker_lock_path","native_lock_path","worker_lock_dev","worker_lock_ino","native_helper_sha256","managed_old_launcher_sha256"]{if !vp.get(k).is_some_and(|v|np.get(k)==Some(v)){return Err(format!("Native pending plan differs at {k}"))}}
  let expected_pending=format!("schema=1\nold_deployment={old_deploy}\nnew_deployment={deployment}\nv3_plan_sha256={vp_sha}\nnative_plan_sha256={np_sha}\n");
  let native_readback=||->R<()>{lock.check()?;worker_lock.check()?;
   if private(&pending,8192)?!=expected_pending.as_bytes()||hash(&private(&native_plan,128*1024)?)!=np_sha||hash(&private(&path_field(&np,"v3_plan_path")?,128*1024)?)!=vp_sha{return Err("Native pending plan changed".into())}
