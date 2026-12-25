@@ -1618,6 +1618,33 @@
       "type": "blocker",
       "result": "Static source inspection identifies an inconsistent bounded reader: combined activation review construction permits 64 KiB, but startup exact_private_json uses read_owner_recipe with 24,000-byte cap. A valid larger signed review can fail closed. Repair must use a narrowly bounded canonical reader and retain exact signature/hash and artifact bindings; no truncation, bypass or unsafely replacing signed artifacts.",
       "source_commit": "1e426543d1f33e0d24f9c628e1546bcab04461a3"
+    },
+    {
+      "id": "evidence:combined-owner-artifact-repair-focused",
+      "type": "evidence",
+      "result": "Bounded typed combined review reader and independently owner-reviewed artifact-only correction. Guarded repair CLI passed; original signed review, commit and scope are retained. Separate continuity workflow failed; not a comprehensive release gate.",
+      "source_commit": "e22bf12d497d5bfd85b2e52299a663f5fc296b72",
+      "workflow_run": 51803997913
+    },
+    {
+      "id": "evidence:current-core-encrypted-client-os-trust-focused",
+      "type": "evidence",
+      "result": "Current-core x86 client artifact passed focused signed setup and historical status-only parsing, explicit HTTP CONNECT proxy, OS trust and synthetic TLS name/CA negative checks. Separate continuity workflow failed; no live result inferred from CI.",
+      "source_commit": "11820724b5c61b1be8a447c41e475a4e2e0a7362",
+      "workflow_run": 51805425854
+    },
+    {
+      "id": "evidence:native-helper-repair-proof-focused",
+      "type": "evidence",
+      "result": "Native helper correction signer binds exact old/helper/backup/new hashes, pending commit and unchanged scope to owner approval. Focused ARM64 signature and tamper tests passed; separate continuity workflow failed.",
+      "source_commit": "b23b1cfce4d10a691528bd2a500e6656b0a79b2f",
+      "workflow_run": 51805834888
+    },
+    {
+      "id": "blocker:native-spool-hold-worker-exit",
+      "type": "blocker",
+      "result": "Static source: the native signed grant is durably bound before publication; missing authenticated response leads to uncertain hold. Worker exits on generic unresolved hold after exact receipt recovery, taking managed transport down. Future status-only recovery must not admit or dispatch new work while holding uncertain effects.",
+      "source_commit": "e22bf12d497d5bfd85b2e52299a663f5fc296b72"
     }
   ],
   "edges": [
@@ -3375,6 +3402,41 @@
       "source": "blocker:combined-review-startup-reader-bound",
       "target": "evidence:owner-profile-rotation-signed-activation-arm64",
       "type": "qualifies"
+    },
+    {
+      "source": "evidence:combined-owner-artifact-repair-focused",
+      "target": "blocker:combined-review-startup-reader-bound",
+      "type": "addresses"
+    },
+    {
+      "source": "evidence:combined-owner-artifact-repair-focused",
+      "target": "component:registered-generation-signed-activation-commit",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:current-core-encrypted-client-os-trust-focused",
+      "target": "component:https-encrypted-client-proxy",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:current-core-encrypted-client-os-trust-focused",
+      "target": "component:authenticated-direct-receipt-ack",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:native-helper-repair-proof-focused",
+      "target": "component:registered-generation-signed-activation-commit",
+      "type": "supports"
+    },
+    {
+      "source": "blocker:native-spool-hold-worker-exit",
+      "target": "component:android-native-shared-issuer",
+      "type": "qualifies"
+    },
+    {
+      "source": "blocker:native-spool-hold-worker-exit",
+      "target": "component:android-native-signed-spool-enrollment",
+      "type": "blocks"
     }
   ]
 }
