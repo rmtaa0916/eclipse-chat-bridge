@@ -19,7 +19,7 @@ jobs:
       - name: Guarded owner-only parity installer regression tests
         run: |
           rustc --version
-          rustc --edition=2024 --test rust-experiment/tools/https_adapter_parity_upgrade.rs -o /tmp/https-parity-upgrade-test --test-threads=1
-          /tmp/https-parity-upgrade-test
+          rustc --edition=2024 --test rust-experiment/tools/https_adapter_parity_upgrade.rs -o /tmp/https-parity-upgrade-test
+          /tmp/https-parity-upgrade-test --test-threads=1
           rustc --edition=2024 -O rust-experiment/tools/https_adapter_parity_upgrade.rs -o /tmp/https-parity-upgrade
           sha256sum rust-experiment/tools/https_adapter_parity_upgrade.rs
