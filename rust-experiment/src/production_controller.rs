@@ -229,6 +229,24 @@ pub fn cycle_registered_fixture<T:RefreshTransport>(paths:&WorkerPaths,routes:&L
  Ok(Cycle::Idle)
 }
 
+/// Explicit owner-approved reconciliation for the single measured incident.
+pub const REGISTERED_PREPERMIT_INCIDENT:&str="auto-registered-solo-20261225-0900-gemini-1";
+pub fn reconcile_registered_prepermit_incident(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,guard:&Interlock,profile_parent:&Path)->Result<()>{
+ guard.assert_production_intact().map_err(|_|Error::Scope)?;
+ let mut q=ApprovalQueue::open(&paths.review,routes,policy).map_err(|_|Error::Approval)?;
+ let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ let proof=q.lookup_expired_for_reconciliation(Protocol::Gemini,routes.doc_for(Protocol::Gemini),REGISTERED_PREPERMIT_INCIDENT).map_err(|_|Error::Approval)?;
+ let registry=crate::installed_recipes::RegisteredRegistry::load(&profile_parent.join("registered-recipes.json"),routes,policy).map_err(|_|Error::Profile)?;
+ let runner=crate::runtime_profile::ProfileRunner::open(&profile_parent.join("rust-runtime-gemini"),proof.doc_id(),proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)?;
+ d.verify_registered_unused(&proof,policy,&registry,&runner).map_err(|_|Error::Receipt)?;
+ j.verify_absent_for_reconciliation(REGISTERED_PREPERMIT_INCIDENT).map_err(|_|Error::Receipt)?;
+ guard.assert_production_intact().map_err(|_|Error::Scope)?;
+ if !g.mark_reviewed_prior_prepermit(&proof,&d,now()?).map_err(|_|Error::Receipt)?{return Err(Error::Hold)}
+ Ok(())
+}
+
 /// Local release check, with the independent legacy launch lock held by the
 /// operator's updater. Read-only inspection and no queued execution.
 pub fn verify_drained_release(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,rollback_to_old:bool)->Result<()>{

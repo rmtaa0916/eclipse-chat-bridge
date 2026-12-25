@@ -112,6 +112,11 @@ impl OwnerRecipe{
   if b.request_id!=s.id||b.recipe_digest!=self.digest||b.scope_digest!=scope||!valid_id(&b.grant_id){return Err(Error::GrantMismatch)}
   runner.verify_scoped_recipe_approved(doc,&b.grant_id,&request,&self.digest,&scope,expires)
  }
+ pub(crate) fn verify_production_unused(&self,runner:&ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,grant:&str,scope_digest:&str,expires:u64)->Result<()>{
+  let request=self.bind(s)?;let(scope,_)=runner.production_recipe_scope(policy,alias,&request)?;
+  if scope!=scope_digest||!valid_id(grant){return Err(Error::GrantMismatch)}
+  runner.verify_scoped_recipe_unused(doc,grant,&request,&self.digest,&scope,expires)
+ }
  pub(crate) fn execute_production_local(&self,runner:&mut ProfileRunner,policy:&crate::production_review::RootPolicy,alias:&str,doc:&str,s:&RecipeSelector,b:&ScopedRecipeBinding)->Result<ToolReceipt>{
   let request=self.bind(s)?;let(scope,cwd)=runner.production_recipe_scope(policy,alias,&request)?;
   if b.request_id!=s.id||b.recipe_digest!=self.digest||b.scope_digest!=scope||!valid_id(&b.grant_id){return Err(Error::GrantMismatch)}

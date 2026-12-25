@@ -26,7 +26,7 @@ impl ProductionGate{
  }
  pub(crate) fn release_drained(&self,now:u64)->Result<bool>{
   self.check_root()?;
-  Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD','NOT_EXECUTED_HOLD') OR (state IN ('APPROVED','QUEUED') AND expires>?1)",[now],|r|r.get::<_,u64>(0))?==0)
+  Ok(self.inner.conn.query_row("SELECT count(*) FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD') OR (state IN ('APPROVED','QUEUED') AND expires>?1) OR (state='NOT_EXECUTED_HOLD' AND (receipt_digest IS NOT NULL OR lease_token IS NOT NULL OR lease_expires IS NOT NULL OR EXISTS(SELECT 1 FROM dispatch_permits WHERE dispatch_permits.id=requests.id) OR NOT EXISTS(SELECT 1 FROM events WHERE events.id=requests.id AND kind IN ('PRE_PERMIT_REFUSED_NOT_EXECUTED','REVIEWED_PRIOR_PRE_PERMIT_NOT_EXECUTED'))))",[now],|r|r.get::<_,u64>(0))?==0)
  }
  pub(crate) fn registered_records_present(&self)->Result<bool>{
   self.check_root()?;
@@ -108,6 +108,21 @@ impl ProductionGate{
   if exists{return Ok(false)}
   if tx.execute("UPDATE requests SET state='NOT_EXECUTED_HOLD',lease_token=NULL,worker=NULL,lease_expires=NULL WHERE id=?1 AND state='RUNNING' AND receipt_digest IS NULL",[&r.id])?!=1{return Ok(false)}
   event(&tx,&r.id,"PRE_PERMIT_REFUSED_NOT_EXECUTED",now)?;tx.commit()?;Ok(true)
+ }
+ /// Owner-local retrospective classification only, after independent review,
+ /// dispatch, runtime and publication checks under the genuine interlock.
+ pub(crate) fn mark_reviewed_prior_prepermit(&mut self,proof:&BackgroundProof,dispatcher:&ProductionDispatcher,now:u64)->Result<bool>{
+  let root=dispatcher.dispatch_root_digest().map_err(|_|Error::ReceiptMismatch)?;
+  let(b,_)=self.stored_binding(proof,Some(&root))?;let r=proof.request();
+  if now<b.expires_at||self.inner.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?!=HistoryDecision::NotFound{return Ok(false)}
+  self.inner.observe_trusted_clock(now)?;
+  let tx=self.inner.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Gate::assert_clock(&tx,now)?;
+  let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_permits WHERE id=?1)",[&r.id],|row|row.get(0))?;
+  if exists{return Ok(false)}
+  let claimed:i64=tx.query_row("SELECT count(*) FROM events WHERE id=?1 AND kind='CLAIMED'",[&r.id],|row|row.get(0))?;
+  if claimed!=1{return Ok(false)}
+  if tx.execute("UPDATE requests SET state='NOT_EXECUTED_HOLD' WHERE id=?1 AND state='UNCERTAIN_HOLD' AND receipt_digest IS NULL AND lease_token IS NULL AND lease_expires IS NULL AND worker IS NULL",[&r.id])?!=1{return Ok(false)}
+  event(&tx,&r.id,"REVIEWED_PRIOR_PRE_PERMIT_NOT_EXECUTED",now)?;tx.commit()?;Ok(true)
  }
  pub fn finish_uncertain(&mut self,lease:&ExecutionLease,now:u64)->Result<bool>{self.check_root()?;self.inner.finish(lease,now,Completion::Uncertain,None)}
  pub fn recover_expired(&mut self,now:u64)->Result<usize>{self.check_root()?;self.inner.recover_expired(now)}

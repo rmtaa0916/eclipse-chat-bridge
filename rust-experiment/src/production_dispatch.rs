@@ -63,6 +63,17 @@ impl ProductionDispatcher{
   if self.conn.query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE id=?1)",[&r.id],|r|r.get::<_,bool>(0))?{self.verify_prepared_binding(proof,&b)?;return Ok(b)}
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;let n:i64=tx.query_row("SELECT count(*) FROM grants",[],|r|r.get(0))?;if n>=MAX_GRANTS{return Err(Error::Capacity)}let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE id=?1 OR grant_id=?2)",params![r.id,proof.grant_id()],|r|r.get(0))?;if exists{return Err(Error::Conflict)}tx.execute("INSERT INTO grants VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'APPROVED',NULL)",params![r.id,proof.grant_id(),code(r.protocol),proof.doc_id(),r.fingerprint,action,digest,proof.proof_digest(),proof.queue_root_digest(),proof.root_digest(),proof.profile_digest(),proof.expires_at()])?;tx.commit()?;Ok(b)}
  fn exact_row(&self,proof:&BackgroundProof,b:&ApprovalBinding)->Result<Row>{self.dispatch_root_digest()?;if self.binding(proof)?!=*b{return Err(Error::Conflict)}let r=proof.request();let g=row(&self.conn,&r.id)?;if g.grant!=b.grant_id||g.provider!=code(r.protocol)||g.doc!=b.doc_id||g.fp!=r.fingerprint||g.action!=operation(r)?||g.global_digest!=b.digest().map_err(|_|Error::Approval)?||g.local_digest!=proof.proof_digest()||g.queue_root!=proof.queue_root_digest()||g.work_root!=proof.root_digest()||g.profile.as_deref()!=proof.profile_digest()||g.expires!=proof.expires_at(){return Err(Error::Conflict)}Ok(g)}
+ /// Reconcile a historical refusal without authorizing or executing it.
+ pub(crate) fn verify_registered_unused(&self,proof:&BackgroundProof,policy:&RootPolicy,registry:&RegisteredRegistry,runner:&ProfileRunner)->Result<()>{
+  let r=proof.request();let ExtendedAction::RunRegistered{recipe_id,recipe_digest}=&r.action else{return Err(Error::Unsupported)};
+  let b=self.binding(proof)?;let row=self.exact_row(proof,&b)?;
+  if row.state!="APPROVED"||row.receipt.is_some()||now()?<row.expires||proof.profile_digest()!=Some(runner.profile_digest())||runner.document_id()!=proof.doc_id(){return Err(Error::Conflict)}
+  let stored:(String,String,String,String)=self.conn.query_row("SELECT scope_digest,recipe_digest,grant_id,profile_digest FROM registered_bindings WHERE id=?1",[&r.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+  if stored.1!=*recipe_digest||stored.2!=proof.grant_id()||stored.3!=runner.profile_digest(){return Err(Error::Conflict)}
+  let recipe=registry.recipe_for_proof(proof,&self.routes,policy).map_err(|_|Error::Approval)?;
+  let selector=RecipeSelector{id:r.id.clone(),recipe_id:recipe_id.clone(),recipe_digest:recipe_digest.clone()};
+  recipe.verify_production_unused(runner,policy,proof.root_alias(),proof.doc_id(),&selector,proof.grant_id(),&stored.0,proof.expires_at()).map_err(|_|Error::Approval)
+ }
  pub fn verify_prepared_binding(&self,proof:&BackgroundProof,b:&ApprovalBinding)->Result<()> {let g=self.exact_row(proof,b)?;if now()?>=g.expires{return Err(Error::Expired)}if g.state=="RUNNING"{return Err(Error::Held)}if g.state!="APPROVED"{return Err(Error::Consumed)}Ok(())}
  /// Isolated owner-reviewed transport only. No production launcher invokes this API.
  pub fn prepare_registered_fixture(&mut self,queue:&mut ApprovalQueue,proof:&BackgroundProof,scope:&Scope,policy:&RootPolicy,recipe:OwnerRecipe,mut runner:ProfileRunner)->Result<PreparedAction>{
@@ -319,6 +330,22 @@ impl ProductionDispatcher{
    assert!(d.registered_records_present().unwrap());assert!(q.registered_records_present().unwrap());assert!(g.registered_records_present().unwrap());
   }
  }
+ #[test]fn prior_prepermit_hold_requires_absent_permit_and_expired_grant(){
+  let(t,routes,scope,_policy,mut q,mut d,mut g,_profile)=prepare();
+  let proof=approve(&t.0,&mut q,Protocol::Gemini,"prior-prepermit-hold-001",json!({"action":"list_files","path":"/root/projects/fixture-root"}),None);
+  d.prepare_local(&mut q,&proof,&scope,None).unwrap();
+  assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);
+  assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
+  let Claim::Granted(lease)=g.claim_background(&proof,"prior-refusal-test",now().unwrap(),120).unwrap()else{panic!("claim")};
+  assert!(g.finish_uncertain(&lease,now().unwrap()).unwrap());
+  assert!(!g.mark_reviewed_prior_prepermit(&proof,&d,now().unwrap()).unwrap());
+  let expired=proof.expires_at()+1;
+  assert!(g.mark_reviewed_prior_prepermit(&proof,&d,expired).unwrap());
+  assert_eq!(g.state(&proof.request().id).unwrap().as_deref(),Some("NOT_EXECUTED_HOLD"));
+  assert!(!g.mark_reviewed_prior_prepermit(&proof,&d,expired).unwrap());
+  assert!(g.release_drained(expired).unwrap());
+  assert!(g.terminal_digest(proof.doc_id(),proof.request()).unwrap().is_none());
+ }
  #[test]fn prepermit_expired_preparation_is_not_executed_and_never_replayed(){
   let(_t,routes,scope,_policy,mut q,mut d,mut g,_profile)=prepare();
   let proof=approve(&_t.0,&mut q,Protocol::Chatgpt,"stale-local-preparation-001",json!({"action":"read_file","path":"demo.txt","start_line":1,"line_count":1}),None);
@@ -332,7 +359,7 @@ impl ProductionDispatcher{
   assert!(g.finish_prepermit_refused(&lease,&proof,&d,now().unwrap()).unwrap());
   assert_eq!(g.state(&proof.request().id).unwrap().as_deref(),Some("NOT_EXECUTED_HOLD"));
   assert!(g.terminal_digest(proof.doc_id(),proof.request()).unwrap().is_none());
-  assert!(!g.release_drained(now().unwrap()).unwrap());
+  assert!(g.release_drained(now().unwrap()).unwrap());
   assert!(!matches!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved|Decision::Duplicate));
   assert!(!g.consume_production_dispatch_permit(&lease,&proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));
   // The same controller may still serve unrelated jobs after this verified refusal.
