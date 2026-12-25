@@ -373,8 +373,8 @@ impl Ingress{
  fn pending_scan(&self,registry:Option<&RegisteredRegistry>)->R<(Vec<ValidatedRequest>,usize,usize)>{
   let c=self.db_mode(true)?;let mut st=c.prepare("SELECT id,provider,fingerprint,envelope FROM proposals WHERE expires_at>?1 ORDER BY seq LIMIT 129").map_err(db)?;
   let rows=st.query_map([now()?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).map_err(db)?;
-  let mut result=vec![];let mut count=0;let mut refused=0;
-  for row in rows{count+=1;if count>MAX_PROPOSALS{return Err(Error::Capacity)}
+  let mut result=vec![];let mut count=0usize;let mut refused=0usize;
+  for row in rows{count+=1;if count>MAX_PROPOSALS as usize{return Err(Error::Capacity)}
    let(id,p,fp,raw)=row.map_err(db)?;let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
    if let Ok(v)=self.authenticate_any(registry,&e){
     if v.request.id!=id||code(v.request.protocol)!=p||v.request.fingerprint!=fp{return Err(Error::Conflict)}result.push(v)
