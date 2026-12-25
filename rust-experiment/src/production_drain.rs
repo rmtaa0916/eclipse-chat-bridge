@@ -282,6 +282,9 @@ fn compare_queue(queue:&Path,m:&FenceManifest)->Result<Counts>{
  Ok(Counts{queue_rows,auth_wait_rows,active_jobs,historical_unsynced})
 }
 impl DrainGuard{
+ /// Retain the *existing* flock open-file description for one audited
+ /// retirement callback. Never opens or releases a lock.
+ pub(crate) fn clone_v3_retirement_lock(&self)->Result<File>{self.assert_fence_intact()?;self.lock.try_clone().map_err(|_|Error::Storage)}
  pub fn matches_history(&self,history:&HistoryBinding)->bool{self.manifest.history_path==history.path&&self.manifest.history_sha256==history.sha256}
  pub fn acquire_production(manifest:&Path,reviewed_digest:&str)->Result<Self>{
   Self::acquire_at(manifest,reviewed_digest,Path::new(OLD_ROOT),Path::new(STATE),Path::new("/proc"))
