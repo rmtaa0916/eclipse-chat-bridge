@@ -10,8 +10,9 @@ fn run()->Result<(),String>{
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
  use sha2::{Digest,Sha256};
  let mut a:Vec<_>=env::args().skip(1).collect();
+ let capability_inputs=if a.len()>=3&&a[a.len()-3]=="--capability-policy"{let n=a.len()-3;let args=(a[n+1].clone(),a[n+2].clone());a.truncate(n);Some(args)}else{None};
  let native_fs=if a.len()>=4&&a[a.len()-4]=="--native-fs"{
-  if a.first().map(String::as_str)!=Some("resume"){return Err("Native filesystem explicitly requires existing non-generation resume and independently reviewed native policy".into())}
+  if !matches!(a.first().map(String::as_str),Some("resume"|"resume-generation")){return Err("Native filesystem explicitly requires existing non-generation resume and independently reviewed native policy".into())}
   let n=a.len()-4;
   let issuer=eclipse_bridge_rust_experiment::production_native_fs::NativeFsIssuer::load(Path::new(&a[n+1]),&a[n+2],Path::new(&a[n+3])).map_err(|e|format!("Owner native filesystem policy refused: {e:?}"))?;
   a.truncate(n);Some(issuer)
@@ -33,6 +34,7 @@ fn run()->Result<(),String>{
 
  let root=Path::new(&a[1]);let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Private routes refused")?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Working root policy refused")?;
+ let capability_policy=if let Some((file,sha))=&capability_inputs{if native_fs.is_none()||a[0]!="resume-generation"{return Err("Capability policy requires existing signed generation and explicit native owner policy".into())}Some(eclipse_bridge_rust_experiment::owner_capabilities::CapabilityPolicy::load(Path::new(file),sha,&routes,&policy).map_err(|e|format!("Owner capability policy refused: {e:?}"))?)}else{None};
  let history=HistoryBinding::new(Path::new(&a[4]),&a[5]).map_err(|_|"Historical index unavailable")?;
  let scope=Scope::new(&a[6],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|_|"Scope refused")?;
  if a[0]=="init"{WorkerPaths::initialize(root,&routes,&scope,&history,&policy).map_err(|e|format!("Local initialization refused: {e:?}"))?;println!("Local worker state initialized. No jobs executed.");return Ok(())}
@@ -188,7 +190,10 @@ fn run()->Result<(),String>{
     let p=Path::new(parent).join(if proof.request().protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
     ProfileRunner::open(&p,proof.doc_id(),d).and_then(|v|v.reviewed_profile()).map(Some).map_err(|_|Error::Profile)}}
   };
-  let (cycle_result,cycle_timing)=if let Some(issuer)=native_fs.as_ref(){
+  let (cycle_result,cycle_timing)=if let Some(c)=capability_policy.as_ref(){
+   let (Some(registry),Some(ingress),Some(generation),Some(issuer))=(registry.as_ref(),ingress.as_ref(),generation.as_ref(),native_fs.as_ref())else{return Err("Exact signed capability generation/registry/native issuer missing".into())};
+   production_controller::cycle_with_native_capabilities_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry,profile_parent,ingress,generation,issuer,c,load_profile)
+  }else if let Some(issuer)=native_fs.as_ref(){
    production_controller::cycle_with_native_fs_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),None,issuer,load_profile)
   }else if let Some(selected)=generation.as_ref(){
    production_controller::cycle_with_generation_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),selected,load_profile)
