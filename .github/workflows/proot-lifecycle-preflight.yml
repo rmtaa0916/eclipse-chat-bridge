@@ -1,0 +1,37 @@
+name: Continuous lifecycle PRoot capability probe
+on:
+  push:
+    branches: [experiment/proot-lifecycle-preflight-20261225]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify pinned source and compile standalone Rust
+        run: |
+          printf '0a6342f78541276df32be51333934839e63db9c379169467057cc41e22fec1c3  rust-experiment/tools/continuous_lifecycle_preflight.rs\n' | sha256sum -c -
+          rustc --edition=2024 -D warnings -O rust-experiment/tools/continuous_lifecycle_preflight.rs -o "$RUNNER_TEMP/lifecycle-preflight"
+      - name: Actual native synthetic capability test
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/lifecycle-probe-root"
+          "$RUNNER_TEMP/lifecycle-preflight" "$RUNNER_TEMP/lifecycle-probe-root" | tee "$RUNNER_TEMP/lifecycle-preflight-report.txt"
+          grep -Fx PREFLIGHT=PASS "$RUNNER_TEMP/lifecycle-preflight-report.txt"
+          test -z "$(ls -A "$RUNNER_TEMP/lifecycle-probe-root")"
+      - name: Refuse invalid invocation
+        run: |
+          if "$RUNNER_TEMP/lifecycle-preflight"; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lifecycle-capability-${{ matrix.runner }}
+          path: ${{ runner.temp }}/lifecycle-preflight-report.txt
+          if-no-files-found: ignore
