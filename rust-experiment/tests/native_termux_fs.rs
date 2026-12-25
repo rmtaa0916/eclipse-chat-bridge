@@ -24,7 +24,7 @@ static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     UnsafePath, Root, Changed, UnsupportedHost, Io, TooLarge, Sensitive,
-    AlreadyExists, PublishedUncertain,
+    WriteUnavailable, AlreadyExists, PublishedUncertain,
 }
 type Result<T> = std::result::Result<T, Error>;
 
@@ -69,6 +69,36 @@ fn open_at(dir: &File, name: &[u8], flags: libc::c_int, mode: libc::mode_t) -> R
     let fd = unsafe { libc::openat(dir.as_raw_fd(),name.as_ptr(),flags|libc::O_CLOEXEC|libc::O_NOFOLLOW,mode) };
     if fd < 0 { return Err(call_error()); }
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+// The Android app sandbox may forbid linkat, even for private files. Use
+// Bionic's documented API-30 renameat2 entry point with RENAME_NOREPLACE,
+// never raw syscalls or a fallback to clobbering rename. The dynamic lookup
+// allows older Android versions to report capability absence safely.
+#[cfg(target_os="android")]
+fn publish_no_replace(dir:&File,from:&CStr,to:&CStr)->Result<bool>{
+    type RenameAt2=unsafe extern "C" fn(libc::c_int,*const libc::c_char,libc::c_int,*const libc::c_char,libc::c_uint)->libc::c_int;
+    let symbol=unsafe {libc::dlsym(libc::RTLD_DEFAULT,b"renameat2\0".as_ptr().cast())};
+    if symbol.is_null(){
+        #[cfg(test)] eprintln!("native-create publish=renameat2 symbol unavailable");
+        return Err(Error::WriteUnavailable)
+    }
+    let rename:RenameAt2=unsafe{std::mem::transmute(symbol)};
+    // RENAME_NOREPLACE=(1<<0), public Bionic stdio.h API. No other flags.
+    let rc=unsafe{rename(dir.as_raw_fd(),from.as_ptr(),dir.as_raw_fd(),to.as_ptr(),1)};
+    if rc==0{return Ok(false)}
+    let errno=std::io::Error::last_os_error().raw_os_error();
+    #[cfg(test)] eprintln!("native-create publish=renameat2 errno={errno:?}");
+    match errno{
+        Some(libc::EEXIST)=>Err(Error::AlreadyExists),
+        Some(libc::EACCES | libc::EPERM | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)=>Err(Error::WriteUnavailable),
+        _=>Err(Error::Io),
+    }
+}
+#[cfg(target_os="linux")]
+fn publish_no_replace(dir:&File,from:&CStr,to:&CStr)->Result<bool>{
+    if unsafe{libc::linkat(dir.as_raw_fd(),from.as_ptr(),dir.as_raw_fd(),to.as_ptr(),0)}==0 {return Ok(true)}
+    #[cfg(test)] eprintln!("native-create publish=linkat errno={:?}",std::io::Error::last_os_error().raw_os_error());
+    Err(call_error())
 }
 fn met(f: &File) -> Result<Metadata> { f.metadata().map_err(|_|Error::Io) }
 fn safe_dir(m: &Metadata, device: u64) -> bool {
@@ -210,7 +240,7 @@ impl NativeRoot {
         Ok((names,truncated))
     }
     /// Atomic create-only write. Existing targets (even links) are not touched.
-    /// A post-link failure is uncertain and MUST NOT be replayed automatically.
+    /// A post-publication failure is uncertain and MUST NOT be replayed automatically.
     /// Existing files require a separate reviewed replacement protocol.
     pub fn create_text(&self, relative:&str, bytes:&[u8]) -> Result<()> {
         if bytes.len()>MAX_BYTES {return Err(Error::TooLarge)}
@@ -221,23 +251,31 @@ impl NativeRoot {
         let dest=cstr(name.as_bytes())?;
         let temp=format!(".eclipse-native-stage-{}-{}",std::process::id(),TEMP_ID.fetch_add(1,Ordering::Relaxed));
         let tmp=cstr(temp.as_bytes())?;
-        let mut file=open_at(&parent,temp.as_bytes(),libc::O_WRONLY|libc::O_CREAT|libc::O_EXCL,0o600)?;
+        let mut file=open_at(&parent,temp.as_bytes(),libc::O_WRONLY|libc::O_CREAT|libc::O_EXCL,0o600).map_err(|e|{
+            #[cfg(test)] eprintln!("native-create stage-open failed code={e:?}");
+            e
+        })?;
         let clean=|dir:&File| unsafe {libc::unlinkat(dir.as_raw_fd(),tmp.as_ptr(),0)};
         let prepared=(|| {
-            file.write_all(bytes).and_then(|_|file.sync_all()).map_err(|_|Error::Io)?;
+            file.write_all(bytes).and_then(|_|file.sync_all()).map_err(|_e|{
+                #[cfg(test)] eprintln!("native-create stage-write-sync failed errno={:?}",_e.raw_os_error());
+                Error::Io
+            })?;
             let m=met(&file)?;
             let pin=open_at(&parent,temp.as_bytes(),libc::O_PATH,0)?;
             if !safe_regular(&m,self.identity.device) || !same(&m,&met(&pin)?) {return Err(Error::Changed)}
             self.parent_current(parents,&parent)?;
             Ok(RootIdentity::from(&m))
         })();
-        let expected=match prepared {Ok(v)=>v,Err(e)=>{clean(&parent);return Err(e)}};
-        // linkat commits without replacing ANY existing entry; unlike renameat
-        // which would silently overwrite the target. No procfs link fallback.
-        if unsafe {libc::linkat(parent.as_raw_fd(),tmp.as_ptr(),parent.as_raw_fd(),dest.as_ptr(),0)}!=0 {
-            let e=call_error();clean(&parent);return Err(e)
-        }
-        if clean(&parent)!=0 {return Err(Error::PublishedUncertain)}
+        let expected=match prepared {Ok(v)=>v,Err(e)=>{
+            #[cfg(test)] eprintln!("native-create pre-publication failed code={e:?}");
+            clean(&parent);return Err(e)
+        }};
+        // No atomic publication fallback may overwrite an existing target.
+        let staging_link=match publish_no_replace(&parent,&tmp,&dest){
+            Ok(v)=>v,Err(e)=>{clean(&parent);return Err(e)}
+        };
+        if staging_link && clean(&parent)!=0 {return Err(Error::PublishedUncertain)}
         let confirmed=(||{
             let final_pin=open_at(&parent,name.as_bytes(),libc::O_PATH,0)?;
             let m=met(&final_pin)?;
@@ -247,7 +285,10 @@ impl NativeRoot {
             self.parent_current(parents,&parent)?;
             parent.sync_all().map_err(|_|Error::Io)
         })();
-        confirmed.map_err(|_|Error::PublishedUncertain)
+        confirmed.map_err(|_e|{
+            #[cfg(test)] eprintln!("native-create post-publication verification failed code={_e:?}");
+            Error::PublishedUncertain
+        })
     }
 }
 struct DirStream(*mut libc::DIR);
@@ -279,7 +320,14 @@ mod tests {
         }
     }
     impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
-    #[test] fn authorized_roundtrip(){
+    #[test] fn authorized_read_and_list_independent_of_create(){
+        let f=Fixture::new();let r=f.root();
+        fs::write(f.0.join("fixture.txt"),b"pre-existing fixture").unwrap();
+        assert_eq!(r.read_text("fixture.txt",100).unwrap(),b"pre-existing fixture");
+        assert_eq!(r.list("").unwrap(),(vec!["fixture.txt".to_owned()],false));
+        eprintln!("NATIVE_READ_LIST=PASS");
+    }
+    #[test] fn authorized_create_and_verify(){
         let f=Fixture::new(); let r=f.root();
         r.create_text("data.txt",b"approved fixture").unwrap();
         assert_eq!(r.read_text("data.txt",100).unwrap(),b"approved fixture");
@@ -287,6 +335,7 @@ mod tests {
         assert_eq!(r.create_text("data.txt",b"overwrite"),Err(Error::AlreadyExists));
         assert_eq!(fs::read(f.0.join("data.txt")).unwrap(),b"approved fixture");
         assert_eq!(fs::read_dir(&f.0).unwrap().count(),1);
+        eprintln!("NATIVE_ATOMIC_CREATE=PASS");
     }
     #[test] fn rejects_symlink_and_parent_escapes(){
         let f=Fixture::new();let outside=Fixture::new();let r=f.root();
@@ -300,11 +349,23 @@ mod tests {
         assert!(r.list("").unwrap().0.is_empty());
         assert_eq!(fs::read(outside.0.join("outside.txt")).unwrap(),b"unchanged");
     }
-    #[test] fn rejects_hardlink_and_sensitive_and_oversize(){
+    #[test] fn rejects_hardlink_or_records_kernel_denial(){
         let f=Fixture::new();let x=Fixture::new();let r=f.root();
         fs::write(x.0.join("plain.txt"),b"outside").unwrap();
-        fs::hard_link(x.0.join("plain.txt"),f.0.join("hard.txt")).unwrap();
-        assert!(r.read_text("hard.txt",100).is_err());
+        match fs::hard_link(x.0.join("plain.txt"),f.0.join("hard.txt")){
+            Ok(())=>{
+                assert!(r.read_text("hard.txt",100).is_err());
+                eprintln!("NATIVE_HARDLINK=ADAPTER_REJECTED");
+            },
+            Err(e) if cfg!(target_os="android") && matches!(e.raw_os_error(),Some(libc::EPERM|libc::EACCES|libc::EOPNOTSUPP|libc::ENOSYS))=>{
+                assert!(!f.0.join("hard.txt").exists());
+                eprintln!("NATIVE_HARDLINK=KERNEL_DENIED_ADAPTER_BRANCH_NOT_EXERCISED errno={:?}",e.raw_os_error());
+            },
+            Err(e)=>panic!("hardlink fixture creation failed: {e}"),
+        }
+    }
+    #[test] fn rejects_sensitive_and_oversize_independent_of_hardlinks(){
+        let f=Fixture::new();let r=f.root();
         assert!(r.create_text(".hidden",b"x").is_err());
         assert!(r.create_text("token.txt",b"x").is_err());
         fs::write(f.0.join("contents.txt"),b"access_token=fixture").unwrap();
