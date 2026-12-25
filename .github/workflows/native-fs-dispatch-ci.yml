@@ -1,0 +1,31 @@
+name: Native filesystem local handoff (focused)
+on:
+  push:
+    branches: [experiment/native-fs-dispatch-20261225]
+    paths:
+      - rust-experiment/native-fs-dispatch/**
+      - .github/workflows/native-fs-dispatch-ci.yml
+permissions:
+  contents: read
+concurrency:
+  group: native-fs-dispatch-ci
+  cancel-in-progress: true
+jobs:
+  native-adapter:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment/native-fs-dispatch
+      - name: Exact locked native adapter tests
+        working-directory: rust-experiment/native-fs-dispatch
+        run: cargo test --locked --test adapter -- --nocapture
