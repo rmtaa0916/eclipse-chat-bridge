@@ -797,7 +797,90 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
   let signature=hex(key.sign(format!("ECLIPSE_HTTPS_INGRESS_RECEIPT_V2\n{raw}\n").as_bytes()).as_ref());
   Ok(serde_json::json!({"receipt_json":raw,"signature":signature}))
  }
- pub fn verify_parity_response(server_public:&str,expected_payload_json:&str,response:&[u8])->R<VerifiedStatus>{
+ /// Backward-compatible encrypted STATUS extension, not a new action,
+/// endpoint, execution grant or receipt mutation. Existing carrier transports
+/// can forward this opaque nested status wrapper unchanged.
+#[derive(Clone,serde::Serialize,serde::Deserialize,Debug,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryAckBody{
+ pub schema_version:u32,pub provider:String,pub client_public_key:String,
+ pub transport_scope_digest:String,pub request_id:String,pub request_fingerprint:String,
+ pub receipt_digest:String,pub status_payload_sha256:String,pub issued_at:u64,pub expires_at:u64
+}
+#[derive(Clone,serde::Serialize,serde::Deserialize,Debug)]
+#[serde(deny_unknown_fields)]
+pub struct SignedDeliveryAck{pub body:DeliveryAckBody,pub signature:String}
+#[derive(Clone,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryAckEnvelope{pub envelope:Envelope,pub delivery_ack:SignedDeliveryAck}
+fn ack_message(body:&DeliveryAckBody)->R<String>{Ok(format!("ECLIPSE_DIRECT_RECEIPT_ACK_V1\n{}\n",serde_json::to_string(body).map_err(|_|Error::Malformed)?))}
+/// Called only after verifying an actual signed terminal response from the
+/// pinned server. Creates a fresh signed STATUS for the exact same request.
+pub fn sign_verified_delivery_ack(setup:&serde_json::Value,key:&Ed25519KeyPair,original:&Envelope,response:&[u8])->R<DeliveryAckEnvelope>{
+ let server=setup["server_public_key"].as_str().ok_or(Error::Scope)?;
+ let verified=verify_parity_response(server,&original.payload_json,response)?;
+ if !matches!(verified.state(),RemoteState::Completed|RemoteState::Failed){return Err(Error::Scope)}
+ let old=canonical_parity(&original.payload_json)?;
+ let env=sign_parity(setup,key,&old.provider,&old.root_alias,old.profile_digest.as_deref(),old.registry_digest.as_deref(),&old.request,Operation::Status)?;
+ let now=now()?;let p=canonical_parity(&env.payload_json)?;
+ let receipt=verified.value()["receipt_digest"].as_str().ok_or(Error::Scope)?;
+ if p.request!=old.request||verified.request.fingerprint!=extended::parse_review_transport_request(protocol(&p.provider)?,&p.request.to_string()).map_err(|_|Error::Malformed)?.fingerprint||verified.value()["scope_binding"].as_str()!=Some(parity_binding(&p,&verified.request).as_str()){return Err(Error::Scope)}
+ let body=DeliveryAckBody{schema_version:1,provider:p.provider,client_public_key:hex(key.public_key().as_ref()),transport_scope_digest:p.transport_scope_digest,request_id:verified.request.id.clone(),request_fingerprint:verified.request.fingerprint.clone(),receipt_digest:receipt.into(),status_payload_sha256:sha(env.payload_json.as_bytes()),issued_at:now,expires_at:p.expires_at.min(now+55)};
+ let signature=hex(key.sign(ack_message(&body)?.as_bytes()).as_ref());Ok(DeliveryAckEnvelope{envelope:env,delivery_ack:SignedDeliveryAck{body,signature}})
+}
+/// Opaque durable client-delivery evidence. Only created after independently
+/// checking exact signed client status and matching terminal receipt digest.
+pub(crate) struct VerifiedDirectDelivery{request_id:String,receipt_digest:String,proof_fingerprint:String}
+impl VerifiedDirectDelivery{pub(crate) fn matches(&self,v:&crate::production_dispatch::VerifiedProductionReceipt)->bool{self.request_id==v.request().id&&self.receipt_digest==v.receipt_digest()&&self.proof_fingerprint==v.request().fingerprint}}
+impl Ingress{
+ fn validate_delivery_ack(&self,wrapper:&DeliveryAckEnvelope,received:u64)->R<(ExtendedRequest,String)>{
+  let p=canonical_parity(&wrapper.envelope.payload_json)?;let(owner,scope)=self.parity_anchor()?;
+  let b=&wrapper.delivery_ack.body;let r=extended::parse_review_transport_request(protocol(&p.provider)?,&p.request.to_string()).map_err(|_|Error::Malformed)?;
+  let rule=owner.rules.iter().find(|r|r.provider==p.provider&&r.root_alias==p.root_alias&&r.profile_digest==p.profile_digest).ok_or(Error::Scope)?;
+  if b.schema_version!=1||b.provider!=p.provider||b.client_public_key!=rule.client_public_key||b.transport_scope_digest!=scope||p.transport_scope_digest!=scope||
+     p.route_digest!=owner.route_digest||p.root_policy_digest!=owner.root_policy_digest||b.request_id!=r.id||b.request_fingerprint!=r.fingerprint||b.status_payload_sha256!=sha(wrapper.envelope.payload_json.as_bytes())||
+     b.issued_at>received||received>=b.expires_at||b.expires_at<=b.issued_at||b.expires_at-b.issued_at>60||received>=p.expires_at{return Err(Error::Scope)}
+  decode::<32>(&b.receipt_digest)?;
+  let key=decode::<32>(&rule.client_public_key)?;let verifier=UnparsedPublicKey::new(&ED25519,key);
+  verifier.verify(parity_signature_bytes(Operation::Status,&wrapper.envelope.payload_json).as_bytes(),&decode::<64>(&wrapper.envelope.signature)?).map_err(|_|Error::Authentication)?;
+  verifier.verify(ack_message(b)?.as_bytes(),&decode::<64>(&wrapper.delivery_ack.signature)?).map_err(|_|Error::Authentication)?;
+  Ok((r,b.receipt_digest.clone()))
+ }
+ /// Called by encrypted status handler AFTER ordinary authenticated status
+ /// lookup verified the exact durable terminal result. No existing request
+ /// state, owner grants or receipts are changed on this path.
+ pub(crate) fn record_client_delivery(&self,validated:&ValidatedRequest,wrapper:&DeliveryAckEnvelope,state:&serde_json::Value,client_pin:&str)->R<()>{
+  let n=now()?;let(r,digest)=self.validate_delivery_ack(wrapper,n)?;
+  if wrapper.delivery_ack.body.client_public_key!=client_pin||validated.request()!=&r||!matches!(state["status"].as_str(),Some("completed"|"failed"))||state["receipt_digest"].as_str()!=Some(digest.as_str()){return Err(Error::Scope)}
+  let receipt:crate::action_dispatch::DispatchReceipt=serde_json::from_value(state["receipt"].clone()).map_err(|_|Error::Malformed)?;
+  if sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Malformed)?)!=digest||receipt.request_id!=r.id||receipt.fingerprint!=r.fingerprint||receipt.status!=state["status"].as_str().ok_or(Error::Malformed)?{return Err(Error::Scope)}
+  let raw=serde_json::to_string(wrapper).map_err(|_|Error::Malformed)?;if raw.len()>64000{return Err(Error::Capacity)}
+  let mut c=self.db()?;let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+  tx.execute_batch("CREATE TABLE IF NOT EXISTS direct_delivery_ack(id TEXT PRIMARY KEY,receipt_digest TEXT NOT NULL,wrapper TEXT NOT NULL,received_at INTEGER NOT NULL);").map_err(db)?;
+  let previous:Option<(String,String,u64)>=tx.query_row("SELECT receipt_digest,wrapper,received_at FROM direct_delivery_ack WHERE id=?1",[&r.id],|w|Ok((w.get(0)?,w.get(1)?,w.get(2)?))).optional().map_err(db)?;
+  if let Some((d,old,received))=previous{
+   let old:DeliveryAckEnvelope=serde_json::from_str(&old).map_err(|_|Error::Conflict)?;let (old_r,old_d)=self.validate_delivery_ack(&old,received)?;
+   if d!=digest||old_d!=digest||old_r!=r{return Err(Error::Conflict)}
+  }else{
+   let count:u64=tx.query_row("SELECT count(*) FROM direct_delivery_ack",[],|w|w.get(0)).map_err(db)?;if count>=MAX_PROPOSALS as u64{return Err(Error::Capacity)}
+   tx.execute("INSERT INTO direct_delivery_ack VALUES(?1,?2,?3,?4)",params![r.id,digest,raw,n]).map_err(db)?;
+  }tx.commit().map_err(db)
+ }
+ /// Receipt-only readback. Expired original request remains expired; a
+ /// recorded ACK is historical evidence, not fresh authorization.
+ pub(crate) fn verified_direct_delivery(&self,verified:&crate::production_dispatch::VerifiedProductionReceipt)->R<Option<VerifiedDirectDelivery>>{
+  let c=self.db_mode(true)?;let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='direct_delivery_ack')",[],|row|row.get(0)).map_err(db)?;
+  if !exists{return Ok(None)}
+  let prior:Option<(String,String,u64)>=c.query_row("SELECT receipt_digest,wrapper,received_at FROM direct_delivery_ack WHERE id=?1",[&verified.request().id],|w|Ok((w.get(0)?,w.get(1)?,w.get(2)?))).optional().map_err(db)?;
+  let Some((d,raw,received))=prior else{return Ok(None)};
+  if received>now()?||d!=verified.receipt_digest(){return Err(Error::Scope)}
+  let wrapper:DeliveryAckEnvelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
+  let (r,digest)=self.validate_delivery_ack(&wrapper,received)?;
+  if &r!=verified.request()||digest!=d||verified.document_id()!=self.routes.doc_for(r.protocol)||verified.route_digest()!=self.routes.route_digest(){return Err(Error::Scope)}
+  Ok(Some(VerifiedDirectDelivery{request_id:r.id,receipt_digest:digest,proof_fingerprint:r.fingerprint}))
+ }
+}
+pub fn verify_parity_response(server_public:&str,expected_payload_json:&str,response:&[u8])->R<VerifiedStatus>{
   if response.len()>4*1024*1024+8192{return Err(Error::Malformed)}
   let expected=canonical_parity(expected_payload_json)?;
   let request=extended::parse_review_transport_request(protocol(&expected.provider)?,&expected.request.to_string()).map_err(|_|Error::Malformed)?;
