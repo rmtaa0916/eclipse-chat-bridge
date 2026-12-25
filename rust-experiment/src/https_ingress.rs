@@ -15,6 +15,7 @@ const MAX_PAYLOAD:usize=8192;
 const MAX_PARITY_PAYLOAD:usize=64*1024;
 const MAX_PARITY_RECEIPT:usize=1024*1024;
 const PARITY_DOMAIN:&str="ECLIPSE_HTTPS_INGRESS_V2";
+#[path="https_transport_renewal.rs"] mod renewal;
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Authentication,Expired,Malformed,Storage,Conflict,Capacity,Busy}
 type R<T>=Result<T,Error>;
 fn db(e:rusqlite::Error)->Error{match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::Busy,_=>Error::Storage}}
@@ -156,12 +157,12 @@ impl Ingress{
  /// Current owner-local transport policy is separate from authority to execute.
  /// All keys/actions/root/profile combinations are explicitly displayed at
  /// enrollment. This does not modify or extend standing/recipe grants.
- fn parity_owner(&self)->R<(ParityPolicy,String)>{
+ fn parity_anchor(&self)->R<(ParityPolicy,String)>{
   let raw=crate::runtime_profile::read_owner_recipe(&self.root.join("owner-v2.json")).map_err(|_|Error::Scope)?;
   let p:ParityPolicy=serde_json::from_slice(&raw).map_err(|_|Error::Malformed)?;
   let n=now()?;
   if p.schema_version!=2||p.route_digest!=self.routes.route_digest()||p.root_policy_digest!=self.policy.digest()||p.issued_at>n||
-   p.expires_at<=n||p.expires_at.saturating_sub(p.issued_at)>7*86400||p.rules.is_empty()||p.rules.len()>512{return Err(Error::Scope)}
+   p.expires_at<=p.issued_at||p.expires_at.saturating_sub(p.issued_at)>7*86400||p.rules.is_empty()||p.rules.len()>512{return Err(Error::Scope)}
   let roots=self.policy.direct_transport_roots().map_err(|_|Error::Scope)?;
   let mut keys=std::collections::BTreeMap::new();let mut seen=std::collections::BTreeSet::new();
   for r in &p.rules{
@@ -175,6 +176,12 @@ impl Ingress{
    if r.actions.iter().map(String::as_str).collect::<Vec<_>>()!=expected{return Err(Error::Scope)}
   }
   Ok((p,sha(&raw)))
+ }
+ /// The immutable anchor digest remains the logical scope binding. Only
+ /// owner-approved transport lease times can advance independently.
+ fn parity_owner(&self)->R<(ParityPolicy,String)>{
+  let(mut owner,digest)=self.parity_anchor()?;let n=now()?;
+  owner.expires_at=renewal::effective(self,&owner,&digest,n)?;Ok((owner,digest))
  }
  /// Public key is the sole handshake authentication input; no action grant is
  /// issued. Only a current transport enrollment can begin a v2 session.
@@ -522,12 +529,15 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
   let r=extended::parse_review_transport_request(protocol(provider)?,&request.to_string()).map_err(|_|Error::Malformed)?;
   let action=parity_action(&r)?;if !rule.actions.iter().any(|a|a==action){return Err(Error::Scope)}
   if action=="run_registered"{decode::<32>(registry_digest.ok_or(Error::Scope)?)?;}else if registry_digest.is_some(){return Err(Error::Scope)}
-  let n=now()?;if n>=owner.expires_at||n<owner.issued_at{return Err(Error::Expired)}
+  let n=now()?;let expiry=renewal::client_expiry(setup,&owner,scope,n)?;
   let p=serde_json::json!({"schema_version":2,"provider":provider,"route_digest":owner.route_digest,"root_policy_digest":owner.root_policy_digest,
-   "transport_scope_digest":scope,"registry_digest":registry_digest,"profile_digest":profile,"root_alias":root_alias,"issued_at":n,"expires_at":owner.expires_at.min(n+55),"request":request});
+   "transport_scope_digest":scope,"registry_digest":registry_digest,"profile_digest":profile,"root_alias":root_alias,"issued_at":n,"expires_at":expiry.min(n+55),"request":request});
   let raw=serde_json::to_string(&p).map_err(|_|Error::Malformed)?;canonical_parity(&raw)?;
   Ok(Envelope{signature:hex(key.sign(parity_signature_bytes(op,&raw).as_bytes()).as_ref()),payload_json:raw})
  }
+/// Bind a public-only owner-signed renewal certificate to an existing exact
+/// client setup. No signing key or secret is included, no network action.
+pub fn bind_transport_renewal(setup:&serde_json::Value,certificate:&serde_json::Value)->R<serde_json::Value>{renewal::bind_client(setup,certificate,now()?)}
 /// Caller must supply a freshly verified exact Docs state. The planner cannot
 /// query Docs or send anything, and never treats a timeout as nonexecution.
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum DocsState{VerifiedAbsent,ExactPending,ExactReceipt,ConflictOrUnknown}

@@ -5,6 +5,19 @@ fn run()->Result<(),String>{
  
  use std::{path::Path,io::{self,IsTerminal},sync::atomic::{AtomicBool,Ordering}};
  let a:Vec<String>=std::env::args().skip(1).collect();
+ if a.first().is_some_and(|s|matches!(s.as_str(),"renewal-enable"|"renewal-status"|"renewal-revoke")){
+  let enable=a[0]=="renewal-enable";
+  if (enable&&a.len()!=5)||(!enable&&a.len()!=4){return Err("renewal-enable ROOT ROUTES ROOT_POLICY STANDING_HOURS(1..2160) | renewal-status ROOT ROUTES ROOT_POLICY | renewal-revoke ROOT ROUTES ROOT_POLICY".into())}
+  let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Routes refused")?;
+  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Root policy refused")?;
+  let ingress=Ingress::open(Path::new(&a[1]),&routes,&policy).map_err(|_|"Ingress root refused")?;
+  let result=match a[0].as_str(){
+   "renewal-enable"=>ingress.enable_transport_renewal(Path::new(&a[2]),Path::new(&a[3]),a[4].parse().map_err(|_|"Standing duration invalid")?),
+   "renewal-status"=>ingress.transport_renewal_status(),
+   _=>ingress.revoke_transport_renewal()
+  }.map_err(|e|format!("Transport renewal refused: {e:?}"))?;
+  println!("{}",serde_json::to_string(&result).map_err(|_|"Status encoding refused")?);return Ok(())
+ }
  if a.first().is_some_and(|s|s=="enroll"){
   if !(a.len()==7||a.len()==9)||!io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("enroll ROOT ROUTES ROOT_POLICY PROFILE_PARENT PROVIDER CLIENT_PUBLIC_HEX [PROVIDER CLIENT_PUBLIC_HEX]".into())}
   let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Routes refused")?;
@@ -24,13 +37,18 @@ fn run()->Result<(),String>{
  // persist only signed proposals; the worker must separately opt in.
  let ingress=Ingress::open(Path::new(&a[1]),&routes,&policy).map_err(|_|"Ingress root refused")?;
  if RegisteredRegistry::load(&registry_path,&routes,&policy).is_err()&&!ingress.parity_enrolled(){return Err("No current registered or encrypted transport enrollment".into())}
- let mut service=IngressService::new(ingress,routes,policy,paths,scope,history,registry_path)?;
+ let maintenance=ingress.clone();let mut service=IngressService::new(ingress,routes,policy,paths,scope,history,registry_path)?;
  let listener=wire::bind().map_err(|_|"Loopback ingress bind refused")?;
  static STOP:AtomicBool=AtomicBool::new(false);
  extern "C" fn stop(_:libc::c_int){STOP.store(true,Ordering::Release);}
  unsafe{libc::signal(libc::SIGINT,stop as *const () as libc::sighandler_t);libc::signal(libc::SIGTERM,stop as *const () as libc::sighandler_t);}
  println!("Staged HTTPS ingress listening on loopback {}. Server PUBLIC key {}. Only existing owner-local enrolled transport scopes; no execution or implicit approval in this process.",wire::PORT,service.public_key());
- wire::serve(listener,&STOP,|method,path,body|service.handle(method,path,body)).map_err(|_|"Ingress transport stopped".into())
+ let renewer=std::thread::spawn(move||{let mut prior=None;while !STOP.load(Ordering::Acquire){
+   let status=maintenance.maintain_transport_renewal();if prior.as_ref()!=Some(&status){if let Err(ref e)=status{eprintln!("Transport renewal inactive/refused: {e:?}");}prior=Some(status);}
+   for _ in 0..60{if STOP.load(Ordering::Acquire){break}std::thread::sleep(std::time::Duration::from_secs(1));}
+  }});
+ let outcome=wire::serve(listener,&STOP,|method,path,body|service.handle(method,path,body)).map_err(|_|"Ingress transport stopped".into());
+ STOP.store(true,Ordering::Release);let _=renewer.join();outcome
 
 }
 #[cfg(not(target_os="linux"))]fn run()->Result<(),String>{Err("Linux only".into())}

@@ -19,6 +19,12 @@ fn run()->Result<(),String>{
  }
  let a:Vec<String>=std::env::args().skip(1).collect();let args=a.iter().map(String::as_str).collect::<Vec<_>>();
  match args.as_slice(){
+  ["bind-renewal",setup,certificate,output]=>{
+   let setup=json(setup,64*1024)?;let certificate=json(certificate,8192)?;
+   let bound=https_ingress::bind_transport_renewal(&setup,&certificate).map_err(|e|format!("Owner-signed renewal certificate refused: {e:?}"))?;
+   write_private(output,&serde_json::to_vec(&bound).map_err(|_|"Bound setup encoding refused")?)?;
+   println!("Public-only renewal certificate bound to exact existing scope. No new action rights or network access.");Ok(())
+  },
   ["sign-parity",setup,key_file,provider,root_alias,profile,registry,request,operation,output]=>{
    let op=match *operation{"submit"=>https_ingress::Operation::Submit,"status"=>https_ingress::Operation::Status,_=>return Err("Specify submit or status".into())};
    let setup=json(setup,64*1024)?;let request=json(request,48*1024)?;
@@ -102,7 +108,7 @@ fn run()->Result<(),String>{
    let origin=v.verify_and_persist(&signed,now()?).map_err(|e|format!("Discovery verification refused: {e:?}"))?;
    println!("{}",serde_json::json!({"origin":origin,"generation":signed.record.generation,"expires_at":signed.record.expires_at,"revoked":signed.record.revoked}));Ok(())
   },
-  _=>Err("sign-parity SETUP KEY PROVIDER ROOT PROFILE|- REGISTRY|- REQUEST_JSON submit|status OUTPUT | send-parity SETUP KEY SIGNED submit|status DISCOVERY_STATE RECORD OUTPUT | verify-parity SETUP SIGNED RESPONSE OUTPUT | fallback-parity SETUP SIGNED RESPONSE VERIFIED_DOCS_STATE OUTPUT | sign SETUP_JSON PRIVATE_KEY_DER PROVIDER ID submit|status OUTPUT | verify SETUP_JSON REQUEST RESPONSE | fallback SETUP_JSON REQUEST RESPONSE VERIFIED_DOCS_STATE | pin-discovery SETUP_JSON PRIVATE_STATE | discover PRIVATE_STATE RECORD_FILE".into())
+  _=>Err("bind-renewal SETUP CERTIFICATE OUTPUT | sign-parity SETUP KEY PROVIDER ROOT PROFILE|- REGISTRY|- REQUEST_JSON submit|status OUTPUT | send-parity SETUP KEY SIGNED submit|status DISCOVERY_STATE RECORD OUTPUT | verify-parity SETUP SIGNED RESPONSE OUTPUT | fallback-parity SETUP SIGNED RESPONSE VERIFIED_DOCS_STATE OUTPUT | sign SETUP_JSON PRIVATE_KEY_DER PROVIDER ID submit|status OUTPUT | verify SETUP_JSON REQUEST RESPONSE | fallback SETUP_JSON REQUEST RESPONSE VERIFIED_DOCS_STATE | pin-discovery SETUP_JSON PRIVATE_STATE | discover PRIVATE_STATE RECORD_FILE".into())
  }
 }
 #[cfg(not(target_os="linux"))]fn run()->Result<(),String>{Err("Linux only".into())}

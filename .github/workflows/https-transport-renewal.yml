@@ -1,0 +1,32 @@
+name: Owner-opt-in transport lease renewal
+on:
+  push:
+    branches: [experiment/https-transport-auto-renewal-20261225]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Full library regression and synthetic renewal invariants
+        working-directory: rust-experiment
+        run: cargo test --locked --lib
+      - name: Check owner renewal and client certificate interface
+        working-directory: rust-experiment
+        run: cargo check --locked --bin https_ingress_server --bin https_ingress_client --bin production_background_worker
