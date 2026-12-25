@@ -9,7 +9,13 @@ fn run()->Result<(),String>{
  android_notifications::{NativeConfig,activate_execution_notifications,TOAST_PATH,NOTIFICATION_PATH},visual_dashboard::{LiveView,ViewRole,Notice}};
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
  use sha2::{Digest,Sha256};
- let a:Vec<_>=env::args().skip(1).collect();
+ let mut a:Vec<_>=env::args().skip(1).collect();
+ let native_fs=if a.len()>=4&&a[a.len()-4]=="--native-fs"{
+  if a.first().map(String::as_str)!=Some("resume"){return Err("Native filesystem explicitly requires existing non-generation resume and independently reviewed native policy".into())}
+  let n=a.len()-4;
+  let issuer=eclipse_bridge_rust_experiment::production_native_fs::NativeFsIssuer::load(Path::new(&a[n+1]),&a[n+2],Path::new(&a[n+3])).map_err(|e|format!("Owner native filesystem policy refused: {e:?}"))?;
+  a.truncate(n);Some(issuer)
+ }else{None};
  use eclipse_bridge_rust_experiment::managed_transport::{self,ManagedChild,TransportState};
  if a.first().is_some_and(|v|matches!(v.as_str(),"managed-transport"|"managed-transport-generation")){return managed_transport::child(&a)}
  if a.first().is_some_and(|v|matches!(v.as_str(),"transport-autostart-enable"|"transport-autostart-disable"|"transport-autostart-status")){if a.len()!=4{return Err("transport-autostart-enable|disable|status INGRESS_ROOT ROUTES ROOT_POLICY".into())}return managed_transport::owner_command(&a[0],Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]))}
@@ -206,7 +212,9 @@ fn run()->Result<(),String>{
     let p=Path::new(parent).join(if proof.request().protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
     ProfileRunner::open(&p,proof.doc_id(),d).and_then(|v|v.reviewed_profile()).map(Some).map_err(|_|Error::Profile)}}
   };
-  let (cycle_result,cycle_timing)=if let Some(selected)=generation.as_ref(){
+  let (cycle_result,cycle_timing)=if let Some(issuer)=native_fs.as_ref(){
+   production_controller::cycle_with_native_fs_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),None,issuer,load_profile)
+  }else if let Some(selected)=generation.as_ref(){
    production_controller::cycle_with_generation_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),selected,load_profile)
   }else{production_controller::cycle_with_https_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),load_profile)};
   let confirmed=matches!(cycle_result,Ok(Cycle::Delivered|Cycle::Recovered|Cycle::DirectReady));
