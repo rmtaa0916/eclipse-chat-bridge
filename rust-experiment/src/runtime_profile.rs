@@ -539,8 +539,48 @@ pub(crate) fn read_owner_activation_review(path:&Path)->Result<Vec<u8>>{
 fn prep(conn:&Connection)->Result<()>{
     conn.busy_timeout(Duration::from_secs(3))?;conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;Ok(())
 }
-pub struct ProfileRunner{root:PathBuf,doc:String,digest:String,profile:RuntimeProfile,conn:Connection}
+pub struct ProfileRunner{root:PathBuf,doc:String,digest:String,profile:RuntimeProfile,conn:Connection,supplemental_artifact:Option<BoundTool>}
+/// Supplemental tool pin only for the fixed, explicitly reviewed artifact
+/// capability. No change to the original RuntimeProfile digest or tool set.
+/// The opaque capability admission supplies the pin, not request arguments.
+pub(crate) const FIXED_GITHUB_ARTIFACT_ALIAS:&str="trusted-rust-github-artifact-fetch";
+fn fixed_artifact_pin(path:&Path,expected:&str)->Result<(BoundTool,File)>{
+    let (file,pin)=bound_pin(&ReviewedPath{path:path.to_owned(),canonical:path.to_owned()},false)?;
+    if file.canonical!=path||file.identity.uid!=owner()||file.identity.nlink!=1||file.identity.mode&0o7777!=0o700||
+       hash_pinned(&pin,&file.identity,MAX_BINARY)?!=expected{return Err(Error::GrantMismatch)}
+    let mut magic=[0u8;4];if std::os::unix::fs::FileExt::read_at(&pin,&mut magic,0).map_err(|_|Error::Changed)?!=4||magic!=*b"\x7fELF"{return Err(Error::InvalidProfile)}
+    Ok((BoundTool{alias:FIXED_GITHUB_ARTIFACT_ALIAS.into(),file,sha256:expected.into()},pin))
+}
+fn production_artifact_tool_pin<'a>(profile:&'a RuntimeProfile,supplement:Option<&'a BoundTool>,alias:&str,production:bool)->Result<(&'a BoundTool,File)>{
+    if alias==FIXED_GITHUB_ARTIFACT_ALIAS&&supplement.is_some(){
+        if !production{return Err(Error::GrantMismatch)}
+        let tool=supplement.ok_or(Error::GrantMismatch)?;
+        if tool.alias!=alias||profile.tools.iter().any(|t|t.alias==alias){return Err(Error::GrantMismatch)}
+        let pin=reopen(&tool.file,false)?;
+        if hash_pinned(&pin,&tool.file.identity,MAX_BINARY)?!=tool.sha256{return Err(Error::Changed)}
+        return Ok((tool,pin))
+    }
+    profile.tool_pin(alias)
+}
 impl ProfileRunner{
+    pub(crate) fn verified_tool_sha256(&self,alias:&str)->Result<String>{self.checked_profile()?;Ok(self.profile.tool_pin(alias)?.0.sha256.clone())}
+    pub(crate) fn verify_fixed_github_artifact(&self,path:&Path,expected:&str)->Result<()>{
+        self.checked_profile()?;if self.profile.tools.iter().any(|t|t.alias==FIXED_GITHUB_ARTIFACT_ALIAS){return Err(Error::GrantMismatch)}
+        let (fresh,_)=fixed_artifact_pin(path,expected)?;
+        if self.supplemental_artifact.as_ref().is_some_and(|p|p!=&fresh){return Err(Error::Changed)}Ok(())
+    }
+    pub(crate) fn bind_fixed_github_artifact(&mut self,admission:&crate::owner_capabilities::CapabilityAdmission)->Result<()>{
+        use crate::capability_tool_adapters::{ToolCategory,RequiredCheck};
+        let plan=admission.tool_plan().ok_or(Error::GrantMismatch)?;
+        if plan.tool!=FIXED_GITHUB_ARTIFACT_ALIAS||plan.category!=ToolCategory::TrustedRustArtifact||plan.profile_digest!=self.digest||
+           !matches!(&admission.request().action,crate::owner_capabilities::CapabilityAction::TrustedRustArtifact{..})||
+           self.supplemental_artifact.is_some(){return Err(Error::GrantMismatch)}
+        let mut checks=plan.checks.iter().filter_map(|c|match c{RequiredCheck::TrustedRustArtifactIdentity{artifact_path,artifact_sha256,..}=>Some((artifact_path,artifact_sha256)),_=>None});
+        let (path,sha)=checks.next().ok_or(Error::GrantMismatch)?;if checks.next().is_some(){return Err(Error::GrantMismatch)}
+        self.verify_fixed_github_artifact(path,sha)?;
+        let (tool,_)=fixed_artifact_pin(path,sha)?;self.supplemental_artifact=Some(tool);Ok(())
+    }
+
     pub fn create(root:&Path,expected_doc:&str,profile:RuntimeProfile)->Result<Self>{
         if !valid_doc(expected_doc){return Err(Error::WrongDocument)}
         if !root.is_absolute()||!root.file_name().and_then(|s|s.to_str()).is_some_and(|v|v.starts_with("rust-runtime-"))
@@ -561,7 +601,7 @@ impl ProfileRunner{
             expires INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('APPROVED','RUNNING','TERMINAL')),receipt TEXT);")?;
         conn.execute("INSERT INTO identity VALUES (?1,?2,?3)",params![MARKER,expected_doc,digest])?;
         File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
-        Ok(Self{root:root.to_owned(),doc:expected_doc.into(),digest,profile,conn})
+        Ok(Self{root:root.to_owned(),doc:expected_doc.into(),digest,profile,conn,supplemental_artifact:None})
     }
     /// Owner-local existing profile discovery; no remote profile selection.
     pub fn open_existing(root:&Path,expected_doc:&str)->Result<Self>{
@@ -592,7 +632,7 @@ impl ProfileRunner{
         let total:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;
         if count!=1||total!=1{return Err(Error::WrongDocument)}
         private_dir(&root.join("workspace"))?;
-        Ok(Self{root:root.to_owned(),doc:expected_doc.into(),digest:expected_digest.into(),profile,conn})
+        Ok(Self{root:root.to_owned(),doc:expected_doc.into(),digest:expected_digest.into(),profile,conn,supplemental_artifact:None})
     }
     pub(crate) fn document_id(&self)->&str{&self.doc}
     pub fn workspace(&self)->PathBuf{self.root.join("workspace")}
@@ -667,7 +707,7 @@ impl ProfileRunner{
     fn approve_bound_cwd(&mut self,grant_id:&str,reviewed:&ToolRequest,expires_at:u64,native_hash:Option<&str>,recipe_digest:Option<&str>,scope:Option<&str>,external:Option<File>)->Result<()>{
         let now=unix_now()?;let fp=bound_fingerprint(reviewed,native_hash,recipe_digest,scope)?;
         if !valid_id(grant_id)||reviewed.profile_digest!=self.digest||expires_at<=now||expires_at-now>MAX_TTL{return Err(Error::InvalidRequest)}
-        self.checked_profile()?;self.profile.tool_pin(&reviewed.tool)?;
+        self.checked_profile()?;production_artifact_tool_pin(&self.profile,self.supplemental_artifact.as_ref(),&reviewed.tool,external.is_some()&&scope.is_some()&&recipe_digest.is_some())?;
         let cwd=match external{Some(c)=>{exact_cwd(&c,&c)?;c},None=>self.cwd_pin(&reviewed.cwd)?};drop(cwd);
         let payload=serde_json::to_string(reviewed).map_err(|_|Error::Storage)?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -835,10 +875,10 @@ impl ProfileRunner{
         let fp=bound_fingerprint(request,native_hash,recipe_digest,scope)?;
         if request.profile_digest!=self.digest{return Err(Error::GrantMismatch)}
         self.checked_profile()?;
-        let (tool,pin)=self.profile.tool_pin(&request.tool)?;
+        let production=external.is_some()&&scope.is_some()&&recipe_digest.is_some();
+        let (tool,pin)=production_artifact_tool_pin(&self.profile,self.supplemental_artifact.as_ref(),&request.tool,production)?;
         let sealed=native_hash.map(|expected|seal_native_image(tool,&pin,expected)).transpose()?;
         let exec=sealed.as_ref().unwrap_or(&pin);
-        let production=external.is_some()&&scope.is_some()&&recipe_digest.is_some();
         let cwd=match external{Some(c)=>{exact_cwd(&c,&c)?;c},None=>self.cwd_pin(&request.cwd)?};
         if let Some(c)=checkpoint{c.verify_pinned_cwd(&cwd).map_err(|_|Error::Changed)?;c.verify_after().map_err(|_|Error::Changed)?;}
         let now=unix_now()?;
