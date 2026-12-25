@@ -380,6 +380,101 @@ impl ProductionDispatcherStatusReader{
    assert!(d.registered_records_present().unwrap());assert!(q.registered_records_present().unwrap());assert!(g.registered_records_present().unwrap());
   }
  }
+ #[test]fn encrypted_registered_only_exact_dispatch_and_negative_actions(){
+  use crate::https_ingress::{self,Operation,RemoteState};
+  use crate::https_ingress_crypto::{ClientPending,ServerHello,EncryptedMessage,SecureOperation};
+  let(t,routes,scope,_old_policy,_old_q,mut d,mut g,_old_profile)=prepare();
+  let p=Protocol::Chatgpt;let project=t.0.join("project");
+  let review=|p:&Path|ReviewedPath{path:p.to_owned(),canonical:p.canonicalize().unwrap()};
+  let profile=RuntimeProfile::review_local("https-registered-git",&[review(Path::new("/usr/bin"))],&[],None,&[ReviewedTool{alias:"git".into(),executable:review(Path::new("/usr/bin/git"))}]).unwrap();
+  let digest=profile.digest().unwrap();
+  let roots=t.0.join("https-roots.json");write(&roots,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":[digest]}]}));
+  let policy=RootPolicy::load_private(&roots).unwrap();let profiles=t.0.join("https-profiles");fs::DirBuilder::new().mode(0o700).create(&profiles).unwrap();
+  let runner_root=profiles.join("rust-runtime-chatgpt");let runner=ProfileRunner::create(&runner_root,routes.doc_for(p),profile).unwrap();
+  let recipe_file=t.0.join("https-owner-recipe.json");write(&recipe_file,&json!({"schema_version":1,"recipe_id":"registered-git-version","profile_digest":digest,"tool":"git","argv":["--version"],"cwd":".","timeout_seconds":5}));
+  let recipe=OwnerRecipe::load_private(&recipe_file).unwrap();let recipe_digest=recipe.digest().to_owned();let registry_file=profiles.join("registered-recipes.json");let n=now().unwrap();
+  write(&registry_file,&json!({"schema_version":1,"route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"issued_at":n,"expires_at":n+600,"rules":[{"provider":"chatgpt","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"recipe_file":recipe_file,"root_alias":"fixture-root","profile_digest":digest,"standing":true}]}));
+  let registry=RegisteredRegistry::load(&registry_file,&routes,&policy).unwrap();
+  let (ingress,key,setup)=https_ingress::test_registered_only_setup(&t.0.join("rust-https-ingress-restricted"),&routes,&policy,&registry,&profiles,p);
+  assert!(ingress.registered_only_mode().unwrap());assert_eq!(setup["scope"]["registered_only"]["registry_digest"],registry.digest());
+  let routes_file=t.0.join("restricted-routes.json");write(&routes_file,&json!({"schema_version":1,"mode":"owner_local_only","chat_doc":routes.doc_for(Protocol::Chatgpt),"gemini_doc":routes.doc_for(Protocol::Gemini)}));
+  let renewal=https_ingress::test_enable_registered_renewal(&ingress,&routes_file,&roots);
+  assert_eq!(renewal["transport_mode"],"registered-only");assert!(renewal["lease_expires_at"].as_u64().unwrap()>registry.https_expiry());
+  assert_eq!(renewal["transport_scope_digest"],setup["transport_scope_digest"]);
+  let setup=https_ingress::bind_transport_renewal(&setup,&renewal["transport_renewal"]).unwrap();
+  let qroot=t.0.join("rust-prod-review-restricted");drop(ApprovalQueue::create(&qroot,&routes,&policy).unwrap());
+  let journal_root=t.0.join("rust-prod-receipts-restricted");fs::DirBuilder::new().mode(0o700).create(&journal_root).unwrap();drop(crate::production_receipts::ProductionReceiptJournal::create(&journal_root,&routes).unwrap());
+  let droot=t.0.join("rust-prod-dispatch-fixture");let groot=t.0.join("rust-global-admission-production-fixture");
+  let hpath=t.0.join("rust-stage-history-rehearsal-prod-fixture/history-rehearsal.sqlite");let history=HistoryBinding::new(&hpath,&sha(&fs::read(&hpath).unwrap())).unwrap();
+  let paths=crate::production_controller::WorkerPaths{review:qroot.clone(),dispatcher:droot.clone(),gate:groot.clone(),receipts:journal_root.clone()};
+  drop(d);drop(g);
+  let mut service=crate::https_ingress_service::IngressService::new(ingress.clone(),routes.clone(),policy.clone(),paths,scope.clone(),history.clone(),registry_file.clone()).unwrap();
+  let public=service.public_key();
+  use std::{net::{TcpListener,TcpStream},io::{Read,Write},sync::{Arc,atomic::{AtomicBool,Ordering as AOrdering}}};
+  use ring::signature::KeyPair as _;
+  let listener=TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();let stop=Arc::new(AtomicBool::new(false));let thread_stop=stop.clone();
+  struct Stop(Arc<AtomicBool>);impl Drop for Stop{fn drop(&mut self){self.0.store(true,AOrdering::Release);}}
+  let _stop=Stop(stop.clone());let server=std::thread::spawn(move||crate::https_ingress_wire::serve(listener,&thread_stop,|m,p,b|service.handle(m,p,b)).unwrap());
+  let calls=AtomicUsize::new(0);
+  let post=|route:&str,raw:&[u8]|{
+   let call=calls.fetch_add(1,Ordering::Relaxed);if call>=15{std::thread::sleep(Duration::from_millis(520));}
+   let mut sock=TcpStream::connect(addr).unwrap();sock.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+   write!(sock,"POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",raw.len()).unwrap();sock.write_all(raw).unwrap();
+   let mut value=vec![];sock.read_to_end(&mut value).unwrap();let i=value.windows(4).position(|w|w==b"\r\n\r\n").unwrap();let head=std::str::from_utf8(&value[..i]).unwrap();(head.split_ascii_whitespace().nth(1).unwrap().parse::<u16>().unwrap(),value[i+4..].to_vec())
+  };
+  let exchange=|e:&https_ingress::Envelope,op:SecureOperation|{
+   let(hello,pending)=ClientPending::begin("chatgpt",op,&key,now().unwrap()).unwrap();
+   let(code,raw)=post("/v2/hello",&serde_json::to_vec(&hello).unwrap());assert_eq!(code,200);
+   let session=pending.finish(&ServerHello::parse(&raw).unwrap(),&public,now().unwrap()).unwrap();
+   let(message,opener)=session.seal(&serde_json::to_vec(e).unwrap(),now().unwrap()).unwrap();
+   let route=if op==SecureOperation::Submit{"/v2/submit"}else{"/v2/status"};
+   let(code,reply)=post(route,&serde_json::to_vec(&message).unwrap());
+   if code==403{return(code,None)}
+   let plaintext=opener.open(&EncryptedMessage::parse_response(&reply).unwrap()).unwrap();
+   (code,Some(https_ingress::verify_parity_response(&public,&e.payload_json,&plaintext).unwrap()))
+  };
+  // Deliberately bypass client-side rule checks and sign valid envelopes
+  // using the enrolled client key. Server must reject every nonregistered
+  // operation even with correct encrypted handshake and signature.
+  let denied=vec![
+   (json!({"id":"auto-restricted-read","action":"read_file","path":"demo.txt","start_line":1,"line_count":1,"device_requirement":"background"}),None),
+   (json!({"id":"auto-restricted-list","action":"list_files","path":"trial","device_requirement":"background"}),None),
+   (json!({"id":"auto-restricted-run","action":"run","script":"fixture-tool","cwd":"trial","timeout_seconds":5,"device_requirement":"background"}),Some(digest.as_str())),
+   (json!({"id":"auto-restricted-native","action":"run_rust","artifact":"fixture-rust","artifact_sha256":"d".repeat(64),"argv_json":"[]","cwd":"trial","timeout_seconds":5,"device_requirement":"background"}),Some(digest.as_str()))
+  ];
+  for(req,profile)in denied{
+   assert!(extended::parse_review_transport_request(p,&req.to_string()).is_ok());
+   assert!(https_ingress::sign_parity(&setup,&key,"chatgpt","fixture-root",profile,None,&req,Operation::Submit).is_err());
+   let n=now().unwrap();let payload=json!({"schema_version":2,"provider":"chatgpt","route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"transport_scope_digest":setup["transport_scope_digest"],"registry_digest":null,"profile_digest":profile,"root_alias":"fixture-root","issued_at":n,"expires_at":n+55,"request":req}).to_string();
+   let sig:String=key.sign(format!("ECLIPSE_HTTPS_INGRESS_V2\nsubmit\n{payload}\n").as_bytes()).as_ref().iter().map(|b|format!("{b:02x}")).collect();
+   let e=https_ingress::Envelope{payload_json:payload,signature:sig};assert_eq!(exchange(&e,SecureOperation::Submit).0,403);
+  }
+  assert_eq!(ingress.generation().unwrap(),0);
+  let request=json!({"id":"auto-restricted-registered","action":"run_registered","recipe_id":"registered-git-version","recipe_digest":recipe_digest,"device_requirement":"background"});
+  let signed=https_ingress::sign_parity(&setup,&key,"chatgpt","fixture-root",Some(&digest),Some(registry.digest()),&request,Operation::Submit).unwrap();
+  assert_ne!(post("/v1/submit",&serde_json::to_vec(&signed).unwrap()).0,200);
+  let(code,state)=exchange(&signed,SecureOperation::Submit);assert_eq!(code,200);assert_eq!(state.unwrap().state(),RemoteState::Accepted);
+  let mut q=ApprovalQueue::open(&qroot,&routes,&policy).unwrap();let mut d=ProductionDispatcher::open(&droot,&routes,&scope).unwrap();let mut g=ProductionGate::reopen(&groot,scope.clone(),history.clone(),&routes).unwrap();
+  let mut j=crate::production_receipts::ProductionReceiptJournal::reopen(&journal_root,&routes).unwrap();
+  assert!(ingress.admit_any(Some(&registry),None,&mut q).unwrap());
+  let id=request["id"].as_str().unwrap();let proof=q.lookup(p,routes.doc_for(p),id).unwrap();assert_eq!(proof.registered_registry_digest(),Some(registry.digest()));
+  let prep=d.prepare_registered_production_inner(&mut q,&proof,&scope,&policy,&registry,runner).unwrap();
+  assert_eq!(g.approve_background(&proof,&mut q,&d,now().unwrap()).unwrap(),Decision::Approved);assert_eq!(g.admit_background(&proof,now().unwrap()).unwrap(),Decision::Queued);
+  let obs=ProductionReviewedObservation::from_https(ingress.observe_any(Some(&registry),&proof).unwrap().unwrap());assert!(obs.is_parity_https()&&obs.is_fresh(&proof));j.mark_https_origin(&proof,&obs).unwrap();
+  let Claim::Granted(lease)=g.claim_background(&proof,"registered-only-fixture",now().unwrap(),120).unwrap()else{panic!("claim")};
+  let receipt=d.dispatch_https_fixture(&mut q,&proof,&mut g,&lease,&obs,prep).unwrap();assert_eq!(receipt.status,"completed");assert!(receipt.result["stdout"].as_str().unwrap().starts_with("git version"));
+  let rd=sha(&serde_json::to_vec(&receipt).unwrap());assert!(g.finish_production_receipt(&lease,&proof,&mut q,&d,&rd,now().unwrap()).unwrap());
+  let status=https_ingress::sign_parity(&setup,&key,"chatgpt","fixture-root",Some(&digest),Some(registry.digest()),&request,Operation::Status).unwrap();
+  let(code,result)=exchange(&status,SecureOperation::Status);assert_eq!(code,200);let result=result.unwrap();assert_eq!(result.state(),RemoteState::Completed);assert_eq!(result.value()["receipt_digest"],rd);
+  let(code,dup)=exchange(&signed,SecureOperation::Submit);assert_eq!(code,200);assert_eq!(dup.unwrap().value(),result.value());assert_eq!(ingress.generation().unwrap(),1);
+  assert!(!g.consume_production_dispatch_permit(&lease,&proof,&d.dispatch_root_digest().unwrap(),now().unwrap()).unwrap_or(false));
+  // Action expiry remains independently enforced even while transport is
+  // renewed: changing only registry expiry invalidates exact registry scope.
+  let mut expired:serde_json::Value=serde_json::from_slice(&fs::read(&registry_file).unwrap()).unwrap();expired["expires_at"]=json!(now().unwrap().saturating_sub(1));fs::write(&registry_file,serde_json::to_vec(&expired).unwrap()).unwrap();
+  assert_eq!(exchange(&signed,SecureOperation::Submit).0,403);assert_eq!(ingress.generation().unwrap(),1);
+  stop.store(true,AOrdering::Release);server.join().unwrap();
+ }
+
  #[test]fn https_and_docs_share_exact_registered_approval_permit_and_receipt(){
   use crate::https_ingress::{self,Operation};
   let(t,routes,scope,_old_policy,_old_q,mut d,mut g,_old_profile)=prepare();

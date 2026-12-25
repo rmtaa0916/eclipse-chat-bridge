@@ -1,0 +1,35 @@
+name: Restricted encrypted registered-only staging
+on:
+  push:
+    branches: [experiment/https-registered-only-renewal-20261225]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Actual encrypted registered-only dispatch and negative action checks
+        working-directory: rust-experiment
+        run: cargo test --locked --lib encrypted_registered_only_exact_dispatch_and_negative_actions -- --nocapture
+      - name: Full library regression
+        working-directory: rust-experiment
+        run: cargo test --locked --lib
+      - name: Compile restricted enrollment and client interface
+        working-directory: rust-experiment
+        run: cargo check --locked --bin https_ingress_server --bin https_ingress_client --bin production_background_worker

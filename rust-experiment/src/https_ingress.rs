@@ -61,7 +61,11 @@ fn canonical(raw:&str)->R<Payload>{
 #[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
 struct ParityRule{provider:String,client_public_key:String,root_alias:String,profile_digest:Option<String>,actions:Vec<String>}
 #[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
-struct ParityPolicy{schema_version:u8,route_digest:String,root_policy_digest:String,issued_at:u64,expires_at:u64,rules:Vec<ParityRule>}
+struct ParityPolicy{schema_version:u8,route_digest:String,root_policy_digest:String,issued_at:u64,expires_at:u64,rules:Vec<ParityRule>,#[serde(default,skip_serializing_if="Option::is_none")]registered_only:Option<RegisteredOnly>}
+#[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
+struct RegisteredOnly{registry_digest:String,recipes:Vec<RegisteredBinding>}
+#[derive(Clone,Serialize,Deserialize,Eq,PartialEq)]#[serde(deny_unknown_fields)]
+struct RegisteredBinding{provider:String,root_alias:String,profile_digest:String,recipe_digest:String}
 #[derive(Clone,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
 struct ParityPayload{schema_version:u8,provider:String,route_digest:String,root_policy_digest:String,transport_scope_digest:String,registry_digest:Option<String>,profile_digest:Option<String>,root_alias:String,issued_at:u64,expires_at:u64,request:serde_json::Value}
 fn parity_signature_bytes(op:Operation,payload:&str)->String{format!("{PARITY_DOMAIN}\n{}\n{payload}\n",op.name())}
@@ -85,7 +89,7 @@ fn request_version(e:&Envelope)->R<u64>{
  v["schema_version"].as_u64().ok_or(Error::Malformed)
 }
 #[derive(Clone)]
-pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64,binding:String,parity:bool}
+pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64,binding:String,parity:bool,registered_only:bool}
 impl ValidatedRequest{
  pub fn request(&self)->&ExtendedRequest{&self.request}
  pub fn binding(&self)->&str{&self.binding}
@@ -94,7 +98,7 @@ impl ValidatedRequest{
  pub fn profile_digest(&self)->R<Option<String>>{if self.parity{Ok(canonical_parity(&self.envelope.payload_json)?.profile_digest)}else{Ok(Some(canonical(&self.envelope.payload_json)?.profile_digest))}}
  pub(crate) fn matches_proof(&self,proof:&BackgroundProof)->bool{
   if self.parity{
-   canonical_parity(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.profile_digest()==p.profile_digest.as_deref()&&proof.root_alias()==p.root_alias&&proof.registered_registry_digest().is_none_or(|d|Some(d)==p.registry_digest.as_deref()))
+   canonical_parity(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.profile_digest()==p.profile_digest.as_deref()&&proof.root_alias()==p.root_alias&&(if self.registered_only{proof.registered_registry_digest()==p.registry_digest.as_deref()}else{proof.registered_registry_digest().is_none_or(|d|Some(d)==p.registry_digest.as_deref())}))
   }else{
    canonical(&self.envelope.payload_json).is_ok_and(|p|proof.request()==&self.request&&proof.route_digest()==p.route_digest&&proof.root_policy_digest()==p.root_policy_digest&&proof.registered_registry_digest()==Some(p.registry_digest.as_str())&&proof.profile_digest()==Some(p.profile_digest.as_str())&&proof.root_alias()==p.root_alias)
   }
@@ -151,7 +155,7 @@ impl Ingress{
   let request=extended::parse_review_transport_request(provider,&p.request.to_string()).map_err(|_|Error::Malformed)?;
   let actual=registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
   if actual.profile_digest!=rule.profile_digest||actual.root_alias!=rule.root_alias||actual.recipe_digest!=rule.recipe_digest{return Err(Error::Scope)}
-  let bind=binding(&p,&request);Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding:bind,parity:false})
+  let bind=binding(&p,&request);Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding:bind,parity:false,registered_only:false})
  }
 
  /// Current owner-local transport policy is separate from authority to execute.
@@ -164,6 +168,14 @@ impl Ingress{
   if p.schema_version!=2||p.route_digest!=self.routes.route_digest()||p.root_policy_digest!=self.policy.digest()||p.issued_at>n||
    p.expires_at<=p.issued_at||p.expires_at.saturating_sub(p.issued_at)>7*86400||p.rules.is_empty()||p.rules.len()>512{return Err(Error::Scope)}
   let roots=self.policy.direct_transport_roots().map_err(|_|Error::Scope)?;
+  if let Some(scope)=&p.registered_only{
+   decode::<32>(&scope.registry_digest)?;
+   if !(1..=2).contains(&p.rules.len())||scope.recipes.len()!=p.rules.len(){return Err(Error::Scope)}
+   let mut providers=std::collections::BTreeSet::new();
+   for b in &scope.recipes{protocol(&b.provider)?;decode::<32>(&b.recipe_digest)?;decode::<32>(&b.profile_digest)?;
+    if !providers.insert(b.provider.clone())||!p.rules.iter().any(|r|r.provider==b.provider&&r.root_alias==b.root_alias&&r.profile_digest.as_deref()==Some(b.profile_digest.as_str())&&r.actions==["run_registered"]){return Err(Error::Scope)}
+   }
+  }
   let mut keys=std::collections::BTreeMap::new();let mut seen=std::collections::BTreeSet::new();
   for r in &p.rules{
    protocol(&r.provider)?;if decode::<32>(&r.client_public_key)?.iter().all(|v|*v==0){return Err(Error::Scope)}
@@ -171,8 +183,8 @@ impl Ingress{
    if !seen.insert((r.provider.clone(),r.root_alias.clone(),r.profile_digest.clone())){return Err(Error::Scope)}
    let (_,profiles)=roots.iter().find(|(a,_)|a==&r.root_alias).ok_or(Error::Scope)?;
    let expected=if let Some(d)=&r.profile_digest{
-    if !profiles.contains(d){return Err(Error::Scope)}vec!["run","run_rust","run_registered"]
-   }else{vec!["read_file","list_files"]};
+    if !profiles.contains(d){return Err(Error::Scope)}if p.registered_only.is_some(){vec!["run_registered"]}else{vec!["run","run_rust","run_registered"]}
+   }else{if p.registered_only.is_some(){return Err(Error::Scope)}vec!["read_file","list_files"]};
    if r.actions.iter().map(String::as_str).collect::<Vec<_>>()!=expected{return Err(Error::Scope)}
   }
   Ok((p,sha(&raw)))
@@ -204,14 +216,20 @@ impl Ingress{
   // probe or disclose whether an unapproved target exists. The actual local
   // review and dispatch repeat exact physical path/profile validation.
   self.policy.validate_direct_status_scope(&request,&p.root_alias,p.profile_digest.as_deref()).map_err(|_|Error::Scope)?;
-  if action=="run_registered"{
+  if let Some(restricted)=&owner.registered_only{
+   let registry=registry.ok_or(Error::Scope)?;
+   if action!="run_registered"||p.registry_digest.as_deref()!=Some(restricted.registry_digest.as_str())||registry.digest()!=restricted.registry_digest{return Err(Error::Scope)}
+   let expected=restricted.recipes.iter().find(|r|r.provider==p.provider&&r.root_alias==p.root_alias&&Some(r.profile_digest.as_str())==p.profile_digest.as_deref()).ok_or(Error::Scope)?;
+   let enrolled=registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
+   if enrolled.root_alias!=expected.root_alias||enrolled.profile_digest!=expected.profile_digest||enrolled.recipe_digest!=expected.recipe_digest{return Err(Error::Scope)}
+  }else if action=="run_registered"{
    let registry=registry.ok_or(Error::Scope)?;
    if p.registry_digest.as_deref()!=Some(registry.digest()){return Err(Error::Scope)}
    let enrolled=registry.direct_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?.ok_or(Error::Scope)?;
    if enrolled.root_alias!=p.root_alias||Some(enrolled.profile_digest.as_str())!=p.profile_digest.as_deref(){return Err(Error::Scope)}
   }else if p.registry_digest.is_some(){return Err(Error::Scope)}
   let binding=parity_binding(&p,&request);
-  Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding,parity:true})
+  Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding,parity:true,registered_only:owner.registered_only.is_some()})
  }
  /// This file is owner-private, create-new, and cannot alter an existing
  /// signing key, root policy, standing authorization or registered recipe.
@@ -227,7 +245,7 @@ impl Ingress{
    }
   }
   if rules.is_empty()||rules.len()>512{return Err(Error::Capacity)}
-  let n=now()?;let owner=ParityPolicy{schema_version:2,route_digest:self.routes.route_digest().into(),root_policy_digest:self.policy.digest().into(),issued_at:n,expires_at:n+duration_hours*3600,rules};
+  let n=now()?;let owner=ParityPolicy{schema_version:2,route_digest:self.routes.route_digest().into(),root_policy_digest:self.policy.digest().into(),issued_at:n,expires_at:n+duration_hours*3600,rules,registered_only:None};
   let raw=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;if raw.len()>24_000{return Err(Error::Capacity)}let approval=sha(&raw);
   println!("Encrypted transport enrollment only; EACH execution still requires the existing exact standing or local TTY approval. No new root, profile, device, native-artifact or tool rights.\n{}\nExpires at Unix {}. Type ENABLE {approval} to enroll this transport scope; Enter cancels.",serde_json::to_string_pretty(&owner).map_err(|_|Error::Malformed)?,owner.expires_at);
   io::stdout().flush().map_err(|_|Error::Storage)?;let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|Error::Storage)?;
@@ -236,6 +254,37 @@ impl Ingress{
   write_private(&self.root.join("owner-v2.json"),&raw)?;File::open(&self.root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
   let(_,digest)=self.parity_owner()?;
   Ok(serde_json::json!({"scope":owner,"transport_scope_digest":digest,"server_public_key":public_key(&self.server_key()?)}))
+ }
+ pub fn registered_only_mode(&self)->R<bool>{Ok(self.parity_anchor()?.0.registered_only.is_some())}
+ fn restricted_policy(routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,profile_parent:&Path,clients:&[(String,String)],duration_hours:u64)->R<ParityPolicy>{
+  if !(1..=2).contains(&clients.len())||!(1..=168).contains(&duration_hours){return Err(Error::Scope)}
+  let mut rules=vec![];let mut recipes=vec![];let mut seen=std::collections::BTreeSet::new();
+  for(provider,key)in clients{
+   let p=protocol(provider)?;if !seen.insert(provider.clone())||decode::<32>(key)?.iter().all(|v|*v==0){return Err(Error::Scope)}
+   let exact=registry.https_git_enrollment(p,routes,policy,profile_parent).map_err(|_|Error::Scope)?;
+   rules.push(ParityRule{provider:provider.clone(),client_public_key:key.clone(),root_alias:exact.root_alias.clone(),profile_digest:Some(exact.profile_digest.clone()),actions:vec!["run_registered".into()]});
+   recipes.push(RegisteredBinding{provider:provider.clone(),root_alias:exact.root_alias,profile_digest:exact.profile_digest,recipe_digest:exact.recipe_digest});
+  }
+  let n=now()?;Ok(ParityPolicy{schema_version:2,route_digest:routes.route_digest().into(),root_policy_digest:policy.digest().into(),issued_at:n,expires_at:n+duration_hours*3600,rules,registered_only:Some(RegisteredOnly{registry_digest:registry.digest().into(),recipes})})
+ }
+ /// Distinct encrypted registered-only root. Never replaces or relabels an
+ /// existing ingress; v1 owner policy is deliberately invalid even if setup
+ /// stops halfway. Transport expiry is independent of action registry expiry.
+ pub fn enroll_registered_only(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,profile_parent:&Path,clients:&[(String,String)],duration_hours:u64)->R<serde_json::Value>{
+  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::Scope)}
+  let owner=Self::restricted_policy(routes,policy,registry,profile_parent,clients,duration_hours)?;
+  let raw=serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?;let approval=sha(&raw);
+  println!("REGISTERED-ONLY ENCRYPTED TRANSPORT. Exactly the existing local Git-version registered recipes; no read/list/run/run_rust, no V1 route, no extra recipe or execution grant. Existing registry expiry Unix {} remains unchanged.\n{}\nType ENABLE REGISTERED {approval} or Enter cancels.",registry.https_expiry(),serde_json::to_string_pretty(&owner).map_err(|_|Error::Malformed)?);
+  io::stdout().flush().map_err(|_|Error::Storage)?;let mut line=String::new();io::stdin().lock().take(180).read_line(&mut line).map_err(|_|Error::Storage)?;
+  if line.trim_end_matches(['\r','\n'])!=format!("ENABLE REGISTERED {approval}"){return Err(Error::Authentication)}
+  let again=Self::restricted_policy(routes,policy,registry,profile_parent,clients,duration_hours)?;
+  if again.rules!=owner.rules||again.registered_only!=owner.registered_only||again.route_digest!=owner.route_digest||again.root_policy_digest!=owner.root_policy_digest||now()?>=owner.expires_at{return Err(Error::Scope)}
+  // init is create-new. Schema zero and no rules make V1 permanently invalid
+  // for this specific root, even before the v2 anchor is written.
+  let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
+  Self::init(root,routes,policy,&disabled)?;write_private(&root.join("owner-v2.json"),&raw)?;File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  let v=Self::open(root,routes,policy)?;if !v.registered_only_mode()?{return Err(Error::Scope)}
+  Ok(serde_json::json!({"scope":owner,"transport_scope_digest":approval,"server_public_key":public_key(&v.server_key()?)}))
  }
  /// Same durable proposal inbox; refresh only the exact original scope after
  /// its previous authenticated request expires. Approval, permits and receipt
@@ -326,7 +375,10 @@ impl Ingress{
  pub fn admit_any(&self,registry:Option<&RegisteredRegistry>,standing:Option<&StandingAuthorization>,queue:&mut ApprovalQueue)->R<bool>{
   if !queue.list_approved().map_err(|_|Error::Busy)?.is_empty(){return Ok(false)}
   for v in self.pending_all(registry)?{
-   if v.parity{
+   if v.registered_only{
+    let registry=registry.ok_or(Error::Scope)?;
+    if queue.approve_registered_standing(registry,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
+   }else if v.parity{
     let root=v.root_alias()?;let profile=v.profile_digest()?;
     match queue.approve_direct_standing(standing,registry,&v.request,&root,profile.as_deref()){
      Ok(true)=>return Ok(true),Ok(false)=>(),
@@ -449,10 +501,19 @@ pub(crate) fn test_sign(ingress:&Ingress,registry:&RegisteredRegistry,key:&Ed255
   rules.push(ParityRule{provider:name.clone(),client_public_key:pin.clone(),root_alias:alias.clone(),profile_digest:None,actions:vec!["read_file".into(),"list_files".into()]});
   for profile in profiles{rules.push(ParityRule{provider:name.clone(),client_public_key:pin.clone(),root_alias:alias.clone(),profile_digest:Some(profile),actions:vec!["run".into(),"run_rust".into(),"run_registered".into()]});}
  }
- let n=now().unwrap();let owner=ParityPolicy{schema_version:2,route_digest:ingress.routes.route_digest().into(),root_policy_digest:ingress.policy.digest().into(),issued_at:n,expires_at:n+600,rules};
+ let n=now().unwrap();let owner=ParityPolicy{schema_version:2,route_digest:ingress.routes.route_digest().into(),root_policy_digest:ingress.policy.digest().into(),issued_at:n,expires_at:n+600,rules,registered_only:None};
  let raw=serde_json::to_vec(&owner).unwrap();write_private(&ingress.root.join("owner-v2.json"),&raw).unwrap();
  serde_json::json!({"scope":owner,"transport_scope_digest":sha(&raw),"server_public_key":public_key(&ingress.server_key().unwrap())})
 }
+#[cfg(test)]pub(crate) fn test_registered_only_setup(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,profiles:&Path,provider:Protocol)->(Ingress,Ed25519KeyPair,serde_json::Value){
+ let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();let client=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();
+ let owner=Ingress::restricted_policy(routes,policy,registry,profiles,&[(code(provider).into(),public_key(&client))],1).unwrap();
+ let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
+ Ingress::init(root,routes,policy,&disabled).unwrap();let bytes=serde_json::to_vec(&owner).unwrap();write_private(&root.join("owner-v2.json"),&bytes).unwrap();
+ let i=Ingress::open(root,routes,policy).unwrap();let setup=serde_json::json!({"scope":owner,"transport_scope_digest":sha(&bytes),"server_public_key":public_key(&i.server_key().unwrap())});
+ (i,client,setup)
+}
+#[cfg(test)]pub(crate) fn test_enable_registered_renewal(ingress:&Ingress,routes_path:&Path,roots_path:&Path)->serde_json::Value{renewal::test_enable(ingress,routes_path,roots_path)}
 /// Verified response at the caller side, bound to the exact signed request
 /// scope. This is not an execution permit and never changes an ID.
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]
@@ -528,7 +589,10 @@ pub fn verify_response(server_public:&str,expected_payload_json:&str,response:&[
   if hex(key.public_key().as_ref())!=rule.client_public_key{return Err(Error::Authentication)}
   let r=extended::parse_review_transport_request(protocol(provider)?,&request.to_string()).map_err(|_|Error::Malformed)?;
   let action=parity_action(&r)?;if !rule.actions.iter().any(|a|a==action){return Err(Error::Scope)}
-  if action=="run_registered"{decode::<32>(registry_digest.ok_or(Error::Scope)?)?;}else if registry_digest.is_some(){return Err(Error::Scope)}
+  if let Some(restricted)=&owner.registered_only{
+   let exact=restricted.recipes.iter().find(|r|r.provider==provider&&r.root_alias==root_alias&&Some(r.profile_digest.as_str())==profile).ok_or(Error::Scope)?;
+   if action!="run_registered"||registry_digest!=Some(restricted.registry_digest.as_str())||request["recipe_id"]!="registered-git-version"||request["recipe_digest"].as_str()!=Some(exact.recipe_digest.as_str()){return Err(Error::Scope)}
+  }else if action=="run_registered"{decode::<32>(registry_digest.ok_or(Error::Scope)?)?;}else if registry_digest.is_some(){return Err(Error::Scope)}
   let n=now()?;let expiry=renewal::client_expiry(setup,&owner,scope,n)?;
   let p=serde_json::json!({"schema_version":2,"provider":provider,"route_digest":owner.route_digest,"root_policy_digest":owner.root_policy_digest,
    "transport_scope_digest":scope,"registry_digest":registry_digest,"profile_digest":profile,"root_alias":root_alias,"issued_at":n,"expires_at":expiry.min(n+55),"request":request});

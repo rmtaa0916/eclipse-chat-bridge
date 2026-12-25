@@ -161,10 +161,10 @@ impl Ingress{
  }
  pub fn transport_renewal_status(&self)->R<serde_json::Value>{
   let(anchor,digest)=self.parity_anchor()?;let n=now()?;let c=self.db_mode(true)?;let has=table(&c)?;
-  let Some(g)=marker(self)? else{if has{return Err(Error::Scope)}return Ok(serde_json::json!({"enabled":false,"opt_in":false,"lease_expires_at":anchor.expires_at}))};
+  let Some(g)=marker(self)? else{if has{return Err(Error::Scope)}return Ok(serde_json::json!({"enabled":false,"opt_in":false,"lease_expires_at":anchor.expires_at,"transport_mode":if anchor.registered_only.is_some(){"registered-only"}else{"parity"}}))};
   if !has{return Err(Error::Scope)}
   let h=verify_grant(self,&anchor,&digest,&g,true)?;let r=row(&c)?;invariant(&r,&g.authority,&h)?;if n<r.clock{return Err(Error::Expired)}
-  Ok(status_value(&g,&r,n))
+  let mut result=status_value(&g,&r,n);result["transport_mode"]=serde_json::json!(if anchor.registered_only.is_some(){"registered-only"}else{"parity"});Ok(result)
  }
  pub fn revoke_transport_renewal(&self)->R<serde_json::Value>{
   if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::Scope)}
@@ -210,6 +210,10 @@ pub(super) fn bind_client(setup:&serde_json::Value,certificate:&serde_json::Valu
  let mut result=setup.clone();result.as_object_mut().ok_or(Error::Malformed)?.insert("transport_renewal".into(),certificate.clone());Ok(result)
 }
 
+#[cfg(test)]pub(super) fn test_enable(ingress:&Ingress,routes:&Path,roots:&Path)->serde_json::Value{
+ let(anchor,digest)=ingress.parity_anchor().unwrap();let n=now().unwrap();let g=create_grant(ingress,&anchor,&digest,routes,roots,2160,n).unwrap();
+ install(ingress,&anchor,&digest,&g,n).unwrap();effective(ingress,&anchor,&digest,n).unwrap();ingress.transport_renewal_status().unwrap()
+}
 #[cfg(test)]mod tests{
  use super::*;
  use std::sync::atomic::{AtomicUsize,Ordering};
