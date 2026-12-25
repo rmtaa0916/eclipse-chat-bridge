@@ -1,0 +1,25 @@
+name: Synthetic runtime-profile capability probe
+on:
+  push:
+    branches: [experiment/runtime-profile-identity-probe-20261225]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build exact standalone Rust diagnostic
+        run: rustc --edition=2024 -D warnings -O rust-experiment/tools/runtime_profile_identity_probe.rs -o "$RUNNER_TEMP/profile-probe"
+      - name: Synthetic metadata and actual seal capability
+        run: |
+          timeout 15 "$RUNNER_TEMP/profile-probe" --metadata
+          timeout 15 "$RUNNER_TEMP/profile-probe" --seal
+      - name: Source SHA256
+        run: sha256sum rust-experiment/tools/runtime_profile_identity_probe.rs
