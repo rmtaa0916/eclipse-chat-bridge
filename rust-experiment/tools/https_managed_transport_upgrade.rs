@@ -1,8 +1,9 @@
 //! Owner-local staged integration of registered-only transport into normal BRIDGE.
 //! Existing enrollment, keys, action authority, discovery document and history remain immutable.
 //! Never run automatically. No legacy restart or unreviewed rollback.
-use std::{env,fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal,BufRead,Seek,SeekFrom},os::fd::AsRawFd,os::unix::fs::{DirBuilderExt,MetadataExt,OpenOptionsExt,PermissionsExt},path::{Path,PathBuf},process::{Command,Stdio},time::{Instant,Duration}};
-unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;}
+use std::{env,fs::{self,File,OpenOptions},io::{self,Read,Write,IsTerminal,Seek,SeekFrom},os::fd::AsRawFd,os::unix::fs::{DirBuilderExt,FileTypeExt,MetadataExt,OpenOptionsExt,PermissionsExt},path::{Path,PathBuf},process::{Command,Stdio},time::{Instant,Duration}};
+unsafe extern "C"{fn flock(fd:i32,operation:i32)->i32;fn geteuid()->u32;fn poll(fds:*mut PollFd,nfds:usize,timeout:i32)->i32;fn tcflush(fd:i32,queue:i32)->i32;}
+#[repr(C)]struct PollFd{fd:i32,events:i16,revents:i16}
 #[cfg(target_arch="aarch64")]const O_NOFOLLOW:i32=1<<15;
 #[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
 const O_CLOEXEC:i32=1<<19;
@@ -241,6 +242,25 @@ fn build(state:&Path)->Result<PathBuf,String>{
  let path=env::join_paths(std::iter::once(bin.clone()).chain(env::split_paths(&inherited))).map_err(|_|"Existing PATH refused")?;
  let cargo=||{let mut c=Command::new(bin.join("cargo"));c.current_dir(repo.join("rust-experiment")).env("RUSTUP_HOME",tool.join("rustup")).env("CARGO_HOME",&cache).env("PATH",&path).env("RUSTC",bin.join("rustc")).env("RUSTDOC",bin.join("rustdoc")).env("CARGO_NET_OFFLINE","true").env("CARGO_TARGET_DIR",&target).env("CARGO_BUILD_JOBS","2").env("CARGO_INCREMENTAL","0").env("CARGO_PROFILE_DEV_DEBUG","0").stdin(Stdio::null());c};
  let lock=repo.join("rust-experiment/Cargo.lock");let lock_hash=digest(&lock)?;
+ // A manifest is only written by this exact verified helper after every
+ // required actual device gate and the complete binary staging loop passes.
+ // Reuse those exact bytes, not a skipped or partial build: verify all ten
+ // staged and cached source artifacts, exact clean tracked source and lock,
+ // then rerun the cheap actual lifecycle capability probe for this session.
+ let prepared=state.join(format!("release-{}-owner700",&EXACT[..12]));
+ match fs::symlink_metadata(prepared.join("manifest.txt")){
+  Ok(_)=>{
+   verify_staged(&prepared)?;
+   for name in STAGED{stage_binary(&target.join("debug").join(name),&prepared.join(name))?;}
+   if digest(&lock)?!=lock_hash{return Err("Prepared Cargo.lock changed; no activation".into())}clean()?;
+   lifecycle_probe(&repo,state,&bin.join("rustc"))?;
+   verify_staged(&prepared)?;
+   println!("HTTPS_MANAGED_TRANSPORT_CHECKPOINT_REUSED: exact previous actual tablet gates, clean source and all staged/cached binary hashes verified; current lifecycle probe passed. No repeated Cargo tests or build.");
+   return Ok(prepared)
+  },
+  Err(e)if e.kind()==io::ErrorKind::NotFound=>(),
+  Err(_)=>return Err("Prepared release manifest state unavailable; no activation".into())
+ }
  let registry_src=cache.join("registry/src");
  let parser_cached=fs::read_dir(&registry_src).ok().is_some_and(|mut entries|entries.any(|e|e.ok().is_some_and(|x|x.path().join("httparse-1.10.1/Cargo.toml").is_file())));
  if !parser_cached{
@@ -400,10 +420,80 @@ fn acquire_transport_idle()->Result<(File,std::net::TcpListener),String>{
   std::thread::sleep(Duration::from_millis(400));
  }
 }
+// Confirm only physical owner-terminal input. No piped consent, string
+// substitution, case folding, or automatic response to a displayed digest.
+const ACTIVATE_PHRASE:&[u8]=b"ACTIVATE MANAGED REGISTERED TRANSPORT";
+const INPUT_BOUND:usize=192;
+const PASTE_START:&[u8]=b"\x1b[200~";
+const PASTE_END:&[u8]=b"\x1b[201~";
+#[derive(Debug,PartialEq,Eq)]
+enum ConfirmInput{Exact,Empty,Wrong,Malformed}
+fn trim_spaces(mut s:&[u8])->&[u8]{
+ while s.first().is_some_and(|c|matches!(*c,b' '|b'\t')){s=&s[1..]}
+ while s.last().is_some_and(|c|matches!(*c,b' '|b'\t')){s=&s[..s.len()-1]}
+ s
+}
+fn confirmation(raw:&[u8],expected:&[u8])->ConfirmInput{
+ if raw.is_empty(){return ConfirmInput::Empty}
+ if raw.len()>=INPUT_BOUND{return ConfirmInput::Malformed}
+ let line=if let Some(s)=raw.strip_suffix(b"\n"){s.strip_suffix(b"\r").unwrap_or(s)}else if let Some(s)=raw.strip_suffix(b"\r"){s}else{return ConfirmInput::Malformed};
+ if line.contains(&b'\n')||line.contains(&b'\r'){return ConfirmInput::Malformed}
+ let mut line=trim_spaces(line);
+ if line.starts_with(PASTE_START)||line.ends_with(PASTE_END){
+  let Some(s)=line.strip_prefix(PASTE_START).and_then(|s|s.strip_suffix(PASTE_END)) else{return ConfirmInput::Malformed};
+  line=trim_spaces(s);
+ }
+ if line.iter().any(|v|!(0x20..=0x7e).contains(v)&&*v!=b'\t'){return ConfirmInput::Malformed}
+ if line.is_empty(){ConfirmInput::Empty}else if line==expected{ConfirmInput::Exact}else{ConfirmInput::Wrong}
+}
+fn owner_tty()->Result<File,String>{
+ if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner local terminal required".into())}
+ let tty=OpenOptions::new().read(true).write(true).custom_flags(SAFE_OPEN).open("/dev/tty").map_err(|_|"Owner controlling terminal unavailable")?;
+ if !tty.is_terminal()||!tty.metadata().map_err(|_|"Owner terminal descriptor unavailable")?.file_type().is_char_device(){return Err("Owner terminal descriptor refused".into())}Ok(tty)
+}
+fn pending_input(tty:&File,ms:i32)->Result<bool,String>{
+ let mut p=PollFd{fd:tty.as_raw_fd(),events:1,revents:0};
+ loop{let rc=unsafe{poll(&mut p,1,ms)};
+  if rc<0{if io::Error::last_os_error().kind()==io::ErrorKind::Interrupted{continue}return Err("Owner terminal poll unavailable".into())}
+  if rc==0{return Ok(false)}
+  if p.revents&1!=0{return Ok(true)}
+  return Err("Owner terminal closed or unavailable".into())
+ }
+}
+fn clear_queued_input(tty:&File)->Result<(),String>{if unsafe{tcflush(tty.as_raw_fd(),0)}==0{Ok(())}else{Err("Cannot clear extra queued terminal input; retry in a fresh local session".into())}}
+fn read_owner_line(tty:&mut File)->Result<(Vec<u8>,bool),String>{
+ let mut raw=Vec::with_capacity(INPUT_BOUND);let mut buf=[0u8;INPUT_BOUND];
+ loop{
+  let n=match tty.read(&mut buf[..INPUT_BOUND-raw.len()]){Ok(v)=>v,Err(e)if e.kind()==io::ErrorKind::Interrupted=>continue,Err(_)=>return Err("Owner terminal read unavailable".into())};
+  if n==0{break}
+  raw.extend_from_slice(&buf[..n]);
+  if raw.len()>=INPUT_BOUND{clear_queued_input(tty)?;return Ok((raw,true))}
+  if raw.contains(&b'\n')||raw.contains(&b'\r'){break}
+ }
+ // Reject a multi-line paste even when canonical terminal input returns only
+ // one line per read. Bounded poll, no consumption of a later prompt.
+ if pending_input(tty,120)?{clear_queued_input(tty)?;return Ok((raw,true))}
+ Ok((raw,false))
+}
 fn consent(message:&str)->Result<(),String>{
- println!("{message}");print!("> ");io::stdout().flush().map_err(|_|"Terminal unavailable")?;
- let mut line=String::new();io::stdin().lock().take(160).read_line(&mut line).map_err(|_|"Terminal unavailable")?;
- if line.trim_end_matches(['\r','\n'])!="ACTIVATE MANAGED REGISTERED TRANSPORT"{return Err("Cancelled; existing worker unchanged".into())}Ok(())
+ let mut tty=owner_tty()?;
+ // A prior buffered line is not a reply to the current displayed review.
+ if pending_input(&tty,0)?{clear_queued_input(&tty)?;writeln!(tty,"Discarded input queued before the review; type the confirmation after the prompt.").map_err(|_|"Owner terminal unavailable")?;}
+ writeln!(tty,"{message}").map_err(|_|"Owner terminal unavailable")?;
+ for attempt in 0..3{
+  write!(tty,"> ").and_then(|_|tty.flush()).map_err(|_|"Owner terminal unavailable")?;
+  let(raw,extra)=read_owner_line(&mut tty)?;
+  let result=if extra{ConfirmInput::Malformed}else{confirmation(&raw,ACTIVATE_PHRASE)};
+  match result{
+   ConfirmInput::Exact=>return Ok(()),
+   ConfirmInput::Empty=>return Err("Cancelled; existing worker unchanged".into()),
+   ConfirmInput::Wrong|ConfirmInput::Malformed=>{
+    let style=if extra{"extra or oversized input"}else if result==ConfirmInput::Malformed{"invalid terminal characters or line structure"}else{"phrase differs"};
+    writeln!(tty,"Confirmation not accepted ({style}; {} bytes). No action taken. Type the exact phrase; Enter cancels.",raw.len()).map_err(|_|"Owner terminal unavailable")?;
+    if attempt==2{return Err("Confirmation retries exhausted; existing worker unchanged".into())}
+   }
+  }
+ }Err("Cancelled; existing worker unchanged".into())
 }
 fn pinned_candidate(s:&str)->bool{s.len()==40&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&s!=PRIOR}
 fn prepare()->Result<(),String>{
@@ -470,7 +560,12 @@ fn activate()->Result<(),String>{
  restricted_transport_status(&candidate,cut)?;
  if !autostart_status(&candidate,cut)?{
   println!("Separately review the exact persistent autostart opt-in (transport only; no action authorization).");
-  run(&mut managed_command(&candidate,cut,"transport-autostart-enable"),"Owner-local managed transport opt-in")?;
+  let tty=owner_tty()?;
+  if pending_input(&tty,0)?{clear_queued_input(&tty)?;}
+  println!("Enter the next exact ENABLE AUTOSTART line yourself in this terminal; no extra spaces. Enter alone cancels.");
+  let mut command=managed_command(&candidate,cut,"transport-autostart-enable");
+  command.stdin(Stdio::from(tty));
+  run(&mut command,"Owner-local managed transport opt-in")?;
  }
  if !autostart_status(&candidate,cut)?{return Err("Owner has not enabled managed transport; launcher unchanged".into())}
  if registered_anchor_witness()?!=witness{return Err("Existing anchor or registry changed during owner opt-in; launcher unchanged".into())}
@@ -501,6 +596,16 @@ fn launcher_recovery()->&'static str{
 fn main(){if let Err(e)=go(){let report=format!("HTTPS_MANAGED_TRANSPORT_STOPPED\n{e}\n{}\nNo automatic rollback, Python restart, scope overwrite or unrelated tunnel stop. No GitHub transport changes.\n",launcher_recovery());eprint!("{report}");clipboard(&report);std::process::exit(2)}}
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn exact_owner_confirmation_parser(){
+  let p=ACTIVATE_PHRASE;
+  let mut exact=p.to_vec();exact.push(b'\n');assert_eq!(confirmation(&exact,p),ConfirmInput::Exact);
+  let mut spaced=b" \t".to_vec();spaced.extend(p);spaced.extend(b" \t\r\n");assert_eq!(confirmation(&spaced,p),ConfirmInput::Exact);
+  let mut paste=b" \x1b[200~\t".to_vec();paste.extend(p);paste.extend(b" \x1b[201~ \r\n");assert_eq!(confirmation(&paste,p),ConfirmInput::Exact);
+  for blank in [b"\n".as_slice(),b" \t\r\n",b"",b"\x1b[200~\x1b[201~\n"]{assert_eq!(confirmation(blank,p),ConfirmInput::Empty)}
+  for wrong in [b"activate managed registered transport\n".as_slice(),b"ACTIVATE  MANAGED REGISTERED TRANSPORT\n",b"ACTIVATE MANAGED REGISTERED TRANSPORT extra\n"]{assert_eq!(confirmation(wrong,p),ConfirmInput::Wrong)}
+  for bad in [b"ACTIVATE MANAGED REGISTERED TRANSPORT\nextra\n".as_slice(),b"ACTIVATE MANAGED REGISTERED TRANSPORT\n\n",b"\x1b[200~ACTIVATE MANAGED REGISTERED TRANSPORT\n",b"ACTIVATE MANAGED REGISTERED TRANSPORT\x1b[201~\n",b"ACTIVATE MANAGED REGISTERED TRANSPORT\x00\n",b"ACTIVATE MANAGED REGISTERED TRANSPORT"]{assert_eq!(confirmation(bad,p),ConfirmInput::Malformed)}
+  assert_eq!(confirmation(&vec![b'a';INPUT_BOUND],p),ConfirmInput::Malformed);
+ }
  #[test]fn unpinned_or_prior_candidate_refused(){assert!(!pinned_candidate("CANDIDATE_PENDING"));assert!(!pinned_candidate(PRIOR));assert!(pinned_candidate(&"a".repeat(40)));}
  #[test]fn exact_launcher_only_binary_path_changes(){
   let old=old_launcher().unwrap();
