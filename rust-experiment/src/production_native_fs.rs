@@ -87,6 +87,7 @@ impl NativeFsIssuer{
   if native.native_policy_sha256!=self.policy_sha||p.route_digest!=route||p.bridge_root_policy_digest!=root_policy||!native.action.valid()||!p.rules.iter().any(|r|r.alias==alias&&r.providers.contains(&Provider::Chatgpt)&&r.operations.contains(&native.action.operation())){return Err(Error::Scope)}
   Ok(())
  }
+ pub(crate) fn capability_expiry(&self)->R<u64>{Ok(self.policy()?.0.expires_at)}
  pub(crate) fn verify_capability_enrollment(&self,provider_name:&str,root_alias:&str,operation:Operation,policy_sha:&str,route:&str,root_policy:&str)->R<()>{
   let(p,_)=self.policy()?;let provider=match provider_name{"chatgpt"=>Provider::Chatgpt,"gemini"=>Provider::Gemini,_=>return Err(Error::Scope)};
   if self.policy_sha!=policy_sha||p.route_digest!=route||p.bridge_root_policy_digest!=root_policy||p.expires_at<=crate::approved_runner::unix_now().map_err(|_|Error::Expired)?||!p.rules.iter().any(|r|r.alias==root_alias&&r.providers.contains(&provider)&&r.operations.contains(&operation)){return Err(Error::Scope)}Ok(())
