@@ -8,7 +8,7 @@ use eclipse_native_posix_fixture::{NativeRoot,RootIdentity,Error as FsError};
 use ring::signature::{Ed25519KeyPair,KeyPair};
 use serde::{Serialize,Deserialize};
 use std::{fs::{self,OpenOptions},io::Read,os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},time::{SystemTime,UNIX_EPOCH}};
-use wire::{Action,Operation,Provider,Grant,SignedGrant,Receipt,SignedReceipt,Status};
+use wire::{Action,Operation,Provider,Grant,SignedGrant,Receipt,SignedReceipt,SignedAck,Ack,Status};
 
 const MAX_POLICY:usize=65_536;
 const MAX_ROOTS:usize=16;
@@ -18,6 +18,8 @@ const MAX_FILE:usize=2_000_000;
 // with the production receipt publisher before continuous high-volume use.
 const MAX_JOURNAL_FILES:usize=240;
 const MAX_DRAIN:usize=16;
+const MAX_ACK_DRAIN:usize=16;
+const MAX_ACK:usize=8192;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Policy,Signature,Scope,Expired,Held,Journal,Receipt,Key,Io}
 
@@ -79,6 +81,16 @@ fn local_read(path:&Path,limit:usize)->Result<Vec<u8>,Error>{
 }
 fn now()->Result<u64,Error>{SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs()).map_err(|_|Error::Io)}
 fn name(prefix:&str,value:&str)->String{format!("{prefix}-{}.json",wire::hash(value.as_bytes()))}
+fn request_key(provider:Provider,route:&str,id:&str)->String{format!("{provider:?}:{route}:{id}")}
+fn claim_bytes(grant_digest:&str,request_id:&str,grant_id:&str)->Result<Vec<u8>,Error>{
+    serde_json::to_vec(&serde_json::json!({"grant_digest":grant_digest,"request_id":request_id,"grant_id":grant_id})).map_err(|_|Error::Journal)
+}
+fn retire_hash(root:&NativeRoot,name:&str,expected_hash:&str)->Result<bool,Error>{
+    if root.internal_record_absent(name).map_err(|_|Error::Held)?{return Ok(false)}
+    let bytes=root.read_text(name,wire::MAX_ENVELOPE.max(wire::MAX_RECEIPT)).map_err(|_|Error::Held)?;
+    if wire::hash(&bytes)!=expected_hash{return Err(Error::Held)}
+    root.retire_internal_exact(name,&bytes).map_err(|_|Error::Held)
+}
 fn truncate_utf8(s:&mut String,limit:usize)->bool{if s.len()<=limit{return false}let mut n=limit;while !s.is_char_boundary(n){n-=1}s.truncate(n);true}
 fn fs_code(e:FsError)->&'static str{match e{
     FsError::UnsafePath=>"UNSAFE_PATH",FsError::Root=>"ROOT_REFUSED",FsError::Changed=>"CHANGED",
@@ -109,7 +121,7 @@ fn action(root:&NativeRoot,a:&Action)->Result<serde_json::Value,FsError>{
     }
 }
 #[derive(Debug,Default,Serialize)]
-pub struct DrainReport{pub scanned:usize,pub published:usize,pub existing:usize,pub refused:usize,pub held:usize,pub limit_reached:bool}
+pub struct DrainReport{pub scanned:usize,pub published:usize,pub existing:usize,pub refused:usize,pub held:usize,pub limit_reached:bool,pub acknowledged:usize,pub retired_records:usize,pub ack_held:usize}
 pub struct Adapter{policy:OwnerPolicy,policy_digest:String,journal:NativeRoot,ipc:NativeRoot,receipt_key:Ed25519KeyPair}
 impl Adapter{
     pub fn load(policy_path:&Path,expected_policy_digest:&str,key_path:&Path)->Result<Self,Error>{
@@ -144,7 +156,7 @@ impl Adapter{
         let rule=self.policy.rule(g).ok_or(Error::Scope)?;
         // Global request namespace (provider is included). Claim both request
         // and grant, making either reuse fail closed after crashes/races.
-        let request_key=format!("{:?}:{}:{}",g.provider,g.route_digest,g.request_id);
+        let request_key=request_key(g.provider,&g.route_digest,&g.request_id);
         let req=name("request",&request_key);let grant=name("grant",&g.grant_id);
         let receipt_name=name("receipt",&request_key);
         if let Ok(existing)=self.existing(g,&receipt_name){return Ok(existing)}
@@ -152,7 +164,7 @@ impl Adapter{
         let (files,truncated)=self.journal.list("").map_err(|_|Error::Held)?;
         if truncated||files.len()>=MAX_JOURNAL_FILES{return Err(Error::Journal)}
         let digest=g.digest().ok_or(Error::Scope)?;
-        let claim=serde_json::to_vec(&serde_json::json!({"grant_digest":digest,"request_id":g.request_id,"grant_id":g.grant_id})).map_err(|_|Error::Journal)?;
+        let claim=claim_bytes(&digest,&g.request_id,&g.grant_id)?;
         match self.journal.create_text(&req,&claim){
             Ok(())=>(),
             Err(FsError::AlreadyExists)=>return self.existing(g,&receipt_name),
@@ -177,6 +189,106 @@ impl Adapter{
         if durable!=signed{return Err(Error::Held)}
         Ok(durable)
     }
+    fn verify_ack(&self,signed:&SignedAck)->Result<(),Error>{
+        let a=&signed.ack;
+        if !signed.verify(&self.policy.issuer_public_key){return Err(Error::Signature)}
+        if a.route_digest!=self.policy.route_digest||a.bridge_root_policy_digest!=self.policy.bridge_root_policy_digest||
+          a.native_policy_digest!=self.policy_digest||a.grant_expires_at>self.policy.expires_at||a.acknowledged_at>now()?{return Err(Error::Scope)}
+        Ok(())
+    }
+    fn ack_request_key(a:&Ack)->String{request_key(a.provider,&a.route_digest,&a.request_id)}
+    /// Incoming ACK is not sufficient by itself: require the original exact
+    /// authenticated grant, native terminal receipt and dual durable claims
+    /// before writing the durable ACK authorization. No cleanup before that.
+    fn record_ack(&self,entry:&str,raw:&[u8])->Result<(SignedAck,String),Error>{
+        let signed:SignedAck=serde_json::from_slice(raw).map_err(|_|Error::Scope)?;
+        self.verify_ack(&signed)?;
+        let a=&signed.ack;
+        if entry!=format!("ack-{}.json",a.envelope_sha256){return Err(Error::Scope)}
+        let key=Self::ack_request_key(a);
+        let durable_name=name("ack",&key);
+        if !self.journal.internal_record_absent(&durable_name).map_err(|_|Error::Held)?{
+            let old=self.journal.read_text(&durable_name,MAX_ACK).map_err(|_|Error::Held)?;
+            if old!=raw{return Err(Error::Held)}
+            return Ok((signed,durable_name))
+        }
+        let req_name=format!("request-{}.json",a.envelope_sha256);
+        let envelope=self.ipc.read_text(&req_name,wire::MAX_ENVELOPE).map_err(|_|Error::Held)?;
+        let g:SignedGrant=serde_json::from_slice(&envelope).map_err(|_|Error::Held)?;
+        if !g.verify(&self.policy.issuer_public_key){return Err(Error::Held)}
+        let receipt=self.journal.read_text(&name("receipt",&key),wire::MAX_RECEIPT).map_err(|_|Error::Held)?;
+        if !a.matches(&g.grant,&envelope,&receipt,&self.policy.receipt_public_key){return Err(Error::Held)}
+        let expected=claim_bytes(&a.grant_digest,&a.request_id,&a.grant_id)?;
+        for n in [name("request",&key),name("grant",&a.grant_id)]{
+            if self.journal.read_text(&n,wire::MAX_ENVELOPE).map_err(|_|Error::Held)?!=expected{return Err(Error::Held)}
+        }
+        match self.journal.create_text(&durable_name,raw){
+            Ok(())=>(),
+            Err(FsError::AlreadyExists)=>{
+                if self.journal.read_text(&durable_name,MAX_ACK).map_err(|_|Error::Held)?!=raw{return Err(Error::Held)}
+            },
+            Err(_)=>return Err(Error::Held),
+        }
+        Ok((signed,durable_name))
+    }
+    /// Once the exact ACK is durable, only those exact records may retire.
+    /// Keep both deduplication claims until the original signed grant expiry;
+    /// after that the old envelope cannot execute. Global durable gate remains
+    /// the authoritative request/grant identity history after local compaction.
+    fn compact_ack(&self,signed:&SignedAck,raw:&[u8],durable_name:&str)->Result<usize,Error>{
+        self.verify_ack(signed)?;
+        let a=&signed.ack;let key=Self::ack_request_key(a);
+        if durable_name!=name("ack",&key)||self.journal.read_text(durable_name,MAX_ACK).map_err(|_|Error::Held)?!=raw{return Err(Error::Held)}
+        let mut retired=0;
+        for (root,n,d) in [
+            (&self.ipc,format!("request-{}.json",a.envelope_sha256),a.envelope_sha256.clone()),
+            (&self.ipc,format!("response-{}.json",a.envelope_sha256),a.signed_receipt_sha256.clone()),
+            (&self.journal,name("receipt",&key),a.signed_receipt_sha256.clone()),
+            (&self.ipc,format!("ack-{}.json",a.envelope_sha256),wire::hash(raw)),
+        ]{retired+=usize::from(retire_hash(root,&n,&d)?)}
+        if now()?>=a.grant_expires_at{
+            let claim=claim_bytes(&a.grant_digest,&a.request_id,&a.grant_id)?;
+            let claim_hash=wire::hash(&claim);
+            for n in [name("request",&key),name("grant",&a.grant_id)]{
+                retired+=usize::from(retire_hash(&self.journal,&n,&claim_hash)?)
+            }
+            // Last operation: recovery can resume every earlier removal using
+            // the durable ACK even if a previous unlink was interrupted.
+            retired+=usize::from(retire_hash(&self.journal,durable_name,&wire::hash(raw))?);
+        }
+        Ok(retired)
+    }
+    fn drain_acks(&self,entries:&[String],report:&mut DrainReport)->Result<(),Error>{
+        let mut work=0;
+        for entry in entries.iter().filter(|s|s.starts_with("ack-")&&s.ends_with(".json")){
+            if work>=MAX_ACK_DRAIN{report.limit_reached=true;break}
+            let raw=match self.ipc.read_text(entry,MAX_ACK){Ok(v)=>v,Err(_)=>{report.ack_held+=1;continue}};
+            work+=1;
+            match self.record_ack(entry,&raw){
+                Ok((signed,durable_name))=>{
+                    report.acknowledged+=1;
+                    match self.compact_ack(&signed,&raw,&durable_name){Ok(n)=>report.retired_records+=n,Err(_)=>report.ack_held+=1}
+                },
+                Err(_)=>report.ack_held+=1,
+            }
+        }
+        // Resume interrupted cleanup and retire claims only after expiry.
+        // Never treat an unverifiable/missing acknowledgement as authority.
+        let (journal_entries,truncated)=self.journal.list("").map_err(|_|Error::Held)?;
+        report.limit_reached|=truncated;
+        let mut resumed=0;
+        for entry in journal_entries.iter().filter(|s|s.starts_with("ack-")&&s.ends_with(".json")){
+            if resumed>=MAX_ACK_DRAIN{report.limit_reached=true;break}
+            let raw=match self.journal.read_text(entry,MAX_ACK){Ok(v)=>v,Err(_)=>{report.ack_held+=1;continue}};
+            let signed:SignedAck=match serde_json::from_slice(&raw){Ok(v)=>v,Err(_)=>{report.ack_held+=1;continue}};
+            // Unexpired ACKs with IPC ACK absent have already reached the
+            // cleanup marker (last IPC removal). Claims must stay in place.
+            if now()?<signed.ack.grant_expires_at && self.ipc.internal_record_absent(&format!("ack-{}.json",signed.ack.envelope_sha256)).unwrap_or(false){continue}
+            resumed+=1;
+            match self.compact_ack(&signed,&raw,entry){Ok(n)=>report.retired_records+=n,Err(_)=>report.ack_held+=1}
+        }
+        Ok(())
+    }
     /// One bounded drain of the exact owner-pinned local spool. No listener,
     /// arbitrary path, network, polling service, or unsigned command. Issuer
     /// writes request-<SHA256(raw signed grant)>.json and only accepts a
@@ -184,6 +296,10 @@ impl Adapter{
     pub fn drain_once(&self)->Result<DrainReport,Error>{
         let (entries,truncated)=self.ipc.list("").map_err(|_|Error::Scope)?;
         let mut report=DrainReport{limit_reached:truncated,..Default::default()};
+        self.drain_acks(&entries,&mut report)?;
+        // Re-list after ACK compaction; stale request names are not executed.
+        let (entries,truncated)=self.ipc.list("").map_err(|_|Error::Scope)?;
+        report.limit_reached|=truncated;
         let mut work=0;
         for entry in entries{
             let Some(digest)=entry.strip_prefix("request-").and_then(|s|s.strip_suffix(".json"))else{continue};
