@@ -876,7 +876,7 @@ fn supervise(profile:&RuntimeProfile,tool:&BoundTool,pin:&File,cwd:&File,local:&
     let mut cmd=Command::new(format!("/proc/self/fd/{execfd}"));
     cmd.arg0(&tool.file.path).args(&local.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     if profile.apply_env(&mut cmd).is_err(){return receipt}
-    if fixed_linked_git{cmd.env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_ATTR_NOSYSTEM","1").env("GIT_OPTIONAL_LOCKS","0");}
+    if fixed_linked_git{cmd.env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_ATTR_NOSYSTEM","1").env("GIT_OPTIONAL_LOCKS","0").env("GIT_NO_LAZY_FETCH","1").env("GIT_ALLOW_PROTOCOL","").env("GIT_TERMINAL_PROMPT","0").env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS").env("GIT_NO_REPLACE_OBJECTS","1").env_remove("GIT_DIR").env_remove("GIT_COMMON_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE").env_remove("GIT_OBJECT_DIRECTORY").env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");}
     unsafe{cmd.pre_exec(move||{
         if libc::fchdir(cwd_fd)!=0{return Err(io::Error::last_os_error())}
         let flags=libc::fcntl(execfd,libc::F_GETFD);
