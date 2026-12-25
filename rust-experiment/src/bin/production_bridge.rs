@@ -110,7 +110,7 @@ fn run()->Result<(),String>{
   let live_digest=registry.as_ref().map(|v|v.digest().to_owned());
   if live_digest!=registry_seen{seen=[None,None];registry_seen=live_digest;}
   let mut intake_duration=None;let mut metadata_reads=0u8;let mut body_reads=0u8;let mut intake_granted=false;let mut intake_failed=false;
-  if (standing.is_some()||registry.is_some())&&cadence.due(origin.elapsed()){
+  if (standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
    cadence.started(origin.elapsed());let intake_started=std::time::Instant::now();
    {
     if standing.is_some()&&a.get(11).and_then(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).ok()).is_none(){
@@ -131,10 +131,11 @@ fn run()->Result<(),String>{
       reader.refresh_from(&mut auth).map_err(|_|"Standing authorization connection unavailable")?;
       metadata_reads+=1;let revision=reader.metadata_revision().map_err(|_|"Standing revision unavailable")?;
       if seen[i].as_ref()==Some(&revision){continue}
-      body_reads+=1;let pending=reader.standing_candidates().map_err(|_|"Standing request read refused")?;
+      body_reads+=1;let inventories=reader.candidate_inventories().map_err(|_|"Docs request inventory read refused")?;
       // Exact observed fallback may publish an already verified direct receipt;
       // it does not issue a new grant or alter the global execution ledger.
-      production_controller::note_docs_candidates(&paths,&routes,&pending).map_err(|_|"Docs fallback inventory unavailable")?;
+      production_controller::note_docs_candidates(&paths,&routes,inventories.receipt_candidates()).map_err(|_|"Docs fallback inventory unavailable")?;
+      let pending=inventories.into_standing_candidates();
       let mut queue=match ApprovalQueue::open(&paths.review,&routes,&policy){Ok(q)=>q,Err(e)=>{eprintln!("Standing queue retry: {e:?}");continue}};
       let mut granted=false;for request in pending{
        let allowed=if matches!(request.action,eclipse_bridge_rust_experiment::protocol::extended::ExtendedAction::RunRegistered{..}){
@@ -155,7 +156,7 @@ fn run()->Result<(),String>{
    }
   }
   let cycle_started=std::time::Instant::now();
-  let (cycle_result,cycle_timing)=production_controller::cycle_with_https_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),|proof|{
+  let (cycle_result,cycle_timing)=production_controller::cycle_with_https_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),|proof|{
    match proof.profile_digest(){None=>Ok(None),Some(d)=>{let parent=a.get(10).ok_or(Error::Profile)?;
     let p=Path::new(parent).join(if proof.request().protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
     ProfileRunner::open(&p,proof.doc_id(),d).and_then(|v|v.reviewed_profile()).map(Some).map_err(|_|Error::Profile)}}
@@ -185,7 +186,7 @@ fn run()->Result<(),String>{
       if dashboard.as_ref()!=Some(&current){if ui.active(){ui.snapshot(current)}else{print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));}dashboard=Some(current);}
     }
   }
-  let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some(),confirmed,failures,cycle_started.elapsed());
+  let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some()||ingress.is_some(),confirmed,failures,cycle_started.elapsed());
   let deadline=std::time::Instant::now()+wait;
   while !STOP.load(Ordering::Acquire){if ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
