@@ -1,0 +1,36 @@
+name: Focused capability admission race continuity
+on:
+  push:
+    branches: [experiment/capability-admission-race-continuity-20261226]
+permissions:
+  contents: read
+concurrency:
+  group: capability-admission-race-continuity-20261226
+  cancel-in-progress: true
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Typed admission races and fail closed integrity
+        working-directory: rust-experiment
+        run: |
+          cargo test --locked --lib reusable_admission_race_tests -- --nocapture
+          cargo test --locked --lib typed_capability_admission_tests -- --nocapture
+      - name: Existing actual reusable capability gate
+        working-directory: rust-experiment
+        run: cargo test --locked --lib native_reusable_capability_classes_authenticated_admission_and_gate -- --nocapture
+      - name: Exact production worker compile
+        working-directory: rust-experiment
+        run: cargo check --locked --bin production_bridge_visual --bin production_bridge
