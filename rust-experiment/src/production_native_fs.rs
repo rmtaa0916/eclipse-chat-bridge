@@ -82,9 +82,10 @@ impl NativeFsIssuer{
   let grant=SignedGrant::sign_after_gate(grant,&key).ok_or(Error::Held)?;
   Ok(NativeRecord{grant,issuer_public_key:p.issuer_public_key,receipt_public_key:p.receipt_public_key,ipc:p.ipc,registered:None})
  }
+ pub(crate) fn enrollment_expiry(&self)->R<u64>{Ok(self.policy()?.0.expires_at)}
  pub(crate) fn verify_enrollment(&self,alias:&str,route:&str,root_policy:&str,native:&crate::installed_recipes::NativeSelector)->R<()>{
   let(p,_)=self.policy()?;
-  if native.native_policy_sha256!=self.policy_sha||p.route_digest!=route||p.bridge_root_policy_digest!=root_policy||!native.action.valid()||!p.rules.iter().any(|r|r.alias==alias&&r.providers.contains(&Provider::Chatgpt)&&r.operations.contains(&native.action.operation())){return Err(Error::Scope)}
+  if p.expires_at<=crate::approved_runner::unix_now().map_err(|_|Error::Expired)?||native.native_policy_sha256!=self.policy_sha||p.route_digest!=route||p.bridge_root_policy_digest!=root_policy||!native.action.valid()||!p.rules.iter().any(|r|r.alias==alias&&r.providers.contains(&Provider::Chatgpt)&&r.operations.contains(&native.action.operation())){return Err(Error::Scope)}
   Ok(())
  }
  pub(crate) fn validate_registered(&self,proof:&BackgroundProof,native:&crate::installed_recipes::NativeSelector,now:u64)->R<String>{
