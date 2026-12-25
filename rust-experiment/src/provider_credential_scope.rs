@@ -15,7 +15,7 @@ pub struct CredentialRef{pub path:PathBuf,pub sha256:String}
 pub struct CredentialRefs{pub github:Option<CredentialRef>,pub clasp:Option<CredentialRef>}
 impl CredentialRefs{
  pub fn valid_for(&self,scope:&crate::capability_tool_adapters::ToolScope)->bool{
- let git=scope.categories.iter().any(|x|matches!(x,ToolCategory::GitFetch|ToolCategory::GitPush));
+ let git=scope.categories.iter().any(|x|matches!(x,ToolCategory::GitFetch|ToolCategory::GitPush|ToolCategory::GitStagingPush));
  let clasp=scope.categories.iter().any(|x|matches!(x,ToolCategory::ClaspInspect|ToolCategory::ClaspReplace|ToolCategory::ClaspVersion|ToolCategory::ClaspDeploy));
  let valid=|r:&CredentialRef|r.path.is_absolute()&&hash(&r.sha256);
  git==self.github.is_some()&&clasp==self.clasp.is_some()&&self.github.as_ref().is_none_or(valid)&&self.clasp.as_ref().is_none_or(valid)
@@ -28,7 +28,7 @@ impl CredentialRefs{
   if let Some(r)=&self.clasp{let c=OwnerCredentialScope::load_at(&r.path,&r.sha256,t)?;let d=scope.clasp_destination.as_ref().ok_or(Error::Scope)?;if c.scope.root_alias!=scope.root_alias||c.scope.profile_digest!=scope.profile_digest{return Err(Error::Scope)}let ProviderBinding::Clasp{account_alias,script_id,deployment_id,dialect,..}=&c.scope.binding else{return Err(Error::Scope)};if script_id!=&d.script_id||deployment_id!=&d.deployment_id||dialect!=&d.dialect{return Err(Error::Scope)}labels.push(format!("CLASP alias {account_alias}; exact reviewed script/deployment; credential scope expires {}",c.scope.expires_at));}
   Ok(labels)
  }
- pub fn selected(&self,category:ToolCategory)->Option<&CredentialRef>{match category{ToolCategory::GitFetch|ToolCategory::GitPush=>self.github.as_ref(),ToolCategory::ClaspInspect|ToolCategory::ClaspReplace|ToolCategory::ClaspVersion|ToolCategory::ClaspDeploy=>self.clasp.as_ref(),_=>None}}
+ pub fn selected(&self,category:ToolCategory)->Option<&CredentialRef>{match category{ToolCategory::GitFetch|ToolCategory::GitPush|ToolCategory::GitStagingPush=>self.github.as_ref(),ToolCategory::ClaspInspect|ToolCategory::ClaspReplace|ToolCategory::ClaspVersion|ToolCategory::ClaspDeploy=>self.clasp.as_ref(),_=>None}}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Error{Invalid,Scope,Expired,Revoked,Identity,Storage}
 type R<T>=Result<T,Error>;
@@ -83,7 +83,7 @@ impl OwnerCredentialScope{
   let mut env=BTreeMap::new();let mut args=plan.args.clone();let mut account_check=None;
   match &self.scope.binding{
    ProviderBinding::GitHub{config_dir,expected_login,repository,branch,gh_executable}=>{
-    if plan.tool!="git"||!matches!(plan.category,ToolCategory::GitFetch|ToolCategory::GitPush)||verified_gh_path!=Some(gh_executable.as_path())||!safe_cli_path(gh_executable)||!plan.checks.contains(&RequiredCheck::ApprovedGitHttpsDestination{repository:repository.clone(),branch:branch.clone()}){return Err(Error::Scope)}
+    if plan.tool!="git"||!matches!(plan.category,ToolCategory::GitFetch|ToolCategory::GitPush|ToolCategory::GitStagingPush)||verified_gh_path!=Some(gh_executable.as_path())||!safe_cli_path(gh_executable)||!plan.checks.contains(&RequiredCheck::ApprovedGitHttpsDestination{repository:repository.clone(),branch:branch.clone()}){return Err(Error::Scope)}
     // Standard Git credential-helper configuration; fixed existing gh
     // executable, no arbitrary helper text from remote, no token argument.
     let gh=gh_executable.to_str().ok_or(Error::Invalid)?;

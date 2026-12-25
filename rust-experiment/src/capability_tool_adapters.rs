@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Ord,PartialOrd,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum ToolCategory{GitHistory,GitFetch,GitStage,GitCommit,GitPush,ClaspInspect,ClaspReplace,ClaspVersion,ClaspDeploy,ReviewedBuild,TrustedRustArtifact}
+pub enum ToolCategory{GitHistory,GitFetch,GitStage,GitCommit,GitPush,GitStagingPush,ClaspInspect,ClaspReplace,ClaspVersion,ClaspDeploy,ReviewedBuild,TrustedRustArtifact}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(rename_all="snake_case")]
 pub enum ClaspDialect{V2,V3}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]#[serde(deny_unknown_fields)]
@@ -36,6 +36,7 @@ pub enum ToolOperation{
  GitFetch{},GitStage{paths:Vec<String>,expected_head:String},
  GitCommit{expected_head:String,expected_index_tree:String,message:String},
  GitPush{source_commit:String,expected_remote_head:String},
+ GitStagingPush{source_commit:String,expected_remote_head:Option<String>},
  ClaspStatus{},ClaspDeployments{},
  ClaspReplace{source_sha256:String,expected_remote_sha256:String},
  ClaspVersion{source_sha256:String,expected_remote_sha256:String,description:String},
@@ -55,7 +56,7 @@ pub enum Effect{ReadOnly,LocalMutation,ReviewedProjectCode,ExternalMutation}
 pub enum RequiredCheck{
  ProfileToolIdentity,RootIdentity,OwnerGrantAndExpiry,ExecutionIsolation,TrustedUserLevelBoundary,
  OrdinaryGitConfigAndNoExternalHooks,ExactHead{oid:String},ExactIndexTree{oid:String},SafeGitStagePaths{paths:Vec<String>},
- ApprovedGitHttpsDestination{repository:String,branch:String},RemoteGitHead{oid:String},SourceCommitInApprovedProject{oid:String},
+ ApprovedGitHttpsDestination{repository:String,branch:String},RemoteGitHead{oid:String},StagingRemoteHead{oid:Option<String>},SourceCommitInApprovedProject{oid:String},
  ClaspLocalScriptBinding{script_id:String,dialect:ClaspDialect},ClaspExactDeployment{deployment_id:String,current_version:u32},
  ClaspReviewedFileSet{sha256:String},ClaspRemoteContent{sha256:String},
  ClaspRequestedVersion{version:u32,sha256:String},VerifiedReleaseCheckpoint{sha256:String},VerifiedGitChangeGate{oid:String},TrustedReviewedProjectCode,DependencyCheckpoint{sha256:String},
@@ -96,13 +97,14 @@ fn sha(s:&str)->Result<(),Error>{if hex(s,64){Ok(())}else{Err(Error::CheckpointR
 fn args(a:&[&str])->Vec<String>{a.iter().map(|x|(*x).to_owned()).collect()}
 fn git_args()->Vec<String>{args(&["--no-optional-locks","--no-pager","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","-c","protocol.allow=never","-c","protocol.https.allow=always","-c","submodule.recurse=false","-c","push.followTags=false","-c","push.pushOption="])}
 fn category(op:&ToolOperation)->ToolCategory{use ToolOperation::*;match op{
- GitHead{}|GitStatus{}|GitLog{..}|GitDiffStat{..}=>ToolCategory::GitHistory,GitFetch{}=>ToolCategory::GitFetch,GitStage{..}=>ToolCategory::GitStage,GitCommit{..}=>ToolCategory::GitCommit,GitPush{..}=>ToolCategory::GitPush,
+ GitHead{}|GitStatus{}|GitLog{..}|GitDiffStat{..}=>ToolCategory::GitHistory,GitFetch{}=>ToolCategory::GitFetch,GitStage{..}=>ToolCategory::GitStage,GitCommit{..}=>ToolCategory::GitCommit,GitPush{..}=>ToolCategory::GitPush,GitStagingPush{..}=>ToolCategory::GitStagingPush,
  ClaspStatus{}|ClaspDeployments{}=>ToolCategory::ClaspInspect,ClaspReplace{..}=>ToolCategory::ClaspReplace,ClaspVersion{..}=>ToolCategory::ClaspVersion,ClaspDeploy{..}=>ToolCategory::ClaspDeploy,ReviewedBuild{..}=>ToolCategory::ReviewedBuild}}
 impl ToolScope{
  pub fn validate(&self)->Result<(),Error>{
   if !alias(&self.root_alias)||!hex(&self.profile_digest,64)||self.categories.is_empty()||self.categories.contains(&ToolCategory::TrustedRustArtifact){return Err(Error::InvalidScope)}
-  let git=self.categories.contains(&ToolCategory::GitFetch)||self.categories.contains(&ToolCategory::GitPush);
+  let git=self.categories.contains(&ToolCategory::GitFetch)||self.categories.contains(&ToolCategory::GitPush)||self.categories.contains(&ToolCategory::GitStagingPush);
   if git!=self.git_destination.is_some()||self.git_destination.as_ref().is_some_and(|x|!repository(&x.https_repository)||!branch(&x.branch)){return Err(Error::InvalidScope)}
+  if self.categories.contains(&ToolCategory::GitStagingPush)&&self.git_destination.as_ref().is_none_or(|x|!["experiment/","staging/","feature/","test/","dot/"].iter().any(|p|x.branch.starts_with(p))){return Err(Error::InvalidScope)}
   let clasp=self.categories.iter().any(|x|matches!(x,ToolCategory::ClaspInspect|ToolCategory::ClaspReplace|ToolCategory::ClaspVersion|ToolCategory::ClaspDeploy));
   if clasp!=self.clasp_destination.is_some()||self.clasp_destination.as_ref().is_some_and(|x|!token(&x.script_id)||!token(&x.deployment_id)){return Err(Error::InvalidScope)}
   if self.categories.contains(&ToolCategory::ReviewedBuild)==self.build_tasks.is_empty()||self.categories.contains(&ToolCategory::ReviewedBuild)==self.build_checkpoints.is_empty()||self.build_checkpoints.len()>32||self.build_checkpoints.iter().any(|c|!hex(&c.source_commit,40)||!hex(&c.dependency_sha256,64)){return Err(Error::InvalidScope)}
@@ -123,6 +125,7 @@ impl ToolScope{
    GitStage{paths,expected_head}=>{oid(expected_head)?;if paths.is_empty()||paths.len()>12||paths.iter().any(|p|!known_path(p))||paths.iter().collect::<BTreeSet<_>>().len()!=paths.len(){return Err(Error::InvalidRequest)}checks.push(RequiredCheck::ExactHead{oid:expected_head.clone()});checks.push(RequiredCheck::SafeGitStagePaths{paths:paths.clone()});effect=Effect::LocalMutation;argv.extend(args(&["--literal-pathspecs","add","--"]));argv.extend(paths.clone());}
    GitCommit{expected_head,expected_index_tree,message}=>{oid(expected_head)?;oid(expected_index_tree)?;if !label(message,240){return Err(Error::InvalidRequest)}checks.push(RequiredCheck::ExactHead{oid:expected_head.clone()});checks.push(RequiredCheck::ExactIndexTree{oid:expected_index_tree.clone()});effect=Effect::LocalMutation;timeout=30;argv.extend(args(&["-c","commit.gpgsign=false","commit","--no-verify","--no-gpg-sign","-m"]));argv.push(message.clone());}
    GitPush{source_commit,expected_remote_head}=>{oid(source_commit)?;oid(expected_remote_head)?;let d=self.git_destination.as_ref().ok_or(Error::DestinationDenied)?;checks.push(RequiredCheck::ApprovedGitHttpsDestination{repository:d.https_repository.clone(),branch:d.branch.clone()});checks.push(RequiredCheck::SourceCommitInApprovedProject{oid:source_commit.clone()});checks.push(RequiredCheck::RemoteGitHead{oid:expected_remote_head.clone()});checks.push(RequiredCheck::VerifiedGitChangeGate{oid:source_commit.clone()});checks.push(RequiredCheck::ExternalReceiptNoReplay);effect=Effect::ExternalMutation;timeout=60;argv.extend(args(&["push","--porcelain","--no-verify","--no-recurse-submodules","--"]));argv.push(d.https_repository.clone());argv.push(format!("{source_commit}:refs/heads/{}",d.branch));}
+   GitStagingPush{source_commit,expected_remote_head}=>{oid(source_commit)?;if let Some(h)=expected_remote_head{oid(h)?}let d=self.git_destination.as_ref().ok_or(Error::DestinationDenied)?;checks.push(RequiredCheck::ApprovedGitHttpsDestination{repository:d.https_repository.clone(),branch:d.branch.clone()});checks.push(RequiredCheck::SourceCommitInApprovedProject{oid:source_commit.clone()});checks.push(RequiredCheck::ExactHead{oid:source_commit.clone()});checks.push(RequiredCheck::StagingRemoteHead{oid:expected_remote_head.clone()});checks.push(RequiredCheck::ExternalReceiptNoReplay);effect=Effect::ExternalMutation;timeout=60;argv.extend(args(&["push","--porcelain","--no-verify","--no-recurse-submodules","--"]));argv.push(d.https_repository.clone());argv.push(format!("{source_commit}:refs/heads/{}",d.branch));}
    ClaspStatus{}|ClaspDeployments{}|ClaspReplace{..}|ClaspVersion{..}|ClaspDeploy{..}=>{
     let d=self.clasp_destination.as_ref().ok_or(Error::DestinationDenied)?;tool="clasp".into();timeout=45;checks.push(RequiredCheck::ClaspLocalScriptBinding{script_id:d.script_id.clone(),dialect:d.dialect});
     let legacy=d.dialect==ClaspDialect::V2;
@@ -181,5 +184,6 @@ impl ToolScope{
   let mut altered=request.clone();altered.args.push("--short".into());assert!(runner.execute_scoped_recipe(doc,grant,&altered,&bind,&scope).is_err());
   let receipt=runner.execute_scoped_recipe(doc,grant,&request,&bind,&scope).unwrap();assert_eq!(receipt.exit_code,Some(0));assert_eq!(receipt.recipe_digest.as_deref(),Some(bind.as_str()));assert_eq!(runner.verify_scoped_recipe_terminal(doc,grant,&request,&bind,&scope).unwrap(),receipt);assert!(runner.execute_scoped_recipe(doc,grant,&request,&bind,&scope).is_err());
  }
+ #[test]fn explicit_staging_publish_never_relaxes_production(){let mut s=scope();s.categories.insert(ToolCategory::GitStagingPush);assert!(s.validate().is_err());s.git_destination.as_mut().unwrap().branch="experiment/fixture".into();let p=s.plan(&req(ToolOperation::GitStagingPush{source_commit:"b".repeat(40),expected_remote_head:None})).unwrap();assert!(p.checks.contains(&RequiredCheck::StagingRemoteHead{oid:None}));assert!(p.checks.contains(&RequiredCheck::ExternalReceiptNoReplay));assert!(!p.args.iter().any(|x|x.contains("--force")));let production=s.plan(&req(ToolOperation::GitPush{source_commit:"b".repeat(40),expected_remote_head:"c".repeat(40)})).unwrap();assert!(production.checks.contains(&RequiredCheck::VerifiedGitChangeGate{oid:"b".repeat(40)}));}
  #[test]fn no_unknown_fields_or_raw_commands(){assert!(serde_json::from_str::<ToolPlanRequest>(r#"{"id":"auto-example","root_alias":"project-fixture","operation":{"operation":"git_head","script":"sh -c x"}}"#).is_err());assert!(serde_json::from_str::<ToolPlanRequest>(r#"{"id":"auto-example","root_alias":"project-fixture","operation":{"operation":"run","args":["sh"]}}"#).is_err());}
 }
