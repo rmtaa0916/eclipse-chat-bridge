@@ -17,12 +17,21 @@ impl LastEvent{fn label(self)->&'static str{match self{Self::NoActivity=>"No act
 pub enum NextAction {WaitForRequests,ReviewNeedsAttention,CheckResults,StartPrivateTrial,StopRequested,None}
 impl NextAction{fn label(self)->&'static str{match self{Self::WaitForRequests=>"Wait for reviewed requests.",Self::ReviewNeedsAttention=>"Review held work before retrying.",Self::CheckResults=>"Check the confirmed results.",Self::StartPrivateTrial=>"Start the private test.",Self::StopRequested=>"Wait for active work to finish.",Self::None=>"No action needed."}}}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub struct Lane {pub waiting:u64,pub working:u64,pub completed:u64,pub needs_attention:u64,pub abandoned:u64,pub last_event:LastEvent}
+pub struct Lane {pub waiting:u64,pub working:u64,pub completed:u64,pub needs_attention:u64,pub abandoned:u64,pub failed:u64,pub last_event:LastEvent}
 impl Lane{
-    pub const fn new(waiting:u64,working:u64,completed:u64,needs_attention:u64,last_event:LastEvent)->Self{Self{waiting,working,completed,needs_attention,abandoned:0,last_event}}
+    pub const fn new(waiting:u64,working:u64,completed:u64,needs_attention:u64,last_event:LastEvent)->Self{Self{waiting,working,completed,needs_attention,abandoned:0,failed:0,last_event}}
     pub const fn empty()->Self{Self::new(0,0,0,0,LastEvent::NoActivity)}
     pub fn status(self)->Status{if self.needs_attention>0||self.last_event==LastEvent::NeedsAttention{Status::NeedsAttention}else if self.working>0{Status::Working}else if self.waiting>0{Status::Waiting}else if self.completed>0{Status::Completed}else{Status::Waiting}}
-    pub fn total(self)->u64{self.waiting.saturating_add(self.working).saturating_add(self.completed).saturating_add(self.needs_attention).saturating_add(self.abandoned)}
+    /// Count addressed terminal failures separately without mutating history.
+    pub(crate) fn record_terminal(&mut self,state:&str,direct:bool,addressed:bool){
+        match state{
+            "COMPLETED" if direct||addressed=>{self.completed+=1;self.last_event=LastEvent::ReceiptConfirmed},
+            "FAILED" if addressed=>{self.failed+=1;self.last_event=LastEvent::ReceiptConfirmed},
+            "COMPLETED"=>{self.waiting+=1;self.last_event=LastEvent::Completed},
+            _=>{self.needs_attention+=1;self.last_event=LastEvent::NeedsAttention}
+        }
+    }
+    pub fn total(self)->u64{self.waiting.saturating_add(self.working).saturating_add(self.completed).saturating_add(self.needs_attention).saturating_add(self.abandoned).saturating_add(self.failed)}
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct Dashboard {pub status:Status,pub chatgpt:Lane,pub gemini:Lane,pub next_action:NextAction}
@@ -71,12 +80,13 @@ impl Screen{
             self.line(&format!("Waiting {} | Working {}",lane.waiting,lane.working),None);
             self.line(&format!("Done {} | Review {}",lane.completed,lane.needs_attention),None);
         }
+        if lane.failed>0{self.line(&format!("Failed {} (addressed)",lane.failed),None);}
         if lane.abandoned>0{self.line(&format!("Abandoned {} (no replay)",lane.abandoned),None);}
         if lane.total()>0&&self.width>=24{
             let bar_width=(self.width-15).min(24);
             // u128 avoids overflow. Saturating aggregate counts remain display
             // counters, never inferred claims about a measured success rate.
-            let total=lane.waiting as u128+lane.working as u128+lane.completed as u128+lane.needs_attention as u128+lane.abandoned as u128;
+            let total=lane.waiting as u128+lane.working as u128+lane.completed as u128+lane.needs_attention as u128+lane.abandoned as u128+lane.failed as u128;
             let filled=((lane.completed as u128*bar_width as u128)/total) as usize;
             self.line(&format!("[{}{}] {}/{}", "#".repeat(filled),".".repeat(bar_width-filled),lane.completed,total),None);
         }
@@ -110,5 +120,17 @@ pub fn render_production_stdout(dashboard:&Dashboard)->String{render_mode(dashbo
     #[test]fn mobile_status_words_and_recent_counts_without_secrets(){let out=render(&screen(),RenderOptions{columns:32,interactive:false,no_color:false});assert!(out.contains("Waiting 2 | Working 1"));assert!(out.contains("Done 4 | Review 0"));assert!(out.contains("Last: Work started"));assert!(out.contains("Last: Review needed"));assert!(out.contains("Review held work before\nretrying."));for banned in ["fingerprint","token","secret","script","/root/","request_id","credential","\x1b"]{assert!(!out.contains(banned));}}
     #[test]fn plain_labels_are_complete_and_high_contrast_no_dim(){for status in [Status::Running,Status::Waiting,Status::Working,Status::Completed,Status::NeedsAttention]{let mut d=screen();d.status=status;let s=render(&d,RenderOptions{columns:80,interactive:true,no_color:false});assert!(plain_ansi(&s).contains(status.label()));assert!(!s.contains("\x1b[2m"));assert!(!s.contains("\x1b[8m"));assert!(!s.contains("\x1b[?"));}}
     #[test]fn counters_saturate_and_zero_is_not_fake_completion(){let l=Lane::new(u64::MAX,u64::MAX,u64::MAX,u64::MAX,LastEvent::NeedsAttention);assert_eq!(l.total(),u64::MAX);assert_eq!(l.status(),Status::NeedsAttention);let d=Dashboard{status:Status::Waiting,chatgpt:l,gemini:Lane::empty(),next_action:NextAction::WaitForRequests};let s=render(&d,RenderOptions{columns:24,interactive:false,no_color:true});assert!(s.lines().all(|l|l.len()<=24));assert!(s.contains("Gemini | Waiting"));assert!(!s.contains("0/0"));}
+    #[test]fn addressed_failed_receipts_separate_from_review(){
+        let mut l=Lane::empty();l.record_terminal("FAILED",true,true);l.record_terminal("FAILED",false,true);
+        l.record_terminal("FAILED",true,false);l.record_terminal("FAILED",false,false);
+        l.record_terminal("UNCERTAIN_HOLD",true,true);l.record_terminal("COMPLETED",true,false);
+        assert_eq!((l.failed,l.needs_attention,l.completed,l.total()),(2,3,1,6));
+        let mut addressed=Lane::empty();addressed.record_terminal("FAILED",true,true);
+        assert_eq!((addressed.needs_attention,addressed.failed),(0,1));
+        assert_ne!(addressed.status(),Status::NeedsAttention);
+        let d=Dashboard{status:Status::Running,chatgpt:addressed,gemini:Lane::empty(),next_action:NextAction::WaitForRequests};
+        let rendered=render(&d,RenderOptions{columns:80,interactive:false,no_color:true});
+        assert!(rendered.contains("Failed 1 (addressed)"));assert!(rendered.contains("Review 0"));
+    }
     #[test]fn deterministic_snapshot_no_animation(){let options=RenderOptions{columns:50,interactive:false,no_color:false};let d=screen();assert_eq!(render(&d,options),render(&d,options));}
 }
