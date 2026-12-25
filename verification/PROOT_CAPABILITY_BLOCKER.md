@@ -44,4 +44,29 @@ The isolated diagnostic must use synthetic directories/files only, not inspect a
 
 ### Exact diagnostic source and off-device verification
 
-Standalone probe source `8695fc53e8cd4b7ed10f77be45512db622bde1c3`, SHA-256 `5515596358617f7be7fc3a84c92e75aed9339e255b3d4289547d0957e8107c0b`, passed exact synthetic metadata and baseline sealed-image tests on both native x86-64 and ARM64 in [CI 51721389115](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51721389115). The probe uses separate metadata, baseline seal and optional explicit-exec modes; each is a synthetic capability observation, not an execution authorization. Final and intermediate relative confinement checks precede the procfd-reopen test so an independent procfs failure cannot hide ignored resolve flags. The actual owner PRoot observation remains pending at this checkpoint.
+Standalone probe source `8695fc53e8cd4b7ed10f77be45512db622bde1c3`, SHA-256 `5515596358617f7be7fc3a84c92e75aed9339e255b3d4289547d0957e8107c0b`, passed exact synthetic metadata and baseline sealed-image tests on both native x86-64 and ARM64 in [CI 51721389115](https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51721389115). The probe uses separate metadata, baseline seal and optional explicit-exec modes; each is a synthetic capability observation, not an execution authorization. Final and intermediate relative confinement checks precede the procfd-reopen test so an independent procfs failure cannot hide ignored resolve flags. The actual owner PRoot observation was subsequently conducted against this exact hash; results below.
+
+
+## Actual tablet diagnostic result — broad activation remains refused
+
+The owner ran the exact standalone synthetic probe on PRoot 5.1.0, reporting process_vm=yes and seccomp_filter=yes. These are actual owner-device observations, not Linux CI inference.
+
+| Check | Observed result |
+|---|---|
+| Owner-mode 0700 script/native executable and directories | Stable exact repeated reopening |
+| Owner-mode 0500 native executable | Exact reopen ctime delta 16 ms; path mode 0700 versus descriptor mode 0500; path ctime after close increased 4 ms; subsequent changes 12/16 ms |
+| Synthetic intentional replacement/mutation | Inode and length differences detected |
+| Pinned procfd read comparison | Consistent in the tested fixture |
+| Absolute final/intermediate symlink refusal | Both false (unsafe for the required contract) |
+| Relative read/list scoped lookup refusal | Final symlink, intermediate symlink, directory link, symlink-root escape and parent-root escape all false |
+| Metadata suite | REFUSED, exit 1 |
+| Baseline executable memfd | Creation, chmod, seals and byte checks exact; actual sealed execution refused with errno 13; exit 1 |
+| Explicit MFD_EXEC experiment | Same actual execution refusal errno 13; exit 1 |
+
+The measured 0500 mode/ctime discrepancy corroborates the metadata mechanism independently of the security failure. The actual scoped lookup negatives are decisive: a successful pathname read, stable 0700 identity, or consistent procfd read cannot establish confinement. Replacing the fixture's chmod or suppressing ctime therefore cannot repair this platform. The sealed-image failure now isolates **execution**, rather than creation, chmod, hashing or seal establishment, under the tested PRoot environment. Optional MFD_EXEC did not resolve it. The exact host denial mechanism remains unidentified; no policy change is proposed.
+
+### Practical architecture decision
+
+Keep the known existing exact registered-only route as the operational baseline. A separately staged encrypted registered-only transport can use the already installed, exact owner-enrolled harmless Git-version selector; its own transport renewal must remain distinct from the current registry digest, permitted recipe, root/profile and action-grant expiry. It must not expose read/list/profiled script/native artifact execution, and must pass an actual owner-device registered-only test and negative-scope tests before release. This is a narrow independently testable improvement, not full functionality and not a change to existing Docs permissions. The new restricted release is not installed or tested here.
+
+There is presently no demonstrated unprivileged replacement primitive on this tablet meeting both requirements. A kernel-native Linux environment with actual openat2 confinement and executable sealed images is the supported candidate demonstrated by both native CI lanes. A separate Linux execution host (for example an existing owner-controlled Linux computer, or an explicitly approved isolated host) would require owner approval for data/workspace access and runtime profile enrollment and fresh end-to-end tests on that host; it cannot assume access to Termux-private files or Android tools. A native Termux broker with separately proven kernel capability would be another research option, but prior raw native openat2 SIGSYS and executable memfd refusal plus these PRoot results do not establish one. Landlock alone, final-component O_NOFOLLOW, ordinary mode changes, filesystem verity alone, or a different Android UID cannot provide the missing equivalent. Do not restart Python or weaken the gate to declare parity. No production change followed either failure.

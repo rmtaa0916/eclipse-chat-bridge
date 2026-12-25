@@ -993,7 +993,27 @@
       "id": "evidence:proot-narrow-probe-native-ci",
       "type": "evidence",
       "url": "https://github.com/rmtaa0916/eclipse-chat-bridge/actions/runs/51721389115",
-      "result": "Exact standalone probe 8695fc53e8cd4b7ed10f77be45512db622bde1c3 SHA256 5515596358617f7be7fc3a84c92e75aed9339e255b3d4289547d0957e8107c0b passed synthetic metadata and baseline seal on both native Linux architectures. Separate actual owner PRoot execution still required; diagnostics only."
+      "result": "Exact standalone probe 8695fc53e8cd4b7ed10f77be45512db622bde1c3 SHA256 5515596358617f7be7fc3a84c92e75aed9339e255b3d4289547d0957e8107c0b passed synthetic metadata and baseline seal on both native Linux architectures. Actual owner PRoot result separately recorded; diagnostics only."
+    },
+    {
+      "id": "evidence:proot-actual-metadata-20261225",
+      "type": "evidence",
+      "result": "Owner-run exact synthetic probe PRoot 5.1.0 process_vm/seccomp_filter enabled. 0700 paths and directories stable; 0500 copied ELF exact reopen ctime +16ms, path0700 versus descriptor0500, after-close +4ms, repeated +12/16ms. Intentional mutation inode/length detected. Metadata REFUSED exit1."
+    },
+    {
+      "id": "evidence:proot-actual-confinement-20261225",
+      "type": "evidence",
+      "result": "All actual final/intermediate symlink, relative read/list links, symlink-root and parent-root escape refusal tests false. Pinned procfd reads consistent but not equivalent to scoped openat2. Full breadth refused; no guard downgrade."
+    },
+    {
+      "id": "evidence:proot-actual-seal-exec-20261225",
+      "type": "evidence",
+      "result": "Synthetic memfd creation/chmod/seals/byte verification exact; actual bounded sealed execution errno13 both baseline and explicit MFD_EXEC experiment, exit1. No unsealed fallback."
+    },
+    {
+      "id": "decision:proot-registered-only-supported-baseline",
+      "type": "decision",
+      "result": "Preserve known exact enrolled harmless registered selector and existing registry/root/profile/digest/expiry. Separately staged encrypted/renewable restricted route requires on-device positive and negative scope verification; no broader capability. Kernel-native Linux host requires explicit separate authorization and validation; no root or UID bypass."
     }
   ],
   "edges": [
@@ -1906,6 +1926,41 @@
       "source": "evidence:proot-narrow-probe-native-ci",
       "target": "component:android-proot-capability",
       "type": "supports"
+    },
+    {
+      "source": "evidence:proot-actual-metadata-20261225",
+      "target": "component:android-proot-capability",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:proot-actual-metadata-20261225",
+      "target": "decision:proot-registered-only-supported-baseline",
+      "type": "constrains"
+    },
+    {
+      "source": "evidence:proot-actual-confinement-20261225",
+      "target": "component:android-proot-capability",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:proot-actual-confinement-20261225",
+      "target": "decision:proot-registered-only-supported-baseline",
+      "type": "constrains"
+    },
+    {
+      "source": "evidence:proot-actual-seal-exec-20261225",
+      "target": "component:android-proot-capability",
+      "type": "supports"
+    },
+    {
+      "source": "evidence:proot-actual-seal-exec-20261225",
+      "target": "decision:proot-registered-only-supported-baseline",
+      "type": "constrains"
+    },
+    {
+      "source": "decision:proot-registered-only-supported-baseline",
+      "target": "component:android-proot-capability",
+      "type": "addresses"
     }
   ]
 }
