@@ -756,6 +756,23 @@ pub(crate) fn test_sign(ingress:&Ingress,registry:&RegisteredRegistry,key:&Ed255
  Ingress::init(root,routes,policy,&disabled).unwrap();let bytes=serde_json::to_vec(&owner).unwrap();write_private(&root.join("owner-v2.json"),&bytes).unwrap();
  let ingress=Ingress::open(root,routes,policy).unwrap();let setup=ingress.registered_only_public_setup().unwrap();(ingress,setup)
 }
+#[cfg(test)]pub(crate) fn test_chain_rebind(prior:&Ingress,root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&RegisteredRegistry,manifest_sha:&str,stage:&Path)->(Ingress,serde_json::Value){
+ let(old,old_digest)=prior.parity_anchor().unwrap();
+ let mut owner=old.clone();owner.registered_only.as_mut().unwrap().registry_digest=registry.digest().into();owner.expires_at=owner.expires_at.min(registry.https_expiry());
+ let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
+ Ingress::init(root,routes,policy,&disabled).unwrap();let key=root.join("server-key.pk8");fs::remove_file(&key).unwrap();write_private(&key,&crate::runtime_profile::read_owner_recipe(&prior.root.join("server-key.pk8")).unwrap()).unwrap();
+ let bytes=serde_json::to_vec(&owner).unwrap();write_private(&root.join("owner-v2.json"),&bytes).unwrap();let next=Ingress::open(root,routes,policy).unwrap();
+ let new_digest=sha(&bytes);let server=public_key(&prior.server_key().unwrap());
+ let body=serde_json::json!({"schema_version":1,"prior_scope_digest":old_digest,"new_scope_digest":new_digest,"generation_manifest_sha":manifest_sha,"server_public_key":server});
+ let sig=hex(prior.server_key().unwrap().sign(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{}\n",serde_json::to_string(&body).unwrap()).as_bytes()).as_ref());
+ let mut setup=next.registered_only_public_setup().unwrap();setup["generation_rebind"]=serde_json::json!({"body":body,"signature":sig});
+ let raw=serde_json::to_vec(&setup).unwrap();write_private(&root.join("generation-public-setup.json"),&raw).unwrap();
+ let n=now().unwrap();let review=serde_json::json!({"schema_version":1,"review_sha256":"1".repeat(64),"generation_manifest_sha256":manifest_sha,"prior_scope_digest":old_digest,"new_scope_digest":new_digest,"server_public_key":server,"v3_plan_sha256":"2".repeat(64),"launcher_sha256":"3".repeat(64),"candidate_binary_sha256":"4".repeat(64),"candidate_source_sha":"5".repeat(40),"approved_at":n,"expires_at":n+60});
+ let approval=prior.sign_generation_owner_review(&review).unwrap();let approval_raw=serde_json::to_vec(&approval).unwrap();write_private(&stage.join("activation-review.approved.json"),&approval_raw).unwrap();
+ let mut commit=review;commit["approval_sha256"]=sha(&approval_raw).into();commit["generation_setup_sha256"]="6".repeat(64).into();commit["ingress_setup_sha256"]=sha(&raw).into();commit["v3_config_sha256"]="7".repeat(64).into();commit["v3_marker_sha256"]="8".repeat(64).into();commit["committed_at"]=n.into();
+ let signed=prior.sign_generation_activation_commit(&commit,&approval).unwrap();write_private(&stage.join("activation-commit.json"),&serde_json::to_vec(&signed).unwrap()).unwrap();
+ (next,setup)
+}
 #[cfg(test)]pub(crate) fn test_enable_registered_renewal(ingress:&Ingress,routes_path:&Path,roots_path:&Path)->serde_json::Value{renewal::test_enable(ingress,routes_path,roots_path)}
 /// Verified response at the caller side, bound to the exact signed request
 /// scope. This is not an execution permit and never changes an ID.
