@@ -7,7 +7,7 @@ pub mod wire;
 use eclipse_native_posix_fixture::{NativeRoot,RootIdentity,Error as FsError};
 use ring::signature::{Ed25519KeyPair,KeyPair};
 use serde::{Serialize,Deserialize};
-use std::{fs::{self,OpenOptions},io::Read,os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},time::{SystemTime,UNIX_EPOCH}};
+use std::{fs::{self,OpenOptions},io::Read,os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},time::{SystemTime,UNIX_EPOCH,Instant,Duration}};
 use wire::{Action,Operation,Provider,Grant,SignedGrant,Receipt,SignedReceipt,SignedAck,Ack,Status};
 
 const MAX_POLICY:usize=65_536;
@@ -17,7 +17,8 @@ const MAX_FILE:usize=2_000_000;
 // Pilot storage bound; authenticated retention/ack compaction must be wired
 // with the production receipt publisher before continuous high-volume use.
 const MAX_JOURNAL_FILES:usize=240;
-const MAX_DRAIN:usize=16;
+const MAX_DRAIN:usize=4;
+const DRAIN_BUDGET:Duration=Duration::from_secs(3);
 const MAX_ACK_DRAIN:usize=16;
 const MAX_ACK:usize=8192;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -258,10 +259,10 @@ impl Adapter{
         }
         Ok(retired)
     }
-    fn drain_acks(&self,entries:&[String],report:&mut DrainReport)->Result<(),Error>{
+    fn drain_acks(&self,entries:&[String],report:&mut DrainReport,deadline:Instant)->Result<(),Error>{
         let mut work=0;
         for entry in entries.iter().filter(|s|s.starts_with("ack-")&&s.ends_with(".json")){
-            if work>=MAX_ACK_DRAIN{report.limit_reached=true;break}
+            if work>=MAX_ACK_DRAIN||Instant::now()>=deadline{report.limit_reached=true;break}
             let raw=match self.ipc.read_text(entry,MAX_ACK){Ok(v)=>v,Err(_)=>{report.ack_held+=1;continue}};
             work+=1;
             match self.record_ack(entry,&raw){
@@ -278,7 +279,7 @@ impl Adapter{
         report.limit_reached|=truncated;
         let mut resumed=0;
         for entry in journal_entries.iter().filter(|s|s.starts_with("ack-")&&s.ends_with(".json")){
-            if resumed>=MAX_ACK_DRAIN{report.limit_reached=true;break}
+            if resumed>=MAX_ACK_DRAIN||Instant::now()>=deadline{report.limit_reached=true;break}
             let raw=match self.journal.read_text(entry,MAX_ACK){Ok(v)=>v,Err(_)=>{report.ack_held+=1;continue}};
             let signed:SignedAck=match serde_json::from_slice(&raw){Ok(v)=>v,Err(_)=>{report.ack_held+=1;continue}};
             // Unexpired ACKs with IPC ACK absent have already reached the
@@ -296,7 +297,8 @@ impl Adapter{
     pub fn drain_once(&self)->Result<DrainReport,Error>{
         let (entries,truncated)=self.ipc.list("").map_err(|_|Error::Scope)?;
         let mut report=DrainReport{limit_reached:truncated,..Default::default()};
-        self.drain_acks(&entries,&mut report)?;
+        let deadline=Instant::now()+DRAIN_BUDGET;
+        self.drain_acks(&entries,&mut report,deadline)?;
         // Re-list after ACK compaction; stale request names are not executed.
         let (entries,truncated)=self.ipc.list("").map_err(|_|Error::Scope)?;
         report.limit_reached|=truncated;
@@ -315,7 +317,7 @@ impl Adapter{
                 else{report.held+=1}
                 continue
             }
-            if work>=MAX_DRAIN{report.limit_reached=true;break}
+            if work>=MAX_DRAIN||Instant::now()>=deadline{report.limit_reached=true;break}
             work+=1;
             match self.dispatch(&raw){
                 Ok(receipt)=>{
