@@ -109,6 +109,7 @@ dependencies = [
  "log",
  "ring",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",

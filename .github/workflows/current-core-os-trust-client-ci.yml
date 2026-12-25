@@ -1,0 +1,106 @@
+name: Current-core encrypted HTTPS x86 client
+on:
+  push:
+    branches: [experiment/current-core-os-trust-client-20261225]
+permissions:
+  contents: read
+concurrency:
+  group: current-core-os-trust-client
+  cancel-in-progress: true
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact pushed source
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+          key: current-core-https-x86-release
+      - name: Existing strict proxy and no-fallback transport fixtures
+        run: cargo test --release --locked --manifest-path rust-experiment/Cargo.toml --lib https_encrypted_client::proxy_tests
+      - name: Synthetic OS CA and hostname verification over explicit CONNECT
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          chmod 700 "$D"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$D/ca.key" -out "$D/ca.pem" -days 1 -sha256 -subj '/CN=Eclipse synthetic test CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$D/wrong.key" -out "$D/wrong.pem" -days 1 -sha256 -subj '/CN=Eclipse unrelated synthetic CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1
+          openssl req -new -newkey rsa:2048 -nodes -keyout "$D/leaf.key" -out "$D/leaf.csr" -subj '/CN=localhost' >/dev/null 2>&1
+          printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature,keyEncipherment' 'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:localhost' > "$D/leaf.ext"
+          openssl x509 -req -in "$D/leaf.csr" -CA "$D/ca.pem" -CAkey "$D/ca.key" -set_serial 2 -out "$D/leaf.pem" -days 1 -sha256 -extfile "$D/leaf.ext" >/dev/null 2>&1
+          export ECLIPSE_TLS_FIXTURE_CA="$D/ca.pem" ECLIPSE_TLS_FIXTURE_WRONG_CA="$D/wrong.pem" ECLIPSE_TLS_FIXTURE_CERT="$D/leaf.pem" ECLIPSE_TLS_FIXTURE_KEY="$D/leaf.key"
+          cargo test --release --locked --manifest-path rust-experiment/Cargo.toml --lib https_encrypted_client::proxy_tests::synthetic_proxy_tls_trust_and_hostname_categories -- --ignored --exact
+      - name: Current historical-scope signer and explicit recipe selection
+        run: |
+          cargo test --release --locked --manifest-path rust-experiment/Cargo.toml --lib profile_refresh_historical_signing_is_status_only
+          cargo test --release --locked --manifest-path rust-experiment/Cargo.toml --lib exact_new_selector_signer_rejects_other_actions_and_scope
+      - name: Build only current HTTPS client
+        run: cargo build --release --locked --manifest-path rust-experiment/Cargo.toml --bin https_ingress_client
+      - name: Offline CLI new combined public-setup schema and private output
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          BIN="$PWD/rust-experiment/target/release/https_ingress_client"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          chmod 700 "$D"
+          for key in client server discovery wrong; do
+            openssl genpkey -algorithm Ed25519 -outform DER -out "$D/$key.der"
+            openssl pkey -inform DER -in "$D/$key.der" -pubout -outform DER -out "$D/$key.pub.der"
+          done
+          pubhex(){ tail -c 32 "$D/$1.pub.der" | xxd -p -c 32; }
+          CLIENT="$(pubhex client)"; SERVER="$(pubhex server)"; OWNER="$(pubhex discovery)"
+          ROUTE="$(printf 'ab%.0s' {1..32})"; ROOT="$(printf 'cd%.0s' {1..32})"
+          REGISTRY="$(printf 'ae%.0s' {1..32})"; PROFILE="$(printf 'be%.0s' {1..32})"
+          OLDPROFILE="$(printf 'ce%.0s' {1..32})"; DIGEST="$(printf 'de%.0s' {1..32})"
+          OLDDIGEST="$(printf 'ee%.0s' {1..32})"; POLICY="$(printf 'fa%.0s' {1..32})"
+          NOW="$(date +%s)"; EXPIRY="$((NOW+300))"
+          OWNER_JSON="$(jq -cn --arg route "$ROUTE" --arg root "$ROOT" --arg key "$CLIENT" --arg registry "$REGISTRY" --arg profile "$PROFILE" --arg oldprofile "$OLDPROFILE" --arg digest "$DIGEST" --arg olddigest "$OLDDIGEST" --arg policy "$POLICY" --argjson now "$NOW" --argjson expiry "$EXPIRY" '{schema_version:2,route_digest:$route,root_policy_digest:$root,issued_at:$now,expires_at:$expiry,rules:[{provider:"chatgpt",client_public_key:$key,root_alias:"fixture-root",profile_digest:$profile,actions:["run_registered"]},{provider:"chatgpt",client_public_key:$key,root_alias:"fixture-root",profile_digest:null,actions:["run_capability"]}],registered_only:{registry_digest:$registry,recipes:[{provider:"chatgpt",root_alias:"fixture-root",profile_digest:$profile,recipe_digest:$digest,recipe_id:"fixture-version"}],historical_status_recipes:[{provider:"chatgpt",root_alias:"fixture-root",profile_digest:$oldprofile,recipe_digest:$olddigest,recipe_id:"fixture-version"}],capability_scope:{policy_digest:$policy,bindings:[{provider:"chatgpt",root_alias:"fixture-root",capability_id:"fixture-read"}]}}}')"
+          SCOPE="$(printf %s "$OWNER_JSON" | sha256sum | cut -d' ' -f1)"
+          jq -cn --argjson owner "$OWNER_JSON" --arg scope "$SCOPE" --arg server "$SERVER" --arg discovery "$OWNER" '{scope:$owner,transport_scope_digest:$scope,server_public_key:$server,discovery_owner_public_key:$discovery}' > "$D/setup.json"
+          jq -cn --arg d "$DIGEST" '{id:"auto-fixture-current",action:"run_registered",recipe_id:"fixture-version",recipe_digest:$d,device_requirement:"background"}' > "$D/request.json"
+          jq -cn --arg d "$OLDDIGEST" '{id:"auto-fixture-prior",action:"run_registered",recipe_id:"fixture-version",recipe_digest:$d,device_requirement:"background"}' > "$D/prior.json"
+          "$BIN" sign-parity "$D/setup.json" "$D/client.der" chatgpt fixture-root "$PROFILE" "$REGISTRY" "$D/request.json" submit "$D/signed.json"
+          "$BIN" sign-parity "$D/setup.json" "$D/client.der" chatgpt fixture-root "$OLDPROFILE" "$REGISTRY" "$D/prior.json" status "$D/status.json"
+          test "$(stat -c %a "$D/signed.json")" = 600
+          test "$(stat -c %a "$D/status.json")" = 600
+          if "$BIN" sign-parity "$D/setup.json" "$D/client.der" chatgpt fixture-root "$OLDPROFILE" "$REGISTRY" "$D/prior.json" submit "$D/forbidden.json"; then exit 1; fi
+          test ! -e "$D/forbidden.json"
+          if "$BIN" sign-parity "$D/setup.json" "$D/wrong.der" chatgpt fixture-root "$PROFILE" "$REGISTRY" "$D/request.json" submit "$D/wrong.json"; then exit 1; fi
+          test ! -e "$D/wrong.json"
+          for pair in 'submit signed' 'status status'; do
+            read -r op file <<< "$pair"
+            { printf 'ECLIPSE_HTTPS_INGRESS_V2\n%s\n' "$op"; jq -j .payload_json "$D/$file.json"; printf '\n'; } > "$D/$file.msg"
+            jq -r .signature "$D/$file.json" | xxd -r -p > "$D/$file.sig"
+            openssl pkeyutl -verify -pubin -keyform DER -inkey "$D/client.pub.der" -rawin -in "$D/$file.msg" -sigfile "$D/$file.sig" >/dev/null
+          done
+          printf 'CURRENT_COMBINED_SETUP_CLI_PASS\n'
+      - name: Prepare binary and exact checksum
+        run: |
+          mkdir -p "$RUNNER_TEMP/current-client"
+          cp rust-experiment/target/release/https_ingress_client "$RUNNER_TEMP/current-client/"
+          cd "$RUNNER_TEMP/current-client"
+          sha256sum https_ingress_client > SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
+          printf '%s\n' e22bf12d497d5bfd85b2e52299a663f5fc296b72 > CORE_BASE
+          cat SHA256SUMS
+          readelf --version-info https_ingress_client | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eclipse-https-current-core-os-trust-linux-x86_64
+          path: ${{ runner.temp }}/current-client/
+          if-no-files-found: error
+          retention-days: 7
