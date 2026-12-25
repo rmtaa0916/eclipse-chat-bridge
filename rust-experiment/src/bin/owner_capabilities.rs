@@ -138,6 +138,29 @@ fn scope_plans(a:&[String],with_capabilities:bool)->Result<(),String>{
  for alias in tool_aliases{let categories=if alias=="eclipse-chat-bridge"{json!(["git_history","git_stage","git_commit"])}else{json!(["git_history"])};
   rules.push(json!({"capability_id":format!("{alias}-git"),"provider":"chatgpt","root_alias":alias,"class":{"class":"reviewed_tool","scope":{"execution_boundary":"trusted_user_level","build_checkpoints":[],"root_alias":alias,"profile_digest":profile,"categories":categories,"git_destination":null,"clasp_destination":null,"build_tasks":[]},"credentials":{"github":null,"clasp":null}}}));
  }
+ // Reuse the exact three staged spatial Node recipes and manifest; no new
+ // script or arbitrary project build command becomes authorized.
+ let ids=[("coldwatch-spatial-unit-tests","unit_tests"),("coldwatch-spatial-model-tests","model_tests"),("coldwatch-spatial-vite-bundle","vite_bundle")];
+ let mut checked:Option<(PathBuf,String,PathBuf)>=None;
+ for (id,task) in ids{
+  let rule=registry["rules"].as_array().ok_or("Candidate registry rules missing")?.iter().find(|r|r["provider"]=="chatgpt"&&r["root_alias"]=="coldwatch-spatial"&&r["recipe_id"]==id&&r["profile_digest"]==profile).ok_or("Exact spatial build recipe missing")?;
+  let p=Path::new(rule["recipe_file"].as_str().ok_or("Recipe path refused")?);
+  let recipe=eclipse_bridge_rust_experiment::installed_recipes::OwnerRecipe::load_private(p).map_err(|_|"Exact reviewed spatial recipe refused")?;
+  if rule["recipe_digest"]!=recipe.digest(){return Err("Spatial recipe digest changed".into())}
+  let raw=tunnel_discovery_state::read_private(p,128*1024).map_err(|_|"Spatial recipe unavailable")?;
+  let v:Value=serde_json::from_slice(&raw).map_err(|_|"Spatial recipe malformed")?;let cp=&v["checkpoint"];
+  if cp["task"]!=task{return Err("Spatial task differs".into())}
+  let manifest=PathBuf::from(cp["manifest_file"].as_str().ok_or("Checkpoint manifest missing")?);let digest=cp["manifest_sha256"].as_str().ok_or("Checkpoint digest missing")?.to_owned();let lock=PathBuf::from(cp["lock_file"].as_str().ok_or("Checkpoint lock missing")?);
+  if manifest.parent()!=Some(stage)||lock.parent()!=Some(stage){return Err("Spatial checkpoint must share owner private stage".into())}
+  let x=(manifest,digest,lock);if checked.as_ref().is_some_and(|old|old!=&x){return Err("Spatial tasks do not share an exact checkpoint".into())}checked=Some(x);
+ }
+ if let Some((checkpoint_file,checkpoint_sha256,lock_file))=checked{
+  let cp=eclipse_bridge_rust_experiment::checkpoint_guard::CheckpointManifest::read_owner_manifest(&checkpoint_file,&checkpoint_sha256)?;
+  if cp.profile_digest()!=profile{return Err("Spatial checkpoint profile differs".into())}
+  let raw=cp.canonical_bytes()?;let value:Value=serde_json::from_slice(&raw).map_err(|_|"Spatial checkpoint malformed")?;
+  let guard=value["reviewed_guard_artifact_sha256"].as_str().ok_or("Spatial guard artifact digest missing")?;
+  rules.push(json!({"capability_id":"coldwatch-spatial-checkpoint-build","provider":"chatgpt","root_alias":"coldwatch-spatial","class":{"class":"reviewed_checkpoint_build","execution_boundary":"trusted_user_level","profile_digest":profile,"checkpoint_file":checkpoint_file,"checkpoint_sha256":checkpoint_sha256,"lock_file":lock_file,"guard_artifact_sha256":guard,"tasks":["unit_tests","model_tests","vite_bundle"],"timeout_seconds":55}}));
+ }
  let plan=json!({"schema_version":1,"duration_hours":duration,"rules":rules});create(&stage.join("owner-capability-plan.json"),&serde_json::to_vec(&plan).map_err(|_|"Capability plan encoding refused")?)?;
  File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Capability plan sync refused")?;
  println!("OWNER_CAPABILITY_PLAN_STAGED; no grants or execution until owner review");Ok(())
