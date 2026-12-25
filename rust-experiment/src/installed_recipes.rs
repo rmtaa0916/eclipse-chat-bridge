@@ -175,6 +175,32 @@ impl RegisteredRegistry{
   Ok(Self{path:path.into(),file,digest:format!("{:x}",Sha256::digest(&raw))})
  }
  pub fn digest(&self)->&str{&self.digest}
+ /// Preflight only: immutable existing scope, exact new three read-only
+ /// Coldwatch selectors and no implicit extension of existing grant expiry.
+ pub(crate) fn verify_additive_coldwatch(&self,candidate:&Self,routes:&crate::production_review::LocalReviewRoutes,
+  old_policy:&crate::production_review::RootPolicy,new_policy:&crate::production_review::RootPolicy)->Result<String>{
+  self.exact_live(routes,old_policy)?;candidate.exact_live(routes,new_policy)?;
+  if candidate.file.expires_at>self.file.expires_at||candidate.file.rules.len()!=self.file.rules.len()+3||candidate.digest==self.digest{return Err(Error::GrantMismatch)}
+  for previous in &self.file.rules{
+   previous.load_recipe()?;
+   if !candidate.file.rules.contains(previous){return Err(Error::GrantMismatch)}
+  }
+  let existing=self.file.rules.iter().find(|r|r.provider=="chatgpt"&&r.recipe_id=="registered-git-version").ok_or(Error::GrantMismatch)?;
+  let added=candidate.file.rules.iter().filter(|r|!self.file.rules.contains(r)).collect::<Vec<_>>();
+  if added.len()!=3{return Err(Error::GrantMismatch)}
+  for rule in added{
+   if rule.provider!="chatgpt"||rule.root_alias!="coldwatch"||rule.profile_digest!=existing.profile_digest||!rule.standing{return Err(Error::GrantMismatch)}
+   let recipe=rule.load_recipe()?;
+   let (argv,timeout):(&[&str],u64)=match rule.recipe_id.as_str(){
+    "coldwatch-git-head"=>(&["--no-optional-locks","--no-pager","rev-parse","--verify","HEAD"],5),
+    "coldwatch-git-status"=>(&["--no-optional-locks","--no-pager","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","status","--porcelain=v1","--untracked-files=no","--ignore-submodules=all"],10),
+    "coldwatch-spatial-tracked-files"=>(&["--no-optional-locks","--no-pager","ls-files","--","webapp/coldwatch/spatial"],5),
+    _=>return Err(Error::GrantMismatch)
+   };
+   if recipe.initial.tool!="git"||recipe.initial.cwd!="."||recipe.initial.timeout_seconds!=timeout||recipe.initial.argv.iter().map(String::as_str).ne(argv.iter().copied()){return Err(Error::GrantMismatch)}
+  }
+  Ok(existing.profile_digest.clone())
+ }
  fn exact_live(&self,routes:&crate::production_review::LocalReviewRoutes,policy:&crate::production_review::RootPolicy)->Result<()>{
   let live=Self::load(&self.path,routes,policy)?;
   if live.digest!=self.digest||live.file!=self.file{return Err(Error::GrantMismatch)}
@@ -303,6 +329,32 @@ mod tests{
  struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
  fn review(p:&Path)->ReviewedPath{ReviewedPath{path:p.into(),canonical:p.canonicalize().unwrap()}}
  fn write(path:&Path,v:&Recipe){let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).open(path).unwrap();f.write_all(&serde_json::to_vec(v).unwrap()).unwrap();}
+ #[test]fn additive_coldwatch_registry_preserves_scope_exact_readonly_rules_and_expiry(){
+  use crate::production_review::{LocalReviewRoutes,RootPolicy};use serde_json::json;
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("additive-registry-fixture-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+  DirBuilder::new().mode(0o700).create(&root).unwrap();let _temp=Temp(root.clone());
+  let old_path=root.join("old-root");let new_path=root.join("new-root");for p in [&old_path,&new_path]{DirBuilder::new().mode(0o700).create(p).unwrap();}
+  let write_json=|path:&Path,v:&serde_json::Value|{let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap();f.write_all(&serde_json::to_vec(v).unwrap()).unwrap();};
+  let profile="a".repeat(64);let roots=|new:bool|{let mut entries=vec![json!({"alias":"fixture-root","path":old_path,"virtual_root":"/root/projects/fixture-root","profile_digests":[profile]})];if new{entries.push(json!({"alias":"coldwatch","path":new_path,"virtual_root":"/root/projects/Freezer-Monitor","profile_digests":[profile]}))}json!({"schema_version":1,"roots":entries})};
+  let old_roots=root.join("old-roots.json");let new_roots=root.join("new-roots.json");write_json(&old_roots,&roots(false));write_json(&new_roots,&roots(true));
+  let old_policy=RootPolicy::load_private(&old_roots).unwrap();let new_policy=RootPolicy::load_private(&new_roots).unwrap();let routes=LocalReviewRoutes::new("additive-registry-chat-fixture","additive-registry-gemini-fixture").unwrap();
+  let definition=|id:&str,alias:&str,args:&[&str],ttl:u64|{
+   let path=root.join(format!("{id}.json"));write_json(&path,&json!({"schema_version":1,"recipe_id":id,"profile_digest":profile,"tool":"git","argv":args,"cwd":".","timeout_seconds":ttl}));
+   let recipe=OwnerRecipe::load_private(&path).unwrap();json!({"provider":"chatgpt","recipe_id":id,"recipe_digest":recipe.digest(),"recipe_file":path,"root_alias":alias,"profile_digest":profile,"standing":true})
+  };
+  let prior_rule=definition("registered-git-version","fixture-root",&["--version"],5);
+  let new_rules=vec![prior_rule.clone(),definition("coldwatch-git-head","coldwatch",&["--no-optional-locks","--no-pager","rev-parse","--verify","HEAD"],5),definition("coldwatch-git-status","coldwatch",&["--no-optional-locks","--no-pager","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","status","--porcelain=v1","--untracked-files=no","--ignore-submodules=all"],10),definition("coldwatch-spatial-tracked-files","coldwatch",&["--no-optional-locks","--no-pager","ls-files","--","webapp/coldwatch/spatial"],5)];
+  let now=unix_now().unwrap();let registry=|policy:&RootPolicy,rules:Vec<serde_json::Value>,expires:u64|json!({"schema_version":1,"route_digest":routes.route_digest(),"root_policy_digest":policy.digest(),"issued_at":now,"expires_at":expires,"rules":rules});
+  let a=root.join("prior-registry.json");let b=root.join("candidate-registry.json");write_json(&a,&registry(&old_policy,vec![prior_rule],now+600));write_json(&b,&registry(&new_policy,new_rules.clone(),now+500));
+  let prior=RegisteredRegistry::load(&a,&routes,&old_policy).unwrap();let candidate=RegisteredRegistry::load(&b,&routes,&new_policy).unwrap();
+  assert_eq!(prior.verify_additive_coldwatch(&candidate,&routes,&old_policy,&new_policy).unwrap(),profile);
+  let bad=root.join("bad-scope.json");let mut rules=new_rules.clone();rules[0]["root_alias"]=json!("coldwatch");write_json(&bad,&registry(&new_policy,rules,now+500));
+  assert!(prior.verify_additive_coldwatch(&RegisteredRegistry::load(&bad,&routes,&new_policy).unwrap(),&routes,&old_policy,&new_policy).is_err());
+  let expiry=root.join("bad-expiry.json");write_json(&expiry,&registry(&new_policy,new_rules.clone(),now+601));
+  assert!(prior.verify_additive_coldwatch(&RegisteredRegistry::load(&expiry,&routes,&new_policy).unwrap(),&routes,&old_policy,&new_policy).is_err());
+  let arbitrary=root.join("bad-action.json");let mut rules=new_rules;rules[1]=definition("arbitrary-git-write","coldwatch",&["reset","--hard"],5);write_json(&arbitrary,&registry(&new_policy,rules,now+500));
+  assert!(prior.verify_additive_coldwatch(&RegisteredRegistry::load(&arbitrary,&routes,&new_policy).unwrap(),&routes,&old_policy,&new_policy).is_err());
+ }
  #[test]fn real_git_read_only_recipe_exact_scope_and_persisted_single_use(){
   let git=Path::new("/usr/bin/git");assert!(git.is_file());
   let root=Path::new("/tmp").canonicalize().unwrap().join(format!("owner-installed-recipe-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));

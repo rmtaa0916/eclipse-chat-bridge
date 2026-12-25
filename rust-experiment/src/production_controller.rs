@@ -472,6 +472,41 @@ pub(crate) fn release_receipt_satisfied(j:&ProductionReceiptJournal,proof:&Backg
  if verified.request()!=proof.request()||verified.document_id()!=proof.doc_id(){return Err(Error::Receipt)}
  Ok(j.is_confirmed(verified.document_id(),&proof.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?||j.direct_only(proof).map_err(|_|Error::Receipt)?)
 }
+/// Redacted read-only generation handoff draft. It is not an owner approval
+/// or a release witness: actual migration must retain original policy/queue,
+/// verify delivery and strict drain under interlock, and explicitly enroll
+/// a fresh transport generation. Existing global gate/dispatcher/receipts
+/// remain unchanged and no new queue/state is created here.
+#[derive(serde::Serialize,Debug)]
+pub struct ScopeGenerationPreview{
+ pub schema_version:u32,pub prior_policy_digest:String,pub candidate_policy_digest:String,
+ pub prior_registry_digest:String,pub candidate_registry_digest:String,pub new_root_digest:String,
+ pub prior_queue_identity_digest:String,pub prior_queue_inventory_digest:String,
+ pub expired_approvals:usize,pub reserved_approvals:usize,pub verified_terminal:usize,pub verified_abandoned:usize,
+ pub route_digest:String,pub epoch:String,pub history_digest:String,pub owner_review_and_drain_required:bool
+}
+pub fn preview_coldwatch_scope_generation(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,
+ old_policy:&RootPolicy,new_policy:&RootPolicy,prior:&crate::installed_recipes::RegisteredRegistry,candidate:&crate::installed_recipes::RegisteredRegistry)->Result<(ScopeGenerationPreview,String)>{
+ let profile=prior.verify_additive_coldwatch(candidate,routes,old_policy,new_policy).map_err(|_|Error::Approval)?;
+ let added=old_policy.verify_single_additive_root(new_policy,"coldwatch",Path::new("/root/projects/Freezer-Monitor"),"/root/projects/Freezer-Monitor",&profile).map_err(|_|Error::Scope)?;
+ let q=crate::production_review::ApprovalReadSnapshot::open(&paths.review,routes,old_policy).map_err(|_|Error::Approval)?;
+ let (retained,proofs)=q.retained_generation().map_err(|_|Error::Hold)?;
+ let gate=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let dispatch=crate::production_dispatch::ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
+ let mut terminals=0usize;let mut abandoned=0usize;
+ for proof in proofs{
+  let r=proof.request();
+  if gate.state_for(proof.doc_id(),r).map_err(|_|Error::History)?.as_deref()==Some("ABANDONED_HOLD"){
+   dispatch.verified_abandoned(&proof,&q,&gate).map_err(|_|Error::Receipt)?;abandoned+=1;
+  }else{
+   dispatch.verified_publication(&proof,&q,&gate).map_err(|_|Error::Receipt)?;terminals+=1;
+  }
+ }
+ // Detect any change to the retained queue during the read-only snapshot.
+ if q.retained_generation().map_err(|_|Error::Hold)?.0!=retained{return Err(Error::Hold)}
+ let plan=ScopeGenerationPreview{schema_version:1,prior_policy_digest:old_policy.digest().into(),candidate_policy_digest:new_policy.digest().into(),prior_registry_digest:prior.digest().into(),candidate_registry_digest:candidate.digest().into(),new_root_digest:added,prior_queue_identity_digest:retained.identity_digest,prior_queue_inventory_digest:retained.inventory_digest,expired_approvals:retained.expired_approvals,reserved_approvals:retained.reserved_approvals,verified_terminal:terminals,verified_abandoned:abandoned,route_digest:routes.route_digest().into(),epoch:scope.epoch.clone(),history_digest:history.sha256.clone(),owner_review_and_drain_required:true};
+ let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&plan).map_err(|_|Error::Scope)?));Ok((plan,digest))
+}
 /// Local release check, with the independent legacy launch lock held by the
 /// operator's updater. Read-only inspection and no queued execution.
 pub fn verify_drained_release(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,policy:&RootPolicy,rollback_to_old:bool)->Result<()>{

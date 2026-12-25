@@ -269,6 +269,14 @@ impl ProductionDispatcherStatusReader{
   if (m.dev(),m.ino())!=self.db_identity{return Err(Error::Scope)}
   self.dispatcher.dispatch_root_digest()
  }
+ /// Historical status/preflight only. Never mint or consume a permit.
+ pub(crate) fn verified_abandoned(&self,proof:&BackgroundProof,queue:&ApprovalReadSnapshot,gate:&ProductionGateStatusReader)->Result<()>{
+  let root=self.check_root()?;
+  queue.verify_reserved(proof).map_err(|_|Error::Approval)?;
+  self.dispatcher.verify_abandoned_registered_dispatch(proof)?;
+  if !gate.reviewed_abandoned_snapshot(proof).map_err(|_|Error::Gate)?||self.check_root()?!=root{return Err(Error::Receipt)}
+  Ok(())
+ }
  pub fn verified_publication(&self,proof:&BackgroundProof,queue:&ApprovalReadSnapshot,gate:&ProductionGateStatusReader)->Result<VerifiedStatusReceipt>{
   let root=self.check_root()?;
   let d=&self.dispatcher;let b=d.binding(proof)?;d.exact_row(proof,&b)?;

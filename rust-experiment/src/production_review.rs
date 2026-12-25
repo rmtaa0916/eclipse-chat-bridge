@@ -55,6 +55,20 @@ impl RootIdentity{
 impl RootPolicy{
  pub fn load_private(path:&Path)->Result<Self>{let bytes=read_local(path)?;let file:PolicyFile=serde_json::from_slice(&bytes).map_err(|_|Error::Root)?;if file.schema_version!=1||file.roots.is_empty()||file.roots.len()>MAX_ROOTS{return Err(Error::Root)}let mut roots=file.roots.into_iter().map(RootIdentity::from_input).collect::<Result<Vec<_>>>()?;roots.sort_by(|a,b|a.alias.cmp(&b.alias));for(i,a)in roots.iter().enumerate(){for b in &roots[i+1..]{if a.alias==b.alias||a.path.starts_with(&b.path)||b.path.starts_with(&a.path)||Path::new(&a.virtual_root).starts_with(&b.virtual_root)||Path::new(&b.virtual_root).starts_with(&a.virtual_root){return Err(Error::Root)}}}let digest=sha(&serde_json::to_vec(&roots).map_err(|_|Error::Root)?);Ok(Self{roots,digest})}
  pub fn digest(&self)->&str{&self.digest}
+ /// Validate an additive candidate without authorizing it. Existing root
+ /// identities, aliases, virtual paths and profiles must remain exact.
+ /// RootPolicy::load_private already rejects overlapping roots.
+ pub(crate) fn verify_single_additive_root(&self,candidate:&Self,alias:&str,physical:&Path,virtual_root:&str,profile:&str)->Result<String>{
+  if self.roots.len().checked_add(1)!=Some(candidate.roots.len())||self.roots.iter().any(|r|r.alias==alias)||self.digest==candidate.digest{return Err(Error::Root)}
+  for previous in &self.roots{
+   previous.verify()?;
+   let next=candidate.root(&previous.alias)?;
+   if previous!=next{return Err(Error::Root)}
+  }
+  let added=candidate.root(alias)?;
+  if added.path!=physical||added.virtual_root!=virtual_root||added.profile_digests.len()!=1||added.profile_digests[0]!=profile{return Err(Error::Root)}
+  added.verify()?;added.digest()
+ }
  /// Enumerate the existing owner-approved root aliases and profile digests
  /// for a local proposal-transport enrollment. No physical filesystem path
  /// or additional authorization is returned.
@@ -441,6 +455,8 @@ fn reserved_proof(conn:&Connection,routes:&LocalReviewRoutes,policy:&RootPolicy,
 
 /// Short SQLite read transactions protect each exact identity/row lookup.
 /// The read-only connection must not be accepted by any dispatch/admission API.
+#[derive(Clone,Debug,Serialize,PartialEq,Eq)]
+pub(crate) struct QueueRetention{pub identity_digest:String,pub inventory_digest:String,pub expired_approvals:usize,pub reserved_approvals:usize}
 pub(crate) struct ApprovalReadSnapshot{root:PathBuf,conn:Connection,routes:LocalReviewRoutes,policy:RootPolicy,identity:String,identity_digest:String,db_device:u64,db_inode:u64}
 fn status_db(e:rusqlite::Error)->Error{
  match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::Busy,_=>Error::Storage}
@@ -476,6 +492,28 @@ impl ApprovalReadSnapshot{
   let value=f(&tx,t)?;
   tx.commit().map_err(status_db)?;self.check_identity()?;Ok(value)
  }
+ /// Historical queue retention witness, read-only. A future generation
+ /// must retain this original policy, queue identity, every proof and
+ /// state; this witness cannot issue/transfer rights or permit activation.
+ pub(crate) fn retained_generation(&self)->Result<(QueueRetention,Vec<BackgroundProof>)>{
+  self.read(|conn,t|{
+   let mut st=conn.prepare("SELECT provider,doc,id,state FROM approvals ORDER BY id LIMIT ?1").map_err(status_db)?;
+   let mut reserved=vec![];let mut expired=0usize;let mut count=0usize;
+   let mut hash=Sha256::new();hash.update(b"ECLIPSE_RETAINED_REVIEW_QUEUE_V1\n");hash.update(self.identity_digest.as_bytes());
+   for row in st.query_map([MAX_GRANTS+1],|q|Ok((q.get::<_,String>(0)?,q.get::<_,String>(1)?,q.get::<_,String>(2)?,q.get::<_,String>(3)?))).map_err(status_db)?{
+    let(p,doc,id,state)=row.map_err(status_db)?;let p=provider(&p)?;count+=1;if count>MAX_GRANTS as usize{return Err(Error::Capacity)}
+    let proof=match state.as_str(){
+     "APPROVED"=>{let v=approved_proof(conn,&self.routes,&self.policy,&self.identity_digest,t,p,&doc,&id,true)?;expired+=1;v},
+     "RESERVED"=>reserved_proof(conn,&self.routes,&self.policy,&self.identity_digest,p,&doc,&id)?,
+     _=>return Err(Error::Conflict)
+    };
+    hash.update(b"\n");hash.update(state.as_bytes());hash.update(b"\n");hash.update(proof.proof_digest().as_bytes());
+    if state=="RESERVED"{reserved.push(proof)}
+   }
+   let retained=QueueRetention{identity_digest:self.identity_digest.clone(),inventory_digest:format!("{:x}",hash.finalize()),expired_approvals:expired,reserved_approvals:reserved.len()};
+   Ok((retained,reserved))
+  })
+ }
  pub(crate) fn lookup_any(&self,p:Protocol,doc:&str,id:&str)->Result<Option<BackgroundProof>>{
   self.read(|conn,t|{
    if self.routes.doc_for(p)!=doc||!protocol::valid_id(id){return Err(Error::Route)}
@@ -508,6 +546,31 @@ fn write(path:&Path,v:&serde_json::Value){let mut f=new_file(path).unwrap();f.wr
 fn setup()->(Temp,LocalReviewRoutes,RootPolicy,ApprovalQueue){let root=std::env::temp_dir().canonicalize().unwrap().join(format!("local-prod-review-fixture-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)));fs::DirBuilder::new().mode(0o700).create(&root).unwrap();let project=root.join("project");fs::DirBuilder::new().mode(0o700).create(&project).unwrap();fs::write(project.join("demo.txt"),"synthetic only").unwrap();fs::set_permissions(project.join("demo.txt"),fs::Permissions::from_mode(0o600)).unwrap();fs::DirBuilder::new().mode(0o700).create(project.join("trial")).unwrap();let policy=root.join("roots.json");write(&policy,&json!({"schema_version":1,"roots":[{"alias":"fixture-root","path":project,"virtual_root":"/root/projects/fixture-root","profile_digests":["a".repeat(64)]}]}));let p=RootPolicy::load_private(&policy).unwrap();let routes=LocalReviewRoutes::new(CHAT,GEM).unwrap();let q=ApprovalQueue::create(&root.join("rust-prod-review-fixture"),&routes,&p).unwrap();(Temp(root),routes,p,q)}
 fn manifest(p:Protocol,id:&str,action:serde_json::Value)->serde_json::Value{let mut r=json!({"id":id});r.as_object_mut().unwrap().extend(action.as_object().unwrap().clone());let t=now().unwrap();json!({"schema_version":1,"provider":code(p),"doc_id":if p==Protocol::Chatgpt{CHAT}else{GEM},"grant_id":format!("grant-{id}"),"root_alias":"fixture-root","profile_digest":null,"issued_at":t,"expires_at":t+90,"request_json":r.to_string()})}
 fn local_confirmation(c:&ReviewCandidate)->OperatorConfirmation{OperatorConfirmation{digest:c.digest().unwrap(),confirmed_at:now().unwrap()}}
+#[test]fn additive_scope_generation_retains_old_root_and_queue_only(){
+ let(t,routes,old,mut q)=setup();
+ let original=t.0.join("project");let added=t.0.join("coldwatch");fs::DirBuilder::new().mode(0o700).create(&added).unwrap();
+ let old_rule=json!({"alias":"fixture-root","path":original,"virtual_root":"/root/projects/fixture-root","profile_digests":["a".repeat(64)]});
+ let new_rule=json!({"alias":"coldwatch","path":added,"virtual_root":"/root/projects/Freezer-Monitor","profile_digests":["a".repeat(64)]});
+ let root_file=t.0.join("new-roots.json");write(&root_file,&json!({"schema_version":1,"roots":[old_rule.clone(),new_rule.clone()]}));
+ let candidate=RootPolicy::load_private(&root_file).unwrap();
+ assert!(old.verify_single_additive_root(&candidate,"coldwatch",&added,"/root/projects/Freezer-Monitor",&"a".repeat(64)).is_ok());
+ assert!(old.verify_single_additive_root(&candidate,"coldwatch",&added,"/root/projects/Freezer-Monitor",&"b".repeat(64)).is_err());
+ let mut altered=old_rule.clone();altered["profile_digests"]=json!(["b".repeat(64)]);
+ fs::write(&root_file,serde_json::to_vec(&json!({"schema_version":1,"roots":[altered,new_rule.clone()]})).unwrap()).unwrap();
+ let changed=RootPolicy::load_private(&root_file).unwrap();
+ assert!(old.verify_single_additive_root(&changed,"coldwatch",&added,"/root/projects/Freezer-Monitor",&"a".repeat(64)).is_err());
+ let mut overlap=new_rule.clone();overlap["path"]=json!(original.join("trial"));
+ fs::write(&root_file,serde_json::to_vec(&json!({"schema_version":1,"roots":[old_rule,overlap]})).unwrap()).unwrap();
+ assert!(RootPolicy::load_private(&root_file).is_err());
+ let request=t.0.join("retained-approval.json");write(&request,&manifest(Protocol::Chatgpt,"retained-owner-read-01",json!({"action":"read_file","path":"demo.txt"})));
+ let reviewed=q.review_file(&request).unwrap();let proof=q.approve_local(&reviewed,local_confirmation(&reviewed)).unwrap();
+ let retained=ApprovalReadSnapshot::open(&t.0.join("rust-prod-review-fixture"),&routes,&old).unwrap();
+ assert!(retained.retained_generation().is_err(),"live approvals cannot pass retention preflight");
+ q.reserve_for_future_dispatch(&proof).unwrap();let (before,reserved)=retained.retained_generation().unwrap();
+ assert_eq!(reserved.len(),1);assert_eq!(reserved[0].proof_digest(),proof.proof_digest());assert_eq!(before.reserved_approvals,1);
+ assert!(ApprovalReadSnapshot::open(&t.0.join("rust-prod-review-fixture"),&routes,&candidate).is_err(),"old queue cannot be reopened as a new policy");
+ assert_eq!(retained.retained_generation().unwrap().0,before);assert!(matches!(q.lookup(Protocol::Chatgpt,CHAT,&proof.request().id),Err(Error::Consumed)));
+}
 #[test]fn exact_review_both_providers_and_no_replay_after_restart(){let(t,routes,p,mut q)=setup();for provider in [Protocol::Chatgpt,Protocol::Gemini]{let id=if provider==Protocol::Chatgpt{"owner-read-chat-001"}else{"owner-read-gem-002"};let path=t.0.join(format!("{id}.json"));write(&path,&manifest(provider,id,json!({"action":"read_file","path":"/root/projects/fixture-root/demo.txt"})));let c=q.review_file(&path).unwrap();assert!(c.review_text().unwrap().contains("NO EXECUTION"));assert!(matches!(q.lookup(provider,routes.doc_for(provider),id),Err(Error::Missing)));let proof=q.approve_local(&c,local_confirmation(&c)).unwrap();assert_eq!(proof.request().id,id);assert_eq!(proof.target_relative(),Some("demo.txt"));assert_eq!(q.lookup(provider,routes.doc_for(provider),id).unwrap().proof_digest(),proof.proof_digest());assert!(matches!(q.approve_local(&c,local_confirmation(&c)),Err(Error::Conflict)));q.reserve_for_future_dispatch(&proof).unwrap();assert!(matches!(q.reserve_for_future_dispatch(&proof),Err(Error::Consumed)));drop(q);let deadline=std::time::Instant::now()+Duration::from_secs(1);q=loop{match ApprovalQueue::open(&t.0.join("rust-prod-review-fixture"),&routes,&p){Ok(v)=>break v,Err(Error::Busy) if std::time::Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(5)),Err(e)=>panic!("reopen: {e:?}")}};assert!(matches!(q.lookup(provider,routes.doc_for(provider),id),Err(Error::Consumed)));}}
 #[test]fn changed_file_wrong_confirmation_root_profile_and_foreground_refused(){let(t,_routes,_p,mut q)=setup();let path=t.0.join("request.json");let m=manifest(Protocol::Chatgpt,"owner-change-001",json!({"action":"read_file","path":"demo.txt"}));write(&path,&m);let c=q.review_file(&path).unwrap();let mut changed=m.clone();changed["grant_id"]=json!("different-grant-id");fs::write(&path,serde_json::to_vec(&changed).unwrap()).unwrap();assert!(matches!(q.approve_local(&c,local_confirmation(&c)),Err(Error::Confirmation)));fs::write(&path,serde_json::to_vec(&m).unwrap()).unwrap();let c=q.review_file(&path).unwrap();assert!(matches!(q.approve_local(&c,OperatorConfirmation{digest:"f".repeat(64),confirmed_at:now().unwrap()}),Err(Error::Confirmation)));let outside=t.0.join("outside.txt");fs::write(&outside,"synthetic").unwrap();std::os::unix::fs::symlink(&outside,t.0.join("project/link.txt")).unwrap();for action in [json!({"action":"read_file","path":"link.txt"}),json!({"action":"read_file","path":"/root/projects/another-project/demo.txt"}),json!({"action":"read_file","path":"../outside.txt"}),json!({"action":"run","script":"printf held","cwd":"trial","device_requirement":"awake","timeout_seconds":5}),json!({"action":"run","script":"printf held","cwd":"trial","timeout_seconds":90})]{let x=manifest(Protocol::Chatgpt,"owner-bad-001",action);fs::write(&path,serde_json::to_vec(&x).unwrap()).unwrap();assert!(q.review_file(&path).is_err());}let mut run=manifest(Protocol::Chatgpt,"owner-profile-001",json!({"action":"run","script":"printf fixture-only","cwd":"trial","timeout_seconds":5}));run["profile_digest"]=json!("b".repeat(64));fs::write(&path,serde_json::to_vec(&run).unwrap()).unwrap();assert!(matches!(q.review_file(&path),Err(Error::Unsupported)));run["profile_digest"]=json!("a".repeat(64));fs::write(&path,serde_json::to_vec(&run).unwrap()).unwrap();let c=q.review_file(&path).unwrap();let proof=q.approve_local(&c,local_confirmation(&c)).unwrap();assert_eq!(proof.profile_digest(),Some("a".repeat(64).as_str()));assert_eq!(proof.target_relative(),Some("trial"));}
 #[test]fn expiry_owner_private_files_and_root_identity(){let(t,routes,p,mut q)=setup();let path=t.0.join("expired.json");let mut m=manifest(Protocol::Chatgpt,"owner-expired-01",json!({"action":"read_file","path":"demo.txt"}));let n=now().unwrap();m["issued_at"]=json!(n-20);m["expires_at"]=json!(n-1);write(&path,&m);assert!(matches!(q.review_file(&path),Err(Error::Expired)));fs::set_permissions(&path,fs::Permissions::from_mode(0o644)).unwrap();assert!(matches!(q.review_file(&path),Err(Error::LocalFile)));assert!(matches!(ApprovalQueue::open(&t.0.join("rust-prod-review-fixture"),&routes,&p),Err(Error::Busy)));let path=t.0.join("valid.json");write(&path,&manifest(Protocol::Chatgpt,"owner-root-move-001",json!({"action":"read_file","path":"demo.txt"})));let c=q.review_file(&path).unwrap();let proof=q.approve_local(&c,local_confirmation(&c)).unwrap();fs::rename(t.0.join("project"),t.0.join("moved")).unwrap();assert!(matches!(q.lookup(Protocol::Chatgpt,CHAT,&proof.request().id),Err(Error::Root)));}
