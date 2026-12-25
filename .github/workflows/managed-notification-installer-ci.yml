@@ -1,0 +1,19 @@
+name: Exact notification installer focused checks
+on:
+  push:
+    branches: [experiment/managed-notifications-installer-20261225]
+permissions:
+  contents: read
+jobs:
+  installer:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify pinned source helper
+        run: |
+          rustc --edition=2024 --test rust-experiment/tools/https_managed_notifications_upgrade.rs -o /tmp/notification-installer-tests
+          /tmp/notification-installer-tests --test-threads=1
