@@ -46,7 +46,7 @@ fn drain_log<R:Read+Send+'static>(mut pipe:R,tx:SyncSender<String>){
 struct TunnelChild{child:Child,origins:Receiver<String>}
 impl TunnelChild{
  fn spawn(bin:&Path,sha:&str,home:&Path)->Result<Self>{
-  verify_binary(bin,sha)?;private_dir(home)?;
+  verify_binary(bin,sha)?;private_dir(home)?;refuse_cloudflared_config(home)?;
   // An isolated HOME prevents reading a named tunnel, credentials, or active
   // cloudflared config. Only literal Quick Tunnel argv are accepted.
   let mut cmd=Command::new(bin);cmd.env_clear().env("HOME",home).env("TMPDIR",home)
@@ -65,6 +65,12 @@ impl Drop for TunnelChild{
    if self.alive(){let _=self.child.kill();}
   }let _=self.child.wait();
  }
+}
+/// The upstream search includes system locations even with HOME overridden.
+/// Refuse any existing config instead of reading, changing, or using it.
+fn refuse_cloudflared_config(home:&Path)->Result<()>{
+ let dirs=[home.join(".cloudflared"),home.join(".cloudflare-warp"),home.join("cloudflare-warp"),Path::new("/etc/cloudflared").into(),Path::new("/usr/local/etc/cloudflared").into()];
+ for dir in dirs{for name in ["config.yml","config.yaml"]{match fs::symlink_metadata(dir.join(name)){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(Error::Storage)}}}Ok(())
 }
 fn verify_binary(path:&Path,expected:&str)->Result<()>{
  tunnel_discovery::bytes::<32>(expected)?;
@@ -86,16 +92,16 @@ impl Retry{fn next(&mut self)->Option<Duration>{if self.attempts>=MAX_ATTEMPTS{r
 fn issue(state:&mut PublisherState,publisher:&mut impl Publisher,epoch:&str,server:&str,origin:Option<&str>,revoke:bool)->Result<()>{
  // Authenticate and compare the remote previous record before issuance; no
  // blind generation reset after a document rollback or lost local journal.
- let previous=publisher.read()?;state.observe_remote(previous.as_ref())?;
+ let mut previous=publisher.read();if previous.as_ref().err()==Some(&Error::Network){thread::sleep(Duration::from_secs(1));previous=publisher.read();}let previous=previous?;if let Some(v)=&previous{v.verify_signature(&tunnel_discovery::public_key(&state.key),server)?;}state.observe_remote(previous.as_ref())?;
  let n=now()?;let g=state.next(n,revoke)?;
  let record=match(origin,revoke){(_,true)=>Record::revoked(g,epoch.into(),n,server.into())?,(Some(url),false)=>Record::available(g,epoch.into(),n,url.into(),server.into())?,(None,false)=>Record::unavailable(g,epoch.into(),n,server.into())?};
  let signed=SignedRecord::sign(record,&state.key)?;
- publisher.publish(&signed)?;state.observe_remote(Some(&signed))?;
+ let mut result=publisher.publish(&signed);if result==Err(Error::Network){thread::sleep(Duration::from_secs(1));result=publisher.publish(&signed);}result?;state.observe_remote(Some(&signed))?;
  println!("discovery_generation={g} availability={} revoked={revoke}",origin.is_some()&&!revoke);Ok(())
 }
 pub fn revoke(state:&mut PublisherState,publisher:&mut impl Publisher,server:&str)->Result<()>{issue(state,publisher,&tunnel_discovery::random_epoch()?,server,None,true)}
 pub fn serve(state:&mut PublisherState,publisher:&mut impl Publisher,bin:&Path,sha:&str,home:&Path,server:&str,stop:&AtomicBool)->Result<()>{
- if state.revoked()?{return Err(Error::Rollback)}let latest=publisher.read()?;state.observe_remote(latest.as_ref())?;
+ if state.revoked()?{return Err(Error::Rollback)}let latest=publisher.read()?;if let Some(v)=&latest{v.verify_signature(&tunnel_discovery::public_key(&state.key),server)?;}state.observe_remote(latest.as_ref())?;
  if latest.as_ref().is_some_and(|r|r.record.revoked){return Err(Error::Rollback)}
  let deadline=Instant::now()+MAX_TRIAL;let mut retry=Retry::default();
  while !stop.load(Ordering::Relaxed)&&Instant::now()<deadline{
@@ -144,6 +150,12 @@ pub fn serve(state:&mut PublisherState,publisher:&mut impl Publisher,bin:&Path,s
   let water=tunnel_discovery::HighWater::default().check(&renewed,&owner,&server,now().unwrap()).unwrap();assert_eq!(water.check(&first,&owner,&server,now().unwrap()).unwrap_err(),Error::Rollback);
   mock.0=Some(first);assert_eq!(issue(&mut p,&mut mock,&"22".repeat(16),&server,None,false).unwrap_err(),Error::Rollback);
   drop(p);fs::remove_dir_all(root).unwrap();
+ }
+ #[test]fn existing_config_is_never_used_or_modified(){
+  use std::os::unix::fs::DirBuilderExt;
+  let root=std::env::temp_dir().canonicalize().unwrap().join(format!("eclipse-tunnel-config-{}",std::process::id()));fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+  let d=root.join(".cloudflared");fs::create_dir(&d).unwrap();let p=d.join("config.yaml");fs::write(&p,b"owned existing config").unwrap();
+  assert_eq!(refuse_cloudflared_config(&root).unwrap_err(),Error::Storage);assert_eq!(fs::read(&p).unwrap(),b"owned existing config");fs::remove_dir_all(root).unwrap();
  }
  #[test]fn signed_health_loopback_authenticates_fresh_nonce_and_refuses_redirect(){
   fn fixture(bad:bool)->(String,String,thread::JoinHandle<()>){
