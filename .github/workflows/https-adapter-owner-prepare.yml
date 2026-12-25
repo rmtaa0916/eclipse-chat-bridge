@@ -11,7 +11,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,4 +21,5 @@ jobs:
           rustc --edition=2024 --test rust-experiment/tools/https_adapter_prepare.rs -o "$RUNNER_TEMP/https-adapter-prepare-tests"
           "$RUNNER_TEMP/https-adapter-prepare-tests"
           rustc --edition=2024 -O rust-experiment/tools/https_adapter_prepare.rs -o "$RUNNER_TEMP/https-adapter-prepare"
+          cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin https_owner_setup
           sha256sum rust-experiment/tools/https_adapter_prepare.rs

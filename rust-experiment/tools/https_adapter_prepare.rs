@@ -6,7 +6,7 @@ unsafe extern "C"{fn geteuid()->u32;}
 #[cfg(target_arch="x86_64")]const O_NOFOLLOW:i32=1<<17;
 const O_CLOEXEC:i32=1<<19;
 const SAFE_OPEN:i32=O_NOFOLLOW|O_CLOEXEC;
-const EXACT:&str="c17f169bd79538d471b8b7fb2292cdcf308dd204";
+const EXACT:&str="07b809dff0bcf1be482eac5f234f835bc93aad57";
 const TRIAL:&str="/root/.local/state/eclipse-rust-native-trial-61a00b8";
 const TOOL:&str="/root/.local/state/rust-stage-toolchain";
 const STATE:&str="/root/.local/state/eclipse-https-adapter-staging-20261225";
@@ -14,7 +14,7 @@ const CUT:&str="/root/.local/state/rust-production-cutover-20261224-1934";
 const AUTH:&str="/root/.local/state/rust-stage-auth";
 const CLOUDFLARED:&str="/data/data/com.termux/files/usr/bin/cloudflared";
 const SOURCE:&str="https://github.com/rmtaa0916/eclipse-chat-bridge.git";
-const BINARIES:[&str;6]=["production_bridge_visual","production_background_worker","production_registered_release_check","https_ingress_server","tunnel_discovery_stage","https_owner_setup"];
+const BINARIES:[&str;7]=["production_bridge_visual","production_background_worker","production_registered_release_check","production_registered_enroll","https_ingress_server","tunnel_discovery_stage","https_owner_setup"];
 fn uid()->u32{unsafe{geteuid()}}
 fn run(c:&mut Command,label:&str)->Result<(),String>{
  let status=c.status().map_err(|e|format!("{label}: {:?}",e.kind()))?;
@@ -196,13 +196,6 @@ fn build(state:&Path)->Result<PathBuf,String>{
  let p=release.join("manifest.txt");if p.exists(){if read_private(&p,8192)?!=manifest.as_bytes(){return Err("Staged release manifest differs".into())}}else{write_new(&p,manifest.as_bytes(),0o600)?;}
  sync_dir(&release)?;Ok(release)
 }
-fn derive_public(path:&Path)->Result<String,String>{
- let _=private_file(path,1024)?;
- let out=Command::new("/usr/bin/openssl").args(["pkey","-inform","DER","-in"]).arg(path).args(["-pubout","-outform","DER"]).output().map_err(|_|"Public key derivation failed")?;
- let prefix=[0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];
- if !out.status.success()||out.stdout.len()!=44||out.stdout[..12]!=prefix{return Err("Public Ed25519 key derivation refused".into())}
- Ok(out.stdout[12..].iter().map(|v|format!("{v:02x}")).collect())
-}
 fn go()->Result<(),String>{
  let a:Vec<String>=env::args().skip(1).collect();
  if !(a.len()==4||a.len()==6)||a[0]!="prepare"||!io::stdin().is_terminal()||!io::stdout().is_terminal()||!valid_doc(&a[1]){return Err("prepare DEDICATED_DISCOVERY_DOC PROVIDER CLIENT_PUBLIC_HEX [PROVIDER CLIENT_PUBLIC_HEX] (owner terminal only)".into())}
@@ -219,17 +212,12 @@ fn go()->Result<(),String>{
  let mut cmd=Command::new(&setup);
  cmd.arg("prepare").arg(&owner).arg(cut.join("routes.json")).arg(cut.join("roots.json")).arg(cut.join("rust-production-profiles-main")).arg(auth).arg(&a[1]).arg(cloudflared).args(&a[2..]);
  run(&mut cmd,"Owner-only existing scope and discovery preparation")?;
- // This file contains public client keys, exact harmless recipe scope and
- // digests, not credentials or private signing keys. Copy only this bounded
- // generated descriptor; no discovery Doc ID, production path or auth file.
- let scope=read_private(&owner.join("rust-https-ingress-owner/owner.json"),8192)?;
- let text=std::str::from_utf8(&scope).map_err(|_|"Public scope descriptor invalid")?;
- if !text.starts_with("{\"schema_version\":1,")||!text.contains("\"client_public_key\"")||text.contains("refresh_token")||text.contains("private_key"){return Err("Public scope descriptor refused".into())}
- // Derive PUBLIC keys locally from dedicated newly-created key files using
- // installed OpenSSL. No private bytes are emitted or copied.
- let server=derive_public(&owner.join("rust-https-ingress-owner/server-key.pk8"))?;
- let discovery=derive_public(&owner.join("discovery-state/discovery-key.pk8"))?;
- let report=format!("HTTPS_ADAPTER_PREPARED\nServer PUBLIC key: {server}\nDiscovery owner PUBLIC key: {discovery}\nPublic signed scope descriptor: {text}\nExact candidate staged; existing worker, launcher, registry and tunnel unchanged.\nNo production or trial execution started.\n");
+ // Exact owner setup binary generated this public-only descriptor itself.
+ // No private key files or tokens need to be opened by the installer.
+ let bytes=read_private(&owner.join("public-setup.json"),8192)?;
+ let text=std::str::from_utf8(&bytes).map_err(|_|"Public setup descriptor refused")?;
+ if !text.contains("\"server_public_key\"")||!text.contains("\"discovery_owner_public_key\"")||!text.contains("\"client_public_key\"")||text.contains("refresh_token")||text.contains("private_key"){return Err("Public setup descriptor refused".into())}
+ let report=format!("HTTPS_ADAPTER_PREPARED\nPublic setup descriptor: {text}\nExact candidate staged; existing worker, launcher, registry and tunnel unchanged.\nNo production or trial execution started.\n");
  print!("{report}");clipboard(&report);
  Ok(())
 }
