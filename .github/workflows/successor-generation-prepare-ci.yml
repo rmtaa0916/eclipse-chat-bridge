@@ -1,0 +1,18 @@
+name: Successor preparation helper
+on:
+  push:
+    branches: [experiment/successor-generation-prepare-20261225]
+    paths: ['.github/workflows/successor-generation-prepare-ci.yml']
+permissions:
+  contents: read
+jobs:
+  prepare-helper:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: faf9b8ae41ba2dd14757a0f759740d9bfeecfa51
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustc --edition=2024 --test rust-experiment/tools/https_managed_successor_prepare.rs -o /tmp/successor-prepare-tests && /tmp/successor-prepare-tests --test-threads=1
