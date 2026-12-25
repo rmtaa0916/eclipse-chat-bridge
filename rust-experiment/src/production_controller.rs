@@ -1154,7 +1154,7 @@ pub fn dashboard_snapshot(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Sc
 }
 // Delivery ACK status is presentation only; archived signed receipts and
 // all uncertain holds remain intact.
-fn dashboard_ack(generation:Option<&GenerationReviewSelection>,r:&ExtendedRequest,digest:&str,doc:&str,route:&str)->bool{
+fn dashboard_ack(generation:Option<&GenerationReviewSelection>,r:&crate::protocol::extended::ExtendedRequest,digest:&str,doc:&str,route:&str)->bool{
  generation.is_some_and(|gen|gen.dashboard_ingress.as_ref().is_some_and(|i|i.dashboard_delivery_ack(r,digest,doc,route))||gen.prior_ingress.dashboard_delivery_ack(r,digest,doc,route)||gen.chain.as_ref().is_some_and(|c|c.dashboard_delivery_ack(r,digest,doc,route)))
 }
 fn dashboard_for_queue(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,mut q:ApprovalQueue,generation:Option<&GenerationReviewSelection>)->Result<crate::terminal_dashboard::Dashboard>{
