@@ -20,6 +20,16 @@ const PARITY_DOMAIN:&str="ECLIPSE_HTTPS_INGRESS_V2";
 type R<T>=Result<T,Error>;
 fn db(e:rusqlite::Error)->Error{match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::Busy,_=>Error::Storage}}
 fn now()->R<u64>{unix_now().map_err(|_|Error::Expired)}
+fn reusable_inventory_error(e:crate::production_review::Error)->Error{
+ use crate::production_review::Error as Q;
+ if e!=Q::Busy{eprintln!("Capability approval inventory refused: {e:?}");}
+ match e{Q::Busy=>Error::Busy,Q::ClockRollback|Q::Conflict=>Error::Conflict,Q::Storage|Q::LocalFile=>Error::Storage,Q::Capacity=>Error::Capacity,_=>Error::Scope}
+}
+fn reusable_grant_result(r:crate::production_review::Result<bool>)->R<bool>{
+ use crate::production_review::Error as Q;
+ match r{Ok(v)=>Ok(v),Err(Q::Expired)=>Ok(false),Err(e)=>Err(reusable_inventory_error(e))}
+}
+
 fn hex(b:&[u8])->String{b.iter().map(|v|format!("{v:02x}")).collect()}
 fn sha(b:&[u8])->String{hex(&Sha256::digest(b))}
 fn decode<const N:usize>(s:&str)->R<[u8;N]>{
@@ -745,7 +755,7 @@ impl Ingress{
  /// owner capability policy. The signed transport envelope alone cannot mint
  /// a grant; invalid class/path/provider remains an inert proposal.
  pub(crate) fn admit_reviewed_tool(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,queue:&mut ApprovalQueue,profile_parent:&std::path::Path)->R<bool>{
-  let (live,_)=queue.live_approval_inventory().map_err(|_|Error::Busy)?;if !live.is_empty(){return Ok(false)}
+  let (live,_)=queue.live_approval_inventory().map_err(reusable_inventory_error)?;if !live.is_empty(){return Ok(false)}
   let(owner,_)=self.parity_owner()?;let restricted=owner.registered_only.as_ref().ok_or(Error::Scope)?;
   if restricted.capability_scope.as_ref().is_none_or(|c|c.policy_digest!=capabilities.digest()){return Err(Error::Scope)}
   for v in self.pending_scan(Some(registry))?.0{
@@ -753,16 +763,18 @@ impl Ingress{
    let plan=a.tool_plan().ok_or(Error::Scope)?;let path=profile_parent.join(if v.request.protocol==crate::protocol::Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
    let Ok(runner)=crate::runtime_profile::ProfileRunner::open(&path,self.routes.doc_for(v.request.protocol),&plan.profile_digest)else{continue};
    if crate::reviewed_tool_execution::candidate(&a,&runner,&self.policy).is_err(){continue}
-   if queue.approve_reviewed_tool_capability(capabilities,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
+   if v.expires<=now()?{continue}
+   if reusable_grant_result(queue.approve_reviewed_tool_capability(capabilities,&v.request))?{return Ok(true)}
   }Ok(false)
  }
  pub(crate) fn admit_native_capability(&self,registry:&RegisteredRegistry,capabilities:&crate::owner_capabilities::CapabilityPolicy,queue:&mut ApprovalQueue)->R<bool>{
-  if !queue.list_approved().map_err(|_|Error::Busy)?.is_empty(){return Ok(false)}
+  if !queue.list_approved().map_err(reusable_inventory_error)?.is_empty(){return Ok(false)}
   let(owner,_)=self.parity_owner()?;let restricted=owner.registered_only.as_ref().ok_or(Error::Scope)?;
   if restricted.capability_scope.as_ref().is_none_or(|c|c.policy_digest!=capabilities.digest()){return Err(Error::Scope)}
   for v in self.pending_scan(Some(registry))?.0{
    if !matches!(v.request.action,crate::protocol::extended::ExtendedAction::RunCapability{..}){continue}
-   if capabilities.authorize_native_extended(&v.request,&self.routes,&self.policy).is_ok()&&queue.approve_native_capability(capabilities,&v.request).map_err(|_|Error::Scope)?{return Ok(true)}
+   if v.expires<=now()?{continue}
+   if capabilities.authorize_native_extended(&v.request,&self.routes,&self.policy).is_ok()&&reusable_grant_result(queue.approve_native_capability(capabilities,&v.request))?{return Ok(true)}
   }Ok(false)
  }
  pub fn admit_any(&self,registry:Option<&RegisteredRegistry>,standing:Option<&StandingAuthorization>,queue:&mut ApprovalQueue)->R<bool>{
@@ -1459,5 +1471,18 @@ mod generation_activation_certificate_tests{
   wrong=commit.clone();wrong["extra"]="unreviewed".into();assert!(verify_generation_activation_commit(&sign(GENERATION_COMMIT_DOMAIN,&wrong),&approval,&pin).is_err());
   assert!(verify_generation_activation_commit(&signed,&approval,&"0".repeat(64)).is_err());
   assert!(verify_generation_activation_commit(&sign(GENERATION_REVIEW_DOMAIN,&commit),&approval,&pin).is_err());
+ }
+}
+
+#[cfg(test)]mod reusable_admission_race_tests{
+ use super::*;use crate::production_review::Error as Q;
+ #[test]fn reusable_grant_races_remain_inert_and_identity_errors_fatal(){
+  assert_eq!(reusable_grant_result(Err(Q::Expired)),Ok(false));
+  assert_eq!(reusable_grant_result(Err(Q::Busy)),Err(Error::Busy));
+  assert_eq!(reusable_grant_result(Err(Q::Conflict)),Err(Error::Conflict));
+  assert_eq!(reusable_grant_result(Err(Q::ClockRollback)),Err(Error::Conflict));
+  assert_eq!(reusable_grant_result(Err(Q::Confirmation)),Err(Error::Scope));
+  assert_eq!(reusable_grant_result(Err(Q::Storage)),Err(Error::Storage));
+  assert_eq!(reusable_grant_result(Ok(false)),Ok(false));
  }
 }
