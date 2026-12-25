@@ -971,7 +971,7 @@ fn dashboard_for_queue(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope
 pub fn dashboard_snapshot_generation(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,generation:&GenerationReviewSelection)->Result<crate::terminal_dashboard::Dashboard>{
  use crate::terminal_dashboard as ui;
  let prior=if let Some(chain)=&generation.chain{
-  let g=ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+  let g=crate::global_admission::ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;let j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
   let mut lanes=[ui::Lane::empty(),ui::Lane::empty()];for p in chain.retained_proofs(routes)?{let r=p.request();let lane=&mut lanes[usize::from(r.protocol==Protocol::Gemini)];
    if g.state_for(p.doc_id(),r).map_err(|_|Error::History)?.as_deref()==Some("ABANDONED_HOLD"){lane.abandoned+=1;continue}
    let t=g.terminal_digest(p.doc_id(),r).map_err(|_|Error::Receipt)?.ok_or(Error::Receipt)?;
