@@ -4,7 +4,7 @@
 #[cfg(target_os="linux")]
 fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{auth::{AuthProvider,GoogleRefresh},global_admission::{HistoryBinding,Scope},
- production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,DirectPriority,timing_log::TimingLog},
+ production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,DirectPriority,timing_log::{TimingLog,DocsIntakeDiagnostic}},
  production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,protocol::Protocol,
  android_notifications::{NativeConfig,activate_execution_notifications,TOAST_PATH,NOTIFICATION_PATH},visual_dashboard::{LiveView,ViewRole,Notice}};
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
@@ -43,7 +43,7 @@ fn run()->Result<(),String>{
  if a[0]=="init"{WorkerPaths::initialize(root,&routes,&scope,&history,&policy).map_err(|e|format!("Local initialization refused: {e:?}"))?;println!("Local worker state initialized. No jobs executed.");return Ok(())}
  if a[0]=="init-after-review"{WorkerPaths::initialize_after_review(root,&routes,&scope,&history,&policy).map_err(|e|format!("Post-drain initialization refused: {e:?}"))?;println!("Final history and reviewed worker state initialized. No jobs executed.");return Ok(())}
  let paths=WorkerPaths::under(root).map_err(|_|"Worker state unavailable")?;
- let generation=if generation_mode{Some(production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&policy,&a[..19]).map_err(|e|format!("Owner-pinned generation refused: {e:?}"))?)}else{None};
+ let generation=if generation_mode{Some((if resume_mode||watch_mode{production_controller::generation_from_launch_args_for_worker(&paths,&routes,&scope,&history,&policy,&a[..19])}else{production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&policy,&a[..19])}).map_err(|e|format!("Owner-pinned generation refused: {e:?}"))?)}else{None};
  if native_fs.is_some()&&generation.as_ref().is_some_and(|g|!g.is_chained()&&capability_policy.as_ref().is_none_or(|c|!g.capability_generation_authorized(c.digest()))){return Err("Native scope requires exact signed owner-committed generation".into())}
  // Explicit owner-local review for the selected generation. The guarded
  // queue is released while the owner reviews and reopened with the same
@@ -123,6 +123,7 @@ fn run()->Result<(),String>{
  let notifier=NativeConfig::reviewed(Some(Path::new(TOAST_PATH)),Some(Path::new(NOTIFICATION_PATH))).and_then(activate_execution_notifications).ok();
  println!("Eclipse Bridge • Rust\nRunning • background jobs only\nWaiting for locally approved requests.");
  let mut delivered=0u64;let mut prior=None;let mut dashboard=None;let mut failures=0u8;
+ let mut history_busy_failures=0u8;
  let mut standing=standing_config;
  let mut seen:[Option<String>;2]=[None,None];let mut next_provider=0usize;
  let origin=std::time::Instant::now();let mut cadence=WorkerPoll::new();
@@ -158,10 +159,11 @@ fn run()->Result<(),String>{
   let prefer_direct=direct_priority.prefer(hint);
   let newly_direct=||DirectPriority::newly_arrived(hint,ingress.as_ref().and_then(|v|v.pending_hint().ok().flatten()));
   let mut intake_duration=None;let mut metadata_reads=0u8;let mut body_reads=0u8;let mut intake_granted=false;let mut intake_failed=false;
+  let mut docs_intake=Vec::with_capacity(2);
   // Native cycle performs the existing recovery, exact approval and permit
   // gates. A newly accepted proposal should not wait behind two remote
   // Docs provider requests whose combined bounded timeouts may exceed 60s.
-  if !receipt_only&&!prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
+  if history_busy_failures==0&&!receipt_only&&!prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
    cadence.started(origin.elapsed());let intake_started=std::time::Instant::now();
    {
     if standing.is_some()&&a.get(11).and_then(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).ok()).is_none(){
@@ -187,6 +189,12 @@ fn run()->Result<(),String>{
       if seen[i].as_ref()==Some(&revision){continue}
       if newly_direct(){break}
       body_reads+=1;let inventories=reader.candidate_inventories().map_err(|_|"Docs request inventory read refused")?;
+      docs_intake.push(DocsIntakeDiagnostic{
+       provider:if p==Protocol::Chatgpt{"chatgpt"}else{"gemini"},
+       candidates:inventories.diagnostics(),registry_available:registry.is_some(),
+       legacy_standing_available:standing.is_some(),..Default::default()
+      });
+      let diag=docs_intake.last_mut().ok_or("Docs diagnostic unavailable")?;
       // Exact observed fallback may publish an already verified direct receipt;
       // it does not issue a new grant or alter the global execution ledger.
       if let Some(selected)=generation.as_ref(){production_controller::note_docs_candidates_generation(&paths,&routes,&scope,&history,selected,inventories.receipt_candidates())}else{production_controller::note_docs_candidates(&paths,&routes,inventories.receipt_candidates())}.map_err(|_|"Docs fallback inventory unavailable")?;
@@ -194,7 +202,12 @@ fn run()->Result<(),String>{
       let Some(mut queue)=production_controller::open_review_for_worker(&paths,&routes,&policy,generation.as_ref()).map_err(|e|format!("Review generation refused: {e:?}"))? else{continue};
       let mut granted=false;for request in pending{
        let allowed=if matches!(request.action,eclipse_bridge_rust_experiment::protocol::extended::ExtendedAction::RunRegistered{..}){
-        match registry.as_ref(){Some(r)=>match queue.approve_registered_standing(r,&request){Ok(v)=>v,Err(e)=>{eprintln!("Registered standing review refused: {e:?}");false}},None=>false}
+        diag.registered_attempted+=1;
+        let decision=match registry.as_ref(){Some(r)=>match queue.approve_registered_standing(r,&request){
+         Ok(v)=>v,Err(e)=>{diag.registered_errors+=1;eprintln!("Registered standing review refused: {e:?}");false}
+        },None=>false};
+        if decision{diag.registered_granted+=1;}else{diag.registered_not_granted+=1;}
+        decision
        }else{match standing.as_ref(){Some(authz)=>queue.approve_standing(authz,&request).map_err(|e|format!("Standing review refused: {e:?}"))?,None=>false}};
        if allowed{granted=true;break}
       }
@@ -216,7 +229,7 @@ fn run()->Result<(),String>{
     let p=Path::new(parent).join(if proof.request().protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
     ProfileRunner::open(&p,proof.doc_id(),d).and_then(|v|v.reviewed_profile()).map(Some).map_err(|_|Error::Profile)}}
   };
-  let (cycle_result,cycle_timing)=if receipt_only{
+  let (cycle_result,mut cycle_timing)=if receipt_only{
    production_controller::cycle_receipt_recovery_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),generation.as_ref(),native_fs.as_ref(),capability_policy.as_ref())
   }else if let Some(c)=capability_policy.as_ref(){
    let (Some(registry),Some(ingress),Some(generation),Some(issuer))=(registry.as_ref(),ingress.as_ref(),generation.as_ref(),native_fs.as_ref())else{return Err("Exact signed capability generation/registry/native issuer missing".into())};
@@ -226,6 +239,7 @@ fn run()->Result<(),String>{
   }else if let Some(selected)=generation.as_ref(){
    production_controller::cycle_with_generation_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),selected,load_profile)
   }else{production_controller::cycle_with_https_timed(&paths,&routes,&scope,&history,&policy,&mode,&mut auth,registry.as_ref(),profile_parent,ingress.as_ref(),standing.as_ref(),load_profile)};
+  if matches!(cycle_result,Err(Error::HistoryBusy)){cycle_timing.direct_admission=Some("history_sqlite_busy");}
   let confirmed=matches!(cycle_result,Ok(Cycle::Delivered|Cycle::Recovered|Cycle::DirectReady));
   if confirmed{cadence.delivered(origin.elapsed());}
   let current_admission=(cycle_timing.direct_admission,cycle_timing.expired_approvals,cycle_timing.direct_live_proposals,cycle_timing.direct_refused_proposals,cycle_timing.registered_scope_available);
@@ -234,34 +248,43 @@ fn run()->Result<(),String>{
   // apparently live process that has not completed a native cycle.
   let heartbeat=last_timing.is_none_or(|v|v.elapsed()>=Duration::from_secs(60));
   let repeated_recovery_hold=receipt_only&&matches!(cycle_result,Ok(Cycle::UncertainHold)|Err(Error::Hold));
-  if heartbeat||changed||intake_granted||intake_failed||(!repeated_recovery_hold&&!matches!(cycle_result,Ok(Cycle::Idle))){
-   let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(_)=>"error"};
+  let profile_attention=cycle_timing.direct_admission==Some("profile_attention")&&matches!(cycle_result,Ok(Cycle::Deferred));
+  if heartbeat||changed||intake_granted||intake_failed||!docs_intake.is_empty()||(!repeated_recovery_hold&&!profile_attention&&!matches!(cycle_result,Ok(Cycle::Idle))){
+   let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(Error::HistoryBusy)=>"deferred",Err(_)=>"error"};
    if let Some(log)=&mut timing_log{
-    if let Ok(now)=unix_now(){if log.record(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing).is_err(){timing_log=None;}else{last_timing=Some(std::time::Instant::now());}}
+    if let Ok(now)=unix_now(){if log.record_with_docs(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing,&docs_intake).is_err(){timing_log=None;}else{last_timing=Some(std::time::Instant::now());}}
    }
   }
   match cycle_result{
    Ok(c)=>{
-    failures=0;
+    failures=0;history_busy_failures=0;
     match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified result delivered. Completed: {delivered}.");}},
      Cycle::DirectReady=>{if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified direct result ready.");}},
      Cycle::UncertainHold=>{if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;ui.notice(Notice::Attention);},
+     Cycle::Deferred if profile_attention=>{if ui.active(){ui.notice(Notice::Attention)}else if changed||prior!=Some(c){println!("Execution profile needs owner review. Affected requests are held; status and receipt recovery remain available.");}},
      _ if prior!=Some(c)=>{if ui.active(){ui.notice(Notice::Waiting)}else{println!("Waiting for approved requests.");}},_=>()}
     prior=Some(c);
    }
-   Err(Error::Hold)=>{if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;failures=0;ui.notice(Notice::Attention);},
-   Err(Error::Remote)=>{ui.notice(Notice::Attention);failures=failures.saturating_add(1);if failures>=3{return Err("Bridge connection needs attention; legacy hold retained.".into())}},
+   Err(Error::HistoryBusy)=>{
+    // SQLite BUSY/LOCKED only, before any execution dispatch. No new Docs
+    // intake until a complete cycle succeeds. Retry the exact checks rather
+    // than weakening authority, changing history or replaying a request.
+    history_busy_failures=history_busy_failures.saturating_add(1);failures=0;
+    ui.notice(Notice::Attention);
+   },
+   Err(Error::Hold)=>{history_busy_failures=0;if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;failures=0;ui.notice(Notice::Attention);},
+   Err(Error::Remote)=>{history_busy_failures=0;ui.notice(Notice::Attention);failures=failures.saturating_add(1);if failures>=3{return Err("Bridge connection needs attention; legacy hold retained.".into())}},
    Err(e)=>return Err(format!("Bridge stopped safely: {e:?}. Legacy hold retained.")),
   }
-  if failures==0 {
+  if failures==0&&history_busy_failures==0 {
     if let Ok(current)=if let Some(selected)=generation.as_ref(){production_controller::dashboard_snapshot_generation(&paths,&routes,&scope,&history,selected)}else{production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy)}{
       if dashboard.as_ref()!=Some(&current){if ui.active(){ui.snapshot(current)}else{print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));}dashboard=Some(current);}
     }
   }
   let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some()||ingress.is_some(),confirmed,failures,cycle_started.elapsed());
-  let wait=if receipt_only{wait.min(Duration::from_secs(5))}else{wait};
+  let wait=if history_busy_failures!=0{Duration::from_secs((2u64<<history_busy_failures.saturating_sub(1).min(4)).min(30))}else if receipt_only{wait.min(Duration::from_secs(5))}else{wait};
   let deadline=std::time::Instant::now()+wait;
-  while !STOP.load(Ordering::Acquire){if ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
+  while !STOP.load(Ordering::Acquire){if history_busy_failures==0&&ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
  }
  drop(transport);

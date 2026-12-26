@@ -54,23 +54,37 @@ fn inspect_snapshot(route:&Route,route_digest:&str,provider:Protocol,doc:&Snapsh
 /// Separate the two read-only views of the same authenticated Docs
 /// revision. The receipt-only vector may contain manually selected IDs and
 /// native Rust jobs; it MUST NOT be fed to standing authorization.
+#[derive(Debug,Clone,Copy,Default,Eq,PartialEq,serde::Serialize)]
+pub struct CandidateDiagnostics{
+    pub compatible_frames:usize,pub unsupported_frames:usize,pub foreign_frames:usize,
+    pub unverified_fingerprints:usize,pub inert_capability_frames:usize,
+    pub receipt_candidates:usize,pub standing_candidates:usize,pub registered_standing_candidates:usize,
+}
 pub struct CandidateInventories{
     standing:Vec<crate::protocol::extended::ExtendedRequest>,
     receipts:Vec<crate::protocol::extended::ExtendedRequest>,
+    diagnostics:CandidateDiagnostics,
 }
 impl CandidateInventories{
+    pub fn diagnostics(&self)->CandidateDiagnostics{self.diagnostics}
     pub fn receipt_candidates(&self)->&[crate::protocol::extended::ExtendedRequest]{&self.receipts}
     pub fn into_standing_candidates(self)->Vec<crate::protocol::extended::ExtendedRequest>{self.standing}
 }
 fn receipt_candidate_inventories(route:&Route,doc:&Snapshot)->Result<CandidateInventories>{
-    let receipts=compat::pending_receipt_candidates(route,doc).map_err(|_|ReadError::UnsafeLayout)?;
+    let (receipts,summary)=compat::pending_receipt_candidates_with_summary(route,doc).map_err(|_|ReadError::UnsafeLayout)?;
     // Match the existing standing filter exactly: auto-ID, same provider,
     // supported schema, read/list, legacy reviewed run, or registered
     // selector. No run_rust or manual-ID request can enter this vector.
-    let standing=receipts.iter().filter(|r|r.id.starts_with("auto-")&&
+    let standing:Vec<_>=receipts.iter().filter(|r|r.id.starts_with("auto-")&&
         matches!(r.payload.get("action").and_then(serde_json::Value::as_str),
             Some("read_file"|"list_files"|"run"|"run_registered"))).cloned().collect();
-    Ok(CandidateInventories{standing,receipts})
+    let diagnostics=CandidateDiagnostics{
+        compatible_frames:summary.compatible,unsupported_frames:summary.unsupported,foreign_frames:summary.foreign,
+        unverified_fingerprints:summary.unverified,inert_capability_frames:summary.inert_capabilities,
+        receipt_candidates:receipts.len(),standing_candidates:standing.len(),
+        registered_standing_candidates:standing.iter().filter(|r|matches!(&r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..})).count(),
+    };
+    Ok(CandidateInventories{standing,receipts,diagnostics})
 }
 pub struct ProductionReadSession{route_digest:String,provider:Protocol,route:Route,wire:ProductionReadWire}
 impl ProductionReadSession{
@@ -318,6 +332,31 @@ mod tests{
                 if let Ok(mut found)=compat::select_pending_review(&rt,&d,&[item.id.clone()]){previous.append(&mut found);}
             }
             assert_eq!(standing,previous);
+        }
+    }
+    #[test]fn docs_registered_candidates_diagnosed_without_capability_authorization(){
+        use serde_json::json;
+        let routes=routes();
+        for p in [Protocol::Chatgpt,Protocol::Gemini]{
+            let provider=if p==Protocol::Chatgpt{"chatgpt"}else{"gemini"};
+            let rt=route(&routes,p);
+            let capability=json!({"schema_version":1,"id":"auto-capability-01","provider":provider}).to_string();
+            let rows=[
+                json!({"id":"auto-registered-01","action":"run_registered","recipe_id":"registered-git-version","recipe_digest":"c".repeat(64),"device_requirement":"background"}),
+                json!({"id":"manual-registered-01","action":"run_registered","recipe_id":"registered-git-version","recipe_digest":"c".repeat(64),"device_requirement":"background"}),
+                json!({"id":"auto-historical-01","action":"run_registered","recipe_id":"registered-git-version","recipe_digest":"c".repeat(64),"device_requirement":"background"}),
+                json!({"id":"auto-invalid-01","action":"run_registered","recipe_id":"registered-git-version","recipe_digest":"invalid","device_requirement":"background"}),
+                json!({"id":"auto-capability-01","action":"run_capability","capability_json":capability,"device_requirement":"background"}),
+            ];
+            let inv=receipt_candidate_inventories(&rt,&candidate_snap(&routes,p,&rows,Some("auto-historical-01"))).unwrap();
+            let diagnostics=inv.diagnostics();
+            assert_eq!(diagnostics.compatible_frames,4);
+            assert_eq!(diagnostics.unsupported_frames,1);
+            assert_eq!(diagnostics.inert_capability_frames,1);
+            assert_eq!(diagnostics.receipt_candidates,2);
+            assert_eq!(diagnostics.standing_candidates,1);
+            assert_eq!(diagnostics.registered_standing_candidates,1);
+            assert_eq!(inv.into_standing_candidates().iter().map(|v|v.id.as_str()).collect::<Vec<_>>(),["auto-registered-01"]);
         }
     }
     #[test]fn direct_receipt_inventory_is_bounded_and_route_or_duplicate_refused(){

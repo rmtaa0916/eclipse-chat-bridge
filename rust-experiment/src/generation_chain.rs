@@ -137,9 +137,9 @@ impl RetainedGenerationChain{
   if p.as_ref().is_some_and(|p|p.request()!=r){return Err(Error::Receipt)}Ok(p)
  }
  pub(crate) fn historical_delivery(&self,paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,journal:&ProductionReceiptJournal)->R<Vec<crate::production_dispatch::VerifiedProductionReceipt>>{
-  self.checked_retired_identities(routes)?;let gate=ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;let d=ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Receipt)?;
+  self.checked_retired_identities(routes)?;let gate=ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(crate::production_controller::history_cycle_error)?;let d=ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Receipt)?;
   let mut pending=Vec::new();for l in &self.layers{let q=ApprovalReadSnapshot::open(&l.manifest.prior_review_root,routes,&l.policy).map_err(|_|Error::Approval)?;let(_,proofs)=q.retained_generation().map_err(|_|Error::Hold)?;for p in proofs{
-   if gate.state_for(p.doc_id(),p.request()).map_err(|_|Error::History)?.as_deref()==Some("ABANDONED_HOLD"){d.verified_abandoned(&p,&q,&gate).map_err(|_|Error::Receipt)?;journal.verify_absent_for_reconciliation(&p.request().id).map_err(|_|Error::Receipt)?;continue}
+   if gate.state_for(p.doc_id(),p.request()).map_err(crate::production_controller::history_cycle_error)?.as_deref()==Some("ABANDONED_HOLD"){d.verified_abandoned(&p,&q,&gate).map_err(|_|Error::Receipt)?;journal.verify_absent_for_reconciliation(&p.request().id).map_err(|_|Error::Receipt)?;continue}
    let verified=d.historical_delivery_proof(&p,&q,&gate).map_err(|_|Error::Receipt)?;
    if !journal.is_confirmed(p.doc_id(),&p.request().id,verified.receipt_digest()).map_err(|_|Error::Receipt)?&&!journal.direct_only(&p).map_err(|_|Error::Receipt)?{pending.push(verified)}
   }}Ok(pending)

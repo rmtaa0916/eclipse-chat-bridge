@@ -175,8 +175,8 @@ impl ProductionGate{
  /// running record cannot be independently classified as unused.
  pub(crate) fn unresolved_execution_ids(&self)->Result<Vec<String>>{
   self.check_root()?;
-  let mut stmt=self.inner.conn.prepare("SELECT id FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD') ORDER BY id LIMIT 257")?;
-  let ids=stmt.query_map([],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
+  let mut stmt=self.inner.conn.prepare("SELECT id FROM requests WHERE state IN ('RUNNING','UNCERTAIN_HOLD') ORDER BY id LIMIT 257").map_err(sqlite_busy_or_storage)?;
+  let ids=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(sqlite_busy_or_storage)?.collect::<std::result::Result<Vec<_>,_>>().map_err(sqlite_busy_or_storage)?;
   if ids.len()>256{return Err(Error::ReceiptMismatch)}
   Ok(ids)
  }
