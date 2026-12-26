@@ -1,0 +1,43 @@
+name: Legacy recovery transport qualification
+on:
+  push:
+    branches: [recovery/legacy-core-multi-transport-20261226]
+    paths:
+      - 'rust-experiment/src/https_ingress_crypto.rs'
+      - 'rust-experiment/src/tunnel_discovery.rs'
+      - 'rust-experiment/src/legacy_carrier_status.rs'
+      - 'rust-experiment/src/lib.rs'
+      - 'rust-experiment/Cargo.*'
+      - 'bridge_queue.py'
+      - 'bridge_receipt_recovery.py'
+      - 'bridge_status_panel.py'
+      - 'watch.py'
+      - 'test_legacy_carrier_seam.py'
+      - '.github/workflows/recovery-transport.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      ECLIPSE_CORE_DIR: /tmp/eclipse-no-companion
+      ECLIPSE_BRIDGE_SCREEN_AUTH: '0'
+      ECLIPSE_BRIDGE_DEVICE_AWARE: '0'
+      ECLIPSE_BRIDGE_SLEEP_RESTORE: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify legacy queue and carrier isolation
+        run: |
+          python3 -c 'import conftest, unittest; s=unittest.defaultTestLoader.loadTestsFromNames(["test_legacy_carrier_seam","test_bridge_queue","test_bridge_receipt_recovery"]); raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(s).wasSuccessful())'
+      - name: Verify recovered HTTPS cryptography
+        working-directory: rust-experiment
+        run: cargo test --locked --lib https_ingress_crypto::tests
+      - name: Verify signed tunnel discovery
+        working-directory: rust-experiment
+        run: cargo test --locked --lib tunnel_discovery::tests
+      - name: Verify exact local carrier status binding
+        working-directory: rust-experiment
+        run: cargo test --locked --lib legacy_carrier_status::tests

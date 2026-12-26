@@ -439,6 +439,20 @@ def execute_next_queued_task(
     # Sync running state to legacy requests.json
     queue.sync_legacy_state_file(state_path)
 
+    # A future authenticated transport adapter will supply its own durable
+    # admission witness. Until wired, never dispatch a raw carrier-labelled
+    # row or send its result to a Google Doc (the old else branch does that).
+    if protocol in ("https", "github_v3"):
+        result = {"status": "error", "action": action,
+                  "error": "Authenticated carrier admission is not connected",
+                  "executed": False}
+        if isinstance(req_id, str) and ID.fullmatch(req_id):
+            save_json(results_dir / (req_id + ".json"), result)
+        queue.mark_failed(req_id, result["error"], result=result,
+                          doc_synced=False, delivery_channel="carrier_pending")
+        queue.sync_legacy_state_file(state_path)
+        return True
+
     if action == 'run' and execution_mode == 'confirm':
         print(f'\nRequest {req_id}, cwd {req_payload.get("cwd", ROOT)}:\n{req_payload.get("script", "")}')
         user_choice = input('Run this command locally? [y/N]: ').strip().lower()

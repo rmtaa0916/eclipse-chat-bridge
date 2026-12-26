@@ -131,3 +131,10 @@ pub mod production_rollback_prepare;
 
 #[cfg(target_os="linux")]
 pub mod production_drain;
+
+// Recovered exact HTTPS cryptography and discovery modules. No listener.
+#[cfg(target_os="linux")]
+pub mod https_ingress_crypto;
+pub mod tunnel_discovery;
+#[cfg(target_os="linux")]
+pub mod legacy_carrier_status;
