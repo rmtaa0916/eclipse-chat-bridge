@@ -1,0 +1,145 @@
+--- a/rust-experiment/src/lib.rs
++++ b/rust-experiment/src/lib.rs
+@@ -154,6 +154,11 @@
+ pub mod tunnel_discovery;
+ 
+ #[cfg(target_os="linux")]
++pub mod owner_client_rotation;
++#[cfg(target_os="linux")]
++pub mod owner_client_rotation_shape;
++
++#[cfg(target_os="linux")]
+ pub mod tunnel_discovery_docs;
+ 
+ #[cfg(target_os="linux")]
+--- a/rust-experiment/src/https_ingress.rs
++++ b/rust-experiment/src/https_ingress.rs
+@@ -653,6 +653,59 @@
+   if self.generation_preview_at(candidate_policy,prior_registry,candidate_registry,profile_parent,routes_path,candidate_roots_path,manifest_sha,duration,owner.issued_at)?!=*preview{return Err(Error::Conflict)}
+   self.materialize_exact_generation(new_root,candidate_policy,candidate_registry,routes_path,candidate_roots_path,manifest_sha,preview,owner)
+  }
++ /// A client-key replacement is an explicit successor, never a mutable pin
++ /// override. The current signed activation is checked against this ingress's
++ /// exact persisted setup; the candidate must prove possession of its new key.
++ pub fn preview_client_pin_replacement(&self,registry:&RegisteredRegistry,prior_commit_raw:&[u8],prior_approval:&serde_json::Value,candidate:&serde_json::Value)->R<serde_json::Value>{
++  use crate::owner_client_rotation as rotation;
++  if prior_commit_raw.len()>65536||candidate.as_object().is_none_or(|m|m.len()!=5)||candidate["schema_version"]!=1||candidate["candidate_only"]!=true{return Err(Error::Malformed)}
++  let prior_commit:serde_json::Value=serde_json::from_slice(prior_commit_raw).map_err(|_|Error::Malformed)?;
++  let active=self.registered_only_public_setup()?;let server=public_key(&self.server_key()?);
++  verify_generation_activation_commit(&prior_commit,prior_approval,&server)?;
++  let actual_setup=crate::runtime_profile::read_owner_recipe(&self.root.join("generation-public-setup.json")).map_err(|_|Error::Scope)?;
++  let persisted:serde_json::Value=serde_json::from_slice(&actual_setup).map_err(|_|Error::Malformed)?;
++  let old_digest=active["transport_scope_digest"].as_str().ok_or(Error::Scope)?;
++  if prior_commit["body"]["ingress_setup_sha256"]!=sha(&actual_setup)||prior_commit["body"]["new_scope_digest"]!=old_digest||prior_commit["body"]["server_public_key"]!=server||
++     persisted["scope"]!=active["scope"]||persisted["transport_scope_digest"]!=old_digest||persisted["server_public_key"]!=server||
++     active["scope"]["registered_only"]["registry_digest"]!=registry.digest(){return Err(Error::Scope)}
++  let reviewed:rotation::Review=serde_json::from_value(candidate["review"].clone()).map_err(|_|Error::Malformed)?;
++  let n=now()?;if n<reviewed.issued_at||n>=reviewed.expires_at{return Err(Error::Expired)}
++  let prior_commit_sha=sha(prior_commit_raw);
++  let exact=rotation::prepare(&active["scope"],old_digest,&prior_commit_sha,&server,&reviewed.provider,&reviewed.replacement_client_public_key,&reviewed.nonce,reviewed.issued_at).map_err(|_|Error::Scope)?;
++  if exact.review!=reviewed||exact.successor_scope!=candidate["successor_scope"]{return Err(Error::Scope)}
++  let proof=candidate["client_proof"].as_str().ok_or(Error::Malformed)?;
++  rotation::owner_review_message(&reviewed,proof).map_err(|_|Error::Authentication)?;
++  let renewal=self.transport_renewal_status()?;
++  let horizon=renewal["standing_expires_at"].as_u64().ok_or(Error::Scope)?;
++  if renewal["enabled"]!=true||renewal["revoked"]!=false||renewal["transport_scope_digest"]!=old_digest||horizon<=n{return Err(Error::Expired)}
++  Ok(serde_json::json!({"scope":exact.successor_scope,"transport_scope_digest":reviewed.successor_scope_digest,"prior_scope_digest":old_digest,"server_public_key":server,"candidate_only":true,"client_pin_replacement":true,"renewal_horizon":horizon,"prior_activation_commit_sha256":prior_commit_sha,"replacement_candidate":candidate}))
++ }
++ /// Materialize only an INACTIVE ingress after exact existing owner approval.
++ /// The caller must hold the production drain/transport interlock; no launcher,
++ /// active root, V3 config, queue, or native permission is changed here.
++ pub fn materialize_client_pin_replacement(&self,new_root:&Path,registry:&RegisteredRegistry,routes_path:&Path,roots_path:&Path,manifest_sha:&str,chain_sha:&str,prior_commit_raw:&[u8],prior_approval:&serde_json::Value,preview:&serde_json::Value,review:&serde_json::Value,approval:&serde_json::Value)->R<serde_json::Value>{
++  use crate::owner_client_rotation as rotation;
++  if new_root==self.root||new_root.exists()||new_root.parent()!=self.root.parent()||!new_root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-")){return Err(Error::Scope)}
++  decode::<32>(manifest_sha)?;decode::<32>(chain_sha)?;
++  let candidate=&preview["replacement_candidate"];
++  if self.preview_client_pin_replacement(registry,prior_commit_raw,prior_approval,candidate)?!=*preview{return Err(Error::Conflict)}
++  let signer=self.server_key()?;let pin=public_key(&signer);
++  verify_generation_owner_review(approval,&pin,now()?,true)?;
++  let plan=&review["v3_plan"];
++  if approval["body"]["review_sha256"]!=sha(&serde_json::to_vec(review).map_err(|_|Error::Malformed)?)||approval["body"]["generation_manifest_sha256"]!=manifest_sha||
++     approval["body"]["prior_scope_digest"]!=preview["prior_scope_digest"]||approval["body"]["new_scope_digest"]!=preview["transport_scope_digest"]||review["archive_chain_sha256"]!=chain_sha||
++     review["capability_scope_preview"]!=*preview||review["capability_policy_sha256"]!=preview["scope"]["registered_only"]["capability_scope"]["policy_digest"]||
++     plan["client_pin_replacement"]!=true||plan["prior_activation_commit_sha256"]!=preview["prior_activation_commit_sha256"]||plan["same_rights_renewal"]==true||plan["script_scope_expansion"]==true||
++     approval["body"]["v3_plan_sha256"]!=review["v3_plan_sha256"]{return Err(Error::Authentication)}
++  let replacement_review:rotation::Review=serde_json::from_value(candidate["review"].clone()).map_err(|_|Error::Malformed)?;
++  let proof=candidate["client_proof"].as_str().ok_or(Error::Malformed)?;
++  let message=rotation::owner_review_message(&replacement_review,proof).map_err(|_|Error::Authentication)?;
++  let owner_signature=hex(signer.sign(&message).as_ref());
++  let owner:ParityPolicy=serde_json::from_value(preview["scope"].clone()).map_err(|_|Error::Malformed)?;
++  let mut bound=preview.clone();
++  bound["rotation_attestation"]=serde_json::json!({"review":replacement_review,"client_proof":proof,"owner_signature":owner_signature});
++  self.materialize_exact_generation(new_root,&self.policy,registry,routes_path,roots_path,manifest_sha,&bound,owner)
++ }
+  fn materialize_exact_generation(&self,new_root:&Path,candidate_policy:&RootPolicy,candidate_registry:&RegisteredRegistry,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,preview:&serde_json::Value,owner:ParityPolicy)->R<serde_json::Value>{
+   let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:candidate_registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
+   let pkcs8=crate::runtime_profile::read_owner_recipe(&self.root.join("server-key.pk8")).map_err(|_|Error::Scope)?;
+@@ -667,7 +720,12 @@
+    let renewal=renewal::install_generation_renewal(&active,routes_path,candidate_roots_path,horizon)?;
+    setup["transport_renewal"]=renewal["transport_renewal"].clone();
+   }
+-  let body=serde_json::json!({"schema_version":1,"prior_scope_digest":preview["prior_scope_digest"],"new_scope_digest":setup["transport_scope_digest"],"generation_manifest_sha":manifest_sha,"server_public_key":setup["server_public_key"]});
++  let mut body=serde_json::json!({"schema_version":1,"prior_scope_digest":preview["prior_scope_digest"],"new_scope_digest":setup["transport_scope_digest"],"generation_manifest_sha":manifest_sha,"server_public_key":setup["server_public_key"]});
++  if let Some(attestation)=preview.get("rotation_attestation"){
++   if preview["client_pin_replacement"]!=true{return Err(Error::Scope)}
++   body["rotation_attestation_sha256"]=serde_json::json!(sha(&serde_json::to_vec(attestation).map_err(|_|Error::Malformed)?));
++   setup["rotation_attestation"]=attestation.clone();
++  }
+   let raw=serde_json::to_string(&body).map_err(|_|Error::Malformed)?;
+   let signature=hex(active.server_key()?.sign(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{raw}\n").as_bytes()).as_ref());
+   setup["generation_rebind"]=serde_json::json!({"body":body,"signature":signature});
+@@ -1292,6 +1350,19 @@
+   let pin=prior["server_public_key"].as_str().ok_or(Error::Scope)?;
+   if old.registered_only.is_none()||new.registered_only.is_none()||old_digest==new_digest||old.route_digest!=new.route_digest||
+    prior["transport_scope_digest"].as_str()!=Some(old_digest.as_str())||next["transport_scope_digest"].as_str()!=Some(new_digest.as_str())||next["server_public_key"].as_str()!=Some(pin){return Err(Error::Scope)}
++  let rotation=if let Some(a)=next.get("rotation_attestation"){
++   use crate::owner_client_rotation as rotation;
++   if a.as_object().is_none_or(|m|m.len()!=3){return Err(Error::Malformed)}
++   let r:rotation::Review=serde_json::from_value(a["review"].clone()).map_err(|_|Error::Malformed)?;
++   if r.issued_at>now()?{return Err(Error::Expired)}
++   // Rebind is a durable historical certificate. Freshness is enforced on
++   // preview/materialization; verify the archived signatures at their own
++   // reviewed time, not by treating expired approval as new authority.
++   let expected=rotation::verify_replacement(&prior["scope"],&old_digest,&r.prior_generation_digest,pin,&r,a["client_proof"].as_str().ok_or(Error::Malformed)?,a["owner_signature"].as_str().ok_or(Error::Malformed)?,r.issued_at).map_err(|_|Error::Authentication)?;
++   if expected.successor_scope!=next["scope"]||r.successor_scope_digest!=new_digest{return Err(Error::Scope)}
++   Some(sha(&serde_json::to_vec(a).map_err(|_|Error::Malformed)?))
++  }else{None};
++  if rotation.is_none(){
+   let old_reg=old.registered_only.as_ref().ok_or(Error::Scope)?;let new_reg=new.registered_only.as_ref().ok_or(Error::Scope)?;
+   let mut retired=old_reg.historical_status_recipes.clone();
+   for b in &old_reg.recipes{
+@@ -1312,7 +1383,9 @@
+    }else if old_reg.historical_capability_scopes!=new_reg.historical_capability_scopes{return Err(Error::Scope)}
+   }else if !new_reg.historical_capability_scopes.is_empty(){return Err(Error::Scope)}
+   if old_reg.capability_scope.is_none()&&new_reg.capability_scope.is_some()&&old.root_policy_digest==new.root_policy_digest&&(old_reg.recipes!=new_reg.recipes||old_reg.registry_digest!=new_reg.registry_digest){return Err(Error::Scope)}
+-  let expected=serde_json::json!({"schema_version":1,"prior_scope_digest":old_digest,"new_scope_digest":new_digest,"generation_manifest_sha":manifest_sha,"server_public_key":pin});
++  }
++  let mut expected=serde_json::json!({"schema_version":1,"prior_scope_digest":old_digest,"new_scope_digest":new_digest,"generation_manifest_sha":manifest_sha,"server_public_key":pin});
++  if let Some(d)=rotation{expected["rotation_attestation_sha256"]=serde_json::json!(d);}
+   let cert=&next["generation_rebind"];
+   if cert["body"]!=expected{return Err(Error::Scope)}
+   let raw=serde_json::to_string(&expected).map_err(|_|Error::Malformed)?;
+@@ -1524,6 +1597,23 @@
+   assert!(verify_generation_rebind(&before,&tampered,&manifest).is_err());
+  }
+ 
++ #[test]fn client_pin_replacement_rebind_requires_both_signatures_and_exact_scope(){
++  use crate::owner_client_rotation as rotation;
++  let server=Ed25519KeyPair::from_seed_unchecked(&[1;32]).unwrap();let old_key=Ed25519KeyPair::from_seed_unchecked(&[2;32]).unwrap();let replacement=Ed25519KeyPair::from_seed_unchecked(&[3;32]).unwrap();
++  let pin=public_key(&server);let n=now().unwrap();let manifest="e".repeat(64);let commit="f".repeat(64);
++  let binding=RegisteredBinding{provider:"chatgpt".into(),root_alias:"fixture-root".into(),profile_digest:"c".repeat(64),recipe_digest:"d".repeat(64),recipe_id:None};
++  let old=ParityPolicy{schema_version:2,route_digest:"a".repeat(64),root_policy_digest:"b".repeat(64),issued_at:n,expires_at:n+600,rules:vec![ParityRule{provider:"chatgpt".into(),client_public_key:public_key(&old_key),root_alias:binding.root_alias.clone(),profile_digest:Some(binding.profile_digest.clone()),actions:vec!["run_registered".into()]}],registered_only:Some(RegisteredOnly{registry_digest:"c".repeat(64),recipes:vec![binding],historical_status_recipes:vec![],historical_capability_scopes:vec![],capability_scope:None})};
++  let old_digest=sha(&serde_json::to_vec(&old).unwrap());let prior=serde_json::json!({"scope":old,"transport_scope_digest":old_digest,"server_public_key":pin});
++  let r=rotation::prepare(&prior["scope"],&old_digest,&commit,&pin,"chatgpt",&public_key(&replacement),&"a".repeat(64),n).unwrap();
++  let proof=rotation::sign_client_proof(&replacement,&r.review).unwrap();let owner_sig=hex(server.sign(&rotation::owner_review_message(&r.review,&proof).unwrap()).as_ref());
++  let attestation=serde_json::json!({"review":r.review,"client_proof":proof,"owner_signature":owner_sig});
++  let sign=|scope:serde_json::Value,att:Option<serde_json::Value>|{let typed:ParityPolicy=serde_json::from_value(scope.clone()).unwrap();let digest=sha(&serde_json::to_vec(&typed).unwrap());let mut body=serde_json::json!({"schema_version":1,"prior_scope_digest":old_digest,"new_scope_digest":digest,"generation_manifest_sha":manifest,"server_public_key":pin});if let Some(a)=&att{body["rotation_attestation_sha256"]=sha(&serde_json::to_vec(a).unwrap()).into();}let raw=serde_json::to_string(&body).unwrap();let mut s=serde_json::json!({"scope":scope,"transport_scope_digest":digest,"server_public_key":pin,"generation_rebind":{"body":body,"signature":hex(server.sign(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{raw}\n").as_bytes()).as_ref())}});if let Some(a)=att{s["rotation_attestation"]=a;}s};
++  let valid=sign(r.successor_scope.clone(),Some(attestation.clone()));assert!(verify_generation_rebind(&prior,&valid,&manifest).is_ok());
++  assert!(verify_generation_rebind(&prior,&sign(r.successor_scope.clone(),None),&manifest).is_err());
++  let mut wrong=attestation.clone();wrong["client_proof"]="0".repeat(128).into();assert!(verify_generation_rebind(&prior,&sign(r.successor_scope.clone(),Some(wrong)),&manifest).is_err());
++  let mut expanded=r.successor_scope.clone();expanded["expires_at"]=(n+601).into();assert!(verify_generation_rebind(&prior,&sign(expanded,Some(attestation.clone())),&manifest).is_err());
++  let mut changed=valid;changed["rotation_attestation"]["owner_signature"]="0".repeat(128).into();assert!(verify_generation_rebind(&prior,&changed,&manifest).is_err());
++ }
+  #[test]fn same_rights_renewal_old_capability_is_status_only(){
+   let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();let key=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();let pin=public_key(&key);let n=now().unwrap();
+   let old_cap=CapabilityTransportScope{policy_digest:"1".repeat(64),bindings:vec![CapabilityTransportBinding{provider:"chatgpt".into(),root_alias:"fixture-root".into(),capability_id:"fixture-read".into()}]};
