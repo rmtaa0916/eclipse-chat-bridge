@@ -12,6 +12,8 @@ use std::{
     path::{Path,PathBuf},process::{Command,Stdio,Child},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH},
 };
 
+#[path="profile_timestamp_rebind.rs"] pub mod profile_timestamp_rebind;
+
 const VERSION:u32=1;
 const MAX_TOOLS:usize=64;
 const MAX_PATHS:usize=32;
