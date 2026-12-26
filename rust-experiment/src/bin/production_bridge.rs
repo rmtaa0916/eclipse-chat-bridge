@@ -43,7 +43,7 @@ fn run()->Result<(),String>{
  if a[0]=="init"{WorkerPaths::initialize(root,&routes,&scope,&history,&policy).map_err(|e|format!("Local initialization refused: {e:?}"))?;println!("Local worker state initialized. No jobs executed.");return Ok(())}
  if a[0]=="init-after-review"{WorkerPaths::initialize_after_review(root,&routes,&scope,&history,&policy).map_err(|e|format!("Post-drain initialization refused: {e:?}"))?;println!("Final history and reviewed worker state initialized. No jobs executed.");return Ok(())}
  let paths=WorkerPaths::under(root).map_err(|_|"Worker state unavailable")?;
- let generation=if generation_mode{Some(production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&policy,&a[..19]).map_err(|e|format!("Owner-pinned generation refused: {e:?}"))?)}else{None};
+ let generation=if generation_mode{Some((if resume_mode||watch_mode{production_controller::generation_from_launch_args_for_worker(&paths,&routes,&scope,&history,&policy,&a[..19])}else{production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&policy,&a[..19])}).map_err(|e|format!("Owner-pinned generation refused: {e:?}"))?)}else{None};
  if native_fs.is_some()&&generation.as_ref().is_some_and(|g|!g.is_chained()&&capability_policy.as_ref().is_none_or(|c|!g.capability_generation_authorized(c.digest()))){return Err("Native scope requires exact signed owner-committed generation".into())}
  // Explicit owner-local review for the selected generation. The guarded
  // queue is released while the owner reviews and reopened with the same
@@ -234,7 +234,8 @@ fn run()->Result<(),String>{
   // apparently live process that has not completed a native cycle.
   let heartbeat=last_timing.is_none_or(|v|v.elapsed()>=Duration::from_secs(60));
   let repeated_recovery_hold=receipt_only&&matches!(cycle_result,Ok(Cycle::UncertainHold)|Err(Error::Hold));
-  if heartbeat||changed||intake_granted||intake_failed||(!repeated_recovery_hold&&!matches!(cycle_result,Ok(Cycle::Idle))){
+  let profile_attention=cycle_timing.direct_admission==Some("profile_attention")&&matches!(cycle_result,Ok(Cycle::Deferred));
+  if heartbeat||changed||intake_granted||intake_failed||(!repeated_recovery_hold&&!profile_attention&&!matches!(cycle_result,Ok(Cycle::Idle))){
    let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(_)=>"error"};
    if let Some(log)=&mut timing_log{
     if let Ok(now)=unix_now(){if log.record(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing).is_err(){timing_log=None;}else{last_timing=Some(std::time::Instant::now());}}
@@ -246,6 +247,7 @@ fn run()->Result<(),String>{
     match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified result delivered. Completed: {delivered}.");}},
      Cycle::DirectReady=>{if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified direct result ready.");}},
      Cycle::UncertainHold=>{if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;ui.notice(Notice::Attention);},
+     Cycle::Deferred if profile_attention=>{if ui.active(){ui.notice(Notice::Attention)}else if changed||prior!=Some(c){println!("Execution profile needs owner review. Affected requests are held; status and receipt recovery remain available.");}},
      _ if prior!=Some(c)=>{if ui.active(){ui.notice(Notice::Waiting)}else{println!("Waiting for approved requests.");}},_=>()}
     prior=Some(c);
    }
