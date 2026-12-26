@@ -12,7 +12,7 @@ fn run()->Result<(),String>{
  let mut a:Vec<_>=env::args().skip(1).collect();
  let capability_inputs=if a.len()>=3&&a[a.len()-3]=="--capability-policy"{let n=a.len()-3;let args=(a[n+1].clone(),a[n+2].clone());a.truncate(n);Some(args)}else{None};
  let native_fs=if a.len()>=4&&a[a.len()-4]=="--native-fs"{
-  if !matches!(a.first().map(String::as_str),Some("resume"|"resume-generation")){return Err("Native filesystem explicitly requires existing non-generation resume and independently reviewed native policy".into())}
+  if !matches!(a.first().map(String::as_str),Some("resume"|"resume-generation"|"review-generation")){return Err("Native filesystem explicitly requires existing non-generation resume and independently reviewed native policy".into())}
   let n=a.len()-4;
   let issuer=eclipse_bridge_rust_experiment::production_native_fs::NativeFsIssuer::load(Path::new(&a[n+1]),&a[n+2],Path::new(&a[n+3])).map_err(|e|format!("Owner native filesystem policy refused: {e:?}"))?;
   a.truncate(n);Some(issuer)
@@ -23,7 +23,7 @@ fn run()->Result<(),String>{
  let generation_mode=matches!(a.first().map(String::as_str),Some("resume-generation"|"status-watch-generation"|"review-generation"));
  let resume_mode=matches!(a.first().map(String::as_str),Some("resume"|"resume-generation"));
  let watch_mode=matches!(a.first().map(String::as_str),Some("status-watch"|"status-watch-generation"));
- if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY [HTTPS_INGRESS_ROOT]]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH [STANDING_POLICY]\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.\ntransport-autostart-enable|transport-autostart-disable|transport-autostart-status INGRESS_ROOT ROUTES ROOT_POLICY\nresume-generation|status-watch-generation ROOT ROUTES CANDIDATE_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST DRAIN_MANIFEST_SHA PROFILE_PARENT - ACTIVE_INGRESS_ROOT GENERATION_MANIFEST GENERATION_MANIFEST_SHA OLD_POLICY OLD_REGISTRY CANDIDATE_REGISTRY OLD_INGRESS_ROOT\nreview-generation uses the same 19 arguments followed by one exact request file; owner-local registered-only review.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("init ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\ninit-after-review ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\nfixture ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT OLD_ROUTES CLEAN_ROUTES [PROFILE_ROOT]\nserve ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA [PROFILE_ROOT_PARENT]\nresume ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST MANIFEST_SHA PROFILE_ROOT_PARENT [STANDING_POLICY [HTTPS_INGRESS_ROOT]]\nstatus-watch ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH [STANDING_POLICY]\nResume requires a previously confirmed receipt and the intact legacy fence; standing policy is optional.\ntransport-autostart-enable|transport-autostart-disable|transport-autostart-status INGRESS_ROOT ROUTES ROOT_POLICY\nresume-generation|status-watch-generation ROOT ROUTES CANDIDATE_POLICY HISTORY_DB HISTORY_SHA EPOCH AUTH_ROOT DRAIN_MANIFEST DRAIN_MANIFEST_SHA PROFILE_PARENT - ACTIVE_INGRESS_ROOT GENERATION_MANIFEST GENERATION_MANIFEST_SHA OLD_POLICY OLD_REGISTRY CANDIDATE_REGISTRY OLD_INGRESS_ROOT\nreview-generation uses the same 19 arguments followed by one exact request file; owner-local registered-only review. For signed capability Docs enrollment use docs-enroll-chatgpt or docs-enroll-gemini instead, with the exact active --native-fs and --capability-policy arguments.");return Ok(())}
  let valid=match a.first().map(String::as_str){
   Some("init"|"init-after-review")=>a.len()==7,
   Some("status-watch")=>a.len()==7||a.len()==8,
@@ -37,7 +37,7 @@ fn run()->Result<(),String>{
 
  let root=Path::new(&a[1]);let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|_|"Private routes refused")?;
  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|_|"Working root policy refused")?;
- let capability_policy=if let Some((file,sha))=&capability_inputs{if native_fs.is_none()||a[0]!="resume-generation"{return Err("Capability policy requires existing signed generation and explicit native owner policy".into())}Some(eclipse_bridge_rust_experiment::owner_capabilities::CapabilityPolicy::load(Path::new(file),sha,&routes,&policy).map_err(|e|format!("Owner capability policy refused: {e:?}"))?)}else{None};
+ let capability_policy=if let Some((file,sha))=&capability_inputs{if native_fs.is_none()||!matches!(a[0].as_str(),"resume-generation"|"review-generation"){return Err("Capability policy requires existing signed generation and explicit native owner policy".into())}Some(eclipse_bridge_rust_experiment::owner_capabilities::CapabilityPolicy::load(Path::new(file),sha,&routes,&policy).map_err(|e|format!("Owner capability policy refused: {e:?}"))?)}else{None};
  let history=HistoryBinding::new(Path::new(&a[4]),&a[5]).map_err(|_|"Historical index unavailable")?;
  let scope=Scope::new(&a[6],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|_|"Scope refused")?;
  if a[0]=="init"{WorkerPaths::initialize(root,&routes,&scope,&history,&policy).map_err(|e|format!("Local initialization refused: {e:?}"))?;println!("Local worker state initialized. No jobs executed.");return Ok(())}
@@ -51,6 +51,17 @@ fn run()->Result<(),String>{
  if a[0]=="review-generation"{
   if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner local terminal required.".into())}
   let selected=generation.as_ref().ok_or("Generation unavailable")?;
+  if matches!(a[19].as_str(),"docs-enroll-chatgpt"|"docs-enroll-gemini"){
+   let p=if a[19]=="docs-enroll-chatgpt"{Protocol::Chatgpt}else{Protocol::Gemini};
+   let c=capability_policy.as_ref().ok_or("Exact active capability policy required")?;
+   let i=native_fs.as_ref().ok_or("Exact native issuer required")?;
+   let ingress=eclipse_bridge_rust_experiment::https_ingress::Ingress::open(Path::new(&a[12]),&routes,&policy).map_err(|_|"Active signed scope unavailable")?;
+   let mut auth=AuthProvider::open(Path::new(&a[7]),GoogleRefresh::default()).map_err(|_|"OAuth unavailable")?;
+   let token=auth.access_token().map_err(|_|"OAuth unavailable")?.to_owned();
+   let mut reader=ProductionReadSession::open_local(&routes,p,token).map_err(|_|"Owner request Docs route unavailable")?;
+   production_controller::owner_review_docs_enrollment(selected,&routes,&policy,&ingress,c,i,&mut reader).map_err(|e|format!("Docs enrollment not installed: {e:?}"))?;
+   return Ok(())
+  }
   let queue=selected.open_active_review().map_err(|e|format!("Review queue refused: {e:?}"))?;
   let candidate=queue.review_file(Path::new(&a[19])).map_err(|e|format!("Request refused: {e:?}"))?;drop(queue);
   let approval=eclipse_bridge_rust_experiment::production_review::confirm_local_tty(&candidate).map_err(|e|format!("Review cancelled: {e:?}"))?;
@@ -198,6 +209,14 @@ fn run()->Result<(),String>{
       // Exact observed fallback may publish an already verified direct receipt;
       // it does not issue a new grant or alter the global execution ledger.
       if let Some(selected)=generation.as_ref(){production_controller::note_docs_candidates_generation(&paths,&routes,&scope,&history,selected,inventories.receipt_candidates())}else{production_controller::note_docs_candidates(&paths,&routes,inventories.receipt_candidates())}.map_err(|_|"Docs fallback inventory unavailable")?;
+      // Explicit signed Docs enrollment is independent of HTTPS/V3
+      // client identity. Never feed unsigned text to the standing inventory.
+      if let (Some(g),Some(h),Some(c),Some(issuer),Some(parent))=(generation.as_ref(),ingress.as_ref(),capability_policy.as_ref(),native_fs.as_ref(),profile_parent){
+       match production_controller::admit_owner_enrolled_docs(g,&paths,&routes,&policy,h,c,issuer,reader,parent){
+        Ok(true)=>{intake_granted=true;if ui.active(){ui.notice(Notice::Authorized)}else{println!("Authorized one owner-enrolled Docs request.");}next_provider=(i+1)%2;seen[i]=None;break},
+        Ok(false)=>{},Err(e)=>{eprintln!("Explicit Docs capability intake refused: {e:?}");}
+       }
+      }
       let pending=inventories.into_standing_candidates();
       let Some(mut queue)=production_controller::open_review_for_worker(&paths,&routes,&policy,generation.as_ref()).map_err(|e|format!("Review generation refused: {e:?}"))? else{continue};
       let mut granted=false;for request in pending{
