@@ -101,6 +101,17 @@ fn parity_session_rule<'a>(owner:&'a ParityPolicy,p:&ParityPayload,historic:bool
   (r.profile_digest==p.profile_digest||(historic&&r.actions==["run_registered"]))&&
   session.is_none_or(|(_,pin)|r.client_public_key==pin)).ok_or(Error::Scope)
 }
+// Check immutable identity fields; issued/expiry may change on an exact refresh.
+fn validate_proposal_link(prior:&ParityPayload,current:&ParityPayload,stored_provider:&str,stored_fingerprint:&str,expected_fingerprint:&str,stored_expiry:u64)->R<()>{
+ if stored_provider!=current.provider||stored_fingerprint!=expected_fingerprint||
+  prior.provider!=current.provider||prior.request!=current.request||
+  prior.route_digest!=current.route_digest||prior.root_policy_digest!=current.root_policy_digest||
+  prior.transport_scope_digest!=current.transport_scope_digest||prior.registry_digest!=current.registry_digest||
+  prior.root_alias!=current.root_alias||prior.profile_digest!=current.profile_digest||prior.expires_at!=stored_expiry{
+  return Err(Error::Conflict)
+ }
+ Ok(())
+}
 fn parity_binding(p:&ParityPayload,r:&ExtendedRequest)->String{
  sha(format!("ECLIPSE_HTTPS_SCOPE_V2\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",p.provider,p.route_digest,p.root_policy_digest,p.transport_scope_digest,p.registry_digest.as_deref().unwrap_or("-"),p.profile_digest.as_deref().unwrap_or("-"),p.root_alias,r.id,r.fingerprint).as_bytes())
 }
@@ -723,13 +734,7 @@ impl Ingress{
    .optional().map_err(db)?.ok_or(Error::Scope)?;
   let original:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
   let prior=canonical_parity(&original.payload_json)?;
-  if provider!=current.provider||fingerprint!=validated.request.fingerprint||
-   prior.provider!=current.provider||prior.request!=current.request||
-   prior.route_digest!=current.route_digest||prior.root_policy_digest!=current.root_policy_digest||
-   prior.transport_scope_digest!=current.transport_scope_digest||prior.registry_digest!=current.registry_digest||
-   prior.root_alias!=current.root_alias||prior.profile_digest!=current.profile_digest||prior.expires_at!=expires{
-   return Err(Error::Conflict)
-  }
+  validate_proposal_link(&prior,&current,&provider,&fingerprint,&validated.request.fingerprint,expires)?;
   UnparsedPublicKey::new(&ED25519,decode::<32>(validated.client_pin())?)
    .verify(parity_signature_bytes(Operation::Submit,&original.payload_json).as_bytes(),&decode::<64>(&original.signature)?)
    .map_err(|_|Error::Authentication)?;
@@ -1718,6 +1723,17 @@ mod multi_client_transport_tests{
   assert!(UnparsedPublicKey::new(&ED25519,b.public_key().as_ref()).verify(signed.as_bytes(),&signature).is_err());
   let wrong=parity_signature_bytes(Operation::Status,&envelope.payload_json);
   assert!(UnparsedPublicKey::new(&ED25519,a.public_key().as_ref()).verify(wrong.as_bytes(),&signature).is_err());
+ }
+ #[test]fn proposal_link_rejects_wrong_provider_scope_fingerprint_and_expiry(){
+  let a=key();let b=key();let (setup,request,profile,registry)=fixture(&a,&b);
+  let e=sign_parity(&setup,&a,"chatgpt","first-root",Some(&profile),Some(&registry),&request,Operation::Submit).unwrap();
+  let p=canonical_parity(&e.payload_json).unwrap();
+  assert_eq!(validate_proposal_link(&p,&p,"chatgpt","fp","fp",p.expires_at),Ok(()));
+  assert_eq!(validate_proposal_link(&p,&p,"gemini","fp","fp",p.expires_at),Err(Error::Conflict));
+  assert_eq!(validate_proposal_link(&p,&p,"chatgpt","other","fp",p.expires_at),Err(Error::Conflict));
+  assert_eq!(validate_proposal_link(&p,&p,"chatgpt","fp","fp",p.expires_at+1),Err(Error::Conflict));
+  let mut altered=p.clone();altered.root_alias="other-root".into();
+  assert_eq!(validate_proposal_link(&p,&altered,"chatgpt","fp","fp",p.expires_at),Err(Error::Conflict));
  }
  #[test]fn multi_client_wrong_root_provider_and_operation(){
   let a=key();let b=key();let (setup,r,p,g)=fixture(&a,&b);
