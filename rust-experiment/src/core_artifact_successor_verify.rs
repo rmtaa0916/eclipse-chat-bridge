@@ -81,9 +81,6 @@ pub struct ReviewBody{
     pub sequence:u64,pub prior_artifact:ArtifactIdentity,pub candidate_artifact:ArtifactIdentity,
     pub authority:Authority,pub candidate_build_sha256:String,pub quiescence_witness_sha256:String,
     pub history_sha256:String,pub ledger_sha256:String,pub approved_at:u64,pub review_expires_at:u64,
-    // Absent on prior signed records; omit to preserve their exact bytes.
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    pub profile_rebind_review_sha256:Option<String>,
 }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,7 +199,6 @@ fn review_bound(head:&ChainHead,review:&SignedReview,observed:&Observed)->Result
     for d in [&p.original_activation_sha256,&p.original_approval_sha256,&p.generation_manifest_sha256,
         &p.previous_record_sha256,&p.successor_id,&p.candidate_build_sha256,&p.quiescence_witness_sha256,
         &p.history_sha256,&p.ledger_sha256]{hex::<32>(d)?;}
-    if let Some(d)=&p.profile_rebind_review_sha256{hex::<32>(d)?;}
     p.authority.validate()?;p.prior_artifact.validate()?;p.candidate_artifact.validate()?;
     verify_signature(&head.pinned_owner_key,REVIEW_DOMAIN,p,&review.signature)?;
     if head.used_ids.len()>=MAX_CHAIN{return Err(VerifyError::Capacity)}
@@ -310,7 +306,7 @@ mod tests{
         let p=ReviewBody{schema_version:1,original_activation_sha256:hash(&anchor),original_approval_sha256:hash(&approval_bytes),
             generation_manifest_sha256:hash(&manifest),previous_record_sha256:head.record_sha256().into(),successor_id:d(37),sequence:1,
             prior_artifact:old,candidate_artifact:candidate,authority:auth,candidate_build_sha256:d(33),
-            quiescence_witness_sha256:d(34),history_sha256:d(35),ledger_sha256:d(36),approved_at:now,review_expires_at:now+120,profile_rebind_review_sha256:None};
+            quiescence_witness_sha256:d(34),history_sha256:d(35),ledger_sha256:d(36),approved_at:now,review_expires_at:now+120};
         (key,head,p,observed,now)
     }
     fn signed_review(k:&Ed25519KeyPair,p:&ReviewBody)->Vec<u8>{
