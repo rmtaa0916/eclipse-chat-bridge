@@ -1,0 +1,44 @@
+name: Bridge direct release ARM64 build
+on:
+  push:
+    branches: [experiment/bridge-direct-instant-docs-package-20261226]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3ff1873cc96ea744d129e195831dc7d72fca9919
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Compile exact Linux ARM64 production candidate and record hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 3ff1873cc96ea744d129e195831dc7d72fca9919
+          test "$(uname -m)" = aarch64
+          cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin production_bridge_visual --bin core_artifact_install_preflight
+          mkdir -m700 package
+          for binary in production_bridge_visual core_artifact_install_preflight; do
+            install -m700 "rust-experiment/target/debug/$binary" "package/$binary"
+            strip --strip-debug "package/$binary"
+            readelf -h "package/$binary" | grep -q AArch64
+            test "$(stat -c %s "package/$binary")" -lt 67108864
+          done
+          printf '%s\n' 3ff1873cc96ea744d129e195831dc7d72fca9919 > package/SOURCE_COMMIT
+          { rustc -Vv; cargo -V; uname -m; sha256sum rust-experiment/Cargo.lock; for binary in production_bridge_visual core_artifact_install_preflight; do file "package/$binary"; readelf --version-info "package/$binary" | grep 'Name: GLIBC_' | sort -u; done; } > package/BUILD_INFO
+          (cd package && sha256sum production_bridge_visual core_artifact_install_preflight SOURCE_COMMIT BUILD_INFO > SHA256SUMS && cat SHA256SUMS && cat BUILD_INFO)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eclipse-direct-instant-docs-arm64
+          path: package
+          retention-days: 2
