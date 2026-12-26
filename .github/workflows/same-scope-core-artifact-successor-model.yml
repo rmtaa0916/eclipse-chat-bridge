@@ -7,13 +7,23 @@ permissions:
 jobs:
   model:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
       - name: Compile and test standalone decision model
         run: |
           rustc --edition=2021 --test rust-experiment/verification/same_scope_core_artifact_successor_model.rs -o /tmp/same_scope_model
           /tmp/same_scope_model
+      - name: Exact cryptographic successor verifier
+        working-directory: rust-experiment
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: cargo test --locked --lib core_artifact_successor_verify::tests:: -- --nocapture
