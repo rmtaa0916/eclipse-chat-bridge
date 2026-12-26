@@ -138,3 +138,5 @@ pub mod https_ingress_crypto;
 pub mod tunnel_discovery;
 #[cfg(target_os="linux")]
 pub mod legacy_carrier_status;
+#[cfg(target_os="linux")]
+pub mod recovery_shared_ingress;

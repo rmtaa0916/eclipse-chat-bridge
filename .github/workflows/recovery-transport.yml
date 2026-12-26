@@ -6,6 +6,7 @@ on:
       - 'rust-experiment/src/https_ingress_crypto.rs'
       - 'rust-experiment/src/tunnel_discovery.rs'
       - 'rust-experiment/src/legacy_carrier_status.rs'
+      - 'rust-experiment/src/recovery_shared_ingress.rs'
       - 'rust-experiment/src/lib.rs'
       - 'rust-experiment/Cargo.*'
       - 'bridge_queue.py'
@@ -41,3 +42,6 @@ jobs:
       - name: Verify exact local carrier status binding
         working-directory: rust-experiment
         run: cargo test --locked --lib legacy_carrier_status::tests
+      - name: Verify shared authenticated HTTPS and V3 wire handler
+        working-directory: rust-experiment
+        run: cargo test --locked --lib recovery_shared_ingress::tests
