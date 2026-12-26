@@ -1709,6 +1709,16 @@ mod multi_client_transport_tests{
   assert!(parity_session_rule(&owner,&payload,false,Some(("gemini",&bp))).is_err());
   assert!(parity_session_rule(&owner,&payload,false,Some(("chatgpt",&"0".repeat(64)))).is_err());
  }
+ #[test]fn multi_client_proposal_signature_rejects_other_client_and_changed_operation(){
+  let a=key();let b=key();let (setup,request,profile,registry)=fixture(&a,&b);
+  let envelope=sign_parity(&setup,&a,"chatgpt","first-root",Some(&profile),Some(&registry),&request,Operation::Submit).unwrap();
+  let signature=decode::<64>(&envelope.signature).unwrap();
+  let signed=parity_signature_bytes(Operation::Submit,&envelope.payload_json);
+  assert!(UnparsedPublicKey::new(&ED25519,a.public_key().as_ref()).verify(signed.as_bytes(),&signature).is_ok());
+  assert!(UnparsedPublicKey::new(&ED25519,b.public_key().as_ref()).verify(signed.as_bytes(),&signature).is_err());
+  let wrong=parity_signature_bytes(Operation::Status,&envelope.payload_json);
+  assert!(UnparsedPublicKey::new(&ED25519,a.public_key().as_ref()).verify(wrong.as_bytes(),&signature).is_err());
+ }
  #[test]fn multi_client_wrong_root_provider_and_operation(){
   let a=key();let b=key();let (setup,r,p,g)=fixture(&a,&b);
   assert!(sign_parity(&setup,&a,"chatgpt","second-root",Some(&p),Some(&g),&r,Operation::Submit).is_err());
