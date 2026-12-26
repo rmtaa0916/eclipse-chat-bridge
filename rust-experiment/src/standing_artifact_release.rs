@@ -3,7 +3,7 @@
 //! The pinned external release signer attests exact CI/repository provenance;
 //! the installer additionally hashes the actual artifact archive and executable.
 use super::{Authority,ArtifactIdentity,R,hash,hex,decode,authority_hash,authority_expiry,private,absent};
-use ring::signature::{UnparsedPublicKey,ED25519};
+use ring::signature::{UnparsedPublicKey,ED25519,Ed25519KeyPair,KeyPair};
 use serde::{Serialize,Deserialize};
 use serde_json::Value;
 use std::path::Path;
@@ -106,4 +106,28 @@ pub(super) fn verify_archived(stage:&Path,a:&Authority,activation:&str,manifest:
  if ph!=hash(&policy_raw){return Err("Archived standing policy digest differs".into())}
  verify_release(&r,&p,&ph,previous,seq,art,base.as_bytes(),approved,committed)?;
  Ok(Some(r.body.request_id))
+}
+
+/// Trusted release client signer. The caller first obtains genuine CI
+/// repository/run/workflow identity and source/artifact digests from its
+/// authenticated GitHub client; this function cannot attest a remote CI
+/// claim by itself. It measures the received actual binary/archive/receipt,
+/// checks the authentic owner-enrolled policy, and signs only the exact
+/// typed request. The client private key never leaves its local process.
+pub(super) fn sign_client_request(key:&Ed25519KeyPair,owner_pin:&str,policy_raw:&[u8],body_raw:&[u8],base:&[u8],binary_sha:&str,archive_sha:&str,now:u64)->R<Vec<u8>>{
+ let p=canonical::<SignedPolicy>(policy_raw)?;let t=&p.body;
+ if !digest(owner_pin)||t.server_public_key!=owner_pin||t.schema_version!=1||!digest(&t.activation_commit_sha256)||!digest(&t.generation_manifest_sha256)||!digest(&t.scope_digest)||!digest(&t.authority_sha256)||!digest(&t.enrolled_head_sha256)||
+    !digest(&t.release_client_public_key)||t.release_client_public_key==owner_pin||t.first_sequence==0||t.first_sequence>t.last_sequence||t.last_sequence>32||t.issued_at>now||now>=t.expires_at||!repo(&t.repository)||!source_ref(&t.source_ref)||!workflow(&t.workflow_path)||!digest(&t.workflow_sha256)||t.target!=TARGET{return Err("Client standing policy refuses scope/signer/time".into())}
+ verify(owner_pin,POLICY_DOMAIN,t,&p.signature)?;
+ let actual=key.public_key().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+ if actual!=t.release_client_public_key{return Err("Release signing client key is not enrolled".into())}
+ if body_raw.len()>8192{return Err("Release request body bound refused".into())}
+ let b:ReleaseBody=serde_json::from_slice(body_raw).map_err(|_|"Prepared release request body malformed")?;
+ if !digest(&b.previous_record_sha256)||b.artifact_archive_sha256!=archive_sha||b.binary_sha256!=binary_sha||b.build_receipt_sha256!=hash(base){return Err("Client actual artifact or predecessor differs".into())}
+ let art=ArtifactIdentity{launcher_sha256:hash(b"launcher derived only by owner-local signed transaction"),binary_sha256:binary_sha.into(),source_sha:b.source_sha.clone()};
+ let base_v:Value=serde_json::from_slice(base).map_err(|_|"Base build receipt malformed")?;base_receipt(&base_v,&art)?;
+ let signature=super::signed(key,RELEASE_DOMAIN,&b)?;
+ let request=SignedRelease{body:b,signature};
+ verify_release(&request,&p,&hash(policy_raw),&request.body.previous_record_sha256,request.body.sequence,&art,base,now,now)?;
+ serde_json::to_vec(&request).map_err(|_|"Signed release request encode refused".into())
 }
