@@ -1,0 +1,21 @@
+name: Profile drift worker availability
+on:
+  push:
+    branches: [experiment/profile-drift-worker-availability-20261226]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Critical strict-vs-deferred profile invariant
+        run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib worker_profile_hold_is_timestamp_only_and_never_returns_runner
+      - name: Compile production entry point
+        run: cargo check --locked --manifest-path rust-experiment/Cargo.toml --bin production_bridge_visual
