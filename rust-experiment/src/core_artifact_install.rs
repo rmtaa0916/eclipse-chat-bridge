@@ -281,14 +281,17 @@ fn verify_chain(args:&[String])->R<ChainState>{
   head=successor::verify_committed_successor(&head,&rv,&cv,&observed,now).map_err(|e|format!("Signed artifact successor {seq} refused: {e:?}"))?;
   verify_recoveries(stage,seq,&head,&prior,&observed,r.commit.body.committed_at,now)?;
   let sidecar=profile_rebind_path(stage,seq);
-  match &r.review.body.profile_rebind_review_sha256{
-   Some(expected)=>{
+  match build.get("profile_rebind_review_sha256"){
+   Some(value)=>{
+    let expected=value.as_str().filter(|d|hex(d,64)).ok_or("Profile rebind build receipt digest refused")?;
+    if build["original_build_receipt_sha256"].as_str().is_none_or(|d|!hex(d,64))||
+       serde_json::to_vec(&build).map_err(|_|"Augmented build receipt encoding refused")?!=br{return Err("Noncanonical profile rebind build evidence".into())}
     let raw=private(&sidecar,2*1024*1024)?;
     let verified=profile_rebind::verify_committed_review(&raw,&profile_anchor,expected,r.review.body.approved_at,r.commit.body.committed_at)
       .map_err(|e|format!("Signed profile rebind successor {seq} refused: {e:?}"))?;
     latest_rebind=Some(verified);
    },
-   None=>{if !absent(&sidecar){return Err("Unbound profile rebind sidecar refused".into())}},
+   None=>{if build.get("original_build_receipt_sha256").is_some()||!absent(&sidecar){return Err("Unbound profile rebind sidecar refused".into())}},
   }
   if active_raw==raw{selected=Some((seq,art));selected_rebind=latest_rebind.clone();}
   head_raw=raw;
@@ -387,8 +390,30 @@ pub fn run_cli()->R<()>{
  }else if prior_artifact.binary_sha256==candidate_artifact.binary_sha256||prior_artifact.source_sha==candidate_artifact.source_sha||state.head.sequence()>=MAX_CHAIN{return Err("Distinct next artifact and remaining chain capacity required".into())}
  let anchor=state.head;
  let sequence=if recover{anchor.sequence()}else{anchor.sequence().checked_add(1).ok_or("Chain capacity refused")?};
- let (build_v,build_raw)=raw_json(build,8192)?;
+ let (build_v,build_input_raw)=raw_json(build,8192)?;
  if build_v["schema_version"]!=1||build_v["source_sha"]!=a[3]||build_v["binary_sha256"]!=a[2]||build_v["compiled"]!=true{return Err("Candidate build receipt binding refused".into())}
+ if !recover&&(build_v.get("profile_rebind_review_sha256").is_some()||build_v.get("original_build_receipt_sha256").is_some()){return Err("Candidate build receipt already contains reserved profile rebind evidence".into())}
+ let approved_at=unix_now().map_err(|_|"Clock unavailable")?;
+ // Prepare the exact rebind BEFORE hashing the archived build receipt; the
+ // existing artifact review signs that byte hash. Its schema is unchanged,
+ // so the previous binary can verify a committed-but-not-switched record.
+ let prepared_rebind=if rebind_profile{
+  let anchor=rebind_anchor(&args,&hash(&commit_raw),&authority);
+  let chatgpt_doc=routes.doc_for(Protocol::Chatgpt);let gemini_doc=routes.doc_for(Protocol::Gemini);
+  let chatgpt_digest=profile_rebind::logical_digest(&anchor.profile_parent.join("rust-runtime-chatgpt"),chatgpt_doc).map_err(|e|format!("ChatGPT logical profile refused: {e:?}"))?;
+  let gemini_digest=profile_rebind::logical_digest(&anchor.profile_parent.join("rust-runtime-gemini"),gemini_doc).map_err(|e|format!("Gemini logical profile refused: {e:?}"))?;
+  let review=profile_rebind::prepare_review(&anchor,chatgpt_doc,&chatgpt_digest,gemini_doc,&gemini_digest,approved_at)
+    .map_err(|e|format!("Exact timestamp rebind candidate refused: {e:?}"))?;
+  Some((anchor,chatgpt_digest,gemini_digest,review))
+ }else{None};
+ let build_raw=if let Some((_,_,_,r))=&prepared_rebind{
+  let mut augmented=build_v.clone();
+  let o=augmented.as_object_mut().ok_or("Candidate build receipt object required")?;
+  o.insert("profile_rebind_review_sha256".into(),json!(profile_rebind::review_digest(r).map_err(|e|format!("Profile review digest refused: {e:?}"))?));
+  o.insert("original_build_receipt_sha256".into(),json!(hash(&build_input_raw)));
+  serde_json::to_vec(&augmented).map_err(|_|"Augmented build receipt encoding refused")?
+ }else{build_input_raw.clone()};
+ if build_raw.len()>8192{return Err("Augmented build receipt bound refused".into())}
  let ledger_sha256=selected.direct_core_install_inventory(&paths,&scope,&history,&ingress).map_err(|e|format!("Globally drained inventory refused: {e:?}"))?;
  guard.assert_production_intact().map_err(|_|"Core production lock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;
  if native_active(&review,&commit,stage)?!=authority.native_v3_state_sha256||pinned(&active,32768,true)?.1!=old_raw||pinned(new,512*1024*1024,false)?.0!=a[2]||selected.direct_core_install_inventory(&paths,&scope,&history,&ingress).map_err(|e|format!("Core drain recheck refused: {e:?}"))?!=ledger_sha256{return Err("Exact preflight evidence changed".into())}
@@ -440,22 +465,10 @@ pub fn run_cli()->R<()>{
  // build receipt, launcher and executable remain immutable.
  let mut id=[0u8;32];SystemRandom::new().fill(&mut id).map_err(|_|"Successor entropy unavailable")?;
  let successor_id=id.iter().map(|b|format!("{b:02x}")).collect::<String>();
- let approved_at=unix_now().map_err(|_|"Clock unavailable")?;
+ let approved_at=if prepared_rebind.is_some(){approved_at}else{unix_now().map_err(|_|"Clock unavailable")?};
  let expires=approved_at.checked_add(300).ok_or("Clock overflow")?.min(expiry);
  if expires<=approved_at{return Err("Authority expired".into())}
- // The exact physical rebind is a separate owner choice. Derive both
- // logical digests only from the already verified immutable profile parent.
- let prepared_rebind=if rebind_profile{
-  let anchor=rebind_anchor(&args,&hash(&commit_raw),auth);
-  let chatgpt_doc=routes.doc_for(Protocol::Chatgpt);let gemini_doc=routes.doc_for(Protocol::Gemini);
-  let chatgpt_digest=profile_rebind::logical_digest(&anchor.profile_parent.join("rust-runtime-chatgpt"),chatgpt_doc).map_err(|e|format!("ChatGPT logical profile refused: {e:?}"))?;
-  let gemini_digest=profile_rebind::logical_digest(&anchor.profile_parent.join("rust-runtime-gemini"),gemini_doc).map_err(|e|format!("Gemini logical profile refused: {e:?}"))?;
-  let review=profile_rebind::prepare_review(&anchor,chatgpt_doc,&chatgpt_digest,gemini_doc,&gemini_digest,approved_at)
-    .map_err(|e|format!("Exact timestamp rebind candidate refused: {e:?}"))?;
-  Some((anchor,chatgpt_digest,gemini_digest,review))
- }else{None};
- let profile_rebind_review_sha256=prepared_rebind.as_ref().map(|(_,_,_,r)|profile_rebind::review_digest(r)).transpose().map_err(|e|format!("Profile review digest refused: {e:?}"))?;
- let body=successor::ReviewBody{schema_version:1,original_activation_sha256:hash(&commit_raw),original_approval_sha256:hash(&approval_raw),generation_manifest_sha256:mh.clone(),previous_record_sha256:anchor.record_sha256().into(),successor_id:successor_id.clone(),sequence,prior_artifact:observed.prior_artifact.clone(),candidate_artifact:observed.candidate_artifact.clone(),authority:auth.clone(),candidate_build_sha256:observed.candidate_build_sha256.clone(),quiescence_witness_sha256:observed.quiescence_witness_sha256.clone(),history_sha256:observed.history_sha256.clone(),ledger_sha256:observed.ledger_sha256.clone(),approved_at,review_expires_at:expires,profile_rebind_review_sha256};
+ let body=successor::ReviewBody{schema_version:1,original_activation_sha256:hash(&commit_raw),original_approval_sha256:hash(&approval_raw),generation_manifest_sha256:mh.clone(),previous_record_sha256:anchor.record_sha256().into(),successor_id:successor_id.clone(),sequence,prior_artifact:observed.prior_artifact.clone(),candidate_artifact:observed.candidate_artifact.clone(),authority:auth.clone(),candidate_build_sha256:observed.candidate_build_sha256.clone(),quiescence_witness_sha256:observed.quiescence_witness_sha256.clone(),history_sha256:observed.history_sha256.clone(),ledger_sha256:observed.ledger_sha256.clone(),approved_at,review_expires_at:expires};
  let body_hash=hash(&serde_json::to_vec(&body).map_err(|_|"Owner review body encode refused")?);
  println!("Install only the exact new core executable and launcher B assignment. Existing scope, expiry, V3 config/marker/run, profile definitions, queue, history and receipts are retained. No new grants, no execution. Original launcher and artifact retained.");
  if let Some((_,_,_,r))=&prepared_rebind{
@@ -466,7 +479,7 @@ pub fn run_cli()->R<()>{
  let build_dst=build_path(stage,sequence);let tmp=pending_launcher(&active,sequence);
  let recheck=||->R<()>{
   guard.assert_production_intact().map_err(|_|"Core production lock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;cut.check()?;work.check()?;
-  if unix_now().map_err(|_|"Clock unavailable")?>=expires||native_active(&review,&commit,stage)?!=auth.native_v3_state_sha256||pinned(&active,32768,true)?.1!=old_raw||pinned(&original,32768,true)?.1!=original_raw||pinned(&old_binary,512*1024*1024,false)?.0!=observed.prior_artifact.binary_sha256||pinned(new,512*1024*1024,false)?.0!=a[2]||private(build,8192)?!=build_raw{return Err("Artifact or native witness changed after owner review".into())}
+  if unix_now().map_err(|_|"Clock unavailable")?>=expires||native_active(&review,&commit,stage)?!=auth.native_v3_state_sha256||pinned(&active,32768,true)?.1!=old_raw||pinned(&original,32768,true)?.1!=original_raw||pinned(&old_binary,512*1024*1024,false)?.0!=observed.prior_artifact.binary_sha256||pinned(new,512*1024*1024,false)?.0!=a[2]||private(build,8192)?!=build_input_raw{return Err("Artifact or native witness changed after owner review".into())}
   if private(&stage.join("activation-commit.json"),8192)?!=commit_raw||private(&stage.join("activation-review.approved.json"),8192)?!=approval_raw||private(&stage.join("activation-review.unapproved.json"),65536)?!=review_raw||private(&manifest,128*1024)?!=mraw||private(&setup_path,128*1024)?!=setup_raw||!absent(&marker){return Err("Original signed authority changed after owner review".into())}
   if let Some((anchor,chatgpt_digest,gemini_digest,r))=&prepared_rebind{
    let measured=profile_rebind::prepare_review(anchor,routes.doc_for(Protocol::Chatgpt),chatgpt_digest,routes.doc_for(Protocol::Gemini),gemini_digest,approved_at)
