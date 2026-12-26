@@ -123,7 +123,7 @@ fn run()->Result<(),String>{
  let notifier=NativeConfig::reviewed(Some(Path::new(TOAST_PATH)),Some(Path::new(NOTIFICATION_PATH))).and_then(activate_execution_notifications).ok();
  println!("Eclipse Bridge • Rust\nRunning • background jobs only\nWaiting for locally approved requests.");
  let mut delivered=0u64;let mut prior=None;let mut dashboard=None;let mut failures=0u8;
- let mut history_busy_failures=0u8;
+ let mut preflight_busy_failures=0u8;
  let mut standing=standing_config;
  let mut seen:[Option<String>;2]=[None,None];let mut next_provider=0usize;
  let origin=std::time::Instant::now();let mut cadence=WorkerPoll::new();
@@ -163,7 +163,7 @@ fn run()->Result<(),String>{
   // Native cycle performs the existing recovery, exact approval and permit
   // gates. A newly accepted proposal should not wait behind two remote
   // Docs provider requests whose combined bounded timeouts may exceed 60s.
-  if history_busy_failures==0&&failures==0&&!receipt_only&&!prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
+  if preflight_busy_failures==0&&failures==0&&!receipt_only&&!prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
    cadence.started(origin.elapsed());let intake_started=std::time::Instant::now();
    {
     if standing.is_some()&&a.get(11).and_then(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).ok()).is_none(){
@@ -251,14 +251,14 @@ fn run()->Result<(),String>{
   let profile_attention=cycle_timing.direct_admission==Some("profile_attention")&&matches!(cycle_result,Ok(Cycle::Deferred));
   let repeated_remote_retry=failures!=0&&matches!(cycle_result,Err(Error::Remote));
   if heartbeat||changed||intake_granted||intake_failed||!docs_intake.is_empty()||(!repeated_recovery_hold&&!profile_attention&&!repeated_remote_retry&&!matches!(cycle_result,Ok(Cycle::Idle))){
-   let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(Error::HistoryBusy)=>"deferred",Err(Error::Remote)=>"remote_retry",Err(_)=>"error"};
+   let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(Error::HistoryBusy|Error::StorageBusy)=>"deferred",Err(Error::Remote)=>"remote_retry",Err(_)=>"error"};
    if let Some(log)=&mut timing_log{
     if let Ok(now)=unix_now(){if log.record_with_docs(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing,&docs_intake).is_err(){timing_log=None;}else{last_timing=Some(std::time::Instant::now());}}
    }
   }
   match cycle_result{
    Ok(c)=>{
-    failures=0;history_busy_failures=0;
+    failures=0;preflight_busy_failures=0;
     match c{Cycle::Delivered|Cycle::Recovered=>{delivered+=1;if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified result delivered. Completed: {delivered}.");}},
      Cycle::DirectReady=>{if ui.active(){ui.notice(Notice::Confirmed)}else{println!("Verified direct result ready.");}},
      Cycle::UncertainHold=>{if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;ui.notice(Notice::Attention);},
@@ -266,26 +266,26 @@ fn run()->Result<(),String>{
      _ if prior!=Some(c)=>{if ui.active(){ui.notice(Notice::Waiting)}else{println!("Waiting for approved requests.");}},_=>()}
     prior=Some(c);
    }
-   Err(Error::HistoryBusy)=>{
+   Err(Error::HistoryBusy|Error::StorageBusy)=>{
     // SQLite BUSY/LOCKED only, before any execution dispatch. No new Docs
     // intake until a complete cycle succeeds. Retry the exact checks rather
     // than weakening authority, changing history or replaying a request.
-    history_busy_failures=history_busy_failures.saturating_add(1);failures=0;
+    preflight_busy_failures=preflight_busy_failures.saturating_add(1);failures=0;
     ui.notice(Notice::Attention);
    },
-   Err(Error::Hold)=>{history_busy_failures=0;if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;failures=0;ui.notice(Notice::Attention);},
-   Err(Error::Remote)=>{history_busy_failures=0;ui.notice(Notice::Attention);failures=failures.saturating_add(1);if failures==1&&!ui.active(){println!("Connection needs attention. Retrying with backoff; existing receipt and execution guards remain active.");}},
+   Err(Error::Hold)=>{preflight_busy_failures=0;if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;failures=0;ui.notice(Notice::Attention);},
+   Err(Error::Remote)=>{preflight_busy_failures=0;ui.notice(Notice::Attention);failures=failures.saturating_add(1);if failures==1&&!ui.active(){println!("Connection needs attention. Retrying with backoff; existing receipt and execution guards remain active.");}},
    Err(e)=>return Err(format!("Bridge stopped safely: {e:?}. Legacy hold retained.")),
   }
-  if failures==0&&history_busy_failures==0 {
+  if failures==0&&preflight_busy_failures==0 {
     if let Ok(current)=if let Some(selected)=generation.as_ref(){production_controller::dashboard_snapshot_generation(&paths,&routes,&scope,&history,selected)}else{production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy)}{
       if dashboard.as_ref()!=Some(&current){if ui.active(){ui.snapshot(current)}else{print!("{}",eclipse_bridge_rust_experiment::terminal_dashboard::render_production_stdout(&current));}dashboard=Some(current);}
     }
   }
   let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some()||ingress.is_some(),confirmed,failures,cycle_started.elapsed());
-  let wait=if history_busy_failures!=0{Duration::from_secs((2u64<<history_busy_failures.saturating_sub(1).min(4)).min(30))}else if receipt_only{wait.min(Duration::from_secs(5))}else{wait};
+  let wait=if preflight_busy_failures!=0{Duration::from_secs((2u64<<preflight_busy_failures.saturating_sub(1).min(4)).min(30))}else if receipt_only{wait.min(Duration::from_secs(5))}else{wait};
   let deadline=std::time::Instant::now()+wait;
-  while !STOP.load(Ordering::Acquire){if history_busy_failures==0&&failures==0&&ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
+  while !STOP.load(Ordering::Acquire){if preflight_busy_failures==0&&failures==0&&ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
  }
  drop(transport);
