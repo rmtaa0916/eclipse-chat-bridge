@@ -6,15 +6,17 @@ use crate::https_ingress_crypto::{ClientHello,ServerSessions,EncryptedMessage,Se
 use serde::Deserialize;
 use std::path::PathBuf;
 
-pub struct IngressService{ingress:Ingress,routes:LocalReviewRoutes,policy:RootPolicy,paths:WorkerPaths,scope:Scope,history:HistoryBinding,registry_path:PathBuf,key:Ed25519KeyPair,sessions:ServerSessions,generation:Option<production_controller::GenerationReviewSelection>}
+pub struct IngressService{ingress:Ingress,routes:LocalReviewRoutes,policy:RootPolicy,paths:WorkerPaths,scope:Scope,history:HistoryBinding,registry_path:PathBuf,key:Ed25519KeyPair,sessions:ServerSessions,generation:Option<production_controller::GenerationReviewSelection>,maintenance:Option<(Vec<String>,u32)>}
 impl IngressService{
  pub fn new(ingress:Ingress,routes:LocalReviewRoutes,policy:RootPolicy,paths:WorkerPaths,scope:Scope,history:HistoryBinding,registry_path:PathBuf)->Result<Self,String>{
   // Registry is required per registered request, not to start an ingress
   // serving independently enrolled manual/standing read/list/run scopes.
   let key=ingress.server_key().map_err(|_|"Server identity refused")?;
-  Ok(Self{ingress,routes,policy,paths,scope,history,registry_path,key,sessions:ServerSessions::new(),generation:None})
+  Ok(Self{ingress,routes,policy,paths,scope,history,registry_path,key,sessions:ServerSessions::new(),generation:None,maintenance:None})
  }
  pub fn with_generation(mut self,generation:production_controller::GenerationReviewSelection)->Result<Self,String>{self.paths=generation.active_status_paths(&self.paths).map_err(|_|"Active status snapshot refused")?;self.generation=Some(generation);Ok(self)}
+ pub fn with_maintenance(mut self,args:Vec<String>,core_pid:u32)->Result<Self,String>{if args.len()!=19||core_pid<=1||self.generation.is_none(){return Err("Exact generation maintenance context required".into())}self.maintenance=Some((args,core_pid));Ok(self)}
+ fn maintenance_blocks(&self)->bool{self.maintenance.as_ref().is_some_and(|(args,pid)|crate::core_artifact_install::maintenance::blocks_submissions(args,*pid).unwrap_or(true))}
  pub fn public_key(&self)->String{https_ingress::public_key(&self.key)}
  pub fn handle(&mut self,method:&str,path:&str,body:&[u8])->(u16,serde_json::Value){
   #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Challenge{nonce:String}
@@ -53,6 +55,7 @@ impl IngressService{
    if historical_profile&&(op!=Operation::Status||delivery.is_some()){return denied(403,"authorization_refused")}
    let mut forced=None;
    if op==Operation::Submit{
+    if self.maintenance_blocks(){forced=Some((503,state_value("busy")));}
     if let Some(generation)=self.generation.as_ref(){
      match generation.is_retired_id(&v.request().id){
       Ok(false)=>(),Ok(true)=>forced=Some((409,state_value("review_required"))),
@@ -86,6 +89,7 @@ impl IngressService{
   let op=match(method,path){("POST","/v1/submit")=>Operation::Submit,("POST","/v1/status")=>Operation::Status,_=>return denied(404,"not_found")};
   let envelope:Envelope=match serde_json::from_slice(body){Ok(v)=>v,Err(_)=>return denied(400,"invalid_request")};
   let registry=match RegisteredRegistry::load(&self.registry_path,&self.routes,&self.policy){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
+  if op==Operation::Submit&&self.maintenance_blocks(){return denied(503,"busy")}
   let validated=match op{Operation::Submit=>self.ingress.submit(&registry,&envelope),Operation::Status=>self.ingress.authenticate(&registry,op,&envelope)};
   let v=match validated{
    Ok(v)=>v,Err(https_ingress::Error::Conflict)=>return denied(409,"request_conflict"),
