@@ -943,7 +943,7 @@ mod tests{
                 assert!(matches!(select_pending_review(&r,&d,&[id.to_owned()]),Err(ObservationError::Unsupported)));
             }
             let mut invalid=row;
-            invalid["capability_json"]=json!({"schema_version":1,"id":"different-id","provider":provider}.to_string());
+            invalid["capability_json"]=Value::String(json!({"schema_version":1,"id":"different-id","provider":provider}).to_string());
             let d3=fake(&r,format!("{}{}",base(&r),req(p,invalid)),"r-cap3");
             assert_eq!(inspect(&r,&d3).unwrap().requests[0].support,Support::UnsupportedSchema);
         }
