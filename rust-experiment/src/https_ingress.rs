@@ -331,6 +331,59 @@ impl Ingress{
   Ok(serde_json::json!({"scope":owner,"transport_scope_digest":scope,"server_public_key":public_key(&self.server_key()?)}))
  }
 
+ /// The independent Docs enrollment is rooted in the same verified active
+ /// scope but does not install or share any HTTPS/V3 client signing key.
+ pub(crate) fn docs_capability_context(&self,p:Protocol,capabilities:&crate::owner_capabilities::CapabilityPolicy)->R<(String,u64,String,Vec<crate::docs_owner_enrollment::Binding>)>{
+  let (owner,digest)=self.parity_owner()?;
+  let cap=owner.registered_only.as_ref().and_then(|r|r.capability_scope.as_ref()).ok_or(Error::Scope)?;
+  if cap.policy_digest!=capabilities.digest(){return Err(Error::Scope)}
+  let name=if p==Protocol::Chatgpt{"chatgpt"}else{"gemini"};
+  let mut bindings=cap.bindings.iter().filter(|b|b.provider==name).map(|b|crate::docs_owner_enrollment::Binding{root_alias:b.root_alias.clone(),capability_id:b.capability_id.clone()}).collect::<Vec<_>>();
+  bindings.sort_by(|a,b|(&a.root_alias,&a.capability_id).cmp(&(&b.root_alias,&b.capability_id)));
+  if bindings.is_empty(){return Err(Error::Scope)}
+  Ok((digest,owner.expires_at.min(capabilities.expires_at()),public_key(&self.server_key()?),bindings))
+ }
+ fn docs_enrollment_path(&self,p:Protocol)->PathBuf{self.root.join(if p==Protocol::Chatgpt{"docs-owner-enrollment-chatgpt.json"}else{"docs-owner-enrollment-gemini.json"})}
+ pub(crate) fn read_docs_enrollment(&self,p:Protocol)->R<Option<Vec<u8>>>{
+  private_dir(&self.root)?;
+  let path=self.docs_enrollment_path(p);
+  let revoked=path.with_extension("revoked");
+  match fs::symlink_metadata(revoked){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},_=>return Ok(None)}
+  match fs::symlink_metadata(&path){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(_)=>return Err(Error::Storage),Ok(_)=>{}}
+  private_file(&path)?;
+  crate::runtime_profile::read_owner_recipe(&path).map(Some).map_err(|_|Error::Scope)
+ }
+ /// Exact owner-local one-time additive transport enrollment. Every listed
+ /// capability remains independently bound to the current generation policy.
+ /// Any later scope/expiry change invalidates this sidecar. To revoke, stop
+ /// accepting it using the private .revoked marker; no prior grant is replayed.
+ pub(crate) fn install_docs_enrollment(&self,p:Protocol,capabilities:&crate::owner_capabilities::CapabilityPolicy,acl:&crate::docs_owner_enrollment::AclWitness,refresh:impl FnOnce()->R<crate::docs_owner_enrollment::AclWitness>)->R<()>{
+  use crate::docs_owner_enrollment::{self as enrollment,EnrollmentBody};
+  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err(Error::Scope)}
+  private_dir(&self.root)?;
+  let path=self.docs_enrollment_path(p);
+  for candidate in [&path,&path.with_extension("revoked")]{match fs::symlink_metadata(candidate){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},_=>return Err(Error::Conflict)}}
+  let (scope,expiry,pin,bindings)=self.docs_capability_context(p,capabilities)?;
+  let n=now()?;if expiry<=n||acl.doc()!=self.routes.doc_for(p){return Err(Error::Scope)}
+  let b=EnrollmentBody{schema_version:1,provider:if p==Protocol::Chatgpt{"chatgpt".into()}else{"gemini".into()},doc_id:self.routes.doc_for(p).into(),owner_permission_id:acl.owner().into(),acl_digest:acl.digest().into(),route_digest:self.routes.route_digest().into(),root_policy_digest:self.policy.digest().into(),capability_policy_digest:capabilities.digest().into(),active_scope_digest:scope.clone(),issued_at:n,expires_at:expiry.min(n+604800),bindings:bindings.clone()};
+  let exact=sha(&b.signed_bytes().map_err(|_|Error::Malformed)?);
+  println!("Authorize this private owner-only Docs request channel to submit the listed capabilities, not new commands or roots. All clients able to write as the owner can submit these bounded requests.\n{}",serde_json::to_string_pretty(&b).map_err(|_|Error::Malformed)?);
+  println!("Type ENROLL DOCS {exact} to install this additive enrollment; Enter cancels.");
+  print!("> ");io::stdout().flush().map_err(|_|Error::Storage)?;
+  let mut line=String::new();io::stdin().lock().take(256).read_line(&mut line).map_err(|_|Error::Storage)?;
+  if line.trim_end_matches(['\r','\n'])!=format!("ENROLL DOCS {exact}"){return Err(Error::Scope)}
+  let post=refresh()?;let t=now()?;
+  if t>=b.expires_at||t.saturating_sub(n)>120{return Err(Error::Expired)}
+  // The same owner-only ACL identity is required after confirmation. The
+  // actual request observation later enforces stable Drive version.
+  if post.doc()!=b.doc_id||post.owner()!=b.owner_permission_id||post.digest()!=b.acl_digest{return Err(Error::Scope)}
+  let current=self.docs_capability_context(p,capabilities)?;
+  if current!=(scope,expiry,pin.clone(),bindings.clone()){return Err(Error::Conflict)}
+  let raw=b.sign(&self.server_key()?).map_err(|_|Error::Authentication)?;
+  enrollment::verify(&raw,p,&self.routes,&self.policy,capabilities,&b.active_scope_digest,expiry,&pin,&bindings,&post,t).map_err(|_|Error::Scope)?;
+  write_private(&path,&raw)?;File::open(&self.root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;
+  println!("Exact owner-signed Docs enrollment installed. No job executed.");Ok(())
+ }
  /// Owner-local preview-only successor of the signed registered scope.
  /// Dedicated native recipes bind exact typed action and native owner policy
  /// via their distinct recipe digest. Existing registered rules unchanged.
