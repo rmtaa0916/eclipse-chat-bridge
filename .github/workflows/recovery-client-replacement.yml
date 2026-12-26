@@ -42,3 +42,55 @@ jobs:
       - name: Build exact owner-local generation coordinator and stager
         working-directory: exact-core/rust-experiment
         run: cargo build --locked --bin stage_owner_client_pin_replacement --bin production_registered_release_check --bin production_bridge_visual
+  arm64-artifacts:
+    needs: core
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: recovery
+      - uses: actions/checkout@v4
+        with:
+          ref: 771f0fbd931d3293759d7d47f6a2cee1d9392074
+          persist-credentials: false
+          path: exact-core
+      - uses: actions/checkout@v4
+        with:
+          ref: dc3b80d807588aed57e67353aa39f4ed84ad3661
+          persist-credentials: false
+          path: exact-client
+      - name: Prepare exact authenticated public sources
+        run: |
+          test "$(git -C exact-core rev-parse HEAD)" = 771f0fbd931d3293759d7d47f6a2cee1d9392074
+          test "$(git -C exact-client rev-parse HEAD)" = dc3b80d807588aed57e67353aa39f4ed84ad3661
+          git -C exact-core apply --check ../recovery/recovery-patches/owner-client-replacement.patch
+          git -C exact-core apply ../recovery/recovery-patches/owner-client-replacement.patch
+          cp recovery/rust-experiment/src/owner_client_rotation{,_shape}.rs exact-core/rust-experiment/src/
+      - name: Build only the actual release and encrypted carrier tools
+        run: |
+          test "$(uname -m)" = aarch64
+          cargo build --release --locked --manifest-path exact-core/rust-experiment/Cargo.toml --bin production_bridge_visual --bin production_registered_release_check --bin stage_owner_client_pin_replacement
+          cargo build --release --locked --manifest-path exact-client/rust-experiment/Cargo.toml --bin encrypted_carrier_client
+      - name: Verify architecture and package immutable candidate
+        run: |
+          mkdir arm64-artifacts
+          for b in production_bridge_visual production_registered_release_check stage_owner_client_pin_replacement; do
+            install -m755 "exact-core/rust-experiment/target/release/$b" "arm64-artifacts/$b"
+          done
+          install -m755 exact-client/rust-experiment/target/release/encrypted_carrier_client arm64-artifacts/encrypted_carrier_client
+          for b in arm64-artifacts/*; do readelf -h "$b" | grep -q 'AArch64'; done
+          printf '%s\n' "$GITHUB_SHA" > arm64-artifacts/RECOVERY_SOURCE_COMMIT
+          printf '%s\n' 771f0fbd931d3293759d7d47f6a2cee1d9392074 > arm64-artifacts/CORE_BASE_COMMIT
+          printf '%s\n' dc3b80d807588aed57e67353aa39f4ed84ad3661 > arm64-artifacts/CARRIER_SOURCE_COMMIT
+          (cd arm64-artifacts && sha256sum production_bridge_visual production_registered_release_check stage_owner_client_pin_replacement encrypted_carrier_client > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recovery-client-replacement-arm64
+          path: arm64-artifacts
+          retention-days: 7
