@@ -103,6 +103,22 @@ pub fn open_review_for_worker(paths:&WorkerPaths,routes:&LocalReviewRoutes,polic
  }
  open_cycle_queue(paths,routes,policy)
 }
+/// Owner-authenticated Docs enrollment uses the exact already activated
+/// generation, capability policy and native issuer. No separate execution gate.
+fn verify_docs_enrollment_generation(g:&GenerationReviewSelection,routes:&LocalReviewRoutes,roots:&RootPolicy,ingress:&crate::https_ingress::Ingress,c:&crate::owner_capabilities::CapabilityPolicy,i:&crate::production_native_fs::NativeFsIssuer)->Result<()>{
+ if g.routes.route_digest()!=routes.route_digest()||g.new_policy.digest()!=roots.digest()||!g.capability_generation_authorized(c.digest())||ingress.capability_policy_digest().map_err(|_|Error::Scope)?.as_deref()!=Some(c.digest())||c.verify_native_transport(i,routes,roots).is_err(){return Err(Error::Scope)}Ok(())
+}
+pub fn owner_review_docs_enrollment(g:&GenerationReviewSelection,routes:&LocalReviewRoutes,roots:&RootPolicy,ingress:&crate::https_ingress::Ingress,c:&crate::owner_capabilities::CapabilityPolicy,i:&crate::production_native_fs::NativeFsIssuer,reader:&mut ProductionReadSession)->Result<()>{
+ verify_docs_enrollment_generation(g,routes,roots,ingress,c,i)?;
+ reader.review_docs_enrollment(ingress,c).map_err(|_|Error::Approval)
+}
+pub fn admit_owner_enrolled_docs(g:&GenerationReviewSelection,paths:&WorkerPaths,routes:&LocalReviewRoutes,roots:&RootPolicy,ingress:&crate::https_ingress::Ingress,c:&crate::owner_capabilities::CapabilityPolicy,i:&crate::production_native_fs::NativeFsIssuer,reader:&mut ProductionReadSession,profile_parent:&Path)->Result<bool>{
+ verify_docs_enrollment_generation(g,routes,roots,ingress,c,i)?;
+ if ingress.read_docs_enrollment(reader.provider()).map_err(|_|Error::Scope)?.is_none(){return Ok(false)}
+ let Some(mut q)=open_review_for_worker(paths,routes,roots,Some(g))?else{return Ok(false)};
+ q.install_generation_capabilities(c);
+ reader.admit_enrolled_capability(ingress,routes,roots,c,&mut q,profile_parent).map_err(|_|Error::Approval)
+}
 fn open_cycle_queue(paths:&WorkerPaths,routes:&LocalReviewRoutes,policy:&RootPolicy)->Result<Option<ApprovalQueue>>{
  match ApprovalQueue::open(&paths.review,routes,policy){
   Ok(q)=>Ok(Some(q)),Err(crate::production_review::Error::Busy)=>Ok(None),
