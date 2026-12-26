@@ -1,0 +1,41 @@
+name: Recovery exact client-replacement core
+on:
+  push:
+    branches: [recovery/legacy-core-multi-transport-20261226]
+    paths:
+      - 'recovery-patches/owner-client-replacement.patch'
+      - 'rust-experiment/src/owner_client_rotation*.rs'
+      - '.github/workflows/recovery-client-replacement.yml'
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: recovery
+      - uses: actions/checkout@v4
+        with:
+          ref: 771f0fbd931d3293759d7d47f6a2cee1d9392074
+          persist-credentials: false
+          path: exact-core
+      - name: Apply exact source-only successor candidate
+        run: |
+          test "$(git -C exact-core rev-parse HEAD)" = 771f0fbd931d3293759d7d47f6a2cee1d9392074
+          git -C exact-core apply --check ../recovery/recovery-patches/owner-client-replacement.patch
+          git -C exact-core apply ../recovery/recovery-patches/owner-client-replacement.patch
+          cp recovery/rust-experiment/src/owner_client_rotation{,_shape}.rs exact-core/rust-experiment/src/
+      - name: Verify client possession and exact signed rebind
+        working-directory: exact-core/rust-experiment
+        run: |
+          cargo test --locked --lib owner_client_rotation
+          cargo test --locked --lib client_pin_replacement_rebind_requires_both_signatures_and_exact_scope
+          cargo test --locked --lib signed_generation_rebind_rejects_wrong_manifest_or_pin
+          cargo test --locked --lib same_rights_renewal_old_capability_is_status_only
