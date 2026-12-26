@@ -142,3 +142,5 @@ pub mod legacy_carrier_status;
 pub mod recovery_shared_ingress;
 pub mod owner_client_rotation_shape;
 pub mod owner_client_rotation;
+#[cfg(target_os="linux")]
+pub mod instant_gateway;

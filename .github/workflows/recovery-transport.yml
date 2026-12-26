@@ -8,6 +8,7 @@ on:
       - 'rust-experiment/src/legacy_carrier_status.rs'
       - 'rust-experiment/src/recovery_shared_ingress.rs'
       - 'rust-experiment/src/owner_client_rotation*.rs'
+      - 'rust-experiment/src/instant_gateway.rs'
       - 'rust-experiment/src/lib.rs'
       - 'rust-experiment/Cargo.*'
       - 'bridge_queue.py'
@@ -49,3 +50,6 @@ jobs:
       - name: Verify same-rights client replacement review and proof
         working-directory: rust-experiment
         run: cargo test --locked --lib owner_client_rotation
+      - name: Verify authenticated Instant gateway durable request identity
+        working-directory: rust-experiment
+        run: cargo test --locked --lib instant_gateway::tests
