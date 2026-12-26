@@ -118,12 +118,29 @@ impl ChainHead {
     pub fn artifact(&self)->&ArtifactIdentity{&self.artifact}
 }
 fn field(v:&serde_json::Value,k:&str)->Result<String>{Ok(v.get(k).and_then(serde_json::Value::as_str).ok_or(VerifyError::Anchor)?.to_owned())}
+fn signed_file(raw:&[u8],expected:&str,max:usize)->Result<serde_json::Value>{
+    if raw.is_empty()||raw.len()>max||hash(raw)!=expected{return Err(VerifyError::Anchor)}
+    serde_json::from_slice(raw).map_err(|_|VerifyError::Anchor)
+}
+/// One canonical digest over the exact enrolled public identities, deduping
+/// repeated root rules. Owner-state callers use this same representation.
+pub fn client_pins_digest(scope:&serde_json::Value)->Result<String>{
+    let rules=scope["rules"].as_array().filter(|r|!r.is_empty()&&r.len()<=128).ok_or(VerifyError::Anchor)?;
+    let mut pins=BTreeSet::new();
+    for rule in rules{
+        let provider=field(rule,"provider")?;let pin=field(rule,"client_public_key")?;
+        if !matches!(provider.as_str(),"chatgpt"|"gemini"){return Err(VerifyError::Anchor)}
+        hex::<32>(&pin)?;pins.insert((provider,pin));
+    }
+    Ok(hash(&serde_json::to_vec(&pins).map_err(|_|VerifyError::Malformed)?))
+}
 
 /// Verify the original signed activation using the existing production
 /// signature verifier, and bind only the exact observed current generation.
 /// Older artifact-repair witnesses need a separately reviewed adapter; this
 /// anchor intentionally refuses a post-repair original binary mismatch.
-pub fn verified_anchor(original_commit:&[u8],original_approval:&[u8],expected_authority:&Authority,
+pub fn verified_anchor(original_commit:&[u8],original_approval:&[u8],original_owner_review:&[u8],
+    original_manifest:&[u8],original_ingress_setup:&[u8],expected_authority:&Authority,
     pinned_owner_public_key:&str,observed_original:&ArtifactIdentity)->Result<ChainHead>{
     expected_authority.validate()?;observed_original.validate()?;hex::<32>(pinned_owner_public_key)?;
     let commit:serde_json::Value=canonical(original_commit)?;
@@ -131,6 +148,30 @@ pub fn verified_anchor(original_commit:&[u8],original_approval:&[u8],expected_au
     crate::https_ingress::verify_generation_activation_commit(&commit,&approval,pinned_owner_public_key)
         .map_err(|_|VerifyError::Anchor)?;
     let body=&commit["body"];
+    // Bind the actual immutable signed owner evidence bytes, not a caller's
+    // claimed hash. Existing generation startup remains responsible for full
+    // manifest/route/native-policy semantics and descriptor identity.
+    let owner_review=signed_file(original_owner_review,&field(body,"review_sha256")?,64*1024)?;
+    let manifest_digest=field(body,"generation_manifest_sha256")?;
+    let manifest=signed_file(original_manifest,&manifest_digest,128*1024)?;
+    let setup=signed_file(original_ingress_setup,&field(body,"ingress_setup_sha256")?,128*1024)?;
+    let scope=&setup["scope"];let preview=&manifest["preview"];let input=&owner_review["generation_review"]["native_generation_input"];
+    let standing=setup["transport_renewal"]["body"]["standing_expires_at"].as_u64()
+        .or_else(||scope["expires_at"].as_u64()).ok_or(VerifyError::Anchor)?;
+    if setup["server_public_key"]!=pinned_owner_public_key||setup["transport_scope_digest"]!=expected_authority.scope_digest||
+        scope["root_policy_digest"]!=expected_authority.root_policy_sha256||
+        scope["route_digest"]!=expected_authority.routes_sha256||
+        scope["registered_only"]["registry_digest"]!=expected_authority.registry_sha256||
+        scope["registered_only"]["capability_scope"]["policy_digest"]!=expected_authority.capability_policy_sha256||
+        preview["candidate_policy_digest"]!=expected_authority.root_policy_sha256||
+        preview["candidate_registry_digest"]!=expected_authority.registry_sha256||
+        preview["route_digest"]!=expected_authority.routes_sha256||
+        input["native_policy_sha256"]!=expected_authority.native_policy_sha256||
+        input["capability_policy_sha256"]!=expected_authority.capability_policy_sha256||
+        client_pins_digest(scope)?!=expected_authority.client_pins_sha256||
+        standing!=expected_authority.standing_expires_at||expected_authority.transport_lease_expires_at>standing{
+        return Err(VerifyError::Anchor)
+    }
     if expected_authority.server_public_key!=pinned_owner_public_key||
         expected_authority.scope_digest!=field(body,"new_scope_digest")?||
         expected_authority.ingress_setup_sha256!=field(body,"ingress_setup_sha256")?||
@@ -145,7 +186,7 @@ pub fn verified_anchor(original_commit:&[u8],original_approval:&[u8],expected_au
         return Err(VerifyError::Artifact)
     }
     let activation=hash(original_commit);
-    let manifest=field(body,"generation_manifest_sha256")?;hex::<32>(&manifest)?;
+    let manifest=manifest_digest;hex::<32>(&manifest)?;
     let committed=body["committed_at"].as_u64().ok_or(VerifyError::Anchor)?;
     Ok(ChainHead{activation_sha256:activation.clone(),approval_sha256:hash(original_approval),manifest_sha256:manifest,
         pinned_owner_key:pinned_owner_public_key.into(),authority:expected_authority.clone(),artifact:observed_original.clone(),
@@ -224,14 +265,25 @@ mod tests{
     fn fixture()->(Ed25519KeyPair,ChainHead,ReviewBody,Observed,u64){
         let now=crate::approved_runner::unix_now().unwrap();let key=Ed25519KeyPair::from_seed_unchecked(&[7;32]).unwrap();
         let pin=sig_hex(key.public_key().as_ref());
-        let auth=Authority{scope_digest:d(10),server_public_key:pin.clone(),client_pins_sha256:d(11),
+        let mut auth=Authority{scope_digest:d(10),server_public_key:pin.clone(),client_pins_sha256:d(11),
             root_policy_sha256:d(12),registry_sha256:d(13),capability_policy_sha256:d(14),native_policy_sha256:d(15),
             routes_sha256:d(16),profile_parent_sha256:d(17),ingress_setup_sha256:d(18),v3_config_sha256:d(19),
             v3_marker_sha256:d(20),v3_plan_sha256:d(21),native_v3_state_sha256:d(22),
             standing_expires_at:now+3600,transport_lease_expires_at:now+3500,registry_expires_at:now+3400,
             capability_expires_at:now+3300,native_policy_expires_at:now+3200};
         let old=ArtifactIdentity{launcher_sha256:d(23),binary_sha256:d(24),source_sha:source(25)};
-        let review=json!({"schema_version":1,"review_sha256":d(26),"generation_manifest_sha256":d(27),
+        let scope=json!({"rules":[{"provider":"chatgpt","client_public_key":d(11)}],
+            "expires_at":auth.transport_lease_expires_at,"root_policy_digest":auth.root_policy_sha256,"route_digest":auth.routes_sha256,
+            "registered_only":{"registry_digest":auth.registry_sha256,"capability_scope":{"policy_digest":auth.capability_policy_sha256}}});
+        auth.client_pins_sha256=client_pins_digest(&scope).unwrap();
+        let setup=serde_json::to_vec(&json!({"scope":scope,"server_public_key":pin,"transport_scope_digest":auth.scope_digest,
+            "transport_renewal":{"body":{"standing_expires_at":auth.standing_expires_at}}})).unwrap();
+        auth.ingress_setup_sha256=hash(&setup);
+        let manifest=serde_json::to_vec(&json!({"preview":{"candidate_policy_digest":auth.root_policy_sha256,
+            "candidate_registry_digest":auth.registry_sha256,"route_digest":auth.routes_sha256}})).unwrap();
+        let owner_review=serde_json::to_vec(&json!({"generation_review":{"native_generation_input":{"native_policy_sha256":auth.native_policy_sha256,
+            "capability_policy_sha256":auth.capability_policy_sha256}}})).unwrap();
+        let review=json!({"schema_version":1,"review_sha256":hash(&owner_review),"generation_manifest_sha256":hash(&manifest),
             "prior_scope_digest":d(28),"new_scope_digest":auth.scope_digest,"server_public_key":pin,
             "v3_plan_sha256":auth.v3_plan_sha256,"launcher_sha256":old.launcher_sha256,"candidate_binary_sha256":old.binary_sha256,
             "candidate_source_sha":old.source_sha,"approved_at":now-30,"expires_at":now-10});
@@ -242,12 +294,17 @@ mod tests{
         commit["v3_marker_sha256"]=json!(auth.v3_marker_sha256);commit["committed_at"]=json!(now-20);
         let signed_commit=json!({"body":commit,"signature":signature(&key,"ECLIPSE_GENERATION_ACTIVATION_COMMIT_V1",&commit)});
         let anchor=serde_json::to_vec(&signed_commit).unwrap();
-        let head=verified_anchor(&anchor,&approval_bytes,&auth,&pin,&old).unwrap();
+        let head=verified_anchor(&anchor,&approval_bytes,&owner_review,&manifest,&setup,&auth,&pin,&old).unwrap();
+        assert_eq!(verified_anchor(&anchor,&approval_bytes,&owner_review,b"changed manifest",&setup,&auth,&pin,&old).unwrap_err(),VerifyError::Anchor);
+        let mut bad_authority=auth.clone();bad_authority.native_policy_sha256=d(80);
+        assert_eq!(verified_anchor(&anchor,&approval_bytes,&owner_review,&manifest,&setup,&bad_authority,&pin,&old).unwrap_err(),VerifyError::Anchor);
+        let mut bad_authority=auth.clone();bad_authority.client_pins_sha256=d(80);
+        assert_eq!(verified_anchor(&anchor,&approval_bytes,&owner_review,&manifest,&setup,&bad_authority,&pin,&old).unwrap_err(),VerifyError::Anchor);
         let candidate=ArtifactIdentity{launcher_sha256:d(30),binary_sha256:d(31),source_sha:source(32)};
         let observed=Observed{authority:auth.clone(),prior_artifact:old.clone(),candidate_artifact:candidate.clone(),
             candidate_build_sha256:d(33),quiescence_witness_sha256:d(34),history_sha256:d(35),ledger_sha256:d(36)};
         let p=ReviewBody{schema_version:1,original_activation_sha256:hash(&anchor),original_approval_sha256:hash(&approval_bytes),
-            generation_manifest_sha256:d(27),previous_record_sha256:head.record_sha256().into(),successor_id:d(37),sequence:1,
+            generation_manifest_sha256:hash(&manifest),previous_record_sha256:head.record_sha256().into(),successor_id:d(37),sequence:1,
             prior_artifact:old,candidate_artifact:candidate,authority:auth,candidate_build_sha256:d(33),
             quiescence_witness_sha256:d(34),history_sha256:d(35),ledger_sha256:d(36),approved_at:now,review_expires_at:now+120};
         (key,head,p,observed,now)
