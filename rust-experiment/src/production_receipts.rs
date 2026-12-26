@@ -8,10 +8,11 @@ use rusqlite::{Connection,OptionalExtension,TransactionBehavior,params};
 use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},os::unix::{fs::{MetadataExt,OpenOptionsExt},io::AsRawFd},path::{Path,PathBuf},time::Duration};
 const DB:&str="production-receipts.sqlite";const APP:i64=0x50524331;const MAX_ROWS:usize=256;const MAX_BYTES:usize=32*1024*1024;
-#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Storage,Proof,Capacity,Hold,Conflict,Uncertain}
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Storage,Busy,Proof,Capacity,Hold,Conflict,Uncertain}
 type Result<T>=std::result::Result<T,Error>;
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Outcome{Idle,Applied,Reconciled}
 fn db(_:rusqlite::Error)->Error{Error::Storage}
+fn open_db_error(e:rusqlite::Error)->Error{match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::Busy,_=>Error::Storage}}
 fn digest(v:&DispatchReceipt)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(v).map_err(|_|Error::Proof)?)))}
 fn code(p:Protocol)->&'static str{match p{Protocol::Chatgpt=>"chatgpt",Protocol::Gemini=>"gemini"}}
 fn route(r:&LocalReviewRoutes,p:Protocol)->Result<Route>{Route::new(Some(r.doc_for(Protocol::Chatgpt)),Some(r.doc_for(Protocol::Gemini)),r.doc_for(p),p).map_err(|_|Error::Scope)}
@@ -26,7 +27,7 @@ fn lock_root(root:&Path,new:bool)->Result<File>{
  private_root(root)?;let p=root.join("writer.lock");let mut opt=OpenOptions::new();opt.read(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK);if new{opt.create_new(true);}
  let f=opt.open(&p).map_err(|_|Error::Storage)?;let x=f.metadata().map_err(|_|Error::Storage)?;let y=private_file(&p)?;
  if !x.is_file()||x.uid()!=uid()||x.nlink()!=1||x.dev()!=y.dev()||x.ino()!=y.ino(){return Err(Error::Scope)}
- if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(Error::Hold)}Ok(f)
+ if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{let e=std::io::Error::last_os_error().raw_os_error();return Err(if e==Some(libc::EWOULDBLOCK)||e==Some(libc::EAGAIN){Error::Busy}else{Error::Storage})}Ok(f)
 }
 #[derive(Clone,Copy,Eq,PartialEq)]enum State{Pending,Latest,Preserved}
 impl State{fn parse(s:&str)->Result<Self>{match s{"PENDING"=>Ok(Self::Pending),"LATEST"=>Ok(Self::Latest),"PRESERVED"=>Ok(Self::Preserved),_=>Err(Error::Storage)}}fn name(self)->&'static str{match self{Self::Pending=>"PENDING",Self::Latest=>"LATEST",Self::Preserved=>"PRESERVED"}}}
@@ -54,19 +55,20 @@ impl ProductionReceiptJournal{
   let j=Self::init(Connection::open(&p).map_err(db)?,routes,Some(root.into()),Some(lock))?;File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Storage)?;Ok(j)
  }
  pub fn reopen(root:&Path,routes:&LocalReviewRoutes)->Result<Self>{
-  let lock=lock_root(root,false)?;check_db(root)?;let conn=Connection::open_with_flags(root.join(DB),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(db)?;
-  if conn.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0)).map_err(db)?!=APP||conn.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).map_err(db)?!=1{return Err(Error::Scope)}
-  conn.busy_timeout(Duration::from_secs(3)).map_err(db)?;conn.execute_batch("PRAGMA synchronous=FULL;").map_err(db)?;
-  let j=Self{conn,routes:routes.clone(),root:Some(root.into()),lock:Some(lock)};j.check()?;
+  let lock=lock_root(root,false)?;check_db(root)?;let conn=Connection::open_with_flags(root.join(DB),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(open_db_error)?;
+  if conn.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0)).map_err(open_db_error)?!=APP||conn.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).map_err(open_db_error)?!=1{return Err(Error::Scope)}
+  conn.busy_timeout(Duration::from_secs(3)).map_err(open_db_error)?;conn.execute_batch("PRAGMA synchronous=FULL;").map_err(open_db_error)?;
+  let j=Self{conn,routes:routes.clone(),root:Some(root.into()),lock:Some(lock)};j.check_with(open_db_error)?;
   // Add transport provenance only, never modify existing receipt/intent rows.
   // Old receipt readers do not understand direct-only origin; rollback after
   // direct use requires explicit reconciliation, not automatic restart.
-  if j.conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='https_transport'",[],|r|r.get::<_,i64>(0)).map_err(db)?==0{j.conn.execute_batch("CREATE TABLE IF NOT EXISTS https_transport(id TEXT PRIMARY KEY,doc TEXT NOT NULL,provider TEXT NOT NULL,fingerprint TEXT NOT NULL,proof_digest TEXT NOT NULL,docs_seen INTEGER NOT NULL CHECK(docs_seen IN (0,1)));").map_err(db)?;}Ok(j)
+  if j.conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='https_transport'",[],|r|r.get::<_,i64>(0)).map_err(open_db_error)?==0{j.conn.execute_batch("CREATE TABLE IF NOT EXISTS https_transport(id TEXT PRIMARY KEY,doc TEXT NOT NULL,provider TEXT NOT NULL,fingerprint TEXT NOT NULL,proof_digest TEXT NOT NULL,docs_seen INTEGER NOT NULL CHECK(docs_seen IN (0,1)));").map_err(open_db_error)?;}Ok(j)
  }
- fn check(&self)->Result<()>{
+ fn check(&self)->Result<()>{self.check_with(db)}
+ fn check_with(&self,db_error:fn(rusqlite::Error)->Error)->Result<()>{
   if let Some(root)=&self.root{private_root(root)?;check_db(root)?;let a=self.lock.as_ref().ok_or(Error::Scope)?.metadata().map_err(|_|Error::Storage)?;let b=private_file(&root.join("writer.lock"))?;if a.dev()!=b.dev()||a.ino()!=b.ino(){return Err(Error::Scope)}}
-  let n:i64=self.conn.query_row("SELECT count(*) FROM identity WHERE route_digest=?1",[self.routes.route_digest()],|r|r.get(0)).map_err(db)?;
-  let all:i64=self.conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0)).map_err(db)?;if n!=1||all!=1{return Err(Error::Scope)}Ok(())
+  let n:i64=self.conn.query_row("SELECT count(*) FROM identity WHERE route_digest=?1",[self.routes.route_digest()],|r|r.get(0)).map_err(db_error)?;
+  let all:i64=self.conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0)).map_err(db_error)?;if n!=1||all!=1{return Err(Error::Scope)}Ok(())
  }
  /// Record exact direct observation provenance before claim/permit, never an
  /// execution result. A later Docs fallback may publish only the same proof.
