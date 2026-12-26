@@ -4,7 +4,7 @@
 #[cfg(target_os="linux")]
 fn run()->Result<(),String>{
  use eclipse_bridge_rust_experiment::{auth::{AuthProvider,GoogleRefresh},global_admission::{HistoryBinding,Scope},
- production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,DirectPriority,timing_log::TimingLog},
+ production_controller::{self,WorkerPaths,NativeMode,Cycle,Error},production_review::{LocalReviewRoutes,RootPolicy,StandingAuthorization},production_docs_read::ProductionReadSession,runtime_profile::ProfileRunner,worker_poll::{WorkerPoll,DirectPriority,timing_log::{TimingLog,DocsIntakeDiagnostic}},
  production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,protocol::Protocol,
  android_notifications::{NativeConfig,activate_execution_notifications,TOAST_PATH,NOTIFICATION_PATH},visual_dashboard::{LiveView,ViewRole,Notice}};
  use std::{env,path::Path,io::{self,Write,IsTerminal,BufRead,Read},sync::atomic::{AtomicBool,Ordering},time::Duration};
@@ -158,6 +158,7 @@ fn run()->Result<(),String>{
   let prefer_direct=direct_priority.prefer(hint);
   let newly_direct=||DirectPriority::newly_arrived(hint,ingress.as_ref().and_then(|v|v.pending_hint().ok().flatten()));
   let mut intake_duration=None;let mut metadata_reads=0u8;let mut body_reads=0u8;let mut intake_granted=false;let mut intake_failed=false;
+  let mut docs_intake=Vec::with_capacity(2);
   // Native cycle performs the existing recovery, exact approval and permit
   // gates. A newly accepted proposal should not wait behind two remote
   // Docs provider requests whose combined bounded timeouts may exceed 60s.
@@ -187,6 +188,12 @@ fn run()->Result<(),String>{
       if seen[i].as_ref()==Some(&revision){continue}
       if newly_direct(){break}
       body_reads+=1;let inventories=reader.candidate_inventories().map_err(|_|"Docs request inventory read refused")?;
+      docs_intake.push(DocsIntakeDiagnostic{
+       provider:if p==Protocol::Chatgpt{"chatgpt"}else{"gemini"},
+       candidates:inventories.diagnostics(),registry_available:registry.is_some(),
+       legacy_standing_available:standing.is_some(),..Default::default()
+      });
+      let diag=docs_intake.last_mut().ok_or("Docs diagnostic unavailable")?;
       // Exact observed fallback may publish an already verified direct receipt;
       // it does not issue a new grant or alter the global execution ledger.
       if let Some(selected)=generation.as_ref(){production_controller::note_docs_candidates_generation(&paths,&routes,&scope,&history,selected,inventories.receipt_candidates())}else{production_controller::note_docs_candidates(&paths,&routes,inventories.receipt_candidates())}.map_err(|_|"Docs fallback inventory unavailable")?;
@@ -194,7 +201,12 @@ fn run()->Result<(),String>{
       let Some(mut queue)=production_controller::open_review_for_worker(&paths,&routes,&policy,generation.as_ref()).map_err(|e|format!("Review generation refused: {e:?}"))? else{continue};
       let mut granted=false;for request in pending{
        let allowed=if matches!(request.action,eclipse_bridge_rust_experiment::protocol::extended::ExtendedAction::RunRegistered{..}){
-        match registry.as_ref(){Some(r)=>match queue.approve_registered_standing(r,&request){Ok(v)=>v,Err(e)=>{eprintln!("Registered standing review refused: {e:?}");false}},None=>false}
+        diag.registered_attempted+=1;
+        let decision=match registry.as_ref(){Some(r)=>match queue.approve_registered_standing(r,&request){
+         Ok(v)=>v,Err(e)=>{diag.registered_errors+=1;eprintln!("Registered standing review refused: {e:?}");false}
+        },None=>false};
+        if decision{diag.registered_granted+=1;}else{diag.registered_not_granted+=1;}
+        decision
        }else{match standing.as_ref(){Some(authz)=>queue.approve_standing(authz,&request).map_err(|e|format!("Standing review refused: {e:?}"))?,None=>false}};
        if allowed{granted=true;break}
       }
@@ -234,10 +246,10 @@ fn run()->Result<(),String>{
   // apparently live process that has not completed a native cycle.
   let heartbeat=last_timing.is_none_or(|v|v.elapsed()>=Duration::from_secs(60));
   let repeated_recovery_hold=receipt_only&&matches!(cycle_result,Ok(Cycle::UncertainHold)|Err(Error::Hold));
-  if heartbeat||changed||intake_granted||intake_failed||(!repeated_recovery_hold&&!matches!(cycle_result,Ok(Cycle::Idle))){
+  if heartbeat||changed||intake_granted||intake_failed||!docs_intake.is_empty()||(!repeated_recovery_hold&&!matches!(cycle_result,Ok(Cycle::Idle))){
    let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(_)=>"error"};
    if let Some(log)=&mut timing_log{
-    if let Ok(now)=unix_now(){if log.record(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing).is_err(){timing_log=None;}else{last_timing=Some(std::time::Instant::now());}}
+    if let Ok(now)=unix_now(){if log.record_with_docs(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing,&docs_intake).is_err(){timing_log=None;}else{last_timing=Some(std::time::Instant::now());}}
    }
   }
   match cycle_result{
