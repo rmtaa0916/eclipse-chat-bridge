@@ -2,6 +2,7 @@
 //! Exact current signed authority and all durable execution state remain unchanged.
 use crate::{production_controller::{self,WorkerPaths},production_review::{LocalReviewRoutes,RootPolicy},global_admission::{HistoryBinding,Scope},protocol::Protocol,production_drain::DrainGuard,production_interlock::{self,Interlock},https_ingress::{self,Ingress},tunnel_discovery_state,approved_runner::unix_now};
 #[path="core_artifact_successor_verify.rs"] mod successor;
+#[path="standing_artifact_release.rs"] mod standing_release;
 use successor::{Authority,ArtifactIdentity,Observed};
 use crate::runtime_profile::profile_timestamp_rebind as profile_rebind;
 use serde_json::{Value,json};use serde::{Serialize,Deserialize};use ring::{signature::{Ed25519KeyPair,UnparsedPublicKey,ED25519},rand::{SecureRandom,SystemRandom}};use sha2::{Digest,Sha256};
@@ -11,10 +12,11 @@ fn hash(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
 fn hex(v:&str,n:usize)->bool{v.len()==n&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn safe_path(p:&Path)->bool{p.is_absolute()&&p.to_str().is_some_and(|s|s.bytes().all(|b|b.is_ascii_alphanumeric()||b"/_.-".contains(&b)))&&p.components().all(|c|matches!(c,std::path::Component::RootDir|std::path::Component::Normal(_)))}
 fn same(a:&Metadata,b:&Metadata)->bool{(a.uid(),a.mode(),a.dev(),a.ino(),a.nlink(),a.len(),a.mtime(),a.mtime_nsec(),a.ctime(),a.ctime_nsec())==(b.uid(),b.mode(),b.dev(),b.ino(),b.nlink(),b.len(),b.mtime(),b.mtime_nsec(),b.ctime(),b.ctime_nsec())}
-fn pinned(path:&Path,cap:u64,keep:bool)->R<(String,Vec<u8>)>{
+fn pinned(path:&Path,cap:u64,keep:bool)->R<(String,Vec<u8>)>{pinned_mode(path,cap,keep,0o700)}
+fn pinned_mode(path:&Path,cap:u64,keep:bool,mode:u32)->R<(String,Vec<u8>)>{
  if !safe_path(path)||path.canonicalize().map_err(|_|"Artifact canonical path refused")?!=path{return Err("Artifact path refused".into())}
  let m=fs::symlink_metadata(path).map_err(|_|"Artifact metadata unavailable")?;
- if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=0o700||m.nlink()!=1||m.len()==0||m.len()>cap{return Err("Artifact owner700 identity refused".into())}
+ if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=mode||m.nlink()!=1||m.len()==0||m.len()>cap{return Err("Artifact owner700 identity refused".into())}
  let mut f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(path).map_err(|_|"Artifact open refused")?;
  if !same(&m,&f.metadata().map_err(|_|"Artifact descriptor unavailable")?){return Err("Artifact descriptor differs".into())}
  let mut h=Sha256::new();let mut raw=Vec::new();let mut buf=[0u8;32768];let mut total=0u64;
@@ -220,7 +222,7 @@ fn verify_recoveries(stage:&Path,seq:u64,head:&successor::ChainHead,prior:&Artif
  }
  Ok(())
 }
-struct ChainState{head:successor::ChainHead,authority:Authority,selected:ArtifactIdentity,selected_seq:u64,selected_raw:Vec<u8>,head_raw:Vec<u8>,interrupted:bool,selected_rebind:Option<profile_rebind::VerifiedCommittedReview>}
+struct ChainState{head:successor::ChainHead,authority:Authority,selected:ArtifactIdentity,selected_seq:u64,selected_raw:Vec<u8>,head_raw:Vec<u8>,interrupted:bool,selected_rebind:Option<profile_rebind::VerifiedCommittedReview>,heads:Vec<String>,standing_ids:std::collections::BTreeSet<String>}
 fn exact_record(stage:&Path,seq:u64)->R<InstallRecord>{
  let raw=private(&record_path(stage,seq),32768)?;
  let r:InstallRecord=serde_json::from_slice(&raw).map_err(|_|"Successor record invalid")?;
@@ -260,6 +262,7 @@ fn verify_chain(args:&[String])->R<ChainState>{
  let mut head_raw=original_raw.clone();
  let profile_anchor=rebind_anchor(args,&hash(&commit_raw),&authority);
  let mut latest_rebind=None;let mut selected_rebind=None;
+ let mut heads=vec![head.record_sha256().to_owned()];let mut standing_ids=std::collections::BTreeSet::new();
  let now=unix_now().map_err(|_|"Clock unavailable")?;
  for seq in 1..=tail{
   let r=exact_record(stage,seq)?;
@@ -278,9 +281,13 @@ fn verify_chain(args:&[String])->R<ChainState>{
   if build["schema_version"]!=1||build["compiled"]!=true||build["source_sha"]!=art.source_sha||build["binary_sha256"]!=art.binary_sha256{return Err("Archived successor build receipt differs".into())}
   let observed=Observed{authority:authority.clone(),prior_artifact:head.artifact().clone(),candidate_artifact:art.clone(),candidate_build_sha256:hash(&br),quiescence_witness_sha256:r.review.body.quiescence_witness_sha256.clone(),history_sha256:args[5].clone(),ledger_sha256:r.review.body.ledger_sha256.clone()};
   let rv=serde_json::to_vec(&r.review).map_err(|_|"Review encode refused")?;let cv=serde_json::to_vec(&r.commit).map_err(|_|"Commit encode refused")?;
+  if let Some(id)=standing_release::verify_archived(stage,&authority,&hash(&commit_raw),&args[14],&heads,head.record_sha256(),seq,&art,&br,r.review.body.approved_at,r.commit.body.committed_at)?{
+   if !standing_ids.insert(id){return Err("Standing release request ID replay refused".into())}
+  }
   let prior=head.artifact().clone();
   head=successor::verify_committed_successor(&head,&rv,&cv,&observed,now).map_err(|e|format!("Signed artifact successor {seq} refused: {e:?}"))?;
   verify_recoveries(stage,seq,&head,&prior,&observed,r.commit.body.committed_at,now)?;
+  heads.push(head.record_sha256().to_owned());
   let sidecar=profile_rebind_path(stage,seq);
   match build.get("profile_rebind_review_sha256"){
    Some(value)=>{
@@ -302,7 +309,7 @@ fn verify_chain(args:&[String])->R<ChainState>{
  if interrupted{
   if selected_seq.checked_add(1)!=Some(tail)||pinned(&pending_launcher(&active,tail),32768,true)?.1!=head_raw||!absent(&pending_proof(stage,tail)){return Err("Active artifact is not exact retained predecessor of an interrupted switch".into())}
  }else if tail>0&&(!absent(&pending_launcher(&active,tail))||!absent(&pending_proof(stage,tail))){return Err("Ambiguous completed direct core switch".into())}
- Ok(ChainState{head,authority,selected,selected_seq,selected_raw:active_raw,head_raw,interrupted,selected_rebind})
+ Ok(ChainState{head,authority,selected,selected_seq,selected_raw:active_raw,head_raw,interrupted,selected_rebind,heads,standing_ids})
 }
 pub(crate) fn verify_committed_marker(args:&[String])->R<()>{
  let state=verify_chain(args)?;
@@ -355,18 +362,130 @@ fn enroll_docs_chatgpt(stage:&Path)->R<()>{
  if !status.success(){return Err("Docs enrollment not completed; current signed generation retained".into())}
  Ok(())
 }
+
+fn current_installer_identity()->R<(String,String)>{
+ let p=std::env::current_exe().map_err(|_|"Current maintenance helper identity refused")?.canonicalize().map_err(|_|"Current maintenance helper path refused")?;
+ if p.file_name().and_then(|f|f.to_str())!=Some("core_artifact_install_preflight"){return Err("Exact enrolled maintenance helper basename required".into())}
+ let sha=pinned(&p,512*1024*1024,false)?.0;Ok((p.to_str().ok_or("Maintenance helper path encoding refused")?.into(),sha))
+}
+fn standing_lock(stage:&Path,create_if_missing:bool)->R<Lock>{
+ let p=stage.join(standing_release::LOCK_FILE);
+ if create_if_missing&&absent(&p){create(&p,b"standing-core-release-lock-v1\n",0o600)?;sync_dir(stage)?}
+ let lock=Lock::take(&p,None)?;
+ if private(&p,128)?!=b"standing-core-release-lock-v1\n"{return Err("Standing release lock identity refused".into())}Ok(lock)
+}
+fn standing_context(stage:&Path)->R<(Vec<String>,ChainState,Ingress,String)>{
+ if !safe_path(stage)||stage.canonicalize().map_err(|_|"Standing policy stage refused")?!=stage{return Err("Exact private stage required".into())}
+ let sm=fs::symlink_metadata(stage).map_err(|_|"Stage unavailable")?;
+ if !sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o7777!=0o700{return Err("Private stage required".into())}
+ let(commit,commit_raw)=raw_json(&stage.join("activation-commit.json"),8192)?;
+ let(m,mraw)=raw_json(&stage.join("generation-manifest.json"),128*1024)?;
+ let mh=hash(&mraw);if commit["body"]["generation_manifest_sha256"]!=mh{return Err("Signed manifest differs".into())}
+ let(ol,original)=pinned(&stage.join("bridge-launch.generation-final.sh"),32768,true)?;
+ if commit["body"]["launcher_sha256"]!=ol{return Err("Original signed launcher differs".into())}
+ let text=std::str::from_utf8(&original).map_err(|_|"Launcher invalid")?;
+ let c=assignment(text,"C")?;let hs=field(&m["preview"],"history_digest")?;
+ let fence=Path::new(&c).join("fence-manifest.json");let fs_sha=hash(&private(&fence,128*1024)?);
+ let mut args=review_args(&original,hs,&fs_sha)?;args[0]="resume-generation".into();
+ if Path::new(&args[13])!=stage.join("generation-manifest.json")||args[14]!=mh{return Err("Standing policy stage differs".into())}
+ let paths=WorkerPaths::under(Path::new(&args[1])).map_err(|_|"Worker paths refused")?;
+ let routes=LocalReviewRoutes::load_private(Path::new(&args[2])).map_err(|_|"Routes refused")?;
+ let roots=RootPolicy::load_private(Path::new(&args[3])).map_err(|_|"Roots refused")?;
+ let history=HistoryBinding::new(Path::new(&args[4]),&args[5]).map_err(|_|"History refused")?;
+ let scope=Scope::new(&args[6],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|_|"Scope refused")?;
+ let _selected=production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&roots,&args).map_err(|e|format!("Current signed generation refused: {e:?}"))?;
+ let state=verify_chain(&args)?;if state.interrupted{return Err("Finish exact interrupted release recovery before standing enrollment".into())}
+ let ingress=Ingress::open(Path::new(&args[12]),&routes,&roots).map_err(|_|"Active ingress refused")?;
+ let live=ingress.registered_only_public_setup().map_err(|_|"Active signed setup unavailable")?;
+ if live["transport_scope_digest"]!=state.authority.scope_digest||live["server_public_key"]!=state.authority.server_public_key{return Err("Current standing release signer/scope differs".into())}
+ Ok((args,state,ingress,hash(&commit_raw)))
+}
+fn enroll_standing(a:&[String])->R<()>{
+ if a.len()!=8{return Err("Usage: core_artifact_install_preflight --enroll-release-policy PRIVATE_STAGE RELEASE_CLIENT_PUBLIC_KEY OWNER/REPO REFS/HEADS/BRANCH .github/workflows/BUILD.yml WORKFLOW_SHA256 EXPIRY_UNIX LAST_SEQUENCE".into())}
+ if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("One genuine owner-local TTY enrollment is required".into())}
+ let stage=Path::new(&a[0]);let(args,state,ingress,activation)=standing_context(stage)?;
+ let lock=standing_lock(stage,true)?;
+ let path=stage.join(standing_release::POLICY_FILE);
+ if !absent(&path)||!absent(&stage.join(standing_release::REVOKED_FILE)){return Err("Existing standing policy or revocation retained; one policy per signed generation".into())}
+ let first=state.head.sequence().checked_add(1).ok_or("Chain capacity refused")?;
+ let now=unix_now().map_err(|_|"Clock unavailable")?;
+ let(installer_path,installer_sha256)=current_installer_identity()?;
+ let body=standing_release::PolicyBody{schema_version:1,activation_commit_sha256:activation.clone(),generation_manifest_sha256:args[14].clone(),scope_digest:state.authority.scope_digest.clone(),authority_sha256:authority_hash(&state.authority)?,server_public_key:state.authority.server_public_key.clone(),enrolled_head_sha256:state.head.record_sha256().into(),first_sequence:first,last_sequence:a[7].parse().map_err(|_|"Exact last sequence required")?,issued_at:now,expires_at:a[6].parse().map_err(|_|"Exact expiry required")?,release_client_public_key:a[1].clone(),repository:a[2].clone(),source_ref:a[3].clone(),workflow_path:a[4].clone(),workflow_sha256:a[5].clone(),target:standing_release::TARGET.into(),installer_path,installer_sha256};
+ standing_release::validate_policy_body(&body,&state.authority,&activation,&args[14],&state.heads)?;
+ let digest=hash(&serde_json::to_vec(&body).map_err(|_|"Standing policy review encode refused")?);
+ println!("Standing release authority: owner permits only exact artifacts authenticated by this enrolled external release signer; existing scope, expiry, privileges, native state, profile and execution approvals stay unchanged. No unsigned code install.\n{}",serde_json::to_string_pretty(&body).map_err(|_|"Standing policy display refused")?);
+ if !owner_confirm(&format!("ENROLL CORE RELEASE {digest}"))?{return Err("Cancelled; standing policy not written".into())}
+ lock.check()?;let(_,next,_,act)=standing_context(stage)?;
+ if current_installer_identity()?!=(body.installer_path.clone(),body.installer_sha256.clone())||act!=activation||next.head.record_sha256()!=state.head.record_sha256()||next.authority!=state.authority||unix_now().map_err(|_|"Clock unavailable")?>=body.expires_at||!absent(&path)||!absent(&stage.join(standing_release::REVOKED_FILE)){return Err("Standing enrollment evidence changed".into())}
+ let key=ingress.server_key().map_err(|_|"Owner signer unavailable")?;
+ let signature=signed(&key,standing_release::POLICY_DOMAIN,&body)?;
+ let policy=standing_release::SignedPolicy{body,signature};
+ standing_release::verify_policy(&policy,&state.authority,&activation,&args[14],&state.heads)?;
+ let raw=serde_json::to_vec(&policy).map_err(|_|"Standing policy encode refused")?;
+ create(&path,&raw,0o600)?;sync_dir(stage)?;
+ if private(&path,8192)?!=raw{return Err("Standing policy readback refused".into())}
+ println!("STANDING_CORE_RELEASE_ENROLLED {}\nSigner must authenticate exact requests; subsequent signed same-scope installations need no new local signature prompt until bounded expiry or revocation. No worker or scope change.",hash(&raw));Ok(())
+}
+fn revoke_standing(stage:&Path)->R<()>{
+ if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner-local TTY required for revocation".into())}
+ let(args,state,ingress,activation)=standing_context(stage)?;let lock=standing_lock(stage,false)?;
+ let(_,raw)=standing_release::load_policy(stage,&state.authority,&activation,&args[14],&state.heads)?;
+ let path=stage.join(standing_release::REVOKED_FILE);if !absent(&path){return Err("Standing revocation already retained".into())}
+ let body=json!({"schema_version":1,"policy_sha256":hash(&raw),"activation_commit_sha256":activation,"scope_digest":state.authority.scope_digest,"revoked_at":unix_now().map_err(|_|"Clock unavailable")?});
+ let digest=hash(&serde_json::to_vec(&body).map_err(|_|"Revocation review encode refused")?);
+ if !owner_confirm(&format!("REVOKE CORE RELEASE {digest}"))?{return Err("Cancelled; standing policy unchanged".into())}
+ lock.check()?;if private(&stage.join(standing_release::POLICY_FILE),8192)?!=raw||!absent(&path){return Err("Standing policy changed before revocation".into())}
+ let key=ingress.server_key().map_err(|_|"Owner signer unavailable")?;
+ let signature=signed(&key,standing_release::REVOKE_DOMAIN,&body)?;
+ let receipt=serde_json::to_vec(&json!({"body":body,"signature":signature})).map_err(|_|"Revocation encode refused")?;
+ create(&path,&receipt,0o600)?;sync_dir(stage)?;
+ if private(&path,8192)?!=receipt{return Err("Revocation readback refused".into())}
+ println!("STANDING_CORE_RELEASE_REVOKED. Historical installed records remain valid; future standing installs refused.");Ok(())
+}
+
+/// Independent trigger contract: this read-only request authentication command
+/// is callable while the current workers run. It neither executes the
+/// candidate nor stops/restarts a service. An separately authorised local
+/// maintenance supervisor must perform exact drain/stop/start outside both
+/// workers, then call --install-standing using this pinned enrolled helper.
+fn verify_standing_request(a:&[String])->R<()>{
+ if a.len()!=7{return Err("Usage: --verify-standing-request PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA PRIVATE_BUILD_RECEIPT SIGNED_RELEASE_REQUEST ARTIFACT_ARCHIVE".into())}
+ let stage=Path::new(&a[0]);let new=Path::new(&a[1]);
+ if !hex(&a[2],64)||!hex(&a[3],40){return Err("Exact candidate source/binary digest required".into())}
+ let(args,state,_,activation)=standing_context(stage)?;
+ let lock=standing_lock(stage,false)?;
+ if state.interrupted||state.head.sequence()>=MAX_CHAIN{return Err("Current chain unavailable for next standing release".into())}
+ let sequence=state.head.sequence().checked_add(1).ok_or("Chain capacity refused")?;
+ let (_,original)=pinned(&stage.join("bridge-launch.generation-final.sh"),32768,true)?;
+ if pinned(new,512*1024*1024,false)?.0!=a[2]{return Err("Candidate executable differs".into())}
+ let launcher=production_controller::artifact_repair_launcher(&original,new).map_err(|e|format!("One-line replacement refused: {e:?}"))?;
+ let art=ArtifactIdentity{launcher_sha256:hash(&launcher),binary_sha256:a[2].clone(),source_sha:a[3].clone()};
+ if art.binary_sha256==state.selected.binary_sha256||art.source_sha==state.selected.source_sha{return Err("Distinct exact next artifact required".into())}
+ let base=private(Path::new(&a[4]),8192)?;let request=private(Path::new(&a[5]),8192)?;let archive=pinned_mode(Path::new(&a[6]),512*1024*1024,false,0o600)?.0;
+ let attested=standing_release::authorize(stage,&state.authority,&activation,&args[14],&state.heads,state.head.record_sha256(),sequence,&art,&base,&request,&archive,unix_now().map_err(|_|"Clock unavailable")?)?;
+ if state.standing_ids.contains(&attested.request_id){return Err("Standing request already installed".into())}
+ lock.check()?;let(_,again,_,act)=standing_context(stage)?;
+ if act!=activation||again.head.record_sha256()!=state.head.record_sha256()||again.authority!=state.authority||!absent(&stage.join(standing_release::REVOKED_FILE)){return Err("Standing request scope changed".into())}
+ println!("STANDING_RELEASE_REQUEST_VERIFIED\nPolicy: {}\nRequest: {}\nAnchor: {}\nSequence: {}\nExpires: {}\nNo installation or worker change. Invoke --install-standing only after independently authorised exact worker quiescence.",attested.policy_sha256,attested.request_id,state.head.record_sha256(),sequence,attested.expires_at);
+ Ok(())
+}
 pub fn run_cli()->R<()>{
  let mut a=std::env::args().skip(1).collect::<Vec<_>>();
  if a.first().is_some_and(|v|v=="--enroll-docs-chatgpt"){if a.len()!=2{return Err("Usage: core_artifact_install_preflight --enroll-docs-chatgpt PRIVATE_STAGE".into())}return enroll_docs_chatgpt(Path::new(&a[1]))}
+ if a.first().is_some_and(|v|v=="--verify-standing-request"){return verify_standing_request(&a[1..])}
+ if a.first().is_some_and(|v|v=="--enroll-release-policy"){return enroll_standing(&a[1..])}
+ if a.first().is_some_and(|v|v=="--revoke-release-policy"){if a.len()!=2{return Err("Usage: --revoke-release-policy PRIVATE_STAGE".into())}return revoke_standing(Path::new(&a[1]))}
+ let standing=a.first().is_some_and(|s|s=="--install-standing");
  let recover=a.first().is_some_and(|s|s=="--recover");
  let rebind_profile=a.first().is_some_and(|s|s=="--install-profile-rebind");
- let install=recover||rebind_profile||a.first().is_some_and(|s|s=="--install");if install{a.remove(0);}
- if a.len()!=5{return Err("Usage: core_artifact_install_preflight [--install|--install-profile-rebind|--recover] PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA PRIVATE_BUILD_RECEIPT".into())}
+ let install=standing||recover||rebind_profile||a.first().is_some_and(|s|s=="--install");if install{a.remove(0);}
+ if a.len()!=(if standing{7}else{5}){return Err("Usage: core_artifact_install_preflight [--install|--install-profile-rebind|--recover|--install-standing] PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA PRIVATE_BUILD_RECEIPT [SIGNED_RELEASE_REQUEST ARTIFACT_ARCHIVE for --install-standing]".into())}
  let stage=Path::new(&a[0]);let new=Path::new(&a[1]);let build=Path::new(&a[4]);
- if install&&(!io::stdin().is_terminal()||!io::stdout().is_terminal()){return Err("Exact owner local TTY required for installation".into())}
+ if install&&!standing&&(!io::stdin().is_terminal()||!io::stdout().is_terminal()){return Err("Exact owner local TTY required for installation".into())}
  if !hex(&a[2],64)||!hex(&a[3],40)||!safe_path(stage)||stage.canonicalize().map_err(|_|"Stage refused")?!=stage{return Err("Exact owner-local inputs required".into())}
  let sm=fs::symlink_metadata(stage).map_err(|_|"Stage unavailable")?;
  if !sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o7777!=0o700{return Err("Private stage required".into())}
+ let standing_guard=if standing{Some(standing_lock(stage,false)?)}else{None};
  for name in ["generation-artifact-recovery.json","generation-artifact-recovery-2.json"]{if !absent(&stage.join(name)){return Err("Original generation anchor required; historic repair adapter separate".into())}}
  let (commit,commit_raw)=raw_json(&stage.join("activation-commit.json"),8192)?;
  let (approval,approval_raw)=raw_json(&stage.join("activation-review.approved.json"),8192)?;
@@ -423,11 +542,12 @@ pub fn run_cli()->R<()>{
  if recover{
   if state.head.artifact()!=&candidate_artifact||state.head_raw!=new_raw{return Err("Exact committed pending candidate differs".into())}
  }else if prior_artifact.binary_sha256==candidate_artifact.binary_sha256||prior_artifact.source_sha==candidate_artifact.source_sha||state.head.sequence()>=MAX_CHAIN{return Err("Distinct next artifact and remaining chain capacity required".into())}
+ let heads=state.heads.clone();let standing_ids=state.standing_ids.clone();
  let anchor=state.head;
  let sequence=if recover{anchor.sequence()}else{anchor.sequence().checked_add(1).ok_or("Chain capacity refused")?};
  let (build_v,build_input_raw)=raw_json(build,8192)?;
  if build_v["schema_version"]!=1||build_v["source_sha"]!=a[3]||build_v["binary_sha256"]!=a[2]||build_v["compiled"]!=true{return Err("Candidate build receipt binding refused".into())}
- if !recover&&(build_v.get("profile_rebind_review_sha256").is_some()||build_v.get("original_build_receipt_sha256").is_some()){return Err("Candidate build receipt already contains reserved profile rebind evidence".into())}
+ if !recover&&(build_v.get("profile_rebind_review_sha256").is_some()||build_v.get("original_build_receipt_sha256").is_some()||standing_release::RESERVED.iter().any(|k|build_v.get(*k).is_some())){return Err("Candidate build receipt already contains reserved owner/profile/standing augmentation".into())}
  let approved_at=unix_now().map_err(|_|"Clock unavailable")?;
  // Prepare the exact rebind BEFORE hashing the archived build receipt; the
  // existing artifact review signs that byte hash. Its schema is unchanged,
@@ -441,7 +561,9 @@ pub fn run_cli()->R<()>{
     .map_err(|e|format!("Exact timestamp rebind candidate refused: {e:?}"))?;
   Some((anchor,chatgpt_digest,gemini_digest,review))
  }else{None};
- let build_raw=if let Some((_,_,_,r))=&prepared_rebind{
+ let standing_raw=if standing{Some((private(Path::new(&a[5]),8192)?,pinned_mode(Path::new(&a[6]),512*1024*1024,false,0o600)?.0))}else{None};
+ let standing_auth=if let Some((request,archive))=&standing_raw{let auth=standing_release::authorize(stage,&authority,&hash(&commit_raw),&mh,&heads,anchor.record_sha256(),sequence,&candidate_artifact,&build_input_raw,request,archive,approved_at)?;if standing_ids.contains(&auth.request_id){return Err("Standing release request already consumed".into())}Some(auth)}else{None};
+ let build_raw=if let Some(auth)=&standing_auth{auth.augmented.clone()}else if let Some((_,_,_,r))=&prepared_rebind{
   let mut augmented=build_v.clone();
   let o=augmented.as_object_mut().ok_or("Candidate build receipt object required")?;
   o.insert("profile_rebind_review_sha256".into(),json!(profile_rebind::review_digest(r).map_err(|e|format!("Profile review digest refused: {e:?}"))?));
@@ -501,7 +623,7 @@ pub fn run_cli()->R<()>{
  let mut id=[0u8;32];SystemRandom::new().fill(&mut id).map_err(|_|"Successor entropy unavailable")?;
  let successor_id=id.iter().map(|b|format!("{b:02x}")).collect::<String>();
  let approved_at=if prepared_rebind.is_some(){approved_at}else{unix_now().map_err(|_|"Clock unavailable")?};
- let expires=approved_at.checked_add(300).ok_or("Clock overflow")?.min(expiry);
+ let expires=approved_at.checked_add(300).ok_or("Clock overflow")?.min(expiry).min(standing_auth.as_ref().map_or(u64::MAX,|x|x.expires_at));
  if expires<=approved_at{return Err("Authority expired".into())}
  let body=successor::ReviewBody{schema_version:1,original_activation_sha256:hash(&commit_raw),original_approval_sha256:hash(&approval_raw),generation_manifest_sha256:mh.clone(),previous_record_sha256:anchor.record_sha256().into(),successor_id:successor_id.clone(),sequence,prior_artifact:observed.prior_artifact.clone(),candidate_artifact:observed.candidate_artifact.clone(),authority:auth.clone(),candidate_build_sha256:observed.candidate_build_sha256.clone(),quiescence_witness_sha256:observed.quiescence_witness_sha256.clone(),history_sha256:observed.history_sha256.clone(),ledger_sha256:observed.ledger_sha256.clone(),approved_at,review_expires_at:expires};
  let body_hash=hash(&serde_json::to_vec(&body).map_err(|_|"Owner review body encode refused")?);
@@ -509,7 +631,7 @@ pub fn run_cli()->R<()>{
  if let Some((_,_,_,r))=&prepared_rebind{
   println!("Additionally rebind ONLY exact reviewed PATH timestamp metadata. Original logical profiles and grants remain unchanged. Review full changed-directory inventory:\n{}",serde_json::to_string_pretty(r).map_err(|_|"Profile review display refused")?);
  }
- if !owner_confirm(&format!("INSTALL CORE {body_hash}"))?{return Err("Cancelled; no activation file written".into())}
+ if let Some(s)=&standing_auth{println!("Authenticated owner-enrolled standing release policy {} request {} accepted for exact artifact; no new owner prompt.",s.policy_sha256,s.request_id);}else if !owner_confirm(&format!("INSTALL CORE {body_hash}"))?{return Err("Cancelled; no activation file written".into())}
  let marker=record_path(stage,sequence);let proof_pending=pending_proof(stage,sequence);
  let build_dst=build_path(stage,sequence);let tmp=pending_launcher(&active,sequence);
  let recheck=||->R<()>{
@@ -520,6 +642,11 @@ pub fn run_cli()->R<()>{
    let measured=profile_rebind::prepare_review(anchor,routes.doc_for(Protocol::Chatgpt),chatgpt_digest,routes.doc_for(Protocol::Gemini),gemini_digest,approved_at)
      .map_err(|e|format!("Exact profile rebind changed after owner review: {e:?}"))?;
    if measured!=*r{return Err("Exact profile timestamp review changed".into())}
+  }
+  if let (Some(attested),Some((request,archive)),Some(lock))=(&standing_auth,&standing_raw,&standing_guard){
+   lock.check()?;if private(Path::new(&a[5]),8192)?!=*request||pinned_mode(Path::new(&a[6]),512*1024*1024,false,0o600)?.0!=*archive{return Err("Standing release archive/request changed".into())}
+   let fresh=standing_release::authorize(stage,auth,&hash(&commit_raw),&mh,&heads,anchor.record_sha256(),sequence,&observed.candidate_artifact,&build_input_raw,request,archive,unix_now().map_err(|_|"Clock unavailable")?)?;
+   if fresh.augmented!=attested.augmented||fresh.policy_sha256!=attested.policy_sha256||fresh.request_id!=attested.request_id{return Err("Standing release authority changed".into())}
   }
   let prior_chain=verify_chain(&args)?;
   if prior_chain.interrupted||prior_chain.head.record_sha256()!=anchor.record_sha256()||prior_chain.authority!=*auth||prior_chain.selected!=observed.prior_artifact||selected.direct_core_install_inventory(&paths,&scope,&history,&ingress).map_err(|e|format!("Core drain changed: {e:?}"))?!=observed.ledger_sha256{return Err("Exact owner scope or durable drained inventory changed".into())}
