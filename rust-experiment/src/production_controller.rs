@@ -416,16 +416,36 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
    Err(_)=>{timing.direct_admission=Some("direct_admission_refused");}
   }
  }
+ let mut profile_attention=false;
  for proof in q.list_approved().map_err(|e|{eprintln!("Available approval inventory: {e:?}");Error::Approval})? {
   if restricted_hold&&!held_mode_candidate_allowed(&proof,routes,policy,registry){continue}
   let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){continue}
   if g.state(&r.id).map_err(|_|Error::History)?.as_deref().is_some_and(|s|s!="APPROVED"&&s!="QUEUED"){continue}
+  // Recognize the exact blocked tool profile before preparing or admitting
+  // the request. No permit, new grant, or synthetic receipt is created.
+  if matches!(mode,NativeMode::Production{..}) {
+   if let (Some(parent),Some(capabilities))=(profile_parent,capabilities){
+    if matches!(r.action,crate::protocol::extended::ExtendedAction::RunCapability{..}){
+     if let Ok(a)=capabilities.authorize_tool_extended(r,routes,policy){
+      let plan=a.tool_plan().ok_or(Error::Approval)?;
+      let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
+      if crate::runtime_profile::ProfileRunner::open_for_worker(&path,proof.doc_id(),&plan.profile_digest).map_err(|_|Error::Profile)?.is_none(){profile_attention=true;continue}
+     }
+    }
+   }
+   if let (Some(parent),Some(digest))=(profile_parent,proof.profile_digest()){
+    if !matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){
+     let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
+     if crate::runtime_profile::ProfileRunner::open_for_worker(&path,proof.doc_id(),digest).map_err(|_|Error::Profile)?.is_none(){profile_attention=true;continue}
+    }
+   }
+  }
   let (profile,registered)=if matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){
    let (Some(registry),Some(parent),NativeMode::Production{guard,reviewed_route_digest})=(registry,profile_parent,mode)else{continue};
    let recipe=match registry.recipe_for_proof(&proof,routes,policy){Ok(v)=>v,Err(_)=>continue};
    if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
    let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
-   let runner=crate::runtime_profile::ProfileRunner::open(&path,proof.doc_id(),proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)?;
+   let Some(runner)=crate::runtime_profile::ProfileRunner::open_for_worker(&path,proof.doc_id(),proof.profile_digest().ok_or(Error::Profile)?).map_err(|_|Error::Profile)? else {profile_attention=true;continue};
    let selected=recipe.selector(&proof.request().id).map_err(|e|{eprintln!("Approval stage registered_selector: {e:?}");Error::Approval})?;
    let prepared=if recipe.native_selector(&selected).map_err(|e|{eprintln!("Approval stage registered_native_selector: {e:?}");Error::Approval})?.is_some(){
     let issuer=native_fs.ok_or(Error::Scope)?;
@@ -442,7 +462,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   // Never begin a new execution when prior delivery for this lane is pending.
   if j.pending_count(r.protocol).map_err(|_|Error::Receipt)?>0{return Ok(Cycle::Deferred)}
   let pre=match registered{Some(p)=>p,None=>{
-   if matches!(proof.request().action,crate::protocol::extended::ExtendedAction::RunCapability{..}){let Some(c)=capabilities else{return Err(Error::Scope)};if let Ok(a)=c.authorize_tool_extended(proof.request(),routes,policy){if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Scope)}let parent=profile_parent.ok_or(Error::Profile)?;let plan=a.tool_plan().ok_or_else(||{eprintln!("Approval stage capability_tool_plan: missing");Error::Approval})?;let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});let runner=crate::runtime_profile::ProfileRunner::open(&path,proof.doc_id(),&plan.profile_digest).map_err(|_|Error::Profile)?;d.preflight_reviewed_tool(&mut q,&proof,policy,c,runner).map_err(|e|{eprintln!("Approval stage reviewed_tool_preflight: {e:?}");Error::Approval})?}else{let issuer=native_fs.ok_or(Error::Scope)?;d.preflight_native_capability(&mut q,&proof,policy,c,issuer).map_err(|e|{eprintln!("Approval stage native_capability_preflight: {e:?}");Error::Approval})?}}
+   if matches!(proof.request().action,crate::protocol::extended::ExtendedAction::RunCapability{..}){let Some(c)=capabilities else{return Err(Error::Scope)};if let Ok(a)=c.authorize_tool_extended(proof.request(),routes,policy){if !crate::reviewed_tool_execution::supports(&a){return Err(Error::Scope)}let parent=profile_parent.ok_or(Error::Profile)?;let plan=a.tool_plan().ok_or_else(||{eprintln!("Approval stage capability_tool_plan: missing");Error::Approval})?;let path=parent.join(if r.protocol==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});let Some(runner)=crate::runtime_profile::ProfileRunner::open_for_worker(&path,proof.doc_id(),&plan.profile_digest).map_err(|_|Error::Profile)? else {profile_attention=true;continue};d.preflight_reviewed_tool(&mut q,&proof,policy,c,runner).map_err(|e|{eprintln!("Approval stage reviewed_tool_preflight: {e:?}");Error::Approval})?}else{let issuer=native_fs.ok_or(Error::Scope)?;d.preflight_native_capability(&mut q,&proof,policy,c,issuer).map_err(|e|{eprintln!("Approval stage native_capability_preflight: {e:?}");Error::Approval})?}}
    else if let Some(issuer)=native_fs.filter(|i|i.matches_operation(&proof)){d.preflight_native_fs(&mut q,&proof,issuer).map_err(|e|{eprintln!("Approval stage native_fs_preflight: {e:?}");Error::Approval})?}
    else{d.preflight(&mut q,&proof,profile.as_ref()).map_err(|e|{eprintln!("Dispatcher preflight: {e:?}");Error::Approval})?}
   }};
@@ -494,6 +514,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
   let mut session=match session{Some(v)=>v,None=>Session::open(routes,r.protocol,mode,auth)?};
   let t=std::time::Instant::now();let published=session.deliver(&mut j,&verified);timing.publish_ms=Some(elapsed_ms(t));published?;if let Some(issuer)=native_fs{let _=d.acknowledge_native_confirmed(&verified,&j,issuer);}return Ok(Cycle::Delivered)
  }
+ if profile_attention{timing.direct_admission=Some("profile_attention");return Ok(Cycle::Deferred)}
  Ok(Cycle::Idle)
 }
 
@@ -901,6 +922,15 @@ fn verify_generation_activation_startup(args:&[String],prior:&crate::https_ingre
 /// transport child and owner-local review tools. The manifest path and hash
 /// are accepted only from the owner-reviewed local launcher.
 pub fn generation_from_launch_args(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,current_policy:&RootPolicy,args:&[String])->Result<GenerationReviewSelection>{
+ generation_from_launch_args_inner(paths,routes,scope,history,current_policy,args,false)
+}
+/// A worker/status transport can remain available when an exact execution
+/// profile is held for owner re-review. Review and release checkers stay strict.
+pub fn generation_from_launch_args_for_worker(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,current_policy:&RootPolicy,args:&[String])->Result<GenerationReviewSelection>{
+ if !matches!(args.first().map(String::as_str),Some("resume-generation"|"status-watch-generation")){return Err(Error::Scope)}
+ generation_from_launch_args_inner(paths,routes,scope,history,current_policy,args,true)
+}
+fn generation_from_launch_args_inner(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,history:&HistoryBinding,current_policy:&RootPolicy,args:&[String],allow_profile_hold:bool)->Result<GenerationReviewSelection>{
  if args.len()!=19||!matches!(args.first().map(String::as_str),Some("resume-generation"|"status-watch-generation"|"review-generation"))||args[11]!="-"{return Err(Error::Scope)}
  let old=RootPolicy::load_private(Path::new(&args[15])).map_err(|_|Error::Scope)?;
  let candidate=crate::installed_recipes::RegisteredRegistry::load(Path::new(&args[17]),routes,current_policy).map_err(|_|Error::Approval)?;
@@ -919,9 +949,12 @@ pub fn generation_from_launch_args(paths:&WorkerPaths,routes:&LocalReviewRoutes,
   for(name,p)in [("chatgpt",Protocol::Chatgpt),("gemini",Protocol::Gemini)]{
    let row=rows.iter().find(|r|r["provider"]==name).ok_or(Error::Scope)?;
    let d=row["review"]["candidate_profile_digest"].as_str().ok_or(Error::Scope)?;
-   let runner=crate::runtime_profile::ProfileRunner::open(&parent.join(format!("rust-runtime-{name}")),routes.doc_for(p),d).map_err(|_|Error::Scope)?;
-   runner.verify_reviewed_tool_hash("git").map_err(|_|Error::Scope)?;
-   if name=="chatgpt"{runner.verify_reviewed_tool_hash("node").map_err(|_|Error::Scope)?;}
+   let path=parent.join(format!("rust-runtime-{name}"));
+   let runner=if allow_profile_hold{crate::runtime_profile::ProfileRunner::open_for_worker(&path,routes.doc_for(p),d).map_err(|_|Error::Scope)?}else{Some(crate::runtime_profile::ProfileRunner::open(&path,routes.doc_for(p),d).map_err(|_|Error::Scope)?)};
+   if let Some(runner)=runner{
+    runner.verify_reviewed_tool_hash("git").map_err(|_|Error::Scope)?;
+    if name=="chatgpt"{runner.verify_reviewed_tool_hash("node").map_err(|_|Error::Scope)?;}
+   }
   }
  }
  let active=crate::https_ingress::Ingress::open(Path::new(&args[12]),routes,current_policy).map_err(|_|Error::Scope)?;
