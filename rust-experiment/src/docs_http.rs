@@ -584,6 +584,26 @@ impl ProductionReadWire {
         }
         Ok(v)
     }
+    /// Exact owner-only Drive ACL observation for this pinned request document.
+    /// GET-only; no new token discovery, no remote-selected endpoints.
+    pub(crate) fn owner_only_acl(&mut self)->Result<crate::docs_owner_enrollment::AclWitness>{
+        let id=self.id.clone();
+        let base="https://www.googleapis.com/drive/v3/";
+        let urls=[
+            format!("{base}about?fields=user(permissionId)"),
+            format!("{base}files/{id}?fields=id,mimeType,ownedByMe,shared,trashed,driveId,version,owners(permissionId,me)&supportsAllDrives=true"),
+            format!("{base}files/{id}/permissions?fields=nextPageToken,permissions(id,type,role,deleted,permissionDetails,expirationTime,pendingOwner)&pageSize=100&supportsAllDrives=true")
+        ];
+        let mut values=Vec::new();
+        for url in urls{
+            let r=self.backend.send(Method::Get,&url,&self.token,None,MAX_ACK_BYTES).map_err(|_|Error::Transport)?;
+            if r.status!=200||r.body.len()>MAX_ACK_BYTES{return Err(Error::Transport)}
+            values.push(serde_json::from_slice::<Value>(&r.body).map_err(|_|Error::InvalidDocument)?);
+        }
+        let account=values[0].pointer("/user/permissionId").and_then(Value::as_str).ok_or(Error::IdentityMismatch)?;
+        let now=crate::approved_runner::unix_now().map_err(|_|Error::InvalidDocument)?;
+        crate::docs_owner_enrollment::AclWitness::from_owner_only_drive(&id,account,&values[1],&values[2],now).map_err(|_|Error::IdentityMismatch)
+    }
     pub(crate) fn metadata_revision(&mut self)->Result<String>{
         let v=self.read_json(false)?;
         revision(&v).map_err(|e|{self.note(HttpOperation::Metadata,HttpIssue::InvalidResponse);e})
