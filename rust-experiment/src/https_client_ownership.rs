@@ -56,6 +56,21 @@ pub fn bind(tx:&Transaction<'_>,claim:Claim<'_>,admission:Admission)->Result<()>
  params![claim.id,claim.provider,claim.pin,claim.fingerprint]).map_err(storage)?;
  Ok(())
 }
+/// Experimental gate-only binding. Caller must provide an identity already
+/// authenticated against the exact HTTPS proposal and owner-reviewed grant.
+/// This function never creates a global request or treats absent history as
+/// proof. It atomically checks the existing global row and binds its identity.
+pub(crate) fn bind_existing_gate_row(tx:&Transaction<'_>,claim:Claim<'_>,doc:&str,approval_digest:&str)->Result<()>{
+ claim.check()?;
+ if !valid_digest(approval_digest){return Err(Error::Malformed)}
+ let found:Option<(String,String,String,Option<String>,String)>=tx.query_row(
+  "SELECT provider,doc,fingerprint,approval_digest,state FROM requests WHERE id=?1",[claim.id],
+  |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(storage)?;
+ let Some((provider,old_doc,fingerprint,approval,state))=found else{return Err(Error::Unknown)};
+ if provider!=claim.provider||old_doc!=doc||fingerprint!=claim.fingerprint||approval.as_deref()!=Some(approval_digest)||
+  !matches!(state.as_str(),"APPROVED"|"QUEUED"){return Err(Error::Conflict)}
+ bind(tx,claim,Admission::FreshGlobalId)
+}
 /// No positive lookup for a missing owner. Never create or migrate on read.
 pub fn require(c:&Connection,claim:Claim<'_>)->Result<()>{
  claim.check()?;
@@ -108,6 +123,17 @@ mod tests{
  fn fixture()->Connection{
   let mut c=Connection::open_in_memory().unwrap();
   let t=c.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();install(&t).unwrap();t.commit().unwrap();c
+ }
+ #[test]fn gate_binding_requires_exact_approved_global_row(){
+  let mut c=fixture();c.execute_batch("CREATE TABLE requests(id TEXT PRIMARY KEY,provider TEXT NOT NULL,doc TEXT NOT NULL,fingerprint TEXT NOT NULL,approval_digest TEXT,state TEXT NOT NULL);").unwrap();
+  let t=c.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+  assert_eq!(bind_existing_gate_row(&t,a(),"doc-a",OTHER),Err(Error::Unknown));
+  t.execute("INSERT INTO requests VALUES(?1,'chatgpt','doc-a',?2,?3,'APPROVED')",params![a().id,FP,OTHER]).unwrap();
+  assert_eq!(bind_existing_gate_row(&t,a(),"doc-b",OTHER),Err(Error::Conflict));
+  assert_eq!(bind_existing_gate_row(&t,a(),"doc-a",RECEIPT),Err(Error::Conflict));
+  bind_existing_gate_row(&t,a(),"doc-a",OTHER).unwrap();
+  assert_eq!(bind_existing_gate_row(&t,b(),"doc-a",OTHER),Err(Error::Conflict));
+  t.commit().unwrap();assert!(require(&c,a()).is_ok());
  }
  #[test]fn exact_retry_and_global_collision(){
   let mut c=fixture();let t=c.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
