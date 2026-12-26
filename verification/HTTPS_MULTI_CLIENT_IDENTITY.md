@@ -13,3 +13,7 @@ This isolated model is not linked into the live Bridge. It validates additive en
 5. Test old/new clients concurrently, ambiguous identity, cross-key signature, replay, revoked key, expiry, dual-write interruption, rollback, nonmatching scope, retained receipts, and route isolation. Build both x86 and ARM64; owner reviews an exact candidate; actual tablet smoke test and signed HTTPS blender version receipt required before production release.
 
 The independent model tests structural policy only, not production cryptography, persistence, or network integration. No changes to current Bridge, Coldwatch or other applications.
+
+## Durable ownership fence checkpoint
+
+The production proposal table and worker already use globally unique request IDs. The candidate preserves that namespace: a second client with the same ID (even matching fingerprint) must receive a conflict, not a second execution. The separate SQLite module is compiled as part of the experimental crate; tests exercise transactional binding, rollback, exact terminal receipt and ACK, and competing connections. It has no active ingress call sites. Integrate only after the existing global admission gate, proposal persistence and retained/archive paths can atomically establish prior ownership. Legacy ID migration must verify the original signed envelope and historical enrolled pin; absence of evidence is not a fresh ID. The 4096-binding bound is provisional and deliberately refuses new records instead of evicting idempotency history. No production migration is enabled yet.

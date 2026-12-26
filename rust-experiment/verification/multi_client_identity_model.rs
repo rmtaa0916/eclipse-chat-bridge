@@ -60,7 +60,7 @@ fn authorizes(registry: &Registry, client: Client, scope: &Scope) -> bool {
     registry.get(&client).is_some_and(|grants| grants.contains(scope))
 }
 
-// Request IDs and receipt/status/ACK ownership must be identity-scoped.
+// Request IDs remain globally unique; receipt/status/ACK are identity-bound.
 // This models comparison only; legacy receipt migration must preserve old owner pins.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct RequestOwner { client: Client, request_id: String }

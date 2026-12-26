@@ -144,6 +144,8 @@ pub mod worker_poll;
 #[cfg(target_os="linux")]
 pub mod https_ingress;
 #[cfg(target_os="linux")]
+pub mod https_client_ownership;
+#[cfg(target_os="linux")]
 pub mod https_ingress_wire;
 
 #[cfg(target_os="linux")]

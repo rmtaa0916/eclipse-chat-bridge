@@ -26,5 +26,8 @@ jobs:
       - name: Test encrypted handshake and replay isolation
         run: |
           cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib 'https_ingress_crypto::'
+      - name: Test durable ownership and concurrent global ID collisions
+        run: |
+          cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib 'https_client_ownership::'
       - name: Compile direct and carrier clients
         run: cargo check --locked --manifest-path rust-experiment/Cargo.toml --bin https_ingress_client --bin encrypted_carrier_client
