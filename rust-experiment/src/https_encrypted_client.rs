@@ -3,7 +3,7 @@
 //! The caller must verify the signed inner receipt before using or saving it.
 #![cfg(target_os="linux")]
 use crate::{https_ingress::Envelope,https_ingress_crypto::{ClientPending,ServerHello,EncryptedMessage,SecureOperation,MAX_HELLO_BYTES,MAX_REQUEST_PLAINTEXT,MAX_RESPONSE_WIRE},tunnel_discovery::{self,SignedRecord},tunnel_discovery_state::{self,VerifierState}};
-use ring::signature::{Ed25519KeyPair,KeyPair};
+use ring::signature::Ed25519KeyPair;
 use serde_json::Value;
 use std::{path::Path,io::Read,time::{Duration,SystemTime,UNIX_EPOCH}};
 
@@ -222,9 +222,8 @@ pub fn exchange(setup_path:&Path,key_path:&Path,signed_input_path:&Path,operatio
  if !matches!(provider,"chatgpt"|"gemini"){return Err("Unknown provider".into())}
  let expiry=payload["expires_at"].as_u64().ok_or("Request expiry unavailable")?;
  let key=Ed25519KeyPair::from_pkcs8_maybe_unchecked(&read(key_path,1024)?).map_err(|_|"Private Ed25519 key refused")?;
- let rule=setup["scope"]["rules"].as_array().and_then(|rules|rules.iter().find(|r|r["provider"].as_str()==Some(provider))).ok_or("Provider not enrolled in local setup")?;
- let pin=tunnel_discovery::bytes::<32>(field(rule,"client_public_key")?).map_err(|_|"Client public pin refused")?;
- if key.public_key().as_ref()!=pin.as_slice(){return Err("Client private key does not match enrolled public pin".into())}
+ let inner_op=match operation{SecureOperation::Submit=>crate::https_ingress::Operation::Submit,SecureOperation::Status=>crate::https_ingress::Operation::Status};
+ crate::https_ingress::verify_parity_client_envelope(&setup,&key,&envelope,inner_op).map_err(|_|"Exact enrolled identity or signed operation refused")?;
  let signed=SignedRecord::parse(std::str::from_utf8(&read(record_path,2048)?).map_err(|_|"Discovery record refused")?.trim()).map_err(|_|"Discovery record refused")?;
  signed.verify_signature(owner_public,&server_public).map_err(|_|"Discovery signature or pin refused")?;
  let mut state=VerifierState::open(discovery_state_path).map_err(|_|"Private discovery state refused")?;

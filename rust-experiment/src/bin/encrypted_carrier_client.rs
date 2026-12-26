@@ -3,8 +3,8 @@
 //! Same underlying request ID must be reconciled on any uncertain submit.
 #[cfg(target_os = "linux")]
 mod client {
- use eclipse_bridge_rust_experiment::{https_ingress::{self,Envelope},https_ingress_crypto::{ClientPending,ServerHello,EncryptedMessage,SecureOperation,MAX_REQUEST_PLAINTEXT},tunnel_discovery,tunnel_discovery_state};
- use ring::signature::{Ed25519KeyPair,KeyPair};
+ use eclipse_bridge_rust_experiment::{https_ingress::{self,Envelope},https_ingress_crypto::{ClientPending,ServerHello,EncryptedMessage,SecureOperation,MAX_REQUEST_PLAINTEXT},tunnel_discovery_state};
+ use ring::signature::Ed25519KeyPair;
  use serde_json::{Value,json};
  use std::{fs::{self,OpenOptions},io::{self,Write},os::unix::fs::OpenOptionsExt,path::{Path,PathBuf},time::{Duration,SystemTime,UNIX_EPOCH}};
  const CAP:usize=24*1024;
@@ -65,9 +65,8 @@ mod client {
    let provider=field(&payload,"provider")?;
    let expiry=payload["expires_at"].as_u64().ok_or("Signed request expiry missing")?;
    let key=Ed25519KeyPair::from_pkcs8_maybe_unchecked(&read(&key,1024)?).map_err(|_|"Private signing key refused")?;
-   let rule=setup["scope"]["rules"].as_array().and_then(|rules|rules.iter().find(|r|r["provider"].as_str()==Some(provider))).ok_or("Provider not enrolled")?;
-   let pin=tunnel_discovery::bytes::<32>(field(rule,"client_public_key")?).map_err(|_|"Client pin refused")?;
-   if key.public_key().as_ref()!=pin.as_slice(){return Err("Private key does not match enrollment".into())}
+   let inner_op=match operation{SecureOperation::Submit=>https_ingress::Operation::Submit,SecureOperation::Status=>https_ingress::Operation::Status};
+   https_ingress::verify_parity_client_envelope(&setup,&key,&envelope,inner_op).map_err(|_|"Exact enrolled identity or signed operation refused")?;
    let selected_action=field(&payload["request"],"action")?;
    if !matches!(selected_action,"run_registered"|"run_capability")||payload["transport_scope_digest"]!=setup["transport_scope_digest"]||payload["registry_digest"]!=setup["scope"]["registered_only"]["registry_digest"]||payload["route_digest"]!=setup["scope"]["route_digest"]||payload["root_policy_digest"]!=setup["scope"]["root_policy_digest"]||!setup["scope"]["rules"].as_array().is_some_and(|rules|rules.iter().any(|r|r["provider"]==provider&&r["root_alias"]==payload["root_alias"]&&r["actions"].as_array().is_some_and(|actions|actions.iter().any(|a|a==selected_action)))){return Err("Exact enrolled registered/capability operation required".into())}
    let t=now()?;if expiry<=t.saturating_add(5){return Err("Signed request expired or nearly expired".into())}

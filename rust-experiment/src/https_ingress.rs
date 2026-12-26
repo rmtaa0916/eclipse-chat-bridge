@@ -1204,14 +1204,32 @@ pub fn verify_parity_response(server_public:&str,expected_payload_json:&str,resp
  }
  /// Offline signer uses only the existing public owner policy descriptor and
  /// matched local client key. A signed proposal is not an execution approval.
- pub fn sign_parity(setup:&serde_json::Value,key:&Ed25519KeyPair,provider:&str,root_alias:&str,profile:Option<&str>,registry_digest:Option<&str>,request:&serde_json::Value,op:Operation)->R<Envelope>{
+ /// Client-side preflight only. Verify the exact enrolled key and the signed
+/// operation before network or carrier publication. The server still applies its
+/// original one-pin-per-provider policy; this does not enroll a new identity.
+pub fn verify_parity_client_envelope(setup:&serde_json::Value,key:&Ed25519KeyPair,e:&Envelope,op:Operation)->R<()>{
+ let p=canonical_parity(&e.payload_json)?;
+ let owner:ParityPolicy=serde_json::from_value(setup["scope"].clone()).map_err(|_|Error::Malformed)?;
+ let scope=setup["transport_scope_digest"].as_str().ok_or(Error::Malformed)?;
+ if owner.schema_version!=2||sha(&serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?)!=scope||
+    p.transport_scope_digest!=scope||p.route_digest!=owner.route_digest||p.root_policy_digest!=owner.root_policy_digest{return Err(Error::Scope)}
+ let pin=hex(key.public_key().as_ref());
+ let provider=protocol(&p.provider)?;
+ let request=extended::parse_review_transport_request(provider,&p.request.to_string()).map_err(|_|Error::Malformed)?;
+ let action=parity_action(&request)?;
+ let historic=op==Operation::Status&&owner.registered_only.as_ref().is_some_and(|scope|scope.historical_status_recipes.iter().any(|b|b.matches_request(&p.provider,&p.root_alias,p.profile_digest.as_deref(),&p.request)));
+ if !owner.rules.iter().any(|r|r.provider==p.provider&&r.client_public_key==pin&&r.root_alias==p.root_alias&&
+  (r.profile_digest==p.profile_digest||(historic&&r.actions==["run_registered"]))&&r.actions.iter().any(|a|a==action)){return Err(Error::Scope)}
+ UnparsedPublicKey::new(&ED25519,key.public_key().as_ref()).verify(parity_signature_bytes(op,&e.payload_json).as_bytes(),&decode::<64>(&e.signature)?).map_err(|_|Error::Authentication)
+}
+pub fn sign_parity(setup:&serde_json::Value,key:&Ed25519KeyPair,provider:&str,root_alias:&str,profile:Option<&str>,registry_digest:Option<&str>,request:&serde_json::Value,op:Operation)->R<Envelope>{
   let owner:ParityPolicy=serde_json::from_value(setup["scope"].clone()).map_err(|_|Error::Malformed)?;
   let scope=setup["transport_scope_digest"].as_str().ok_or(Error::Malformed)?;
   decode::<32>(scope)?;
   if owner.schema_version!=2||sha(&serde_json::to_vec(&owner).map_err(|_|Error::Malformed)?)!=scope{return Err(Error::Scope)}
   let historic=op==Operation::Status&&owner.registered_only.as_ref().is_some_and(|scope|scope.historical_status_recipes.iter().any(|b|b.matches_request(provider,root_alias,profile,request)));
-  let rule=owner.rules.iter().find(|r|r.provider==provider&&r.root_alias==root_alias&&(r.profile_digest.as_deref()==profile||(historic&&r.actions==["run_registered"]))).ok_or(Error::Scope)?;
-  if hex(key.public_key().as_ref())!=rule.client_public_key{return Err(Error::Authentication)}
+  let pin=hex(key.public_key().as_ref());
+  let rule=owner.rules.iter().find(|r|r.provider==provider&&r.client_public_key==pin&&r.root_alias==root_alias&&(r.profile_digest.as_deref()==profile||(historic&&r.actions==["run_registered"]))).ok_or(Error::Scope)?;
   let r=extended::parse_review_transport_request(protocol(provider)?,&request.to_string()).map_err(|_|Error::Malformed)?;
   let action=parity_action(&r)?;if !rule.actions.iter().any(|a|a==action){return Err(Error::Scope)}
   if let Some(restricted)=&owner.registered_only{
@@ -1599,5 +1617,42 @@ mod generation_activation_certificate_tests{
   assert_eq!(snapshot_disappeared(101,100),Err(Error::Conflict));
   assert_eq!(snapshot_disappeared(101,101),Ok(()));
   assert_eq!(snapshot_disappeared(101,102),Ok(()));
+ }
+}
+
+#[cfg(test)]
+mod multi_client_transport_tests{
+ use super::*;
+ fn key()->Ed25519KeyPair{
+  let bytes=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+  Ed25519KeyPair::from_pkcs8(bytes.as_ref()).unwrap()
+ }
+ fn fixture(a:&Ed25519KeyPair,b:&Ed25519KeyPair)->(serde_json::Value,serde_json::Value,String,String){
+  let n=now().unwrap();let profile="a".repeat(64);let registry="b".repeat(64);let recipe="c".repeat(64);
+  let rule=|key:&Ed25519KeyPair,root:&str|ParityRule{provider:"chatgpt".into(),client_public_key:public_key(key),root_alias:root.into(),profile_digest:Some(profile.clone()),actions:vec!["run_registered".into()]};
+  let binding=|root:&str|RegisteredBinding{provider:"chatgpt".into(),root_alias:root.into(),profile_digest:profile.clone(),recipe_digest:recipe.clone(),recipe_id:Some("coldwatch-status".into())};
+  let owner=ParityPolicy{schema_version:2,route_digest:"d".repeat(64),root_policy_digest:"e".repeat(64),issued_at:n,expires_at:n+120,
+   rules:vec![rule(a,"first-root"),rule(b,"second-root"),rule(b,"first-root")],
+   registered_only:Some(RegisteredOnly{registry_digest:registry.clone(),recipes:vec![binding("first-root"),binding("second-root")],historical_status_recipes:vec![],historical_capability_scopes:vec![],capability_scope:None})};
+  let setup=serde_json::json!({"scope":owner,"transport_scope_digest":sha(&serde_json::to_vec(&owner).unwrap()),"server_public_key":public_key(a)});
+  let request=serde_json::json!({"id":"auto-multi-client-check","action":"run_registered","recipe_id":"coldwatch-status","recipe_digest":recipe,"device_requirement":"background"});
+  (setup,request,profile,registry)
+ }
+ #[test]fn multi_client_exact_pin_not_first_provider_rule(){
+  let a=key();let b=key();let (setup,r,p,g)=fixture(&a,&b);
+  let e=sign_parity(&setup,&b,"chatgpt","first-root",Some(&p),Some(&g),&r,Operation::Submit).unwrap();
+  assert!(verify_parity_client_envelope(&setup,&b,&e,Operation::Submit).is_ok());
+  assert_eq!(verify_parity_client_envelope(&setup,&a,&e,Operation::Submit),Err(Error::Authentication));
+ }
+ #[test]fn multi_client_wrong_root_provider_and_operation(){
+  let a=key();let b=key();let (setup,r,p,g)=fixture(&a,&b);
+  assert!(sign_parity(&setup,&a,"chatgpt","second-root",Some(&p),Some(&g),&r,Operation::Submit).is_err());
+  assert!(sign_parity(&setup,&b,"gemini","second-root",Some(&p),Some(&g),&r,Operation::Submit).is_err());
+  let e=sign_parity(&setup,&b,"chatgpt","second-root",Some(&p),Some(&g),&r,Operation::Submit).unwrap();
+  assert!(verify_parity_client_envelope(&setup,&a,&e,Operation::Submit).is_err());
+  assert!(verify_parity_client_envelope(&setup,&b,&e,Operation::Status).is_err());
+  assert!(verify_parity_client_envelope(&setup,&key(),&e,Operation::Submit).is_err());
+  let mut changed=setup.clone();changed["transport_scope_digest"]="0".repeat(64).into();
+  assert!(verify_parity_client_envelope(&changed,&b,&e,Operation::Submit).is_err());
  }
 }

@@ -7,7 +7,10 @@ permissions:
 jobs:
   model:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,3 +20,7 @@ jobs:
           rustc --version
           rustc --edition=2021 --test -D warnings rust-experiment/verification/multi_client_identity_model.rs -o /tmp/multi-client-identity-model
           /tmp/multi-client-identity-model
+      - name: Test HTTPS signing and identity preflight regressions
+        run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib https_ingress::
+      - name: Compile direct and carrier clients
+        run: cargo check --locked --manifest-path rust-experiment/Cargo.toml --bin https_ingress_client --bin encrypted_carrier_client
