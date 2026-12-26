@@ -171,7 +171,7 @@ fn run()->Result<(),String>{
    // staging file; keep new intake closed until it expires or is revoked.
    return (maintenance::blocks_submissions(&a[..19],std::process::id()).unwrap_or(false),false)
   }};
-  if ctx.freeze(&active,h).is_err(){return (false,false)}
+  if ctx.freeze(&active,h).is_err(){return (maintenance::blocks_submissions(&a[..19],std::process::id()).unwrap_or(false),false)}
   if maintenance_reported.as_deref()!=Some(active.id()){
    println!("Authenticated core maintenance freeze. Existing work and receipt recovery continue; new intake paused.");
    maintenance_reported=Some(active.id().to_owned());
