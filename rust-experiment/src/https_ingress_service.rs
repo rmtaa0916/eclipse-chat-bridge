@@ -28,7 +28,8 @@ impl IngressService{
    let hello=match ClientHello::parse(body){Ok(v)=>v,Err(_)=>return denied(400,"invalid_handshake")};
    let pin=match self.ingress.parity_client_pin(&hello.provider){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
    let now=match crate::approved_runner::unix_now(){Ok(v)=>v,Err(_)=>return denied(503,"clock_unavailable")};
-   return match self.sessions.begin(&hello,&pin,&self.key,now){
+   // Existing owner anchor still authorizes only the legacy pin.
+   return match self.sessions.begin_enrolled(&hello,&hello.provider,&pin,&[pin.clone()],&self.key,now){
     Ok(v)=>(200,serde_json::to_value(v).unwrap_or(serde_json::Value::Null)),Err(_)=>denied(403,"handshake_refused")
    }
   }
@@ -47,7 +48,7 @@ impl IngressService{
    let parsed:serde_json::Value=match serde_json::from_str(&e.payload_json){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
    if parsed["provider"].as_str()!=Some(provider.as_str())||self.ingress.parity_client_pin(&provider).ok().as_deref()!=Some(client_pin.as_str()){return denied(403,"authorization_refused")}
    let registry=RegisteredRegistry::load(&self.registry_path,&self.routes,&self.policy).ok();
-   let v=match self.ingress.authenticate_parity(registry.as_ref(),op,&e){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
+   let v=match self.ingress.authenticate_parity_for_session(registry.as_ref(),op,&e,&provider,&client_pin){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
    let state_value=|name:&str|serde_json::json!({"status":name,"id":v.request().id,"fingerprint":v.request().fingerprint});
    let historical_profile=match v.historical_profile_status(&self.ingress){Ok(v)=>v,Err(_)=>return denied(403,"authorization_refused")};
    if historical_profile&&(op!=Operation::Status||delivery.is_some()){return denied(403,"authorization_refused")}
@@ -59,8 +60,8 @@ impl IngressService{
       Err(_)=>forced=Some((503,state_value("busy")))
      }
     }
-    if forced.is_none(){match self.ingress.submit_parity(registry.as_ref(),&e){
-     Ok(exact) if exact.binding()==v.binding()=>(),
+    if forced.is_none(){match self.ingress.submit_parity_for_session(registry.as_ref(),&e,&provider,&client_pin){
+     Ok(exact) if exact.binding()==v.binding()&&exact.client_pin()==v.client_pin()=>(),
      Err(https_ingress::Error::Conflict)=>forced=Some((409,state_value("review_required"))),
      Err(https_ingress::Error::Storage|https_ingress::Error::Busy|https_ingress::Error::Capacity)=>forced=Some((503,state_value("busy"))),
      _=>return denied(403,"authorization_refused")

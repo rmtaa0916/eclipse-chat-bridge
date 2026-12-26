@@ -94,6 +94,13 @@ fn canonical_parity(raw:&str)->R<ParityPayload>{
  let p:ParityPayload=serde_json::from_value(v).map_err(|_|Error::Malformed)?;
  if p.schema_version!=2{return Err(Error::Malformed)}Ok(p)
 }
+// Network sessions select one authenticated pin, never another provider key.
+fn parity_session_rule<'a>(owner:&'a ParityPolicy,p:&ParityPayload,historic:bool,session:Option<(&str,&str)>)->R<&'a ParityRule>{
+ if let Some((provider,pin))=session{if provider!=p.provider||decode::<32>(pin)?==[0;32]{return Err(Error::Authentication)}}
+ owner.rules.iter().find(|r|r.provider==p.provider&&r.root_alias==p.root_alias&&
+  (r.profile_digest==p.profile_digest||(historic&&r.actions==["run_registered"]))&&
+  session.is_none_or(|(_,pin)|r.client_public_key==pin)).ok_or(Error::Scope)
+}
 fn parity_binding(p:&ParityPayload,r:&ExtendedRequest)->String{
  sha(format!("ECLIPSE_HTTPS_SCOPE_V2\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",p.provider,p.route_digest,p.root_policy_digest,p.transport_scope_digest,p.registry_digest.as_deref().unwrap_or("-"),p.profile_digest.as_deref().unwrap_or("-"),p.root_alias,r.id,r.fingerprint).as_bytes())
 }
@@ -128,11 +135,12 @@ impl PendingRefusals{
  fn total(&self)->usize{self.busy+self.scope+self.expired+self.signature+self.other}
 }
 #[derive(Clone)]
-pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64,binding:String,parity:bool,registered_only:bool}
+pub struct ValidatedRequest{request:ExtendedRequest,envelope:Envelope,expires:u64,binding:String,parity:bool,registered_only:bool,client_pin:String}
 impl ValidatedRequest{
  pub fn request(&self)->&ExtendedRequest{&self.request}
  pub fn binding(&self)->&str{&self.binding}
  pub fn is_parity(&self)->bool{self.parity}
+ pub(crate) fn client_pin(&self)->&str{&self.client_pin}
  pub(crate) fn historical_profile_status(&self,ingress:&Ingress)->R<bool>{if !self.parity{return Ok(false)}let p=canonical_parity(&self.envelope.payload_json)?;let(owner,_)=ingress.parity_anchor()?;Ok(owner.registered_only.as_ref().is_some_and(|scope|scope.historical_status_recipes.iter().any(|b|b.matches_request(&p.provider,&p.root_alias,p.profile_digest.as_deref(),&p.request))||historical_capability_matches(scope,&p.provider,&p.root_alias,p.profile_digest.as_deref(),&self.request)))}
  pub fn root_alias(&self)->R<String>{if self.parity{Ok(canonical_parity(&self.envelope.payload_json)?.root_alias)}else{Ok(canonical(&self.envelope.payload_json)?.root_alias)}}
  pub fn profile_digest(&self)->R<Option<String>>{if self.parity{Ok(canonical_parity(&self.envelope.payload_json)?.profile_digest)}else{Ok(Some(canonical(&self.envelope.payload_json)?.profile_digest))}}
@@ -195,7 +203,7 @@ impl Ingress{
   let request=extended::parse_review_transport_request(provider,&p.request.to_string()).map_err(|_|Error::Malformed)?;
   let actual=registry.https_git_scope(&request,&self.routes,&self.policy).map_err(|_|Error::Scope)?;
   if actual.profile_digest!=rule.profile_digest||actual.root_alias!=rule.root_alias||actual.recipe_digest!=rule.recipe_digest{return Err(Error::Scope)}
-  let bind=binding(&p,&request);Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding:bind,parity:false,registered_only:false})
+  let bind=binding(&p,&request);Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding:bind,parity:false,registered_only:false,client_pin:rule.client_public_key.clone()})
  }
 
  /// Current owner-local transport policy is separate from authority to execute.
@@ -252,12 +260,18 @@ impl Ingress{
   p.rules.iter().find(|r|r.provider==provider).map(|r|r.client_public_key.clone()).ok_or(Error::Scope)
  }
  pub fn authenticate_parity(&self,registry:Option<&RegisteredRegistry>,op:Operation,e:&Envelope)->R<ValidatedRequest>{
+  self.authenticate_parity_inner(registry,op,e,None)
+ }
+ pub(crate) fn authenticate_parity_for_session(&self,registry:Option<&RegisteredRegistry>,op:Operation,e:&Envelope,provider:&str,pin:&str)->R<ValidatedRequest>{
+  self.authenticate_parity_inner(registry,op,e,Some((provider,pin)))
+ }
+ fn authenticate_parity_inner(&self,registry:Option<&RegisteredRegistry>,op:Operation,e:&Envelope,session:Option<(&str,&str)>)->R<ValidatedRequest>{
   let(owner,digest)=self.parity_owner()?;let p=canonical_parity(&e.payload_json)?;let n=now()?;
   if p.route_digest!=owner.route_digest||p.root_policy_digest!=owner.root_policy_digest||p.transport_scope_digest!=digest||
    p.issued_at>n.saturating_add(5)||n.saturating_sub(p.issued_at)>60||p.expires_at<=n||p.expires_at<=p.issued_at||p.expires_at-p.issued_at>60||p.expires_at>owner.expires_at{return Err(Error::Expired)}
   let provider=protocol(&p.provider)?;
   let historic=op==Operation::Status&&owner.registered_only.as_ref().is_some_and(|scope|scope.historical_status_recipes.iter().any(|b|b.matches_request(&p.provider,&p.root_alias,p.profile_digest.as_deref(),&p.request)));
-  let rule=owner.rules.iter().find(|r|r.provider==p.provider&&r.root_alias==p.root_alias&&(r.profile_digest==p.profile_digest||(historic&&r.actions==["run_registered"]))).ok_or(Error::Scope)?;
+  let rule=parity_session_rule(&owner,&p,historic,session)?;
   UnparsedPublicKey::new(&ED25519,decode::<32>(&rule.client_public_key)?).verify(parity_signature_bytes(op,&e.payload_json).as_bytes(),&decode::<64>(&e.signature)?).map_err(|_|Error::Authentication)?;
   let request=extended::parse_review_transport_request(provider,&p.request.to_string()).map_err(|_|Error::Malformed)?;
   let action=parity_action(&request)?;
@@ -282,7 +296,7 @@ impl Ingress{
    if enrolled.root_alias!=p.root_alias||Some(enrolled.profile_digest.as_str())!=p.profile_digest.as_deref(){return Err(Error::Scope)}
   }else if p.registry_digest.is_some(){return Err(Error::Scope)}
   let binding=parity_binding(&p,&request);
-  Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding,parity:true,registered_only:owner.registered_only.is_some()})
+  Ok(ValidatedRequest{request,envelope:e.clone(),expires:p.expires_at,binding,parity:true,registered_only:owner.registered_only.is_some(),client_pin:rule.client_public_key.clone()})
  }
  /// This file is owner-private, create-new, and cannot alter an existing
  /// signing key, root policy, standing authorization or registered recipe.
@@ -660,12 +674,22 @@ impl Ingress{
  /// its previous authenticated request expires. Approval, permits and receipt
  /// state are never touched. Different scope/ID payload is a conflict.
  pub fn submit_parity(&self,registry:Option<&RegisteredRegistry>,e:&Envelope)->R<ValidatedRequest>{
-  let v=self.authenticate_parity(registry,Operation::Submit,e)?;let raw=serde_json::to_string(e).map_err(|_|Error::Malformed)?;
+  let v=self.authenticate_parity(registry,Operation::Submit,e)?;
+  self.persist_parity_proposal(v,e)
+ }
+ pub(crate) fn submit_parity_for_session(&self,registry:Option<&RegisteredRegistry>,e:&Envelope,provider:&str,pin:&str)->R<ValidatedRequest>{
+  let v=self.authenticate_parity_for_session(registry,Operation::Submit,e,provider,pin)?;
+  self.persist_parity_proposal(v,e)
+ }
+ fn persist_parity_proposal(&self,v:ValidatedRequest,e:&Envelope)->R<ValidatedRequest>{
+  let raw=serde_json::to_string(e).map_err(|_|Error::Malformed)?;
   let mut c=self.db()?;let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
   let old:Option<(String,String,String,u64)>=tx.query_row("SELECT provider,fingerprint,envelope,expires_at FROM proposals WHERE id=?1",[&v.request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(db)?;
   if let Some((provider,fp,previous,expiry))=old{
    let old_e:Envelope=serde_json::from_str(&previous).map_err(|_|Error::Conflict)?;
    let before=canonical_parity(&old_e.payload_json).map_err(|_|Error::Conflict)?;
+   // Same-ID refresh must prove continuity of the original signer even after expiry.
+   UnparsedPublicKey::new(&ED25519,decode::<32>(v.client_pin())?).verify(parity_signature_bytes(Operation::Submit,&old_e.payload_json).as_bytes(),&decode::<64>(&old_e.signature)?).map_err(|_|Error::Conflict)?;
    let next=canonical_parity(&e.payload_json)?;
    if provider!=code(v.request.protocol)||fp!=v.request.fingerprint||before.request!=next.request||parity_binding(&before,&v.request)!=v.binding||before.expires_at!=expiry{return Err(Error::Conflict)}
    if expiry<=now()?&&next.issued_at>=before.issued_at&&v.expires>expiry{
@@ -744,7 +768,8 @@ impl Ingress{
   let (current_owner,current_digest)=active.parity_owner()?;
   if current_owner.registered_only.is_none()||current.transport_scope_digest!=current_digest||current.route_digest!=current_owner.route_digest||
      current.root_policy_digest!=current_owner.root_policy_digest||current.expires_at<=now()?{return Err(Error::Scope)}
-  let current_key=active.parity_client_pin(&current.provider)?;
+  let current_key=validated.client_pin().to_owned();
+  if !current_owner.rules.iter().any(|r|r.provider==current.provider&&r.client_public_key==current_key){return Err(Error::Authentication)}
   UnparsedPublicKey::new(&ED25519,decode::<32>(&current_key)?).verify(parity_signature_bytes(Operation::Status,&validated.envelope.payload_json).as_bytes(),&decode::<64>(&validated.envelope.signature)?).map_err(|_|Error::Authentication)?;
   let (old_owner,old_digest)=self.parity_anchor()?;
   let old_scope=old_owner.registered_only.as_ref().ok_or(Error::Scope)?;
@@ -759,7 +784,7 @@ impl Ingress{
      old.transport_scope_digest!=old_digest||old.registry_digest.as_deref()!=Some(old_scope.registry_digest.as_str())||
      old.expires_at<=old.issued_at||old.expires_at-old.issued_at>60||old.issued_at<old_owner.issued_at||
      !(old_scope.recipes.iter().any(|b|b.matches_request(&old.provider,&old.root_alias,old.profile_digest.as_deref(),&old.request))||capability_request_matches(old_scope,&old.provider,&old.root_alias,old.profile_digest.as_deref(),r).is_ok()){return Err(Error::Scope)}
-  let old_key=old_owner.rules.iter().find(|rule|rule.provider==old.provider&&rule.root_alias==old.root_alias&&rule.profile_digest==old.profile_digest&&rule.actions==[parity_action(r).unwrap_or("-")]).ok_or(Error::Scope)?;
+  let old_key=old_owner.rules.iter().find(|rule|rule.provider==old.provider&&rule.client_public_key==current_key&&rule.root_alias==old.root_alias&&rule.profile_digest==old.profile_digest&&rule.actions==[parity_action(r).unwrap_or("-")]).ok_or(Error::Scope)?;
   if old_key.client_public_key!=current_key{return Err(Error::Authentication)}
   UnparsedPublicKey::new(&ED25519,decode::<32>(&old_key.client_public_key)?).verify(parity_signature_bytes(Operation::Submit,&archived.payload_json).as_bytes(),&decode::<64>(&archived.signature)?).map_err(|_|Error::Authentication)?;
   let req=extended::parse_review_transport_request(protocol(&old.provider)?,&old.request.to_string()).map_err(|_|Error::Malformed)?;
@@ -1134,7 +1159,7 @@ impl Ingress{
  fn validate_delivery_ack(&self,wrapper:&DeliveryAckEnvelope,received:u64)->R<(ExtendedRequest,String)>{
   let p=canonical_parity(&wrapper.envelope.payload_json)?;let(owner,scope)=self.parity_anchor()?;
   let b=&wrapper.delivery_ack.body;let r=extended::parse_review_transport_request(protocol(&p.provider)?,&p.request.to_string()).map_err(|_|Error::Malformed)?;
-  let rule=owner.rules.iter().find(|r|r.provider==p.provider&&r.root_alias==p.root_alias&&r.profile_digest==p.profile_digest).ok_or(Error::Scope)?;
+  let rule=owner.rules.iter().find(|r|r.provider==p.provider&&r.client_public_key==b.client_public_key&&r.root_alias==p.root_alias&&r.profile_digest==p.profile_digest).ok_or(Error::Scope)?;
   if b.schema_version!=1||b.provider!=p.provider||b.client_public_key!=rule.client_public_key||b.transport_scope_digest!=scope||p.transport_scope_digest!=scope||
      p.route_digest!=owner.route_digest||p.root_policy_digest!=owner.root_policy_digest||b.request_id!=r.id||b.request_fingerprint!=r.fingerprint||b.status_payload_sha256!=sha(wrapper.envelope.payload_json.as_bytes())||
      b.issued_at>received||received>=b.expires_at||b.expires_at<=b.issued_at||b.expires_at-b.issued_at>60||received>=p.expires_at{return Err(Error::Scope)}
@@ -1149,7 +1174,7 @@ impl Ingress{
  /// state, owner grants or receipts are changed on this path.
  pub(crate) fn record_client_delivery(&self,validated:&ValidatedRequest,wrapper:&DeliveryAckEnvelope,state:&serde_json::Value,client_pin:&str)->R<()>{
   let n=now()?;let(r,digest)=self.validate_delivery_ack(wrapper,n)?;
-  if wrapper.delivery_ack.body.client_public_key!=client_pin||validated.request()!=&r||!matches!(state["status"].as_str(),Some("completed"|"failed"))||state["receipt_digest"].as_str()!=Some(digest.as_str()){return Err(Error::Scope)}
+  if wrapper.delivery_ack.body.client_public_key!=client_pin||validated.client_pin()!=client_pin||validated.request()!=&r||!matches!(state["status"].as_str(),Some("completed"|"failed"))||state["receipt_digest"].as_str()!=Some(digest.as_str()){return Err(Error::Scope)}
   let receipt:crate::action_dispatch::DispatchReceipt=serde_json::from_value(state["receipt"].clone()).map_err(|_|Error::Malformed)?;
   if sha(&serde_json::to_vec(&receipt).map_err(|_|Error::Malformed)?)!=digest||receipt.request_id!=r.id||receipt.fingerprint!=r.fingerprint||receipt.status!=state["status"].as_str().ok_or(Error::Malformed)?{return Err(Error::Scope)}
   let raw=serde_json::to_string(wrapper).map_err(|_|Error::Malformed)?;if raw.len()>64000{return Err(Error::Capacity)}
@@ -1158,7 +1183,7 @@ impl Ingress{
   let previous:Option<(String,String,u64)>=tx.query_row("SELECT receipt_digest,wrapper,received_at FROM direct_delivery_ack WHERE id=?1",[&r.id],|w|Ok((w.get(0)?,w.get(1)?,w.get(2)?))).optional().map_err(db)?;
   if let Some((d,old,received))=previous{
    let old:DeliveryAckEnvelope=serde_json::from_str(&old).map_err(|_|Error::Conflict)?;let (old_r,old_d)=self.validate_delivery_ack(&old,received)?;
-   if d!=digest||old_d!=digest||old_r!=r{return Err(Error::Conflict)}
+   if d!=digest||old_d!=digest||old_r!=r||old.delivery_ack.body.client_public_key!=client_pin{return Err(Error::Conflict)}
   }else{
    let count:u64=tx.query_row("SELECT count(*) FROM direct_delivery_ack",[],|w|w.get(0)).map_err(db)?;if count>=MAX_PROPOSALS as u64{return Err(Error::Capacity)}
    tx.execute("INSERT INTO direct_delivery_ack VALUES(?1,?2,?3,?4)",params![r.id,digest,raw,n]).map_err(db)?;
@@ -1643,6 +1668,19 @@ mod multi_client_transport_tests{
   let e=sign_parity(&setup,&b,"chatgpt","first-root",Some(&p),Some(&g),&r,Operation::Submit).unwrap();
   assert!(verify_parity_client_envelope(&setup,&b,&e,Operation::Submit).is_ok());
   assert_eq!(verify_parity_client_envelope(&setup,&a,&e,Operation::Submit),Err(Error::Authentication));
+ }
+ #[test]fn multi_client_server_rule_uses_exact_handshake_pin(){
+  let a=key();let b=key();let (setup,r,p,g)=fixture(&a,&b);
+  let e=sign_parity(&setup,&b,"chatgpt","first-root",Some(&p),Some(&g),&r,Operation::Submit).unwrap();
+  let owner:ParityPolicy=serde_json::from_value(setup["scope"].clone()).unwrap();
+  let payload=canonical_parity(&e.payload_json).unwrap();
+  let ap=public_key(&a);let bp=public_key(&b);
+  let rule=parity_session_rule(&owner,&payload,false,Some(("chatgpt",&bp))).unwrap();
+  assert_eq!(rule.client_public_key,bp);
+  let other=parity_session_rule(&owner,&payload,false,Some(("chatgpt",&ap))).unwrap();
+  assert!(UnparsedPublicKey::new(&ED25519,decode::<32>(&other.client_public_key).unwrap()).verify(parity_signature_bytes(Operation::Submit,&e.payload_json).as_bytes(),&decode::<64>(&e.signature).unwrap()).is_err());
+  assert!(parity_session_rule(&owner,&payload,false,Some(("gemini",&bp))).is_err());
+  assert!(parity_session_rule(&owner,&payload,false,Some(("chatgpt",&"0".repeat(64)))).is_err());
  }
  #[test]fn multi_client_wrong_root_provider_and_operation(){
   let a=key();let b=key();let (setup,r,p,g)=fixture(&a,&b);
