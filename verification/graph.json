@@ -10,7 +10,7 @@
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
     "incremental_from": "0176d5ac1163e021f22fa8b31dc34de9daa6c455",
-    "incremental_method": "Append exact public V2 content-refresh source and successful ARM64 build; no private runtime or request data."
+    "incremental_method": "Append source-only original-core recovery, exact policy/status and client replacement/gateway CI evidence; no private runtime data."
   },
   "nodes": [
     {
@@ -1864,6 +1864,41 @@
       "source_commit": "771f0fbd931d3293759d7d47f6a2cee1d9392074",
       "workflow_run": 51900976422,
       "result": "Static source and ARM64 build provenance: core_artifact_install.rs run_cli dispatches --enroll-docs-chatgpt before the generic usage fallback; the generic usage is not exhaustive. The native Docs enrollment path revalidates the signed generation, active capability/native policy, owner-only ACL and exact scope, then requires a local ENROLL DOCS digest confirmation. generation_chain.rs load opens a read-only dispatcher status reader and reopens the receipt journal with an exclusive nonblocking writer lock; either SQLite BUSY/LOCKED or journal-lock contention may surface as StorageBusy before enrollment. Existing standing profile refresh accepts only eligible timestamp-only changes with unchanged directory non-time identity and reviewed tool bytes; no live repair or activation implied."
+    },
+    {
+      "id": "evidence:legacy-core-recovery-shared-transport-20261226",
+      "type": "evidence",
+      "source_commit": "83fcfe53725ab9ce13f0c98afc685cef7d550d8c",
+      "workflow_run": 51955580497,
+      "result": "Original legacy queue checkpoint 62aad0fa385c0beaea0fb89637bb6e8f2465a303 preserved. Exact original HTTPS cryptography and signed discovery, scoped read-only queue status, shared encrypted wire handler; 46 targeted tests passed. No network listener or command-admission backend activated."
+    },
+    {
+      "id": "evidence:recovery-exact-policy-status-adapter-20261226",
+      "type": "evidence",
+      "source_commit": "dec340397cfb9e9cbc9277900c7633114c7a891a",
+      "workflow_run": 51956297405,
+      "result": "Locked source dependency on exact existing parity authenticator compiled. Shared encrypted protocol identity gives both carriers the same logical status binding; no direct submit, no synthesized terminal receipt or delivery ACK. Old Docs path isolated from remote carrier labels."
+    },
+    {
+      "id": "evidence:recovery-client-replacement-review-20261226",
+      "type": "evidence",
+      "source_commit": "98e16a035dc1dc9150cc4ee6995eca629ba526ce",
+      "workflow_run": 51956880059,
+      "result": "Four targeted checks passed: typed exact previous scope digest; one provider pin replacement only; new client's proof of possession and existing owner signature; reject wrong signer, altered generation, scope/expiry and cross-provider/server-pin reuse. Owner-local activation/rebind/retained generation transaction still unimplemented."
+    },
+    {
+      "id": "evidence:recovery-instant-persistent-gateway-20261226",
+      "type": "evidence",
+      "source_commit": "b59e30fa32226bd303c850334d5294410a778f38",
+      "workflow_run": 51957603978,
+      "result": "Three direct-gateway source tests passed: HMAC-authenticated Site frame, exact native-list scope, duplicate/retired-ID refusal; persisted SQLite journal survives restart and new-chat same-ID status-only; completion requires verified inner and outer ACK. No network listener, enrolled signer, real V3 client implementation or live Instant claim."
+    },
+    {
+      "id": "evidence:recovery-https-client-rebuilt-20261226",
+      "type": "evidence",
+      "source_commit": "771f0fbd931d3293759d7d47f6a2cee1d9392074",
+      "workflow_run": 51955228456,
+      "result": "Exact existing authenticated HTTPS client x86_64 binary built; downloaded artifact and binary SHA256 independently verified, 4d48e7fadc0476c50ea64dfc7eeac07f17f46a4cfe85dfe1ebfcfe64b15917db. Software recovery independently of client signing identity; no live enrollment or request claim."
     }
   ],
   "edges": [
@@ -3906,6 +3941,36 @@
       "source": "evidence:docs-enrollment-preflight-cli-storage-source",
       "target": "component:retained-two-generation-receipt-chain",
       "type": "depends_on"
+    },
+    {
+      "source": "evidence:legacy-core-recovery-shared-transport-20261226",
+      "target": "component:https-encrypted-v2",
+      "type": "reuses"
+    },
+    {
+      "source": "evidence:recovery-exact-policy-status-adapter-20261226",
+      "target": "evidence:legacy-core-recovery-shared-transport-20261226",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:recovery-client-replacement-review-20261226",
+      "target": "component:https-parity-client",
+      "type": "constrains"
+    },
+    {
+      "source": "evidence:recovery-instant-persistent-gateway-20261226",
+      "target": "evidence:recovery-exact-policy-status-adapter-20261226",
+      "type": "depends_on"
+    },
+    {
+      "source": "evidence:recovery-instant-persistent-gateway-20261226",
+      "target": "evidence:recovery-client-replacement-review-20261226",
+      "type": "depends_on"
+    },
+    {
+      "source": "evidence:recovery-https-client-rebuilt-20261226",
+      "target": "component:https-parity-client",
+      "type": "reuses"
     }
   ]
 }
