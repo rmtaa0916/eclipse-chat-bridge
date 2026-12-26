@@ -2,7 +2,7 @@
 //! This module does not itself grant or execute requests. Its verified result
 //! must be used only with the existing generation/queue admission path.
 use crate::{owner_capabilities::{CapabilityPolicy,CapabilityRequest},production_review::{LocalReviewRoutes,RootPolicy},protocol::{Protocol,extended::{ExtendedRequest,ExtendedAction,DeviceRequirement}}};
-use ring::signature::{UnparsedPublicKey,ED25519};
+use ring::signature::{Ed25519KeyPair,UnparsedPublicKey,ED25519};
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 const DOMAIN:&[u8]=b"eclipse-docs-capability-owner-enrollment-v1\0";
@@ -43,16 +43,18 @@ impl AclWitness{
   Ok(Self{doc:doc.into(),owner:account.into(),digest:sha(&bytes),version,at})
  }
  pub(crate) fn digest(&self)->&str{&self.digest}
+ pub(crate) fn doc(&self)->&str{&self.doc}
  pub(crate) fn owner(&self)->&str{&self.owner}
 }
 pub(crate) fn same_observation(a:&AclWitness,b:&AclWitness,now:u64)->R<()>{
  if a.doc!=b.doc||a.owner!=b.owner||a.digest!=b.digest||a.version!=b.version||a.at>b.at||b.at>now||now-a.at>60{return Err(Error::Acl)}Ok(())
 }
 impl EnrollmentBody{
+ pub(crate) fn sign(&self,key:&Ed25519KeyPair)->R<Vec<u8>>{let signature=key.sign(&self.signed_bytes()?).as_ref().iter().map(|v|format!("{v:02x}")).collect();serde_json::to_vec(&SignedEnrollment{body:self.clone(),signature}).map_err(|_|Error::Malformed)}
  pub(crate) fn signed_bytes(&self)->R<Vec<u8>>{let mut out=DOMAIN.to_vec();out.extend(serde_json::to_vec(self).map_err(|_|Error::Malformed)?);Ok(out)}
 }
 pub(crate) struct VerifiedEnrollment(EnrollmentBody);
-pub(crate) fn verify(raw:&[u8],p:Protocol,routes:&LocalReviewRoutes,roots:&RootPolicy,policy:&CapabilityPolicy,scope_digest:&str,scope_expiry:u64,owner_pin:&str,acl:&AclWitness,now:u64)->R<VerifiedEnrollment>{
+pub(crate) fn verify(raw:&[u8],p:Protocol,routes:&LocalReviewRoutes,roots:&RootPolicy,policy:&CapabilityPolicy,scope_digest:&str,scope_expiry:u64,owner_pin:&str,scope_bindings:&[Binding],acl:&AclWitness,now:u64)->R<VerifiedEnrollment>{
  if raw.len()>MAX_BYTES{return Err(Error::Malformed)}
  let signed:SignedEnrollment=serde_json::from_slice(raw).map_err(|_|Error::Malformed)?;
  if serde_json::to_vec(&signed).map_err(|_|Error::Malformed)?!=raw{return Err(Error::Malformed)}
@@ -64,6 +66,7 @@ pub(crate) fn verify(raw:&[u8],p:Protocol,routes:&LocalReviewRoutes,roots:&RootP
  if b.bindings.is_empty()||b.bindings.len()>64||!b.bindings.windows(2).all(|w|(&w[0].root_alias,&w[0].capability_id)<(&w[1].root_alias,&w[1].capability_id)){return Err(Error::Scope)}
  let mut available=policy.native_bindings(routes,roots).map_err(|_|Error::Scope)?;
  available.extend(policy.reviewed_tool_bindings(routes,roots).map_err(|_|Error::Scope)?);
+ if b.bindings.iter().any(|v|!scope_bindings.contains(v)) {return Err(Error::Scope)}
  if b.bindings.iter().any(|v|!available.iter().any(|a|a.0==b.provider&&a.1==v.root_alias&&a.2==v.capability_id)){return Err(Error::Scope)}
  Ok(VerifiedEnrollment(b))
 }
