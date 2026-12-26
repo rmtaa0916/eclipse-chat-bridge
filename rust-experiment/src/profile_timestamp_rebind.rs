@@ -234,6 +234,7 @@ pub fn verify_review(raw:&[u8],expected_anchor:&Anchor,chatgpt_doc:&str,chatgpt_
 
 // Only a verified signed artifact successor can construct this opaque
 // value. It is intentionally separate from a user-supplied SignedReview.
+#[derive(Clone)]
 pub(crate) struct VerifiedCommittedReview(ReviewBody);
 pub(crate) fn verify_committed_review(raw:&[u8],expected_anchor:&Anchor,expected_review_sha:&str,
     artifact_approved_at:u64,artifact_committed_at:u64)->Result<VerifiedCommittedReview>{
