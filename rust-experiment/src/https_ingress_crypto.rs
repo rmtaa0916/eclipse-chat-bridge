@@ -25,6 +25,10 @@ const MAX_SESSIONS:usize=64;
 const TTL:u64=30;
 const SKEW:u64=5;
 const VERSION:u8=2;
+// A new hello version only. The signed server response and AEAD framing remain v2;
+// the hello digest binds the explicit identity into the existing transcript.
+const IDENTITY_HELLO_VERSION:u8=3;
+const MAX_ENROLLED_CLIENTS:usize=8;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Error{Malformed,Authentication,Expired,Replay,Capacity,Crypto}
@@ -57,7 +61,9 @@ fn check_sig(pin:&str,message:&[u8],sig:&str)->R<()>{
 #[serde(deny_unknown_fields)]
 pub struct ClientHello{
  pub version:u8,pub provider:String,pub operation:SecureOperation,
- pub client_ephemeral:String,pub nonce:String,pub issued_at:u64,pub expires_at:u64,pub signature:String
+ pub client_ephemeral:String,pub nonce:String,pub issued_at:u64,pub expires_at:u64,pub signature:String,
+ #[serde(default,skip_serializing_if="Option::is_none")]
+ pub client_pin:Option<String>
 }
 impl ClientHello{
  pub fn parse(raw:&[u8])->R<Self>{
@@ -65,6 +71,9 @@ impl ClientHello{
   serde_json::from_slice(raw).map_err(|_|Error::Malformed)
  }
  fn bytes(&self)->Vec<u8>{
+  if self.version==IDENTITY_HELLO_VERSION{
+   return format!("ECLIPSE_HTTPS_V3_CLIENT_HELLO\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",self.version,self.provider,self.operation.name(),self.client_pin.as_deref().unwrap_or("-"),self.client_ephemeral,self.nonce,self.issued_at,self.expires_at).into_bytes()
+  }
   format!("ECLIPSE_HTTPS_V2_CLIENT_HELLO\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",self.version,self.provider,self.operation.name(),self.client_ephemeral,self.nonce,self.issued_at,self.expires_at).into_bytes()
  }
  // Bind the actual client signature, not just its signed fields, into both
@@ -73,7 +82,14 @@ impl ClientHello{
   let mut bytes=self.bytes();bytes.extend_from_slice(&unhex::<64>(&self.signature)?);Ok(hex(&hash(&bytes)))
  }
  fn check(&self,client_pin:&str,now:u64)->R<()>{
-  if self.version!=VERSION||!provider_ok(&self.provider){return Err(Error::Malformed)}
+  if !provider_ok(&self.provider){return Err(Error::Malformed)}
+  match (self.version,self.client_pin.as_deref()){
+   (VERSION,None)=>(),
+   (IDENTITY_HELLO_VERSION,Some(pin))=>{
+    if unhex::<32>(pin)?==[0;32]||pin!=client_pin{return Err(Error::Authentication)}
+   },
+   _=>return Err(Error::Malformed)
+  }
   if !fresh(self.issued_at,self.expires_at,now){return Err(Error::Expired)}
   unhex::<32>(&self.client_ephemeral)?;unhex::<32>(&self.nonce)?;
   check_sig(client_pin,&self.bytes(),&self.signature)
@@ -168,10 +184,18 @@ pub struct ClientPending{hello:ClientHello,private:agreement::EphemeralPrivateKe
 impl ClientPending{
  /// Create a signed, short-lived hello using the existing enrolled Ed25519 key.
  pub fn begin(provider:&str,operation:SecureOperation,key:&Ed25519KeyPair,now:u64)->R<(ClientHello,Self)>{
+  Self::begin_variant(provider,operation,key,now,false)
+ }
+ /// Experimental explicit identity hello. No negotiation or automatic fallback.
+ /// Use only after an independently verified server declares this capability.
+ pub fn begin_identity(provider:&str,operation:SecureOperation,key:&Ed25519KeyPair,now:u64)->R<(ClientHello,Self)>{
+  Self::begin_variant(provider,operation,key,now,true)
+ }
+ fn begin_variant(provider:&str,operation:SecureOperation,key:&Ed25519KeyPair,now:u64,identity:bool)->R<(ClientHello,Self)>{
   if !provider_ok(provider){return Err(Error::Malformed)}
   let private=agreement::EphemeralPrivateKey::generate(&agreement::X25519,&SystemRandom::new()).map_err(|_|Error::Crypto)?;
   let public=private.compute_public_key().map_err(|_|Error::Crypto)?;
-  let mut hello=ClientHello{version:VERSION,provider:provider.into(),operation,client_ephemeral:hex(public.as_ref()),nonce:hex(&random32()?),issued_at:now,expires_at:now.checked_add(TTL).ok_or(Error::Expired)?,signature:String::new()};
+  let mut hello=ClientHello{version:if identity{IDENTITY_HELLO_VERSION}else{VERSION},provider:provider.into(),operation,client_ephemeral:hex(public.as_ref()),nonce:hex(&random32()?),issued_at:now,expires_at:now.checked_add(TTL).ok_or(Error::Expired)?,signature:String::new(),client_pin:identity.then(||hex(key.public_key().as_ref()))};
   hello.signature=hex(key.sign(&hello.bytes()).as_ref());
   Ok((hello.clone(),Self{hello,private}))
  }
@@ -206,6 +230,22 @@ impl Default for ServerSessions{fn default()->Self{Self::new()}}
 impl ServerSessions{
  pub fn new()->Self{Self{pending:HashMap::new(),seen:HashMap::new(),last_now:None}}
  fn cleanup(&mut self,now:u64)->R<()>{if self.last_now.is_some_and(|n|now<n){return Err(Error::Expired)}self.last_now=Some(now);self.pending.retain(|_,p|p.expires_at>now);self.seen.retain(|_,e|*e>now);Ok(())}
+ /// Explicit selector for future multi-client ingress wiring. Caller supplies
+ /// only currently enrolled pins for the asserted provider from trusted owner
+ /// state, plus the original legacy pin. Do not use before receipt isolation.
+ pub fn begin_enrolled(&mut self,hello:&ClientHello,provider:&str,legacy_pin:&str,enrolled_pins:&[String],server:&Ed25519KeyPair,now:u64)->R<ServerHello>{
+  if !provider_ok(provider)||hello.provider!=provider||enrolled_pins.is_empty()||enrolled_pins.len()>MAX_ENROLLED_CLIENTS{return Err(Error::Authentication)}
+  let mut unique=std::collections::BTreeSet::new();
+  for pin in enrolled_pins{if unhex::<32>(pin)?==[0;32]||!unique.insert(pin.as_str()){return Err(Error::Authentication)}}
+  if !unique.contains(legacy_pin){return Err(Error::Authentication)}
+  let pin=match (hello.version,hello.client_pin.as_deref()){
+   (VERSION,None)=>legacy_pin,
+   (IDENTITY_HELLO_VERSION,Some(pin)) if unique.contains(pin)=>pin,
+   _=>return Err(Error::Authentication)
+  };
+  // One selected pin only. No signature trial across enrolled clients.
+  self.begin(hello,pin,server,now)
+ }
  pub fn begin(&mut self,hello:&ClientHello,current_client_pin:&str,server:&Ed25519KeyPair,now:u64)->R<ServerHello>{
   self.cleanup(now)?;
   hello.check(current_client_pin,now)?;
@@ -307,6 +347,42 @@ mod tests{
   assert!(matches!(p.finish(&reply,&pin(&s),161).unwrap().seal(&vec![0;MAX_REQUEST_PLAINTEXT+1],161),Err(Error::Malformed)));
   assert!(EncryptedMessage::parse_request(&vec![0;MAX_REQUEST_WIRE+1]).is_err());
   assert!(ClientHello::parse(&vec![0;MAX_HELLO_BYTES+1]).is_err());
+ }
+ #[test]fn multi_client_explicit_hello_isolates_sessions_and_keeps_legacy_wire(){
+  let a=key(21);let b=key(22);let server=key(23);let mut table=ServerSessions::new();
+  let pins=vec![pin(&a),pin(&b)];let legacy=&pins[0];
+  let (old,p)=ClientPending::begin("chatgpt",SecureOperation::Submit,&a,100).unwrap();
+  assert_eq!(old.version,VERSION);
+  assert!(!serde_json::to_value(&old).unwrap().as_object().unwrap().contains_key("client_pin"));
+  let reply=table.begin_enrolled(&old,"chatgpt",legacy,&pins,&server,100).unwrap();
+  let (old_msg,_)=p.finish(&reply,&pin(&server),100).unwrap().seal(b"legacy",100).unwrap();
+  let (new,p)=ClientPending::begin_identity("chatgpt",SecureOperation::Submit,&b,100).unwrap();
+  let new=ClientHello::parse(&serde_json::to_vec(&new).unwrap()).unwrap();
+  assert_eq!(new.client_pin.as_deref(),Some(pins[1].as_str()));
+  let reply=table.begin_enrolled(&new,"chatgpt",legacy,&pins,&server,100).unwrap();
+  let (new_msg,opener)=p.finish(&reply,&pin(&server),100).unwrap().seal(b"new",100).unwrap();
+  let (_,old_pin,plain,_)=table.accept(&old_msg,SecureOperation::Submit,100).unwrap();
+  assert_eq!(old_pin,pins[0]);assert_eq!(plain,b"legacy");
+  let (_,new_pin,plain,sealer)=table.accept(&new_msg,SecureOperation::Submit,100).unwrap();
+  assert_eq!(new_pin,pins[1]);assert_eq!(plain,b"new");
+  assert_eq!(opener.open(&sealer.seal(b"receipt").unwrap()).unwrap(),b"receipt");
+  assert!(matches!(table.begin_enrolled(&new,"chatgpt",legacy,&pins,&server,100),Err(Error::Replay)));
+ }
+ #[test]fn multi_client_hello_rejects_swapped_pin_unknown_pin_and_downgrade(){
+  let a=key(24);let b=key(25);let other=key(26);let server=key(27);let mut table=ServerSessions::new();
+  let pins=vec![pin(&a),pin(&b)];let legacy=&pins[0];
+  let (hello,_)=ClientPending::begin_identity("chatgpt",SecureOperation::Status,&b,100).unwrap();
+  let mut forged=hello.clone();forged.client_pin=Some(pin(&a));
+  assert!(matches!(table.begin_enrolled(&forged,"chatgpt",legacy,&pins,&server,100),Err(Error::Authentication)));
+  forged=hello.clone();forged.version=VERSION;forged.client_pin=None;
+  assert!(matches!(table.begin_enrolled(&forged,"chatgpt",legacy,&pins,&server,100),Err(Error::Authentication)));
+  let (unknown,_)=ClientPending::begin_identity("chatgpt",SecureOperation::Status,&other,100).unwrap();
+  assert!(matches!(table.begin_enrolled(&unknown,"chatgpt",legacy,&pins,&server,100),Err(Error::Authentication)));
+  assert!(matches!(table.begin_enrolled(&hello,"gemini",legacy,&pins,&server,100),Err(Error::Authentication)));
+  let (wrong_legacy,_)=ClientPending::begin("chatgpt",SecureOperation::Status,&b,100).unwrap();
+  assert!(matches!(table.begin_enrolled(&wrong_legacy,"chatgpt",legacy,&pins,&server,100),Err(Error::Authentication)));
+  assert!(matches!(table.begin_enrolled(&hello,"chatgpt",legacy,&[pin(&a),pin(&a)],&server,100),Err(Error::Authentication)));
+  assert!(table.begin_enrolled(&hello,"chatgpt",legacy,&pins,&server,100).is_ok());
  }
  #[test]fn response_key_cannot_reflect_request_ciphertext(){
   let c=key(10);let s=key(11);let mut t=ServerSessions::new();
