@@ -1,0 +1,38 @@
+name: Docs parser compatibility and fail-closed intake
+on:
+  push:
+    branches: [experiment/docs-parser-compatibility-20261226]
+permissions:
+  contents: read
+concurrency:
+  group: docs-parser-compatibility-ci
+  cancel-in-progress: true
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Exact capability fingerprint remains inert
+        working-directory: rust-experiment
+        run: cargo test --locked --lib capability_fingerprint_is_exact_but_docs_selection_remains_inert -- --nocapture
+      - name: Registered candidate diagnostics and existing receipt-selection gate
+        working-directory: rust-experiment
+        run: |
+          cargo test --locked --lib docs_registered_candidates_diagnosed_without_capability_authorization -- --nocapture
+          cargo test --locked --lib direct_receipt_inventory_ -- --nocapture
+      - name: Private timing log and production worker compile
+        working-directory: rust-experiment
+        run: |
+          cargo test --locked --lib private_timing_rejects_symlinks_and_limits_size
+          cargo check --locked --bin production_background_worker --bin production_bridge_visual
