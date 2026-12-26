@@ -143,6 +143,21 @@ impl ProductionReadSession{
         let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
         compat::pending_receipt_candidates(&self.route,&doc).map_err(|_|ReadError::UnsafeLayout)
     }
+    /// Separate capability intake; no unsigned fallback to standing inventory.
+    /// Two fresh owner-only ACL observations surround the exact Docs GET.
+    /// A verified signed owner enrollment authorizes only the listed subset;
+    /// the caller still needs the existing durable local approval/dispatch path.
+    pub(crate) fn enrolled_capability_candidates(&mut self,raw:&[u8],routes:&LocalReviewRoutes,roots:&crate::production_review::RootPolicy,policy:&crate::owner_capabilities::CapabilityPolicy,scope_digest:&str,scope_expiry:u64,owner_pin:&str)->Result<Vec<(crate::protocol::extended::ExtendedRequest,bool)>>{
+        if self.route_digest!=routes.route_digest(){return Err(ReadError::Route)}
+        let pre=self.wire.owner_only_acl().map_err(|_|ReadError::Authorization)?;
+        let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
+        let post=self.wire.owner_only_acl().map_err(|_|ReadError::Authorization)?;
+        let now=crate::approved_runner::unix_now().map_err(|_|ReadError::Policy)?;
+        crate::docs_owner_enrollment::same_observation(&pre,&post,now).map_err(|_|ReadError::Authorization)?;
+        let enrollment=crate::docs_owner_enrollment::verify(raw,self.provider,routes,roots,policy,scope_digest,scope_expiry,owner_pin,&post,now).map_err(|_|ReadError::Policy)?;
+        let inventory=receipt_candidate_inventories(&self.route,&doc)?;
+        Ok(inventory.receipts.into_iter().filter_map(|r|enrollment.allows(&r,policy,routes,roots,now).ok().map(|native|(r,native))).collect())
+    }
     pub fn last_diagnostic(&self)->Option<HttpDiagnostic>{self.wire.diagnostic()}
 }
 
