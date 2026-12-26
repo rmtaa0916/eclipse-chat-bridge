@@ -16,6 +16,7 @@ const MAX_PARITY_PAYLOAD:usize=64*1024;
 const MAX_PARITY_RECEIPT:usize=1024*1024;
 const PARITY_DOMAIN:&str="ECLIPSE_HTTPS_INGRESS_V2";
 #[path="https_transport_renewal.rs"] mod renewal;
+#[cfg(test)] #[path="https_identity_scope_projection.rs"] mod identity_scope_projection;
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Authentication,Expired,Malformed,Storage,Conflict,Capacity,Busy}
 type R<T>=Result<T,Error>;
 fn db(e:rusqlite::Error)->Error{match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::Busy,_=>Error::Storage}}
