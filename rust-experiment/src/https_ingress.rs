@@ -948,6 +948,8 @@ impl Ingress{
   let e:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
   let v=match self.authenticate_any(registry,&e){Ok(v)=>v,Err(Error::Expired|Error::Scope|Error::Authentication)=>return Ok(None),Err(e)=>return Err(e)};
   if !v.matches_proof(proof)||self.routes.doc_for(v.request.protocol)!=proof.doc_id(){return Err(Error::Conflict)}
+  // Recheck the signed proposal against the exact local approval before observation.
+  if v.is_parity(){self.verify_client_approval_link(&v,proof)?;}
   if v.profile_digest()?.as_deref()!=proof.profile_digest()||v.root_alias()?!=proof.root_alias(){return Err(Error::Scope)}
   // A transport assertion is never the path validation. The ordinary
   // approval/dispatch still checks the live root and exact physical target.
