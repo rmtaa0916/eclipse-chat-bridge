@@ -275,7 +275,15 @@ fn run()->Result<(),String>{
    },
    Err(Error::Hold)=>{preflight_busy_failures=0;if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;failures=0;ui.notice(Notice::Attention);},
    Err(Error::Remote)=>{preflight_busy_failures=0;ui.notice(Notice::Attention);failures=failures.saturating_add(1);if failures==1&&!ui.active(){println!("Connection needs attention. Retrying with backoff; existing receipt and execution guards remain active.");}},
-   Err(e)=>return Err(format!("Bridge stopped safely: {e:?}. Legacy hold retained.")),
+    Err(e)=>{
+     // A non-recoverable integrity error must stop execution, not silently
+     // close the dashboard or continue accepting work under a false READY label.
+     // Drop managed transport and retain the interlock until an explicit stop.
+     eprintln!("Bridge execution held safely: {e:?}. Legacy hold retained. Restart after reviewed recovery.");
+     drop(transport.take());ui.transport(Some(TransportState::Unavailable));ui.notice(Notice::Attention);
+     while !STOP.load(Ordering::Acquire){std::thread::sleep(Duration::from_millis(250));}
+     break
+    },
   }
   if failures==0&&preflight_busy_failures==0 {
     if let Ok(current)=if let Some(selected)=generation.as_ref(){production_controller::dashboard_snapshot_generation(&paths,&routes,&scope,&history,selected)}else{production_controller::dashboard_snapshot(&paths,&routes,&scope,&history,&policy)}{

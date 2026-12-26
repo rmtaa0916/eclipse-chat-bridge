@@ -3,7 +3,7 @@
 use crate::{production_controller::{self,WorkerPaths},production_review::{LocalReviewRoutes,RootPolicy},global_admission::{HistoryBinding,Scope},protocol::Protocol,production_drain::DrainGuard,production_interlock::{self,Interlock},https_ingress::{self,Ingress},tunnel_discovery_state,approved_runner::unix_now};
 #[path="core_artifact_successor_verify.rs"] mod successor;
 use successor::{Authority,ArtifactIdentity,Observed};
-use serde_json::{Value,json};use serde::{Serialize,Deserialize};use ring::{signature::Ed25519KeyPair,rand::{SecureRandom,SystemRandom}};use sha2::{Digest,Sha256};
+use serde_json::{Value,json};use serde::{Serialize,Deserialize};use ring::{signature::{Ed25519KeyPair,UnparsedPublicKey,ED25519},rand::{SecureRandom,SystemRandom}};use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions,Metadata},io::{self,Read,Write,IsTerminal},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}},path::{Path,PathBuf}};
 type R<T>=Result<T,String>;
 fn hash(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
@@ -143,74 +143,180 @@ fn signed<T:Serialize>(key:&Ed25519KeyPair,domain:&str,body:&T)->R<String>{
  let mut m=domain.as_bytes().to_vec();m.push(b'\n');m.extend(raw);m.push(b'\n');
  Ok(key.sign(&m).as_ref().iter().map(|b|format!("{b:02x}")).collect())
 }
-/// Startup accepts a committed *artifact* successor only. Historical quiescence
-/// and ledger hashes are authenticated historical observations, not a new
-/// admission permit or assertion that the live ledger never advances.
-/// All ordinary current-generation / history / queue verification still runs.
-pub(crate) fn verify_committed_marker(args:&[String])->R<()>{
- if args.len()!=19{return Err("Exact signed generation arguments required".into())}
- let manifest=Path::new(&args[13]);let stage=manifest.parent().ok_or("Generation stage refused")?;
- for name in ["generation-artifact-recovery.json","generation-artifact-recovery-2.json","direct-core-install.pending"]{
-  if !absent(&stage.join(name)){return Err("Ambiguous or incomplete core artifact successor".into())}
+
+const MAX_CHAIN:u64=32;
+fn record_path(stage:&Path,seq:u64)->PathBuf{if seq==1{stage.join("direct-core-install.json")}else{stage.join(format!("direct-core-install-{seq}.json"))}}
+fn build_path(stage:&Path,seq:u64)->PathBuf{if seq==1{stage.join("direct-core-install.build-receipt")}else{stage.join(format!("direct-core-install-{seq}.build-receipt"))}}
+fn archive_path(stage:&Path,seq:u64)->PathBuf{stage.join(format!("direct-core-install-{seq}.launcher"))}
+fn pending_proof(stage:&Path,seq:u64)->PathBuf{if seq==1{stage.join("direct-core-install.pending")}else{stage.join(format!("direct-core-install-{seq}.pending"))}}
+fn pending_launcher(active:&Path,seq:u64)->PathBuf{if seq==1{active.with_file_name("bridge-launch.direct-install.pending")}else{active.with_file_name(format!("bridge-launch.direct-install-{seq}.pending"))}}
+fn chain_tail(stage:&Path)->R<u64>{
+ let mut tail=0;let mut gap=false;
+ for seq in 1..=MAX_CHAIN{
+  if absent(&record_path(stage,seq)){gap=true;}else{if gap{return Err("Direct core successor chain gap".into())}tail=seq;}
  }
- let rraw=private(&stage.join("direct-core-install.json"),32768)?;
- let record:InstallRecord=serde_json::from_slice(&rraw).map_err(|_|"Successor record invalid")?;
- if serde_json::to_vec(&record).map_err(|_|"Successor record encode refused")?!=rraw{return Err("Successor record not canonical".into())}
- let (commit,commit_raw)=raw_json(&stage.join("activation-commit.json"),8192)?;
- let (_,approval_raw)=raw_json(&stage.join("activation-review.approved.json"),8192)?;
- let (review,review_raw)=raw_json(&stage.join("activation-review.unapproved.json"),65536)?;
- let (m,mraw)=raw_json(manifest,128*1024)?;
- let cb=&commit["body"];if hash(&mraw)!=args[14]||cb["generation_manifest_sha256"]!=args[14]||m["preview"]["history_digest"]!=args[5]{return Err("Successor original manifest/history refused".into())}
+ // Refuse stray numbered record names, including beyond the bounded chain.
+ for e in fs::read_dir(stage).map_err(|_|"Successor stage inventory unavailable")?{
+  let e=e.map_err(|_|"Successor stage inventory unavailable")?;
+  let name=e.file_name();let name=name.to_str().ok_or("Successor stage filename refused")?;
+  if let Some(n)=name.strip_prefix("direct-core-install-").and_then(|s|s.strip_suffix(".json")){
+   // Recovery attestations are separate from signed successor records.
+   if let Some((n,digest))=n.split_once(".recovery-"){
+    let seq=n.parse::<u64>().map_err(|_|"Recovery sequence refused")?;
+    if seq==0||seq>tail||seq.to_string()!=n||!hex(digest,64){return Err("Recovery sequence not retained".into())}
+   }else{
+    let seq=n.parse::<u64>().map_err(|_|"Successor sequence name refused")?;
+    if seq<2||seq>tail||seq.to_string()!=n{return Err("Unexpected successor sequence".into())}
+   }
+  }
+ }
+ Ok(tail)
+}
+
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryPlan{schema_version:u32,sequence:u64,record_sha256:String,attempt_id:String,prior_artifact:ArtifactIdentity,candidate_artifact:ArtifactIdentity,authority_sha256:String,build_receipt_sha256:String,history_sha256:String,ledger_sha256:String,quiescence_sha256:String,approved_at:u64,expires_at:u64}
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryBody{plan:RecoveryPlan,committed_at:u64}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedRecovery{body:RecoveryBody,signature:String}
+const RECOVERY_DOMAIN:&str="ECLIPSE_CORE_ARTIFACT_SUCCESSOR_RECOVERY_V1";
+fn authority_expiry(a:&Authority)->u64{a.standing_expires_at.min(a.transport_lease_expires_at).min(a.registry_expires_at).min(a.capability_expires_at).min(a.native_policy_expires_at)}
+fn authority_hash(a:&Authority)->R<String>{Ok(hash(&serde_json::to_vec(a).map_err(|_|"Authority digest refused")?))}
+fn decode<const N:usize>(s:&str)->R<[u8;N]>{
+ if !hex(s,N*2){return Err("Signature digest encoding refused".into())}
+ let mut out=[0;N];for(i,x)in out.iter_mut().enumerate(){*x=u8::from_str_radix(&s[2*i..2*i+2],16).map_err(|_|"Signature digest encoding refused")?;}Ok(out)
+}
+fn recovery_inventory(stage:&Path,seq:u64)->R<Vec<PathBuf>>{
+ let prefix=format!("direct-core-install-{seq}.recovery-");let mut out=Vec::new();
+ for e in fs::read_dir(stage).map_err(|_|"Recovery inventory unavailable")?{
+  let e=e.map_err(|_|"Recovery inventory unavailable")?;let nm=e.file_name();let nm=nm.to_str().ok_or("Recovery filename refused")?;
+  if let Some(d)=nm.strip_prefix(&prefix).and_then(|s|s.strip_suffix(".json")){
+   if !hex(d,64)||out.len()>=8{return Err("Recovery record bound refused".into())}out.push(e.path());
+  }
+ }
+ Ok(out)
+}
+fn verify_recoveries(stage:&Path,seq:u64,head:&successor::ChainHead,prior:&ArtifactIdentity,observed:&Observed,record_time:u64,now:u64)->R<()>{
+ let a=&observed.authority;
+ for rp in recovery_inventory(stage,seq)?{
+  let raw=private(&rp,16384)?;
+  if rp.file_name().and_then(|x|x.to_str())!=Some(format!("direct-core-install-{seq}.recovery-{}.json",hash(&raw)).as_str()){return Err("Recovery record filename digest refused".into())}
+  let signed:SignedRecovery=serde_json::from_slice(&raw).map_err(|_|"Recovery record invalid")?;
+  if serde_json::to_vec(&signed).map_err(|_|"Recovery record encode refused")?!=raw{return Err("Noncanonical recovery record".into())}
+  let p=&signed.body.plan;
+  if p.schema_version!=1||p.sequence!=seq||p.record_sha256!=head.record_sha256()||p.prior_artifact!=*prior||p.candidate_artifact!=observed.candidate_artifact||p.authority_sha256!=authority_hash(a)?||p.build_receipt_sha256!=observed.candidate_build_sha256||p.history_sha256!=observed.history_sha256||
+    !hex(&p.attempt_id,64)||!hex(&p.ledger_sha256,64)||!hex(&p.quiescence_sha256,64)||p.approved_at<record_time||p.expires_at<=p.approved_at||p.expires_at-p.approved_at>300||p.expires_at>authority_expiry(a)||signed.body.committed_at<p.approved_at||signed.body.committed_at>=p.expires_at||signed.body.committed_at>now{return Err("Recovery attestation scope/time differs".into())}
+  let mut msg=RECOVERY_DOMAIN.as_bytes().to_vec();msg.push(b'\n');msg.extend(serde_json::to_vec(&signed.body).map_err(|_|"Recovery body encode refused")?);msg.push(b'\n');
+  UnparsedPublicKey::new(&ED25519,decode::<32>(&a.server_public_key)?).verify(&msg,&decode::<64>(&signed.signature)?).map_err(|_|"Recovery signature refused")?;
+ }
+ Ok(())
+}
+struct ChainState{head:successor::ChainHead,authority:Authority,selected:ArtifactIdentity,selected_seq:u64,selected_raw:Vec<u8>,head_raw:Vec<u8>,interrupted:bool}
+fn exact_record(stage:&Path,seq:u64)->R<InstallRecord>{
+ let raw=private(&record_path(stage,seq),32768)?;
+ let r:InstallRecord=serde_json::from_slice(&raw).map_err(|_|"Successor record invalid")?;
+ if serde_json::to_vec(&r).map_err(|_|"Record encoding refused")?!=raw||r.review.body.sequence!=seq||r.commit.body.sequence!=seq{return Err("Noncanonical or misnumbered successor record".into())}
+ Ok(r)
+}
+/// Each retained record is verified against the actual immutable launcher,
+/// executable and build receipt. The active launcher may be the immediately
+/// preceding signed artifact only if an exact already-committed pending
+/// launcher demonstrates the final switch did not complete. In that case
+/// the prior artifact remains authorised, and explicit owner recovery is
+/// required before activating the new artifact. No implicit rollback.
+fn verify_chain(args:&[String])->R<ChainState>{
+ if args.len()!=19{return Err("Exact generation arguments required".into())}
+ let manifest=Path::new(&args[13]);let stage=manifest.parent().ok_or("Generation stage refused")?;
+ for name in ["generation-artifact-recovery.json","generation-artifact-recovery-2.json"]{
+  if !absent(&stage.join(name)){return Err("Original activation anchor required; separate historic repair adapter needed".into())}
+ }
+ let tail=chain_tail(stage)?;
+ let(commit,commit_raw)=raw_json(&stage.join("activation-commit.json"),8192)?;
+ let(_,approval_raw)=raw_json(&stage.join("activation-review.approved.json"),8192)?;
+ let(review,review_raw)=raw_json(&stage.join("activation-review.unapproved.json"),65536)?;
+ let(m,mraw)=raw_json(manifest,128*1024)?;let cb=&commit["body"];
+ if hash(&mraw)!=args[14]||cb["generation_manifest_sha256"]!=args[14]||m["preview"]["history_digest"]!=args[5]{return Err("Original manifest/history refused".into())}
  let active=path_field(&review["generation_review"],"active_launcher")?;
- if active!=Path::new(&args[2]).parent().ok_or("Routes parent refused")?.join("bridge-launch.sh")||!absent(&active.with_file_name("bridge-launch.direct-install.pending")){return Err("Exact active launcher path/pending refused".into())}
- let (old_lh,old_raw)=pinned(&stage.join("bridge-launch.generation-final.sh"),32768,true)?;
- let old_b=launcher_binary(&old_raw)?;let old_bh=pinned(&old_b,512*1024*1024,false)?.0;
- if old_b!=path_field(&review["generation_review"],"candidate_binary_path")?{return Err("Original core binary path differs".into())}
- let (new_lh,new_raw)=pinned(&active,32768,true)?;let new_b=launcher_binary(&new_raw)?;
- if crate::production_controller::artifact_repair_launcher(&old_raw,&new_b).map_err(|e|format!("Successor launcher refused: {e:?}"))?!=new_raw{return Err("Only the reviewed core binary path may change".into())}
- let new_bh=pinned(&new_b,512*1024*1024,false)?.0;
- let (setup,setup_raw)=raw_json(&Path::new(&args[12]).join("generation-public-setup.json"),128*1024)?;
+ if active!=Path::new(&args[2]).parent().ok_or("Routes parent refused")?.join("bridge-launch.sh"){return Err("Exact active launcher path refused".into())}
+ let(ol,original_raw)=pinned(&stage.join("bridge-launch.generation-final.sh"),32768,true)?;
+ let ob=launcher_binary(&original_raw)?;let obh=pinned(&ob,512*1024*1024,false)?.0;
+ if ob!=path_field(&review["generation_review"],"candidate_binary_path")?{return Err("Original core binary path differs".into())}
+ let(al,active_raw)=pinned(&active,32768,true)?;
+ let(setup,setup_raw)=raw_json(&Path::new(&args[12]).join("generation-public-setup.json"),128*1024)?;
  let native_sha=native_active(&review,&commit,stage)?;
  let authority=measure_authority(args,&review,&commit,&setup,&setup_raw,native_sha)?;
- let prior_artifact=ArtifactIdentity{launcher_sha256:old_lh,binary_sha256:old_bh,source_sha:field(cb,"candidate_source_sha")?.into()};
- let candidate_artifact=ArtifactIdentity{launcher_sha256:new_lh,binary_sha256:new_bh,source_sha:record.review.body.candidate_artifact.source_sha.clone()};
- let anchor=successor::verified_anchor(&commit_raw,&approval_raw,&review_raw,&mraw,&setup_raw,&authority,&authority.server_public_key,&prior_artifact).map_err(|e|format!("Original signed successor anchor refused: {e:?}"))?;
- let br=private(&stage.join("direct-core-install.build-receipt"),8192)?;
- let build:Value=serde_json::from_slice(&br).map_err(|_|"Archived build receipt invalid")?;
- if build["schema_version"]!=1||build["compiled"]!=true||build["source_sha"]!=candidate_artifact.source_sha||build["binary_sha256"]!=candidate_artifact.binary_sha256{return Err("Archived build receipt differs".into())}
- let observed=Observed{authority,prior_artifact,candidate_artifact,candidate_build_sha256:hash(&br),quiescence_witness_sha256:record.review.body.quiescence_witness_sha256.clone(),history_sha256:args[5].clone(),ledger_sha256:record.review.body.ledger_sha256.clone()};
- let rv=serde_json::to_vec(&record.review).map_err(|_|"Review encoding refused")?;let cv=serde_json::to_vec(&record.commit).map_err(|_|"Commit encoding refused")?;
- successor::verify_committed_successor(&anchor,&rv,&cv,&observed,unix_now().map_err(|_|"Clock unavailable")?).map_err(|e|format!("Signed core artifact successor refused: {e:?}"))?;
+ let original_artifact=ArtifactIdentity{launcher_sha256:ol,binary_sha256:obh,source_sha:field(cb,"candidate_source_sha")?.into()};
+ let mut head=successor::verified_anchor(&commit_raw,&approval_raw,&review_raw,&mraw,&setup_raw,&authority,&authority.server_public_key,&original_artifact).map_err(|e|format!("Original signed successor anchor refused: {e:?}"))?;
+ let mut selected=if active_raw==original_raw{Some((0,original_artifact))}else{None};
+ let mut head_raw=original_raw.clone();
+ let now=unix_now().map_err(|_|"Clock unavailable")?;
+ for seq in 1..=tail{
+  let r=exact_record(stage,seq)?;
+  let ap=archive_path(stage,seq);
+  // Retained first-hop legacy deployments did not archive their active
+  // launcher. Accept its exact active launcher only while it is the tail;
+  // the following install archives it before any successor is published.
+  let(lh,raw)=if absent(&ap){
+   if seq!=tail{return Err("Intermediate successor launcher archive missing".into())}
+   if al==r.review.body.candidate_artifact.launcher_sha256{(al.clone(),active_raw.clone())}else{pinned(&pending_launcher(&active,seq),32768,true)?}
+  }else{pinned(&ap,32768,true)?};
+  let b=launcher_binary(&raw)?;
+  if crate::production_controller::artifact_repair_launcher(&original_raw,&b).map_err(|e|format!("Successor launcher refused: {e:?}"))?!=raw{return Err("Only exact signed binary path may change".into())}
+  let art=ArtifactIdentity{launcher_sha256:lh,binary_sha256:pinned(&b,512*1024*1024,false)?.0,source_sha:r.review.body.candidate_artifact.source_sha.clone()};
+  let br=private(&build_path(stage,seq),8192)?;let build:Value=serde_json::from_slice(&br).map_err(|_|"Archived build receipt invalid")?;
+  if build["schema_version"]!=1||build["compiled"]!=true||build["source_sha"]!=art.source_sha||build["binary_sha256"]!=art.binary_sha256{return Err("Archived successor build receipt differs".into())}
+  let observed=Observed{authority:authority.clone(),prior_artifact:head.artifact().clone(),candidate_artifact:art.clone(),candidate_build_sha256:hash(&br),quiescence_witness_sha256:r.review.body.quiescence_witness_sha256.clone(),history_sha256:args[5].clone(),ledger_sha256:r.review.body.ledger_sha256.clone()};
+  let rv=serde_json::to_vec(&r.review).map_err(|_|"Review encode refused")?;let cv=serde_json::to_vec(&r.commit).map_err(|_|"Commit encode refused")?;
+  let prior=head.artifact().clone();
+  head=successor::verify_committed_successor(&head,&rv,&cv,&observed,now).map_err(|e|format!("Signed artifact successor {seq} refused: {e:?}"))?;
+  verify_recoveries(stage,seq,&head,&prior,&observed,r.commit.body.committed_at,now)?;
+  if active_raw==raw{selected=Some((seq,art));}
+  head_raw=raw;
+ }
+ let(selected_seq,selected)=selected.ok_or("Active launcher does not match a retained signed artifact")?;
+ let interrupted=selected_seq!=tail;
+ if interrupted{
+  if selected_seq.checked_add(1)!=Some(tail)||pinned(&pending_launcher(&active,tail),32768,true)?.1!=head_raw||!absent(&pending_proof(stage,tail)){return Err("Active artifact is not exact retained predecessor of an interrupted switch".into())}
+ }else if tail>0&&(!absent(&pending_launcher(&active,tail))||!absent(&pending_proof(stage,tail))){return Err("Ambiguous completed direct core switch".into())}
+ Ok(ChainState{head,authority,selected,selected_seq,selected_raw:active_raw,head_raw,interrupted})
+}
+pub(crate) fn verify_committed_marker(args:&[String])->R<()>{
+ let state=verify_chain(args)?;
+ if state.head.sequence()==0{return Err("Missing committed direct core record".into())}
+ if state.interrupted{eprintln!("Direct core installation interrupted before launcher switch; exact previous signed artifact retained. Owner-local recovery required.");}
  Ok(())
 }
 pub fn run_cli()->R<()>{
  let mut a=std::env::args().skip(1).collect::<Vec<_>>();
- let install=a.first().is_some_and(|s|s=="--install");if install{a.remove(0);}
- if a.len()!=5{return Err("Usage: core_artifact_install_preflight [--install] PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA PRIVATE_BUILD_RECEIPT".into())}
+ let recover=a.first().is_some_and(|s|s=="--recover");let install=recover||a.first().is_some_and(|s|s=="--install");if install{a.remove(0);}
+ if a.len()!=5{return Err("Usage: core_artifact_install_preflight [--install|--recover] PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA PRIVATE_BUILD_RECEIPT".into())}
  let stage=Path::new(&a[0]);let new=Path::new(&a[1]);let build=Path::new(&a[4]);
  if install&&(!io::stdin().is_terminal()||!io::stdout().is_terminal()){return Err("Exact owner local TTY required for installation".into())}
  if !hex(&a[2],64)||!hex(&a[3],40)||!safe_path(stage)||stage.canonicalize().map_err(|_|"Stage refused")?!=stage{return Err("Exact owner-local inputs required".into())}
  let sm=fs::symlink_metadata(stage).map_err(|_|"Stage unavailable")?;
  if !sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o7777!=0o700{return Err("Private stage required".into())}
- for name in ["generation-artifact-recovery.json","generation-artifact-recovery-2.json","direct-core-install.json","direct-core-install.pending","direct-core-install.build-receipt"]{
-  if !absent(&stage.join(name)){return Err("Original artifact anchor only; existing repair/successor requires a separate adapter".into())}
- }
+ for name in ["generation-artifact-recovery.json","generation-artifact-recovery-2.json"]{if !absent(&stage.join(name)){return Err("Original generation anchor required; historic repair adapter separate".into())}}
  let (commit,commit_raw)=raw_json(&stage.join("activation-commit.json"),8192)?;
  let (approval,approval_raw)=raw_json(&stage.join("activation-review.approved.json"),8192)?;
  let (review,review_raw)=raw_json(&stage.join("activation-review.unapproved.json"),65536)?;
  let cb=&commit["body"];
  if cb["review_sha256"]!=hash(&review_raw)||cb["approval_sha256"]!=hash(&approval_raw){return Err("Signed review evidence differs".into())}
  let g=&review["generation_review"];let active=path_field(g,"active_launcher")?;let original=stage.join("bridge-launch.generation-final.sh");
- let(old_sha,old_raw)=pinned(&original,32768,true)?;
- if old_sha!=field(cb,"launcher_sha256")?||pinned(&active,32768,true)?.1!=old_raw{return Err("Original active launcher differs".into())}
- let old_binary=launcher_binary(&old_raw)?;
- if pinned(&old_binary,512*1024*1024,false)?.0!=field(cb,"candidate_binary_sha256")?||old_binary!=path_field(g,"candidate_binary_path")?||pinned(new,512*1024*1024,false)?.0!=a[2]||a[2]==field(cb,"candidate_binary_sha256")?||a[3]==field(cb,"candidate_source_sha")?{return Err("Old/new binary identity refused".into())}
- let new_raw=production_controller::artifact_repair_launcher(&old_raw,new).map_err(|e|format!("One-line artifact replacement refused: {e:?}"))?;
+ let(original_sha,original_raw)=pinned(&original,32768,true)?;
+ if original_sha!=field(cb,"launcher_sha256")?{return Err("Original signed launcher differs".into())}
+ let original_binary=launcher_binary(&original_raw)?;
+ if pinned(&original_binary,512*1024*1024,false)?.0!=field(cb,"candidate_binary_sha256")?||original_binary!=path_field(g,"candidate_binary_path")?{return Err("Original signed binary differs".into())}
+ let(_,old_raw)=pinned(&active,32768,true)?;let old_binary=launcher_binary(&old_raw)?;
+ if pinned(new,512*1024*1024,false)?.0!=a[2]{return Err("New binary identity refused".into())}
+ let new_raw=production_controller::artifact_repair_launcher(&original_raw,new).map_err(|e|format!("One-line artifact replacement refused: {e:?}"))?;
  let manifest=stage.join("generation-manifest.json");let(m,mraw)=raw_json(&manifest,128*1024)?;let mh=hash(&mraw);
  if cb["generation_manifest_sha256"]!=mh{return Err("Original manifest changed".into())}
- let text=std::str::from_utf8(&old_raw).map_err(|_|"Launcher invalid")?;let c=assignment(text,"C")?;let h=PathBuf::from(assignment(text,"H")?);
+ let text=std::str::from_utf8(&original_raw).map_err(|_|"Launcher invalid")?;let c=assignment(text,"C")?;let h=PathBuf::from(assignment(text,"H")?);
  let hs=field(&m["preview"],"history_digest")?;let fence=Path::new(&c).join("fence-manifest.json");let fs_sha=hash(&private(&fence,128*1024)?);
- let mut args=review_args(&old_raw,hs,&fs_sha)?;args[0]="resume-generation".into();
+ let mut args=review_args(&original_raw,hs,&fs_sha)?;args[0]="resume-generation".into();
  if Path::new(&args[13])!=manifest||args[14]!=mh||active!=Path::new(&c).join("bridge-launch.sh"){return Err("Signed launcher stage differs".into())}
  let paths=WorkerPaths::under(Path::new(&args[1])).map_err(|e|format!("Worker paths refused: {e:?}"))?;
  let routes=LocalReviewRoutes::load_private(Path::new(&args[2])).map_err(|e|format!("Routes refused: {e:?}"))?;
@@ -239,9 +345,16 @@ pub fn run_cli()->R<()>{
  let authority=measure_authority(&args,&review,&commit,&setup,&setup_raw,native_sha)?;
  if !selected.capability_generation_authorized(&authority.capability_policy_sha256){return Err("Current signed capability generation refused".into())}
 
- let prior_artifact=ArtifactIdentity{launcher_sha256:old_sha,binary_sha256:field(cb,"candidate_binary_sha256")?.into(),source_sha:field(cb,"candidate_source_sha")?.into()};
+ let state=verify_chain(&args)?;
+ if state.authority!=authority||state.selected_raw!=old_raw{return Err("Current signed chain or authority changed".into())}
+ if state.interrupted!=recover{return Err(if state.interrupted{"Interrupted committed successor: use --recover with its exact candidate"}else{"No interrupted committed successor to recover"}.into())}
+ let prior_artifact=state.selected.clone();
  let candidate_artifact=ArtifactIdentity{launcher_sha256:hash(&new_raw),binary_sha256:a[2].clone(),source_sha:a[3].clone()};
- let anchor=successor::verified_anchor(&commit_raw,&approval_raw,&review_raw,&mraw,&setup_raw,&authority,&authority.server_public_key,&prior_artifact).map_err(|e|format!("Artifact successor anchor refused: {e:?}"))?;
+ if recover{
+  if state.head.artifact()!=&candidate_artifact||state.head_raw!=new_raw{return Err("Exact committed pending candidate differs".into())}
+ }else if prior_artifact.binary_sha256==candidate_artifact.binary_sha256||prior_artifact.source_sha==candidate_artifact.source_sha||state.head.sequence()>=MAX_CHAIN{return Err("Distinct next artifact and remaining chain capacity required".into())}
+ let anchor=state.head;
+ let sequence=if recover{anchor.sequence()}else{anchor.sequence().checked_add(1).ok_or("Chain capacity refused")?};
  let (build_v,build_raw)=raw_json(build,8192)?;
  if build_v["schema_version"]!=1||build_v["source_sha"]!=a[3]||build_v["binary_sha256"]!=a[2]||build_v["compiled"]!=true{return Err("Candidate build receipt binding refused".into())}
  let ledger_sha256=selected.direct_core_install_inventory(&paths,&scope,&history,&ingress).map_err(|e|format!("Globally drained inventory refused: {e:?}"))?;
@@ -253,25 +366,63 @@ pub fn run_cli()->R<()>{
  println!("DIRECT_CORE_INSTALL_PREFLIGHT_PASS\nAnchor: {}\nCandidate launcher: {}\nCandidate binary: {}\nCandidate source: {}\nBuild receipt: {}\nDrained inventory: {}\nCurrent scope: {}\nAuthority expiry unchanged: {}\nObserved current signed state only; no signature, installation, worker start, job replay or grant. Preview is not durable transaction authority.",anchor.record_sha256(),observed.candidate_artifact.launcher_sha256,observed.candidate_artifact.binary_sha256,observed.candidate_artifact.source_sha,observed.candidate_build_sha256,observed.ledger_sha256,auth.scope_digest,expiry);
 
  if !install{return Ok(())}
- // Installation is deliberately one-hop from the original activation. The
- // marker and prior source/binary/launcher remain immutable; no overwrite.
+
+ if recover{
+  let marker=record_path(stage,sequence);let build_dst=build_path(stage,sequence);let tmp=pending_launcher(&active,sequence);
+  let pending_record=private(&marker,32768)?;
+  if recovery_inventory(stage,sequence)?.len()>=8||private(&build_dst,8192)?!=build_raw||pinned(&tmp,32768,true)?.1!=new_raw||!absent(&pending_proof(stage,sequence)){return Err("Interrupted committed successor exact staged evidence refused".into())}
+  let approved_at=unix_now().map_err(|_|"Clock unavailable")?;
+  let expires=approved_at.checked_add(300).ok_or("Clock overflow")?.min(expiry);
+  if expires<=approved_at{return Err("Authority expired".into())}
+  let mut id=[0u8;32];SystemRandom::new().fill(&mut id).map_err(|_|"Recovery entropy unavailable")?;
+  let attempt_id=id.iter().map(|b|format!("{b:02x}")).collect::<String>();
+  let plan=RecoveryPlan{schema_version:1,sequence,record_sha256:anchor.record_sha256().into(),attempt_id,prior_artifact:observed.prior_artifact.clone(),candidate_artifact:observed.candidate_artifact.clone(),authority_sha256:authority_hash(auth)?,build_receipt_sha256:observed.candidate_build_sha256.clone(),history_sha256:observed.history_sha256.clone(),ledger_sha256:observed.ledger_sha256.clone(),quiescence_sha256:observed.quiescence_witness_sha256.clone(),approved_at,expires_at:expires};
+  let review_sha=hash(&serde_json::to_vec(&plan).map_err(|_|"Recovery review encode refused")?);
+  println!("Recover only the interrupted launcher switch to the already signed exact successor. Current active predecessor and all previous records are retained. Fresh current drain verified, no replay, no grants.");
+  if !owner_confirm(&format!("RECOVER CORE {review_sha}"))?{return Err("Cancelled; previous signed launcher retained".into())}
+  let recheck=||->R<()>{
+   guard.assert_production_intact().map_err(|_|"Core lock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;cut.check()?;work.check()?;
+   if unix_now().map_err(|_|"Clock unavailable")?>=expires||private(&marker,32768)?!=pending_record||private(&build_dst,8192)?!=build_raw||pinned(&tmp,32768,true)?.1!=new_raw||!absent(&pending_proof(stage,sequence))||pinned(new,512*1024*1024,false)?.0!=a[2]{return Err("Recovery candidate/deadline changed".into())}
+   let state=verify_chain(&args)?;
+   if !state.interrupted||state.head.record_sha256()!=anchor.record_sha256()||state.authority!=*auth||state.selected!=observed.prior_artifact||state.head.artifact()!=&observed.candidate_artifact||state.selected_raw!=old_raw||state.head_raw!=new_raw{return Err("Verified interrupted chain changed".into())}
+   if selected.direct_core_install_inventory(&paths,&scope,&history,&ingress).map_err(|e|format!("Recovery drain changed: {e:?}"))?!=observed.ledger_sha256{return Err("Recovery current ledger changed".into())}Ok(())
+  };
+  recheck()?;
+  let key=ingress.server_key().map_err(|_|"Owner server signer unavailable")?;
+  let body=RecoveryBody{plan,committed_at:unix_now().map_err(|_|"Clock unavailable")?};
+  let signature=signed(&key,RECOVERY_DOMAIN,&body)?;
+  let raw=serde_json::to_vec(&SignedRecovery{body,signature}).map_err(|_|"Signed recovery encode refused")?;
+  let path=stage.join(format!("direct-core-install-{sequence}.recovery-{}.json",hash(&raw)));
+  if recovery_inventory(stage,sequence)?.len()>=8{return Err("Recovery record bound reached".into())}
+  create(&path,&raw,0o600)?;sync_dir(stage)?;
+  recheck()?;
+  if private(&path,16384)?!=raw{return Err("Signed recovery readback refused".into())}
+  fs::rename(&tmp,&active).map_err(|_|"Interrupted successor switch refused; prior signed launcher retained")?;
+  sync_dir(active.parent().ok_or("Launcher parent unavailable")?)?;
+  verify_committed_marker(&args)?;
+  println!("DIRECT_CORE_INSTALL_RECOVERY_COMMITTED {}\nHistorical signed records retained; no V3 or execution authority changed.",hash(&raw));
+  return Ok(())
+ }
+
+ // Append only the next bounded signed successor. Every previous record,
+ // build receipt, launcher and executable remain immutable.
  let mut id=[0u8;32];SystemRandom::new().fill(&mut id).map_err(|_|"Successor entropy unavailable")?;
  let successor_id=id.iter().map(|b|format!("{b:02x}")).collect::<String>();
  let approved_at=unix_now().map_err(|_|"Clock unavailable")?;
  let expires=approved_at.checked_add(300).ok_or("Clock overflow")?.min(expiry);
  if expires<=approved_at{return Err("Authority expired".into())}
- let body=successor::ReviewBody{schema_version:1,original_activation_sha256:hash(&commit_raw),original_approval_sha256:hash(&approval_raw),generation_manifest_sha256:mh.clone(),previous_record_sha256:anchor.record_sha256().into(),successor_id:successor_id.clone(),sequence:1,prior_artifact:observed.prior_artifact.clone(),candidate_artifact:observed.candidate_artifact.clone(),authority:auth.clone(),candidate_build_sha256:observed.candidate_build_sha256.clone(),quiescence_witness_sha256:observed.quiescence_witness_sha256.clone(),history_sha256:observed.history_sha256.clone(),ledger_sha256:observed.ledger_sha256.clone(),approved_at,review_expires_at:expires};
+ let body=successor::ReviewBody{schema_version:1,original_activation_sha256:hash(&commit_raw),original_approval_sha256:hash(&approval_raw),generation_manifest_sha256:mh.clone(),previous_record_sha256:anchor.record_sha256().into(),successor_id:successor_id.clone(),sequence,prior_artifact:observed.prior_artifact.clone(),candidate_artifact:observed.candidate_artifact.clone(),authority:auth.clone(),candidate_build_sha256:observed.candidate_build_sha256.clone(),quiescence_witness_sha256:observed.quiescence_witness_sha256.clone(),history_sha256:observed.history_sha256.clone(),ledger_sha256:observed.ledger_sha256.clone(),approved_at,review_expires_at:expires};
  let body_hash=hash(&serde_json::to_vec(&body).map_err(|_|"Owner review body encode refused")?);
  println!("Install only the exact new core executable and launcher B assignment. Existing scope, expiry, V3 config/marker/run, profile definitions, queue, history and receipts are retained. No new grants, no execution. Original launcher and artifact retained.");
  if !owner_confirm(&format!("INSTALL CORE {body_hash}"))?{return Err("Cancelled; no activation file written".into())}
- let marker=stage.join("direct-core-install.json");let proof_pending=stage.join("direct-core-install.pending");
- let build_dst=stage.join("direct-core-install.build-receipt");let tmp=active.with_file_name("bridge-launch.direct-install.pending");
+ let marker=record_path(stage,sequence);let proof_pending=pending_proof(stage,sequence);
+ let build_dst=build_path(stage,sequence);let tmp=pending_launcher(&active,sequence);
  let recheck=||->R<()>{
   guard.assert_production_intact().map_err(|_|"Core production lock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;cut.check()?;work.check()?;
-  if unix_now().map_err(|_|"Clock unavailable")?>=expires||native_active(&review,&commit,stage)?!=auth.native_v3_state_sha256||pinned(&active,32768,true)?.1!=old_raw||pinned(&original,32768,true)?.1!=old_raw||pinned(&old_binary,512*1024*1024,false)?.0!=observed.prior_artifact.binary_sha256||pinned(new,512*1024*1024,false)?.0!=a[2]||private(build,8192)?!=build_raw{return Err("Artifact or native witness changed after owner review".into())}
+  if unix_now().map_err(|_|"Clock unavailable")?>=expires||native_active(&review,&commit,stage)?!=auth.native_v3_state_sha256||pinned(&active,32768,true)?.1!=old_raw||pinned(&original,32768,true)?.1!=original_raw||pinned(&old_binary,512*1024*1024,false)?.0!=observed.prior_artifact.binary_sha256||pinned(new,512*1024*1024,false)?.0!=a[2]||private(build,8192)?!=build_raw{return Err("Artifact or native witness changed after owner review".into())}
   if private(&stage.join("activation-commit.json"),8192)?!=commit_raw||private(&stage.join("activation-review.approved.json"),8192)?!=approval_raw||private(&stage.join("activation-review.unapproved.json"),65536)?!=review_raw||private(&manifest,128*1024)?!=mraw||private(&setup_path,128*1024)?!=setup_raw||!absent(&marker){return Err("Original signed authority changed after owner review".into())}
-  let current=measure_authority(&args,&review,&commit,&setup,&setup_raw,auth.native_v3_state_sha256.clone())?;
-  if current!=*auth||selected.direct_core_install_inventory(&paths,&scope,&history,&ingress).map_err(|e|format!("Core drain changed: {e:?}"))?!=observed.ledger_sha256{return Err("Exact owner scope or durable drained inventory changed".into())}
+  let prior_chain=verify_chain(&args)?;
+  if prior_chain.interrupted||prior_chain.head.record_sha256()!=anchor.record_sha256()||prior_chain.authority!=*auth||prior_chain.selected!=observed.prior_artifact||selected.direct_core_install_inventory(&paths,&scope,&history,&ingress).map_err(|e|format!("Core drain changed: {e:?}"))?!=observed.ledger_sha256{return Err("Exact owner scope or durable drained inventory changed".into())}
   Ok(())
  };
  recheck()?;
@@ -281,18 +432,21 @@ pub fn run_cli()->R<()>{
  let sr=successor::SignedReview{body,signature:rsig};
  let rv=serde_json::to_vec(&sr).map_err(|_|"Signed review encode refused")?;
  successor::verify_fresh_review(&anchor,&rv,&observed,unix_now().map_err(|_|"Clock unavailable")?).map_err(|e|format!("Signed owner review refused: {e:?}"))?;
- let cb=successor::CommitBody{schema_version:1,review_sha256:hash(&rv),previous_record_sha256:anchor.record_sha256().into(),successor_id,sequence:1,committed_at:unix_now().map_err(|_|"Clock unavailable")?};
+ let cb=successor::CommitBody{schema_version:1,review_sha256:hash(&rv),previous_record_sha256:anchor.record_sha256().into(),successor_id,sequence,committed_at:unix_now().map_err(|_|"Clock unavailable")?};
  let csig=signed(&key,"ECLIPSE_CORE_ARTIFACT_SUCCESSOR_COMMIT_V1",&cb)?;
  let sc=successor::SignedCommit{body:cb,signature:csig};
  let cv=serde_json::to_vec(&sc).map_err(|_|"Signed commit encode refused")?;
  successor::verify_committed_successor(&anchor,&rv,&cv,&observed,unix_now().map_err(|_|"Clock unavailable")?).map_err(|e|format!("Signed artifact commit refused: {e:?}"))?;
  let raw=serde_json::to_vec(&InstallRecord{review:sr,commit:sc}).map_err(|_|"Core successor record encode refused")?;
- create(&build_dst,&build_raw,0o600)?;create(&proof_pending,&raw,0o600)?;create(&tmp,&new_raw,0o700)?;
+ if anchor.sequence()>0{let archive=archive_path(stage,anchor.sequence());if absent(&archive){create(&archive,&old_raw,0o700)?;}else if pinned(&archive,32768,true)?.1!=old_raw{return Err("Prior signed launcher archive differs".into())}}
+ let candidate_archive=archive_path(stage,sequence);
+ if !absent(&candidate_archive){return Err("Prior incomplete candidate archive retained; review recovery required".into())}
+ create(&candidate_archive,&new_raw,0o700)?;create(&build_dst,&build_raw,0o600)?;create(&proof_pending,&raw,0o600)?;create(&tmp,&new_raw,0o700)?;
  sync_dir(stage)?;sync_dir(active.parent().ok_or("Launcher parent unavailable")?)?;
  recheck()?;
- if private(&build_dst,8192)?!=build_raw||private(&proof_pending,32768)?!=raw||pinned(&tmp,32768,true)?.1!=new_raw{return Err("Staged successor readback refused; original launcher retained".into())}
+ if private(&build_dst,8192)?!=build_raw||private(&proof_pending,32768)?!=raw||pinned(&candidate_archive,32768,true)?.1!=new_raw||pinned(&tmp,32768,true)?.1!=new_raw{return Err("Staged successor readback refused; original launcher retained".into())}
  // Publish complete signed authority FIRST. If interrupted before the
- // launcher rename, the original exact signed worker remains selected.
+ // launcher rename, the exact prior signed worker remains selected.
  // Private stage/interlocks held; no normal competing writer may publish.
  if !absent(&marker){return Err("Existing successor marker retained".into())}
  fs::rename(&proof_pending,&marker).map_err(|_|"Signed successor publication refused; original launcher retained")?;sync_dir(stage)?;
@@ -302,7 +456,7 @@ pub fn run_cli()->R<()>{
  // The same startup verifier that the installed binary uses must pass
  // while all writer locks are still held. No worker is spawned here.
  verify_committed_marker(&args)?;
- println!("DIRECT_CORE_INSTALL_COMMITTED {}\nOriginal signed core and launchers retained. No V3 or authority change; no execution performed. Resume the exact existing service and Bridge normally for live qualification.",hash(&raw));
+ println!("DIRECT_CORE_INSTALL_COMMITTED {}\nSequence: {sequence}\nOriginal and intermediate signed core artifacts and launchers retained. No V3 or authority change; no execution performed. Resume the exact existing service and Bridge normally for live qualification.",hash(&raw));
  Ok(())
 }
 
