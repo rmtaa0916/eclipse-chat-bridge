@@ -161,8 +161,8 @@ impl ProductionReadSession{
     /// Local owner TTY enrollment only, after signed generation preflight in
     /// the controller. This cannot be invoked by Docs/HTTPS proposal text.
     pub(crate) fn review_docs_enrollment(&mut self,ingress:&crate::https_ingress::Ingress,policy:&crate::owner_capabilities::CapabilityPolicy)->Result<()>{
-        let acl=self.wire.owner_only_acl().map_err(|_|ReadError::Authorization)?;
-        ingress.install_docs_enrollment(self.provider,policy,&acl,||self.wire.owner_only_acl().map_err(|_|crate::https_ingress::Error::Scope)).map_err(|_|ReadError::Policy)
+        let acl=self.wire.owner_only_acl().map_err(|_|{eprintln!("DOCS_ENROLLMENT_REFUSED stage=OWNER_ACL_BEFORE http={:?}",self.wire.diagnostic());ReadError::Authorization})?;
+        ingress.install_docs_enrollment(self.provider,policy,&acl,||self.wire.owner_only_acl().map_err(|_|{eprintln!("DOCS_ENROLLMENT_REFUSED stage=OWNER_ACL_AFTER http={:?}",self.wire.diagnostic());crate::https_ingress::Error::Scope})).map_err(|e|{eprintln!("DOCS_ENROLLMENT_REFUSED stage=SIGN_INSTALL reason={e:?}");ReadError::Policy})
     }
     pub(crate) fn admit_enrolled_capability(&mut self,ingress:&crate::https_ingress::Ingress,routes:&LocalReviewRoutes,roots:&crate::production_review::RootPolicy,policy:&crate::owner_capabilities::CapabilityPolicy,queue:&mut crate::production_review::ApprovalQueue,profile_parent:&std::path::Path)->Result<bool>{
         let Some(raw)=ingress.read_docs_enrollment(self.provider).map_err(|_|ReadError::Policy)? else{return Ok(false)};

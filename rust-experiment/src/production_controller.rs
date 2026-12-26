@@ -109,7 +109,7 @@ fn verify_docs_enrollment_generation(g:&GenerationReviewSelection,routes:&LocalR
  if g.routes.route_digest()!=routes.route_digest()||g.new_policy.digest()!=roots.digest()||!g.capability_generation_authorized(c.digest())||ingress.capability_policy_digest().map_err(|_|Error::Scope)?.as_deref()!=Some(c.digest())||c.verify_native_transport(i,routes,roots).is_err(){return Err(Error::Scope)}Ok(())
 }
 pub fn owner_review_docs_enrollment(g:&GenerationReviewSelection,routes:&LocalReviewRoutes,roots:&RootPolicy,ingress:&crate::https_ingress::Ingress,c:&crate::owner_capabilities::CapabilityPolicy,i:&crate::production_native_fs::NativeFsIssuer,reader:&mut ProductionReadSession)->Result<()>{
- verify_docs_enrollment_generation(g,routes,roots,ingress,c,i)?;
+ verify_docs_enrollment_generation(g,routes,roots,ingress,c,i).map_err(|e|{eprintln!("DOCS_ENROLLMENT_REFUSED stage=GENERATION_BINDING reason={e:?}");e})?;
  reader.review_docs_enrollment(ingress,c).map_err(|_|Error::Approval)
 }
 pub fn admit_owner_enrolled_docs(g:&GenerationReviewSelection,paths:&WorkerPaths,routes:&LocalReviewRoutes,roots:&RootPolicy,ingress:&crate::https_ingress::Ingress,c:&crate::owner_capabilities::CapabilityPolicy,i:&crate::production_native_fs::NativeFsIssuer,reader:&mut ProductionReadSession,profile_parent:&Path)->Result<bool>{

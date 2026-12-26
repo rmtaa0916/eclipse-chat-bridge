@@ -161,18 +161,60 @@ fn set_parent_death(cmd:&mut Command){
  let parent=unsafe{libc::getpid()};
  unsafe{cmd.pre_exec(move||{if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM,0,0,0)!=0{return Err(io::Error::last_os_error())}if libc::getppid()!=parent{return Err(io::Error::from_raw_os_error(libc::ECHILD))}Ok(())});}
 }
-pub struct ManagedChild{child:Child,state:Arc<AtomicU8>,reader:Option<thread::JoinHandle<()>>}
+
+// Fixed reason labels only. No raw child stderr, arguments, credentials or
+// remote response bodies are propagated to the owner terminal.
+fn failure_code(e:&str)->&'static str{
+ match e{
+  "Clock unavailable"=>"CLOCK",
+  "Autostart marker state unavailable"=>"MARKER_STORAGE",
+  "Owner root missing"|"Registered owner root refused"|"Owner root refused"=>"OWNER_ROOT",
+  "Only existing exact registered ingress root allowed"|"Managed generation root differs"=>"INGRESS_ROOT",
+  "Ingress root refused"=>"INGRESS_OPEN",
+  "Registered-only encrypted anchor refused"=>"REGISTERED_ANCHOR",
+  "Transport renewal scope refused"|"Existing exact registered-only transport renewal unavailable"=>"RENEWAL_SCOPE",
+  "Existing exact discovery config refused"|"Discovery config invalid"|"Discovery config no longer matches exact existing route and server"|"Server pin missing"|"Cloudflared pin invalid"=>"DISCOVERY_CONFIG",
+  "Scope missing"|"Renewal expiry missing"|"Exact transport autostart scope or horizon differs"=>"AUTOSTART_SCOPE",
+  "Autostart marker refused"|"Autostart marker invalid"|"Server pin invalid"|"Autostart signature invalid"|"Autostart signature refused"|"Autostart binding refused"=>"AUTOSTART_SIGNATURE",
+  "Exact production resume binding refused"|"Exact managed worker invocation required"=>"RESUME_BINDING",
+  "Current launcher unavailable"|"Current launcher refused"|"Exact private current launcher refused"=>"LAUNCHER_IDENTITY",
+  "Managed HTTPS child launch refused"=>"SPAWN",
+  "Managed status pipe refused"|"Managed status reader refused"=>"STATUS_PIPE",
+  "Parent refused"|"Managed worker parent missing"=>"PARENT_IDENTITY",
+  "Legacy lock unavailable"|"Production worker lock unavailable"=>"CORE_LOCK",
+  "Routes refused"|"Roots refused"=>"ROUTE_ROOT",
+  "Existing reviewed autostart no longer active"=>"AUTOSTART_INACTIVE",
+  "Worker state refused"|"History refused"|"Scope refused"=>"WORKER_STATE",
+  "Managed generation manifest refused"=>"GENERATION_MANIFEST",
+  "Existing discovery lock/state refused"=>"DISCOVERY_LOCK_STATE",
+  "Discovery publisher refused"=>"DISCOVERY_PUBLISHER",
+  "Server identity refused"=>"SERVER_IDENTITY",
+  "Active status snapshot refused"=>"STATUS_SNAPSHOT",
+  "Exact generation maintenance context required"=>"MAINTENANCE_CONTEXT",
+  "Existing ingress port busy or unavailable"=>"INGRESS_PORT",
+  "Managed ingress thread stopped unexpectedly"=>"INGRESS_THREAD",
+  "Managed HTTPS stopped safely; Docs worker unchanged"=>"TUNNEL_OR_INGRESS_STOPPED",
+  _=>"UNCLASSIFIED"
+ }
+}
+fn child_failure(line:&[u8])->Option<String>{
+ let raw=line.strip_prefix(b"MANAGED_TRANSPORT_ERROR=")?;
+ let code=std::str::from_utf8(raw).ok()?;
+ if !matches!(code,"CLOCK"|"MARKER_STORAGE"|"OWNER_ROOT"|"INGRESS_ROOT"|"INGRESS_OPEN"|"REGISTERED_ANCHOR"|"RENEWAL_SCOPE"|"DISCOVERY_CONFIG"|"AUTOSTART_SCOPE"|"AUTOSTART_SIGNATURE"|"RESUME_BINDING"|"LAUNCHER_IDENTITY"|"SPAWN"|"STATUS_PIPE"|"PARENT_IDENTITY"|"CORE_LOCK"|"ROUTE_ROOT"|"AUTOSTART_INACTIVE"|"WORKER_STATE"|"GENERATION_MANIFEST"|"DISCOVERY_LOCK_STATE"|"DISCOVERY_PUBLISHER"|"SERVER_IDENTITY"|"STATUS_SNAPSHOT"|"MAINTENANCE_CONTEXT"|"INGRESS_PORT"|"INGRESS_THREAD"|"TUNNEL_OR_INGRESS_STOPPED"|"UNCLASSIFIED"){return None}
+ Some(code.to_owned())
+}
+pub struct ManagedChild{child:Child,state:Arc<AtomicU8>,reader:Option<thread::JoinHandle<()>>,failure:Arc<std::sync::Mutex<Option<String>>>}
 impl ManagedChild{
  fn start(cmd:&mut Command)->Result<Self,String>{
   cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());set_parent_death(cmd);
   let mut child=cmd.spawn().map_err(|_|"Managed HTTPS child launch refused")?;
-  let state=Arc::new(AtomicU8::new(TransportState::Starting as u8));let shared=state.clone();
+  let state=Arc::new(AtomicU8::new(TransportState::Starting as u8));let shared=state.clone();let failure=Arc::new(std::sync::Mutex::new(None));let reason=failure.clone();
   let mut stdout=match child.stdout.take(){Some(v)=>v,None=>{let _=child.kill();let _=child.wait();return Err("Managed status pipe refused".into())}};
   let reader=match thread::Builder::new().name("managed-https-status".into()).spawn(move||{
    let mut line=Vec::with_capacity(256);let mut overflow=false;let mut buf=[0u8;256];
-   while let Ok(n)=stdout.read(&mut buf){if n==0{break}for &v in &buf[..n]{if v==b'\n'{if !overflow{if let Some(s)=classify(&line){shared.store(s as u8,Ordering::Release)}}line.clear();overflow=false;}else if line.len()<256{line.push(v)}else{overflow=true}}}
+   while let Ok(n)=stdout.read(&mut buf){if n==0{break}for &v in &buf[..n]{if v==b'\n'{if !overflow{if let Some(s)=classify(&line){shared.store(s as u8,Ordering::Release)}else if let Some(code)=child_failure(&line){if let Ok(mut v)=reason.lock(){*v=Some(code)}}}line.clear();overflow=false;}else if line.len()<256{line.push(v)}else{overflow=true}}}
   }){Ok(v)=>v,Err(_)=>{let _=child.kill();let _=child.wait();return Err("Managed status reader refused".into())}};
-  Ok(Self{child,state,reader:Some(reader)})
+  Ok(Self{child,state,reader:Some(reader),failure})
  }
  pub fn launch(root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,args:&[String])->Result<Option<Self>,String>{
   let owner=if generation_root(root){root}else{root.parent().ok_or("Owner root missing")?};
@@ -190,16 +232,67 @@ impl ManagedChild{
  pub fn state(&mut self)->TransportState{
   match self.child.try_wait(){Ok(None)=>TransportState::from(self.state.load(Ordering::Acquire)),Ok(Some(_))=>{let s=TransportState::from(self.state.load(Ordering::Acquire));if s==TransportState::Off{TransportState::Off}else{TransportState::Unavailable}},Err(_)=>TransportState::Unavailable}
  }
+ fn reaped(&mut self)->Result<bool,()>{
+  self.child.try_wait().map(|v|v.is_some()).map_err(|_|())
+ }
+ fn failure_after_reap(&mut self)->String{
+  // Bounded wait for final fixed status line; a leaked descendant pipe
+  // cannot block restart/stop, and unverified process cleanup never spawns.
+  let until=Instant::now()+Duration::from_millis(100);
+  while self.reader.as_ref().is_some_and(|r|!r.is_finished())&&Instant::now()<until{thread::sleep(Duration::from_millis(10))}
+  if self.reader.as_ref().is_some_and(|r|r.is_finished()){if let Some(r)=self.reader.take(){let _=r.join();}}
+  self.failure.lock().ok().and_then(|v|v.clone()).unwrap_or_else(||if self.state.load(Ordering::Acquire)==TransportState::Off as u8{"CLEAN_EXIT".into()}else{"CHILD_EXIT".into()})
+ }
  fn stop(&mut self,grace:Duration){
   if matches!(self.child.try_wait(),Ok(None)){unsafe{libc::kill(self.child.id() as i32,libc::SIGTERM)};let until=Instant::now()+grace;
    while Instant::now()<until&&matches!(self.child.try_wait(),Ok(None)){thread::sleep(Duration::from_millis(50))}
    if matches!(self.child.try_wait(),Ok(None)){let _=self.child.kill();let until=Instant::now()+Duration::from_secs(2);while Instant::now()<until&&matches!(self.child.try_wait(),Ok(None)){thread::sleep(Duration::from_millis(50))}}
   }
-  if matches!(self.child.try_wait(),Ok(Some(_))){if let Some(r)=self.reader.take(){let _=r.join();}}else{eprintln!("Managed HTTPS child cleanup not confirmed; parent-death guard remains. Do not restart blindly.");self.reader.take();}
+  if matches!(self.child.try_wait(),Ok(Some(_))){let _=self.failure_after_reap();self.reader.take();}else{eprintln!("Managed HTTPS child cleanup not confirmed; parent-death guard remains. Do not restart blindly.");self.reader.take();}
  }
 }
 impl Drop for ManagedChild{fn drop(&mut self){self.stop(Duration::from_secs(25));}}
+/// One managed child per current core. Only a positively reaped child can
+/// be replaced. Every attempt reruns signed autostart, exact config, current
+/// executable and scope checks. Retry delay is bounded, not a permission grant.
+pub struct ManagedSupervisor{
+ child:Option<ManagedChild>,next:Instant,failures:u8,disabled:bool,reason:Option<String>
+}
+impl ManagedSupervisor{
+ pub fn new()->Self{Self{child:None,next:Instant::now(),failures:0,disabled:false,reason:None}}
+ fn failure(&mut self,reason:String){
+  self.failures=self.failures.saturating_add(1);
+  self.next=Instant::now()+Duration::from_secs((2u64<<self.failures.saturating_sub(1).min(5)).min(60));
+  if self.reason.as_deref()!=Some(reason.as_str()){eprintln!("HTTPS_MANAGED_UNAVAILABLE reason={reason}");self.reason=Some(reason);}
+ }
+ /// Poll existing child without starting anything. Reaping is required
+ /// before allowing a new attempt; unknown process state stays unavailable.
+ pub fn poll(&mut self)->TransportState{
+  let observed=self.child.as_mut().map(|v|(v.reaped(),v.state()));
+  match observed{
+   Some((Ok(true),_))=>{if let Some(mut child)=self.child.take(){let reason=child.failure_after_reap();drop(child);self.failure(reason);}TransportState::Unavailable},
+   Some((Err(_),_))=>{if self.reason.as_deref()!=Some("CHILD_STATE_UNKNOWN"){eprintln!("HTTPS_MANAGED_UNAVAILABLE reason=CHILD_STATE_UNKNOWN");self.reason=Some("CHILD_STATE_UNKNOWN".into());}TransportState::Unavailable},
+   Some((Ok(false),state))=>{if state==TransportState::Online{self.failures=0;self.reason=None;}state},
+   None if self.disabled=>TransportState::Off,
+   None=>TransportState::Unavailable
+  }
+ }
+ pub fn retry_due(&self)->bool{!self.disabled&&self.child.is_none()&&Instant::now()>=self.next}
+ pub fn tick(&mut self,root:&Path,routes:&LocalReviewRoutes,policy:&RootPolicy,args:&[String],allow_start:bool)->TransportState{
+  let state=self.poll();if !allow_start||!self.retry_due(){return state}
+  match ManagedChild::launch(root,routes,policy,args){
+   Ok(Some(child))=>{self.child=Some(child);TransportState::Starting},
+   Ok(None)=>{self.disabled=true;self.reason=None;TransportState::Off},
+   Err(e)=>{self.failure(failure_code(&e).into());TransportState::Unavailable}
+  }
+ }
+}
 pub fn child(args:&[String])->Result<(),String>{
+ let result=child_inner(args);
+ if let Err(ref e)=result{println!("MANAGED_TRANSPORT_ERROR={}",failure_code(e));}
+ result
+}
+fn child_inner(args:&[String])->Result<(),String>{
  let generation=args.len()==20&&args[0]=="managed-transport-generation";
  if !generation&&(args.len()!=14||args[0]!="managed-transport"){return Err("Exact managed worker invocation required".into())}
  let parent=args[1].parse::<i32>().map_err(|_|"Parent refused")?;

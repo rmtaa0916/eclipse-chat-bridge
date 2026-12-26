@@ -17,7 +17,7 @@ fn run()->Result<(),String>{
   let issuer=eclipse_bridge_rust_experiment::production_native_fs::NativeFsIssuer::load(Path::new(&a[n+1]),&a[n+2],Path::new(&a[n+3])).map_err(|e|format!("Owner native filesystem policy refused: {e:?}"))?;
   a.truncate(n);Some(issuer)
  }else{None};
- use eclipse_bridge_rust_experiment::managed_transport::{self,ManagedChild,TransportState};
+ use eclipse_bridge_rust_experiment::managed_transport::{self,ManagedSupervisor,TransportState};
  if a.first().is_some_and(|v|matches!(v.as_str(),"managed-transport"|"managed-transport-generation")){return managed_transport::child(&a)}
  if a.first().is_some_and(|v|matches!(v.as_str(),"transport-autostart-enable"|"transport-autostart-disable"|"transport-autostart-status")){if a.len()!=4{return Err("transport-autostart-enable|disable|status INGRESS_ROOT ROUTES ROOT_POLICY".into())}return managed_transport::owner_command(&a[0],Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]))}
  let generation_mode=matches!(a.first().map(String::as_str),Some("resume-generation"|"status-watch-generation"|"review-generation"));
@@ -153,7 +153,7 @@ fn run()->Result<(),String>{
  let ingress=match a.get(12){Some(root)=>Some(eclipse_bridge_rust_experiment::https_ingress::Ingress::open(Path::new(root),&routes,&policy).map_err(|_|"Direct ingress root refused")?),None=>None};
  if ingress.is_some(){println!("Owner-enrolled HTTPS ingress enabled; same registered worker and queue.");}
  // The exact production interlock is already acquired. A second BRIDGE status view returns above and cannot launch a transport.
- let(mut transport,mut transport_state)=match a.get(12){Some(root)if resume_mode=>match ManagedChild::launch(Path::new(root),&routes,&policy,&a){Ok(Some(v))=>(Some(v),TransportState::Starting),Ok(None)=>(None,TransportState::Off),Err(_)=>(None,TransportState::Unavailable)},_=>(None,TransportState::Off)};
+ let mut transport=if a.get(12).is_some()&&resume_mode{Some(ManagedSupervisor::new())}else{None};let mut transport_state=if transport.is_some(){TransportState::Starting}else{TransportState::Off};
  ui.transport(Some(transport_state));if !ui.active(){println!("{}",transport_state.label());}
  let mut receipt_only=false;
 
@@ -189,12 +189,17 @@ fn run()->Result<(),String>{
  let registry_path=if generation_mode{Some(Path::new(&a[17]).to_path_buf())}else{profile_parent.map(|p|p.join("registered-recipes.json"))};
  while !STOP.load(Ordering::Acquire){
   if let Some(n)=&notifier{let missed=n.take_missed();if missed>0{log::warn!("Bridge notifications unavailable for {missed} execution events");}}
-  if let Some(v)=transport.as_mut(){let state=v.state();if state!=transport_state{transport_state=state;ui.transport(Some(state));if !ui.active(){println!("{}",state.label());}}}
   let ingress_stamp=ingress.as_ref().and_then(|v|v.wake_stamp().ok());
   let maintenance_stamp=eclipse_bridge_rust_experiment::core_artifact_install::maintenance::wake_stamp(&a);
   let(maintenance_freeze,maintenance_ready)=maintenance_tick();if maintenance_ready{break}
   drain.assert_fence_intact().map_err(|e|e.code())?;
   interlock.assert_production_intact().map_err(|_|"Production interlock lost")?;
+  // No new child while maintenance is frozen. Existing managed transport
+  // remains available for authenticated status and ACK until core drain.
+  if let(Some(v),Some(root))=(transport.as_mut(),a.get(12)){
+   let state=v.tick(Path::new(root),&routes,&policy,&a,!maintenance_freeze);
+   if state!=transport_state{transport_state=state;ui.transport(Some(state));if !ui.active(){println!("{}",state.label());}}
+  }
   let registry=registry_path.as_ref().and_then(|p|eclipse_bridge_rust_experiment::installed_recipes::RegisteredRegistry::load(p,&routes,&policy).ok());
   let live_digest=registry.as_ref().map(|v|v.digest().to_owned());
   if live_digest!=registry_seen{seen=[None,None];registry_seen=live_digest;}
@@ -344,7 +349,7 @@ fn run()->Result<(),String>{
   let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some()||ingress.is_some(),confirmed,failures,cycle_started.elapsed());
   let wait=if preflight_busy_failures!=0{Duration::from_secs((2u64<<preflight_busy_failures.saturating_sub(1).min(4)).min(30))}else if receipt_only{wait.min(Duration::from_secs(5))}else{wait};
   let deadline=std::time::Instant::now()+wait;
-  while !STOP.load(Ordering::Acquire){if eclipse_bridge_rust_experiment::core_artifact_install::maintenance::wake_stamp(&a)!=maintenance_stamp{break}if preflight_busy_failures==0&&failures==0&&ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
+  while !STOP.load(Ordering::Acquire){if eclipse_bridge_rust_experiment::core_artifact_install::maintenance::wake_stamp(&a)!=maintenance_stamp{break}if preflight_busy_failures==0&&failures==0&&ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}if let Some(v)=transport.as_mut(){let state=v.poll();if state!=transport_state{transport_state=state;ui.transport(Some(state));if !ui.active(){println!("{}",state.label());}}if !maintenance_freeze&&v.retry_due(){break}}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
  }
  drop(transport);
