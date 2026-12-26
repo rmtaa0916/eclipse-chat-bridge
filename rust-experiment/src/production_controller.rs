@@ -221,6 +221,22 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
   Ok(v)=>v,Err(crate::production_review::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Approval)
  };
  if proof.as_ref().is_some_and(|p|!validated.matches_proof(p)){return Err(Error::Scope)}
+ // If a local signed HTTPS proposal exists, require its original signer to
+ // match this authenticated status session before releasing receipt data.
+ // Missing proposals retain legacy behavior while the owner migration is
+ // unfinished; therefore this is NOT sufficient to enable a second client.
+ if validated.is_parity(){
+  if let Some(p)=proof.as_ref(){
+   match ingress.proposal_presence(r){
+    Ok(crate::https_ingress::ProposalPresence::Absent)=>(),
+    Ok(_)=>match ingress.verify_client_approval_link(validated,p){
+     Ok(())=>(),Err(crate::https_ingress::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Scope)
+    },
+    Err(crate::https_ingress::Error::Busy)=>return Ok(busy()),
+    Err(_)=>return Err(Error::Scope)
+   }
+  }
+ }
  if g.terminal_digest(doc,r).map_err(|_|Error::Receipt)?.is_some(){
   let p=proof.as_ref().ok_or(Error::Receipt)?;
   let d=match crate::production_dispatch::ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope){
