@@ -469,9 +469,29 @@ fn verify_standing_request(a:&[String])->R<()>{
  println!("STANDING_RELEASE_REQUEST_VERIFIED\nPolicy: {}\nRequest: {}\nAnchor: {}\nSequence: {}\nExpires: {}\nNo installation or worker change. Invoke --install-standing only after independently authorised exact worker quiescence.",attested.policy_sha256,attested.request_id,state.head.record_sha256(),sequence,attested.expires_at);
  Ok(())
 }
+
+fn sign_standing_release(a:&[String])->R<()>{
+ if a.len()!=8{return Err("Usage: --sign-standing-release OWNER_PUBLIC_KEY SIGNED_POLICY PRIVATE_CLIENT_KEY PREPARED_RELEASE_BODY_JSON BASE_BUILD_RECEIPT CANDIDATE_BINARY ARTIFACT_ARCHIVE OUTPUT_REQUEST".into())}
+ let policy=private(Path::new(&a[1]),8192)?;let mut key_raw=private(Path::new(&a[2]),8192)?;
+ let parsed=Ed25519KeyPair::from_pkcs8(&key_raw);key_raw.fill(0);let key=parsed.map_err(|_|"Enrolled release client key refused")?;
+ let body=private(Path::new(&a[3]),8192)?;let base=private(Path::new(&a[4]),8192)?;
+ let binary=Path::new(&a[5]);let mode=fs::symlink_metadata(binary).map_err(|_|"Candidate binary unavailable")?.mode()&0o7777;
+ if mode!=0o600&&mode!=0o700{return Err("Private candidate file required".into())}
+ let bsha=pinned_mode(binary,512*1024*1024,false,mode)?.0;
+ let asha=pinned_mode(Path::new(&a[6]),512*1024*1024,false,0o600)?.0;
+ let out=Path::new(&a[7]);let parent=out.parent().ok_or("Request output parent required")?;
+ if !safe_path(out)||parent.canonicalize().map_err(|_|"Request parent unavailable")?!=parent{return Err("Exact request output path required".into())}
+ let m=fs::symlink_metadata(parent).map_err(|_|"Request parent unavailable")?;
+ if !m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=0o700{return Err("Private request output directory required".into())}
+ let raw=standing_release::sign_client_request(&key,&a[0],&policy,&body,&base,&bsha,&asha,unix_now().map_err(|_|"Clock unavailable")?)?;
+ create(out,&raw,0o600)?;sync_dir(parent)?;
+ if private(out,8192)?!=raw{return Err("Signed request readback refused".into())}
+ println!("STANDING_RELEASE_REQUEST_SIGNED {}\nTrusted client attested exact candidate and supplied CI identity. This does not install or execute anything.",hash(&raw));Ok(())
+}
 pub fn run_cli()->R<()>{
  let mut a=std::env::args().skip(1).collect::<Vec<_>>();
  if a.first().is_some_and(|v|v=="--enroll-docs-chatgpt"){if a.len()!=2{return Err("Usage: core_artifact_install_preflight --enroll-docs-chatgpt PRIVATE_STAGE".into())}return enroll_docs_chatgpt(Path::new(&a[1]))}
+ if a.first().is_some_and(|v|v=="--sign-standing-release"){return sign_standing_release(&a[1..])}
  if a.first().is_some_and(|v|v=="--verify-standing-request"){return verify_standing_request(&a[1..])}
  if a.first().is_some_and(|v|v=="--enroll-release-policy"){return enroll_standing(&a[1..])}
  if a.first().is_some_and(|v|v=="--revoke-release-policy"){if a.len()!=2{return Err("Usage: --revoke-release-policy PRIVATE_STAGE".into())}return revoke_standing(Path::new(&a[1]))}
