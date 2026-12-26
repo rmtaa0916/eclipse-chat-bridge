@@ -12,6 +12,8 @@ use std::{
     path::{Path,PathBuf},process::{Command,Stdio,Child},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH},
 };
 
+#[path="profile_timestamp_rebind.rs"] pub mod profile_timestamp_rebind;
+
 const VERSION:u32=1;
 const MAX_TOOLS:usize=64;
 const MAX_PATHS:usize=32;
@@ -97,6 +99,10 @@ pub struct RuntimeProfile {
     // Omit None so previously digested strict/default profiles are byte-identical.
     #[serde(default,skip_serializing_if="Option::is_none")]
     isolated_home:Option<IsolatedHome>,
+    // Authenticated in-memory effective identity. Never serialized and never
+    // changes the existing logical profile digest or approval binding.
+    #[serde(skip)]
+    effective_timestamp_rebind:Option<profile_timestamp_rebind::EffectivePath>,
 }
 /// Bounded verification report safe to record with an approved script receipt.
 /// No local executable paths or environment values are exposed.
@@ -224,7 +230,7 @@ impl RuntimeProfile{
             };
             reviewed.push(BoundTool{alias:t.alias.clone(),file,sha256});
         }
-        let profile=Self{version:VERSION,id:id.into(),path,pythonpath,venv,tools:reviewed,isolated_home:None};
+        let profile=Self{version:VERSION,id:id.into(),path,pythonpath,venv,tools:reviewed,isolated_home:None,effective_timestamp_rebind:None};
         profile.verify_identities()?;
         Ok(profile)
     }
@@ -315,10 +321,16 @@ impl RuntimeProfile{
             }
         }
         let mut aliases=std::collections::BTreeSet::new();
-        for dirs in [&self.path,&self.pythonpath]{
-            let mut seen=std::collections::BTreeSet::new();
-            for path in dirs{if !seen.insert(&path.path){return Err(Error::InvalidProfile)}reopen(path,true)?;}
+        let mut seen=std::collections::BTreeSet::new();
+        for (index,path) in self.path.iter().enumerate(){
+            if !seen.insert(&path.path){return Err(Error::InvalidProfile)}
+            let bound=if index==3{match &self.effective_timestamp_rebind{
+                Some(e)=>e.select(self,index,path)?,None=>path
+            }}else{path};
+            reopen(bound,true)?;
         }
+        let mut seen=std::collections::BTreeSet::new();
+        for path in &self.pythonpath{if !seen.insert(&path.path){return Err(Error::InvalidProfile)}reopen(path,true)?;}
         if let Some(v)=&self.venv{
             reopen(&v.root,true)?;
             if v.config.path!=v.root.path.join("pyvenv.cfg")||v.config.canonical!=v.root.canonical.join("pyvenv.cfg"){
@@ -596,20 +608,26 @@ impl ProfileRunner{
         Self::open(root,expected_doc,digest)
     }
     pub fn open(root:&Path,expected_doc:&str,expected_digest:&str)->Result<Self>{
-        Self::open_bound(root,expected_doc,expected_digest,false)?.ok_or(Error::Changed)
+        Self::open_bound(root,expected_doc,expected_digest,false,true)?.ok_or(Error::Changed)
     }
     /// Worker-only readiness: None means independently verified signed profile
     /// metadata and journal identity, but live PATH timestamps are stale.
     /// Never returns a runner for stale state. Strict callers use open().
     pub(crate) fn open_for_worker(root:&Path,expected_doc:&str,expected_digest:&str)->Result<Option<Self>>{
-        Self::open_bound(root,expected_doc,expected_digest,true)
+        Self::open_bound(root,expected_doc,expected_digest,true,true)
     }
-    fn open_bound(root:&Path,expected_doc:&str,expected_digest:&str,allow_stale_hold:bool)->Result<Option<Self>>{
+    /// Rebind review must always measure the immutable original profile and
+    /// never claim existing readiness from an earlier in-memory attestation.
+    pub(crate) fn open_for_rebind_probe(root:&Path,expected_doc:&str,expected_digest:&str)->Result<Option<Self>>{
+        Self::open_bound(root,expected_doc,expected_digest,true,false)
+    }
+    fn open_bound(root:&Path,expected_doc:&str,expected_digest:&str,allow_stale_hold:bool,attach_effective:bool)->Result<Option<Self>>{
         if !valid_doc(expected_doc)||!valid_hash(expected_digest){return Err(Error::WrongDocument)}
         private_dir(root)?;
         if read_private(&root.join("identity"),512)?!=format!("{MARKER}\n{expected_doc}\n{expected_digest}\n").as_bytes(){return Err(Error::WrongDocument)}
-        let profile:RuntimeProfile=serde_json::from_slice(&read_private(&root.join("profile.json"),MAX_PROFILE)?).map_err(|_|Error::InvalidProfile)?;
+        let mut profile:RuntimeProfile=serde_json::from_slice(&read_private(&root.join("profile.json"),MAX_PROFILE)?).map_err(|_|Error::InvalidProfile)?;
         if profile.digest()?!=expected_digest{return Err(Error::Changed)}
+        if attach_effective{profile.effective_timestamp_rebind=profile_timestamp_rebind::effective_for(root,expected_doc,expected_digest)?;}
         let stale=match profile.verify_identities(){
             Ok(())=>false,
             Err(Error::Changed) if allow_stale_hold && profile.path_timestamp_drift_only()?=>true,
@@ -674,7 +692,8 @@ impl ProfileRunner{
     fn checked_profile(&self)->Result<()>{
         private_dir(&self.root)?;
         if read_private(&self.root.join("identity"),512)?!=format!("{MARKER}\n{}\n{}\n",self.doc,self.digest).as_bytes(){return Err(Error::Changed)}
-        let current:RuntimeProfile=serde_json::from_slice(&read_private(&self.root.join("profile.json"),MAX_PROFILE)?).map_err(|_|Error::InvalidProfile)?;
+        let mut current:RuntimeProfile=serde_json::from_slice(&read_private(&self.root.join("profile.json"),MAX_PROFILE)?).map_err(|_|Error::InvalidProfile)?;
+        current.effective_timestamp_rebind=profile_timestamp_rebind::effective_for(&self.root,&self.doc,&self.digest)?;
         if current.digest()?!=self.digest||current!=self.profile{return Err(Error::Changed)}
         current.verify_identities()
     }
