@@ -192,3 +192,7 @@ pub(crate) mod trusted_git_index;
 
 #[cfg(target_os="linux")]
 pub mod trusted_workspace_script;
+
+// Verifier-only artifact successor evidence; no production call sites.
+#[cfg(target_os="linux")]
+pub mod core_artifact_successor_verify;
