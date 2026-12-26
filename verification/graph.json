@@ -1857,6 +1857,13 @@
       "source_commit": "6b3bb7abaae11eb3c8cf44abcefda269e2aa8c8e",
       "workflow_run": 51912147775,
       "result": "ARM64 release workflow compiled exact core and helper. Separate owner-enrolled V2 domain handles scoped, non-shadowing owner-only sidecar file and cache-directory content drift, while exact directory device/inode/owner/mode and approved tool hashes, aliases and first-hit resolution remain pinned. Legacy V1 policy semantics unchanged; source review hardened ownership, duplicate inventory and canonical names. No installed V2 or live execution claim; separate dashboard workflow failed."
+    },
+    {
+      "id": "evidence:docs-enrollment-preflight-cli-storage-source",
+      "type": "evidence",
+      "source_commit": "771f0fbd931d3293759d7d47f6a2cee1d9392074",
+      "workflow_run": 51900976422,
+      "result": "Static source and ARM64 build provenance: core_artifact_install.rs run_cli dispatches --enroll-docs-chatgpt before the generic usage fallback; the generic usage is not exhaustive. The native Docs enrollment path revalidates the signed generation, active capability/native policy, owner-only ACL and exact scope, then requires a local ENROLL DOCS digest confirmation. generation_chain.rs load opens a read-only dispatcher status reader and reopens the receipt journal with an exclusive nonblocking writer lock; either SQLite BUSY/LOCKED or journal-lock contention may surface as StorageBusy before enrollment. Existing standing profile refresh accepts only eligible timestamp-only changes with unchanged directory non-time identity and reviewed tool bytes; no live repair or activation implied."
     }
   ],
   "edges": [
@@ -3884,6 +3891,21 @@
       "source": "evidence:owner-local-bin-content-refresh-v2-build",
       "target": "invariant:native-artifact-authorization",
       "type": "preserves"
+    },
+    {
+      "source": "evidence:docs-enrollment-preflight-cli-storage-source",
+      "target": "evidence:owner-profile-refresh-docs-acl-consolidated-build",
+      "type": "explains"
+    },
+    {
+      "source": "evidence:docs-enrollment-preflight-cli-storage-source",
+      "target": "component:registered-private-docs-transport",
+      "type": "constrains"
+    },
+    {
+      "source": "evidence:docs-enrollment-preflight-cli-storage-source",
+      "target": "component:retained-two-generation-receipt-chain",
+      "type": "depends_on"
     }
   ]
 }
