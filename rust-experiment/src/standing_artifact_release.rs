@@ -91,6 +91,18 @@ pub(super) fn authorize(stage:&Path,a:&Authority,activation:&str,manifest:&str,h
  if augmented.len()>8192{return Err("Augmented standing receipt bound refused".into())}
  Ok(Authorized{augmented,expires_at:r.body.expires_at,policy_sha256:ph,request_id:r.body.request_id})
 }
+
+/// A revocation prevents future standing use without invalidating historical
+/// signed artifacts. A malformed marker is not new permission.
+fn revoked_at(stage:&Path,p:&SignedPolicy,ph:&str)->R<Option<u64>>{
+ let path=stage.join(REVOKED_FILE);if absent(&path){return Ok(None)}
+ let raw=private(&path,8192)?;let v:Value=serde_json::from_slice(&raw).map_err(|_|"Standing revocation malformed")?;
+ if v.as_object().is_none_or(|o|o.len()!=2)||serde_json::to_vec(&v).map_err(|_|"Revocation encode refused")?!=raw{return Err("Standing revocation envelope refused".into())}
+ let b=&v["body"];let sig=v["signature"].as_str().ok_or("Standing revocation signature refused")?;
+ let n=b["revoked_at"].as_u64().filter(|n|*n>=p.body.issued_at).ok_or("Standing revocation time refused")?;
+ if b.as_object().is_none_or(|o|o.len()!=5)||b["schema_version"]!=1||b["policy_sha256"]!=ph||b["activation_commit_sha256"]!=p.body.activation_commit_sha256||b["scope_digest"]!=p.body.scope_digest{return Err("Standing revocation scope refused".into())}
+ verify(&p.body.server_public_key,REVOKE_DOMAIN,b,sig)?;Ok(Some(n))
+}
 /// Preserve historical authorization evidence after policy expiry/revocation.
 pub(super) fn verify_archived(stage:&Path,a:&Authority,activation:&str,manifest:&str,heads:&[String],previous:&str,seq:u64,art:&ArtifactIdentity,raw:&[u8],approved:u64,committed:u64)->R<Option<String>>{
  let mut v:Value=serde_json::from_slice(raw).map_err(|_|"Archived build receipt malformed")?;
@@ -105,6 +117,7 @@ pub(super) fn verify_archived(stage:&Path,a:&Authority,activation:&str,manifest:
  let(p,policy_raw)=load_policy(stage,a,activation,manifest,heads)?;
  if ph!=hash(&policy_raw){return Err("Archived standing policy digest differs".into())}
  verify_release(&r,&p,&ph,previous,seq,art,base.as_bytes(),approved,committed)?;
+ if revoked_at(stage,&p,&ph)?.is_some_and(|n|committed>n){return Err("Standing release committed after signed policy revocation".into())}
  Ok(Some(r.body.request_id))
 }
 
