@@ -21,7 +21,7 @@ struct Snapshot {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Review {
-    prior: Snapshot, candidate: Snapshot, quiescence_witness: Digest,
+    prior: Snapshot, prior_record_digest: Digest, candidate: Snapshot, quiescence_witness: Digest,
     issued_at: u64, valid_until: u64,
 }
 // Only stands for cryptographically authenticated owner decision in this model.
@@ -37,7 +37,8 @@ struct Evidence {
     witness_digest: Digest, exact_launcher_binary_only_diff: bool,
     production_lock: bool, native_lock: bool, ingress_lock: bool,
     managed_idle: bool, native_idle: bool, unresolved: u64,
-    pending: bool, previous_successor_exists: bool, predecessor_verified: bool,
+    pending: bool, previous_successor_exists: bool, successor_id_seen: bool,
+    predecessor_verified: bool, predecessor_record_digest: Digest,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal { Prior, Authority, Candidate, Drain, Fork, Review, Expired }
@@ -49,7 +50,8 @@ fn validate(prior: &Snapshot, review: &Review, verified: &VerifiedDecision, ev: 
     let next = &review.candidate;
     if !ev.predecessor_verified || ev.observed != *prior || review.prior != *prior ||
         !nonzero(&prior.original_manifest) || !nonzero(&prior.original_activation) ||
-        !nonzero(&prior.tip) || next.original_manifest != prior.original_manifest ||
+        !nonzero(&prior.tip) || !nonzero(&review.prior_record_digest) ||
+        review.prior_record_digest != ev.predecessor_record_digest || next.original_manifest != prior.original_manifest ||
         next.original_activation != prior.original_activation {
         return Err(Refusal::Prior);
     }
@@ -57,8 +59,9 @@ fn validate(prior: &Snapshot, review: &Review, verified: &VerifiedDecision, ev: 
         next.history != prior.history || next.ledger != prior.ledger {
         return Err(Refusal::Authority);
     }
-    if ev.pending || ev.previous_successor_exists || prior.sequence.checked_add(1) != Some(next.sequence) ||
-        next.tip != verified.proof_digest || !nonzero(&next.tip) || next.tip == prior.tip {
+    if ev.pending || ev.previous_successor_exists || ev.successor_id_seen ||
+        prior.sequence.checked_add(1) != Some(next.sequence) ||
+        !nonzero(&next.tip) || next.tip == prior.tip {
         return Err(Refusal::Fork);
     }
     if next.binary == prior.binary || next.launcher == prior.launcher || next.source == prior.source ||
@@ -71,7 +74,8 @@ fn validate(prior: &Snapshot, review: &Review, verified: &VerifiedDecision, ev: 
         !nonzero(&ev.witness_digest) {
         return Err(Refusal::Drain);
     }
-    if !nonzero(&prior.authority.owner_pin) || verified.signer != prior.authority.owner_pin ||
+    if !nonzero(&prior.authority.owner_pin) || !nonzero(&verified.proof_digest) ||
+        verified.signer != prior.authority.owner_pin ||
         verified.body != *review {
         return Err(Refusal::Review);
     }
@@ -121,14 +125,14 @@ mod tests {
         let mut candidate = prior.clone();
         candidate.sequence += 1; candidate.tip=[20;32]; candidate.launcher=[21;32];
         candidate.binary=[22;32]; candidate.source=[23;20];
-        let review=Review{prior:prior.clone(),candidate:candidate.clone(),
+        let review=Review{prior:prior.clone(),prior_record_digest:[25;32],candidate:candidate.clone(),
             quiescence_witness:[24;32],issued_at:100,valid_until:200};
         let verified=VerifiedDecision{signer:prior.authority.owner_pin,
-            proof_digest:candidate.tip,body:review.clone()};
+            proof_digest:[26;32],body:review.clone()};
         let ev=Evidence{observed:prior.clone(),measured_candidate:candidate,witness_digest:[24;32],
             exact_launcher_binary_only_diff:true,production_lock:true,native_lock:true,ingress_lock:true,
             managed_idle:true,native_idle:true,unresolved:0,pending:false,previous_successor_exists:false,
-            predecessor_verified:true};
+            successor_id_seen:false,predecessor_verified:true,predecessor_record_digest:[25;32]};
         (prior,review,verified,ev)
     }
     #[test] fn exact_binary_replacement_only() {
@@ -159,6 +163,10 @@ mod tests {
         assert_eq!(validate(&p,&r,&v,&x,150),Err(Refusal::Prior));
         let mut x=e.clone(); x.previous_successor_exists=true;
         assert_eq!(validate(&p,&r,&v,&x,150),Err(Refusal::Fork));
+        let mut x=e.clone(); x.successor_id_seen=true;
+        assert_eq!(validate(&p,&r,&v,&x,150),Err(Refusal::Fork));
+        let mut x=e.clone(); x.predecessor_record_digest=[31;32];
+        assert_eq!(validate(&p,&r,&v,&x,150),Err(Refusal::Prior));
         let mut x=e.clone(); x.pending=true;
         assert_eq!(validate(&p,&r,&v,&x,150),Err(Refusal::Fork));
         let mut bad=r.clone(); bad.candidate.sequence=p.sequence;
