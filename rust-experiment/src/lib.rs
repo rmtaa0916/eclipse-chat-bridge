@@ -140,3 +140,5 @@ pub mod tunnel_discovery;
 pub mod legacy_carrier_status;
 #[cfg(target_os="linux")]
 pub mod recovery_shared_ingress;
+pub mod owner_client_rotation_shape;
+pub mod owner_client_rotation;

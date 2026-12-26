@@ -7,6 +7,7 @@ on:
       - 'rust-experiment/src/tunnel_discovery.rs'
       - 'rust-experiment/src/legacy_carrier_status.rs'
       - 'rust-experiment/src/recovery_shared_ingress.rs'
+      - 'rust-experiment/src/owner_client_rotation*.rs'
       - 'rust-experiment/src/lib.rs'
       - 'rust-experiment/Cargo.*'
       - 'bridge_queue.py'
@@ -45,3 +46,6 @@ jobs:
       - name: Verify shared authenticated HTTPS and V3 wire handler
         working-directory: rust-experiment
         run: cargo test --locked --lib recovery_shared_ingress::tests
+      - name: Verify same-rights client replacement review and proof
+        working-directory: rust-experiment
+        run: cargo test --locked --lib owner_client_rotation
