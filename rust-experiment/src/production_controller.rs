@@ -12,7 +12,12 @@ use crate::{approved_runner::unix_now,auth::{AuthProvider,RefreshTransport},
  protocol::Protocol,runtime_profile::RuntimeProfile,action_dispatch::DispatchReceipt};
 use sha2::{Digest,Sha256};
 use std::{fs,os::unix::fs::{DirBuilderExt,MetadataExt},path::{Path,PathBuf}};
-#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Storage,Approval,History,Profile,Remote,Lease,Receipt,Hold}
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Storage,Approval,History,HistoryBusy,Profile,Remote,Lease,Receipt,Hold}
+/// Preserve typed transient lock contention only. All integrity failures
+/// (including clock rollback) remain fatal History.
+pub(crate) fn history_cycle_error(e:crate::global_admission::Error)->Error{
+ if e==crate::global_admission::Error::StatusBusy{Error::HistoryBusy}else{Error::History}
+}
 type Result<T>=std::result::Result<T,Error>;
 #[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Cycle{Idle,Deferred,HistoricalHold,UncertainHold,Delivered,Recovered,DirectReady}
 #[derive(Debug,Default,serde::Serialize)]
@@ -272,7 +277,7 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
 /// pending publication, or running lease prevents all new execution.
 fn restricted_hold_mode(g:&ProductionGate,d:&ProductionDispatcher,q:&mut ApprovalQueue,j:&ProductionReceiptJournal,
  routes:&LocalReviewRoutes,policy:&RootPolicy,registry:Option<&crate::installed_recipes::RegisteredRegistry>,profile_parent:Option<&Path>,mode:&NativeMode<'_>)->Result<bool>{
- let ids=g.unresolved_execution_ids().map_err(|_|Error::History)?;
+ let ids=g.unresolved_execution_ids().map_err(history_cycle_error)?;
  if ids.is_empty(){return Ok(false)}
  let (Some(registry),Some(parent),NativeMode::Production{guard,..})=(registry,profile_parent,mode)else{return Err(Error::Hold)};
  guard.assert_production_intact().map_err(|_|Error::Scope)?;
@@ -282,7 +287,7 @@ fn restricted_hold_mode(g:&ProductionGate,d:&ProductionDispatcher,q:&mut Approva
 /// Also exercised by isolated synthetic database tests.
 pub(crate) fn verified_restricted_hold_inventory(g:&ProductionGate,d:&ProductionDispatcher,q:&mut ApprovalQueue,j:&ProductionReceiptJournal,
  routes:&LocalReviewRoutes,policy:&RootPolicy,registry:&crate::installed_recipes::RegisteredRegistry,parent:&Path,ids:&[String])->Result<bool>{
- if ids.is_empty()||g.unresolved_execution_ids().map_err(|_|Error::History)?!=ids{return Err(Error::Hold)}
+ if ids.is_empty()||g.unresolved_execution_ids().map_err(history_cycle_error)?!=ids{return Err(Error::Hold)}
  for id in ids{
   let proof=q.lookup_reserved(Protocol::Chatgpt,routes.doc_for(Protocol::Chatgpt),id).map_err(|_|Error::Hold)?;
   q.verify_reserved(&proof).map_err(|_|Error::Hold)?;
@@ -355,7 +360,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  if https.is_some(){timing.registered_scope_available=Some(registry.is_some());}
  let Some(mut q)=open_review_for_worker(paths,routes,policy,generation).map_err(|e|{eprintln!("Approval stage open_worker_review: {e:?}");e})? else{if https.is_some(){timing.direct_admission=Some("review_queue_busy");}return Ok(Cycle::Deferred)};
  if let Some(capabilities)=capabilities{q.install_generation_capabilities(capabilities);}
- let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
+ let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(history_cycle_error)?;
  let mut d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
  let mut j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
  if let NativeMode::Production{guard,..}=mode{guard.assert_production_intact().map_err(|_|Error::Scope)?}
@@ -390,7 +395,7 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  for proof in q.list_reserved().map_err(|e|{eprintln!("Reserved approval inventory: {e:?}");Error::Approval})? {
   let r=proof.request();let b=proof.global_binding(scope).map_err(|e|{eprintln!("Approval stage global_binding: {e:?}");Error::Approval})?;
   if g.terminal_digest(proof.doc_id(),r).map_err(|_|Error::Receipt)?.is_none(){
-   if g.state(&r.id).map_err(|_|Error::History)?.as_deref()!=Some("UNCERTAIN_HOLD"){continue}
+   if g.state(&r.id).map_err(history_cycle_error)?.as_deref()!=Some("UNCERTAIN_HOLD"){continue}
    if let NativeMode::Production{guard,..}=mode{let _=d.recover_native_fs_terminal(guard,&mut q,&proof,&g);}
    let rec=match d.verified_terminal_receipt(proof.doc_id(),r,proof.grant_id(),proof.profile_digest(),&b.digest().map_err(|e|{eprintln!("Approval stage global_binding_digest: {e:?}");Error::Approval})?){Ok(v)=>v,Err(_)=>continue};
    if !g.reconcile_production_receipt(&proof,&mut q,&d,&rd(&rec)?,now()?).map_err(|_|Error::Receipt)?{continue}
@@ -418,8 +423,8 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  }
  for proof in q.list_approved().map_err(|e|{eprintln!("Available approval inventory: {e:?}");Error::Approval})? {
   if restricted_hold&&!held_mode_candidate_allowed(&proof,routes,policy,registry){continue}
-  let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(|_|Error::History)?.is_some(){continue}
-  if g.state(&r.id).map_err(|_|Error::History)?.as_deref().is_some_and(|s|s!="APPROVED"&&s!="QUEUED"){continue}
+  let r=proof.request();if g.quarantine_history(proof.doc_id(),r,now()?).map_err(history_cycle_error)?.is_some(){continue}
+  if g.state(&r.id).map_err(history_cycle_error)?.as_deref().is_some_and(|s|s!="APPROVED"&&s!="QUEUED"){continue}
   let (profile,registered)=if matches!(r.action,crate::protocol::extended::ExtendedAction::RunRegistered{..}){
    let (Some(registry),Some(parent),NativeMode::Production{guard,reviewed_route_digest})=(registry,profile_parent,mode)else{continue};
    let recipe=match registry.recipe_for_proof(&proof,routes,policy){Ok(v)=>v,Err(_)=>continue};
