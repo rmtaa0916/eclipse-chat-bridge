@@ -158,7 +158,14 @@ fn request(route:&Route,k:Kind,raw:&str)->Result<RequestInventory>{
             // RunRust has an explicitly separate fingerprint namespace. This
             // independent inventory computation must mirror the strict parser;
             // legacy action fingerprints remain byte-compatible.
-            Some(if action=="run_rust"{sha(&format!("eclipse-run-rust-v1\0{legacy}"))}else if action=="run_registered"{sha(&format!("eclipse-docs-registered-selector-v1\n{}\n{legacy}",if protocol==Protocol::Chatgpt{"chatgpt"}else{"gemini"}))}else{legacy})
+            if action=="run_capability"{
+                // Match the exact capability-request fingerprint domain without
+                // accepting a claimed hash or normalizing the signed inner bytes.
+                payload.get("capability_json").and_then(Value::as_str)
+                    .map(|raw|sha(&format!("eclipse-owner-capability-request-v1\0{raw}")))
+            }else{
+                Some(if action=="run_rust"{sha(&format!("eclipse-run-rust-v1\0{legacy}"))}else if action=="run_registered"{sha(&format!("eclipse-docs-registered-selector-v1\n{}\n{legacy}",if protocol==Protocol::Chatgpt{"chatgpt"}else{"gemini"}))}else{legacy})
+            }
         },
         Err(Error::UnsupportedNumeric)=>None,Err(e)=>return Err(e)};
     let compatible=extended::parse_review_transport_request(protocol,&raw).ok().is_some_and(|r|Some(r.fingerprint)==fp);
@@ -377,8 +384,32 @@ fn receipt_occurrences(l:&Layout,id:&str)->std::result::Result<Vec<(Protocol,Rec
 /// parsing when the worker checks several direct-origin receipts.
 #[cfg(target_os="linux")]
 pub(crate) fn pending_receipt_candidates(route:&Route,doc:&Snapshot)->std::result::Result<Vec<extended::ExtendedRequest>,ObservationError>{
+    pending_receipt_candidates_with_summary(route,doc).map(|(requests,_)|requests)
+}
+/// Aggregate syntactic observations only. Never a grant or rejection of an
+/// approved request, and never contains document content or identifiers.
+#[cfg(target_os="linux")]
+#[derive(Debug,Clone,Copy,Default,Eq,PartialEq)]
+pub(crate) struct PendingCandidateSummary{
+    pub(crate) compatible:usize,pub(crate) unsupported:usize,pub(crate) foreign:usize,
+    pub(crate) unverified:usize,pub(crate) inert_capabilities:usize,
+}
+#[cfg(target_os="linux")]
+pub(crate) fn pending_receipt_candidates_with_summary(route:&Route,doc:&Snapshot)->std::result::Result<(Vec<extended::ExtendedRequest>,PendingCandidateSummary),ObservationError>{
     const MAX_PENDING:usize=128;
     let l=observation_layout(route,doc)?;
+    let mut summary=PendingCandidateSummary::default();
+    for item in &l.requests{
+        match item.support{
+            Support::InertCompatible=>{
+                summary.compatible+=1;
+                if item.action=="run_capability"{summary.inert_capabilities+=1;}
+            }
+            Support::UnsupportedSchema=>summary.unsupported+=1,
+            Support::ForeignProvider=>summary.foreign+=1,
+            Support::UnverifiedFingerprint=>summary.unverified+=1,
+        }
+    }
     let items:BTreeMap<_,_>=l.requests.iter().map(|r|(r.id.as_str(),r)).collect();
     // The same terminal frame kinds used by receipt_occurrences. Exclude
     // receipts from either provider, including recovery, before projecting a
@@ -405,7 +436,7 @@ pub(crate) fn pending_receipt_candidates(route:&Route,doc:&Snapshot)->std::resul
         if result.len()>=MAX_PENDING{return Err(ObservationError::InvalidLayout)}
         result.push(r);
     }
-    Ok(result)
+    Ok((result,summary))
 }
 #[cfg(target_os="linux")]
 fn production_background_action(r:&extended::ExtendedRequest)->bool{
@@ -886,6 +917,36 @@ mod tests{
         assert_eq!(out.requests[3].python_fingerprint.as_deref(),Some("0d94aec64ba2b72502a96680ecee1cfc3e706cefaca4b9374335a058a0e32451"));
         assert_eq!(out.requests[3].support,Support::ForeignProvider);
         assert_eq!(out.historical_response_count,1);
+    }
+    #[test] fn capability_fingerprint_is_exact_but_docs_selection_remains_inert(){
+        for p in [Protocol::Chatgpt,Protocol::Gemini]{
+            let r=route(p);
+            let provider=if p==Protocol::Chatgpt{"chatgpt"}else{"gemini"};
+            let id="auto-capability-fixture-01";
+            let inner=json!({"schema_version":1,"id":id,"provider":provider}).to_string();
+            let row=json!({"id":id,"action":"run_capability","capability_json":inner,"device_requirement":"background"});
+            let expected=extended::parse_review_transport_request(p,&row.to_string()).unwrap();
+            let d=fake(&r,format!("{}{}",base(&r),req(p,row.clone())),"r-cap");
+            let out=inspect(&r,&d).unwrap();
+            assert_eq!(out.requests[0].support,Support::InertCompatible);
+            assert_eq!(out.requests[0].python_fingerprint.as_deref(),Some(expected.fingerprint.as_str()));
+            assert_eq!(expected.fingerprint,sha(&format!("eclipse-owner-capability-request-v1\0{}",row["capability_json"].as_str().unwrap())));
+            let(mut changed,changed_inner)=(row.clone(),format!(" {}",row["capability_json"].as_str().unwrap()));
+            changed["capability_json"]=json!(changed_inner);
+            let d2=fake(&r,format!("{}{}",base(&r),req(p,changed)),"r-cap2");
+            assert_ne!(inspect(&r,&d2).unwrap().requests[0].python_fingerprint,out.requests[0].python_fingerprint);
+            #[cfg(target_os="linux")]
+            {
+                let (pending,summary)=pending_receipt_candidates_with_summary(&r,&d).unwrap();
+                assert!(pending.is_empty());
+                assert_eq!(summary.inert_capabilities,1);
+                assert!(matches!(select_pending_review(&r,&d,&[id.to_owned()]),Err(ObservationError::Unsupported)));
+            }
+            let mut invalid=row;
+            invalid["capability_json"]=json!({"schema_version":1,"id":"different-id","provider":provider}.to_string());
+            let d3=fake(&r,format!("{}{}",base(&r),req(p,invalid)),"r-cap3");
+            assert_eq!(inspect(&r,&d3).unwrap().requests[0].support,Support::UnsupportedSchema);
+        }
     }
     #[test] fn route_title_identity_and_managed_header_required(){
         assert!(matches!(Route::new(Some(CHAT),Some(CHAT),CHAT,Protocol::Chatgpt),Err(Error::WrongRoute)));
