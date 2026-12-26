@@ -22,6 +22,12 @@ const PROD_PREFIX:&str="rust-global-admission-production-";
 pub enum Error{Scope,InvalidRequest,InvalidApproval,HistoryChanged,HistorySchema,Storage,StatusBusy,Capacity,ClockRollback,ReceiptMismatch}
 pub type Result<T>=std::result::Result<T,Error>;
 impl From<rusqlite::Error> for Error{fn from(_:rusqlite::Error)->Self{Self::Storage}}
+// Only explicit SQLite BUSY/LOCKED codes are retryable. Scope/identity,
+// clock rollback, malformed history and other I/O errors remain fatal.
+fn sqlite_error_as(e:rusqlite::Error,fallback:Error)->Error{
+ match e.sqlite_error_code(){Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)=>Error::StatusBusy,_=>fallback}
+}
+fn sqlite_busy_or_storage(e:rusqlite::Error)->Error{sqlite_error_as(e,Error::Storage)}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Scope{pub epoch:String,pub chatgpt_doc:String,pub gemini_doc:String}
 impl Scope{
@@ -52,13 +58,13 @@ impl HistoryBinding{
   // journal/WAL overlays because its hashed bytes would not define the view.
   no_sidecars(&self.path)?;
   let stamp=history_stamp_and_hash(&self.path,&self.sha256)?;
-  let db=Connection::open_with_flags(&self.path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|_|Error::HistorySchema)?;
-  db.busy_timeout(Duration::from_secs(2))?;
-  db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; BEGIN DEFERRED;")?;
-  if db.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0)).map_err(|_|Error::HistorySchema)?!=HISTORY_APP||
-     db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).map_err(|_|Error::HistorySchema)?!=1{return Err(Error::HistorySchema)}
+  let db=Connection::open_with_flags(&self.path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
+  db.busy_timeout(Duration::from_secs(2)).map_err(sqlite_busy_or_storage)?;
+  db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; BEGIN DEFERRED;").map_err(sqlite_busy_or_storage)?;
+  if db.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0)).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?!=HISTORY_APP||
+     db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?!=1{return Err(Error::HistorySchema)}
   let result=if let Some((id,p,fp))=key{
-   let row:Option<(Option<String>,Option<String>,i64,String)>=db.query_row("SELECT provider,fingerprint,ambiguous,state FROM history_identity WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_|Error::HistorySchema)?;
+   let row:Option<(Option<String>,Option<String>,i64,String)>=db.query_row("SELECT provider,fingerprint,ambiguous,state FROM history_identity WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
    match row{None=>HistoryDecision::NotFound,Some((Some(pp),Some(ff),0,state)) if pp==p&&ff==fp&&state=="HOLD"=>HistoryDecision::Exact,_=>HistoryDecision::ConflictOrUnknown}
   }else{
    validate_history_schema(&db)?;HistoryDecision::NotFound
@@ -68,7 +74,7 @@ impl HistoryBinding{
   // outside SQLite are not a security boundary; verified digest is binding.
   no_sidecars(&self.path)?;
   if history_stamp_and_hash(&self.path,&self.sha256)?!=stamp{return Err(Error::HistoryChanged)}
-  db.execute_batch("COMMIT")?;
+  db.execute_batch("COMMIT").map_err(sqlite_busy_or_storage)?;
   Ok(result)
  }
 }
@@ -162,25 +168,25 @@ fn history_stamp_and_hash(path:&Path,digest:&str)->Result<Stamp>{
  Ok(stamp(&after))
 }
 fn validate_history_schema(db:&Connection)->Result<()>{
- let mut s=db.prepare("SELECT type,name,tbl_name FROM sqlite_master ORDER BY name").map_err(|_|Error::HistorySchema)?;
- let objects=s.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(|_|Error::HistorySchema)?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|Error::HistorySchema)?;
+ let mut s=db.prepare("SELECT type,name,tbl_name FROM sqlite_master ORDER BY name").map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
+ let objects=s.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
  let expected=[("table","history_identity","history_identity"),("table","projection_identity","projection_identity"),("table","rehearsal_meta","rehearsal_meta"),("index","sqlite_autoindex_history_identity_1","history_identity"),("index","sqlite_autoindex_projection_identity_1","projection_identity")];
  if objects.len()!=expected.len()||objects.iter().zip(expected).any(|(a,b)|a.0!=b.0||a.1!=b.1||a.2!=b.2){return Err(Error::HistorySchema)}
  let expected_cols=[
   ("history_identity",vec!["id","provider","fingerprint","original_status","doc_synced","auth_attempted","ambiguous","origin","disposition","state"]),
   ("projection_identity",vec!["id","fingerprint","original_status"]),("rehearsal_meta",vec!["kind","version"])];
  for (table,expected) in expected_cols{
-  let mut q=db.prepare(&format!("PRAGMA table_info({table})")).map_err(|_|Error::HistorySchema)?;
-  let cols=q.query_map([],|r|r.get::<_,String>(1)).map_err(|_|Error::HistorySchema)?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|Error::HistorySchema)?;
+  let mut q=db.prepare(&format!("PRAGMA table_info({table})")).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
+  let cols=q.query_map([],|r|r.get::<_,String>(1)).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
   if cols!=expected{return Err(Error::HistorySchema)}
  }
- let n:i64=db.query_row("SELECT count(*) FROM history_identity",[],|r|r.get(0)).map_err(|_|Error::HistorySchema)?;
+ let n:i64=db.query_row("SELECT count(*) FROM history_identity",[],|r|r.get(0)).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
  if n>MAX_HISTORY_ROWS{return Err(Error::Capacity)}
- let valid:i64=db.query_row("SELECT count(*) FROM history_identity WHERE state='HOLD' AND ambiguous IN (0,1)",[],|r|r.get(0)).map_err(|_|Error::HistorySchema)?;
- let marker:i64=db.query_row("SELECT count(*) FROM rehearsal_meta WHERE kind='PRIVATE_METADATA_HOLD' AND version=1",[],|r|r.get(0)).map_err(|_|Error::HistorySchema)?;
- let total:i64=db.query_row("SELECT count(*) FROM rehearsal_meta",[],|r|r.get(0)).map_err(|_|Error::HistorySchema)?;
- let orphans:i64=db.query_row("SELECT count(*) FROM projection_identity p WHERE NOT EXISTS(SELECT 1 FROM history_identity h WHERE h.id=p.id)",[],|r|r.get(0)).map_err(|_|Error::HistorySchema)?;
- let quick:String=db.query_row("PRAGMA quick_check(1)",[],|r|r.get(0)).map_err(|_|Error::HistorySchema)?;
+ let valid:i64=db.query_row("SELECT count(*) FROM history_identity WHERE state='HOLD' AND ambiguous IN (0,1)",[],|r|r.get(0)).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
+ let marker:i64=db.query_row("SELECT count(*) FROM rehearsal_meta WHERE kind='PRIVATE_METADATA_HOLD' AND version=1",[],|r|r.get(0)).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
+ let total:i64=db.query_row("SELECT count(*) FROM rehearsal_meta",[],|r|r.get(0)).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
+ let orphans:i64=db.query_row("SELECT count(*) FROM projection_identity p WHERE NOT EXISTS(SELECT 1 FROM history_identity h WHERE h.id=p.id)",[],|r|r.get(0)).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
+ let quick:String=db.query_row("PRAGMA quick_check(1)",[],|r|r.get(0)).map_err(|e|sqlite_error_as(e,Error::HistorySchema))?;
  if n!=valid||marker!=1||total!=1||orphans!=0||quick!="ok"{return Err(Error::HistorySchema)}
  Ok(())
 }
@@ -193,7 +199,7 @@ struct Row{provider:String,doc:String,fp:String,action:String,grant:Option<Strin
 impl Row{fn matches(&self,doc:&str,r:&ExtendedRequest)->bool{self.provider==provider(r.protocol)&&self.doc==doc&&self.fp==r.fingerprint&&self.action==action(r)}}
 fn row(tx:&Connection,id:&str)->Result<Option<Row>>{
  Ok(tx.query_row("SELECT provider,doc,fingerprint,action,grant_id,approval_digest,profile_digest,issued,expires,state FROM requests WHERE id=?1",[id],
-  |r|Ok(Row{provider:r.get(0)?,doc:r.get(1)?,fp:r.get(2)?,action:r.get(3)?,grant:r.get(4)?,digest:r.get(5)?,profile:r.get(6)?,issued:r.get(7)?,expires:r.get(8)?,state:r.get(9)?})).optional()?)
+  |r|Ok(Row{provider:r.get(0)?,doc:r.get(1)?,fp:r.get(2)?,action:r.get(3)?,grant:r.get(4)?,digest:r.get(5)?,profile:r.get(6)?,issued:r.get(7)?,expires:r.get(8)?,state:r.get(9)?})).optional().map_err(sqlite_busy_or_storage)?)
 }
 fn event(tx:&Transaction<'_>,id:&str,kind:&str,now:u64)->Result<()>{tx.execute("INSERT INTO events(id,kind,at)VALUES(?1,?2,?3)",params![id,kind,now])?;Ok(())}
 fn valid_time(now:u64)->Result<()>{if now>i64::MAX as u64{return Err(Error::InvalidRequest)}Ok(())}
@@ -239,20 +245,22 @@ impl Gate{
   Self::binding(root,&scope,&history)?;private_dir(root)?;
   let marker=root.join("identity");let expected=if production_route.is_some(){PROD_MARKER}else{MARKER};if private_file(&marker)?.len()!=expected.len() as u64||fs::read(&marker).map_err(|_|Error::Scope)?!=expected.as_bytes(){return Err(Error::Scope)}
   let path=root.join("global.sqlite");private_file(&path)?;
-  let read=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;Self::check_db(&read,&scope,&history)?;Self::check_production(&read,root,production_route)?;drop(read);
+  let read=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(sqlite_busy_or_storage)?;Self::check_db(&read,&scope,&history)?;Self::check_production(&read,root,production_route)?;drop(read);
   let mut c=Self::connection(&path)?;Self::check_db(&c,&scope,&history)?;Self::check_production(&c,root,production_route)?;
-  Self::migrate_clock(&mut c)?;Self::clock_floor(&c)?;
+  // Production check_production already requires VERSION. Avoid an otherwise
+  // unnecessary immediate write transaction on every production cycle.
+  if production_route.is_none(){Self::migrate_clock(&mut c)?;}Self::clock_floor(&c)?;
   Ok(Self{conn:c,scope,history})
  }
  fn check_production(c:&Connection,root:&Path,route:Option<&str>)->Result<()>{
-  let count:i64=c.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('production_gate','production_grants')",[],|r|r.get(0))?;
+  let count:i64=c.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('production_gate','production_grants')",[],|r|r.get(0)).map_err(sqlite_busy_or_storage)?;
   let Some(route)=route else{return if count==0{Ok(())}else{Err(Error::Scope)}};
-  if count!=2||c.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?!=VERSION||
-   c.query_row("SELECT count(*) FROM production_gate",[],|r|r.get::<_,i64>(0))?!=1{return Err(Error::Scope)}
-  let found:(String,String)=c.query_row("SELECT route_digest,root_digest FROM production_gate",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  if count!=2||c.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).map_err(sqlite_busy_or_storage)?!=VERSION||
+   c.query_row("SELECT count(*) FROM production_gate",[],|r|r.get::<_,i64>(0)).map_err(sqlite_busy_or_storage)?!=1{return Err(Error::Scope)}
+  let found:(String,String)=c.query_row("SELECT route_digest,root_digest FROM production_gate",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sqlite_busy_or_storage)?;
   if found!=(route.to_owned(),production_root_identity(root)?){return Err(Error::Scope)}
-  let missing:i64=c.query_row("SELECT count(*) FROM requests r LEFT JOIN production_grants p ON p.id=r.id WHERE r.grant_id IS NOT NULL AND p.id IS NULL",[],|r|r.get(0))?;
-  let orphan:i64=c.query_row("SELECT count(*) FROM production_grants p LEFT JOIN requests r ON r.id=p.id WHERE r.id IS NULL OR r.grant_id IS NULL",[],|r|r.get(0))?;
+  let missing:i64=c.query_row("SELECT count(*) FROM requests r LEFT JOIN production_grants p ON p.id=r.id WHERE r.grant_id IS NOT NULL AND p.id IS NULL",[],|r|r.get(0)).map_err(sqlite_busy_or_storage)?;
+  let orphan:i64=c.query_row("SELECT count(*) FROM production_grants p LEFT JOIN requests r ON r.id=p.id WHERE r.id IS NULL OR r.grant_id IS NULL",[],|r|r.get(0)).map_err(sqlite_busy_or_storage)?;
   if missing!=0||orphan!=0{return Err(Error::Scope)}Ok(())
  }
  fn binding(root:&Path,scope:&Scope,history:&HistoryBinding)->Result<()>{
@@ -266,13 +274,13 @@ impl Gate{
    let mut name=path.as_os_str().to_os_string();name.push(suffix);let p=PathBuf::from(name);
    match fs::symlink_metadata(&p){Ok(_)=>{private_file(&p)?;},Err(e) if e.kind()==ErrorKind::NotFound=>(),Err(_)=>return Err(Error::Scope)}
   }
-  let c=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-  c.busy_timeout(Duration::from_secs(3))?;c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;Ok(c)
+  let c=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(sqlite_busy_or_storage)?;
+  c.busy_timeout(Duration::from_secs(3)).map_err(sqlite_busy_or_storage)?;c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;").map_err(sqlite_busy_or_storage)?;Ok(c)
  }
  fn check_db(c:&Connection,scope:&Scope,h:&HistoryBinding)->Result<()>{
-  if c.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0))?!=APP||!matches!(c.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?,1|VERSION){return Err(Error::Scope)}
-  let n:i64=c.query_row("SELECT count(*) FROM binding",[],|r|r.get(0))?;
-  let binding:(String,String,String,String,String)=c.query_row("SELECT epoch,chatgpt_doc,gemini_doc,history_path,history_sha FROM binding",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+  if c.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0)).map_err(sqlite_busy_or_storage)?!=APP||!matches!(c.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).map_err(sqlite_busy_or_storage)?,1|VERSION){return Err(Error::Scope)}
+  let n:i64=c.query_row("SELECT count(*) FROM binding",[],|r|r.get(0)).map_err(sqlite_busy_or_storage)?;
+  let binding:(String,String,String,String,String)=c.query_row("SELECT epoch,chatgpt_doc,gemini_doc,history_path,history_sha FROM binding",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(sqlite_busy_or_storage)?;
   if n!=1||binding!=(scope.epoch.clone(),scope.chatgpt_doc.clone(),scope.gemini_doc.clone(),h.path.to_str().ok_or(Error::Scope)?.into(),h.sha256.clone()){return Err(Error::Scope)}Ok(())
  }
  // Stage10 synthetic v1 migration only. Preserve all IDs and expiries;
@@ -290,9 +298,9 @@ impl Gate{
   tx.commit()?;Ok(())
  }
  fn clock_floor(c:&Connection)->Result<u64>{
-  let n:i64=c.query_row("SELECT count(*) FROM clock_state",[],|r|r.get(0))?;
+  let n:i64=c.query_row("SELECT count(*) FROM clock_state",[],|r|r.get(0)).map_err(sqlite_busy_or_storage)?;
   if n!=1{return Err(Error::Scope)}
-  let floor:u64=c.query_row("SELECT high_water FROM clock_state WHERE singleton=1",[],|r|r.get(0))?;
+  let floor:u64=c.query_row("SELECT high_water FROM clock_state WHERE singleton=1",[],|r|r.get(0)).map_err(sqlite_busy_or_storage)?;
   valid_time(floor)?;Ok(floor)
  }
  pub fn trusted_clock_floor(&self)->Result<u64>{Self::clock_floor(&self.conn)}
@@ -301,10 +309,10 @@ impl Gate{
  /// An earlier value fails closed; it cannot renew or reopen an expiry.
  pub fn observe_trusted_clock(&mut self,now:u64)->Result<()>{
   valid_time(now)?;
-  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_busy_or_storage)?;
   let floor=Self::clock_floor(&tx)?;if now<floor{return Err(Error::ClockRollback)}
-  if now>floor{tx.execute("UPDATE clock_state SET high_water=?1 WHERE singleton=1",[now])?;}
-  tx.commit()?;Ok(())
+  if now>floor{tx.execute("UPDATE clock_state SET high_water=?1 WHERE singleton=1",[now]).map_err(sqlite_busy_or_storage)?;}
+  tx.commit().map_err(sqlite_busy_or_storage)?;Ok(())
  }
  /// The admission transaction must independently recheck the committed floor.
  /// Another local process may have advanced the clock while history/receipt
@@ -316,14 +324,14 @@ impl Gate{
  fn history(&mut self,doc:&str,r:&ExtendedRequest,now:u64)->Result<Option<Decision>>{
   let found=self.history.lookup(&r.id,provider(r.protocol),&r.fingerprint)?;
   let (decision,kind)=match found{HistoryDecision::NotFound=>return Ok(None),HistoryDecision::Exact=>(Decision::HistoricalExact,"HISTORICAL_EXACT"),HistoryDecision::ConflictOrUnknown=>(Decision::HistoricalConflictOrUnknown,"HISTORICAL_CONFLICT")};
-  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;Self::assert_clock(&tx,now)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_busy_or_storage)?;Self::assert_clock(&tx,now)?;
   let exists=row(&tx,&r.id)?.is_some();
   if !exists{
-   let n:i64=tx.query_row("SELECT count(*) FROM requests",[],|r|r.get(0))?;if n>=MAX_LIVE_ROWS{return Err(Error::Capacity)}
-   tx.execute("INSERT INTO requests(id,provider,doc,fingerprint,action,state)VALUES(?1,?2,?3,?4,?5,'HISTORICAL_HOLD')",params![r.id,provider(r.protocol),doc,r.fingerprint,action(r)])?;
+   let n:i64=tx.query_row("SELECT count(*) FROM requests",[],|r|r.get(0)).map_err(sqlite_busy_or_storage)?;if n>=MAX_LIVE_ROWS{return Err(Error::Capacity)}
+   tx.execute("INSERT INTO requests(id,provider,doc,fingerprint,action,state)VALUES(?1,?2,?3,?4,?5,'HISTORICAL_HOLD')",params![r.id,provider(r.protocol),doc,r.fingerprint,action(r)]).map_err(sqlite_busy_or_storage)?;
    event(&tx,&r.id,kind,now)?;
   }
-  tx.commit()?;Ok(Some(decision))
+  tx.commit().map_err(sqlite_busy_or_storage)?;Ok(Some(decision))
  }
  /// Trusted local operator only. Never invoke from Docs input or synthesize
  /// approval from a selector. Digest must be independently locally reviewed.
