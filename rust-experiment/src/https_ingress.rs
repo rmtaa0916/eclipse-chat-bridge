@@ -714,7 +714,7 @@ impl Ingress{
  /// independently verified local approval. This performs no writes and creates
  /// no new approval. Archived signed proposal ownership must match the session.
  pub(crate) fn verify_client_approval_link(&self,validated:&ValidatedRequest,proof:&BackgroundProof)->R<()>{
-  if !validated.parity||!validated.matches_proof(proof){return Err(Error::Scope)}
+  if !validated.parity||!validated.matches_proof(proof)||self.routes.doc_for(validated.request.protocol)!=proof.doc_id(){return Err(Error::Scope)}
   let current=canonical_parity(&validated.envelope.payload_json)?;
   let c=self.db_mode(true)?;
   let (provider,fingerprint,raw,expires):(String,String,String,u64)=c.query_row(
