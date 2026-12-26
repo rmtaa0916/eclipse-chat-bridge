@@ -39,3 +39,6 @@ jobs:
           cargo test --locked --lib client_pin_replacement_rebind_requires_both_signatures_and_exact_scope
           cargo test --locked --lib signed_generation_rebind_rejects_wrong_manifest_or_pin
           cargo test --locked --lib same_rights_renewal_old_capability_is_status_only
+      - name: Build exact owner-local generation coordinator and stager
+        working-directory: exact-core/rust-experiment
+        run: cargo build --locked --bin stage_owner_client_pin_replacement --bin production_registered_release_check --bin production_bridge_visual
