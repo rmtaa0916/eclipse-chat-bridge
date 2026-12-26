@@ -116,8 +116,20 @@ pub mod timing_log {
  use super::Duration;
  use crate::production_controller::CycleTiming;
  const LIMIT:u64=128*1024;
+ /// Private bounded aggregate evidence only; no request IDs, paths, contents,
+ /// credentials, or approval proofs.
+ #[derive(Default,serde::Serialize)]
+ pub struct DocsIntakeDiagnostic{
+  pub provider:&'static str,
+  pub candidates:crate::production_docs_read::CandidateDiagnostics,
+  pub registry_available:bool,pub legacy_standing_available:bool,
+  pub registered_attempted:u8,pub registered_not_granted:u8,pub registered_errors:u8,
+  pub registered_granted:u8,
+ }
  #[derive(serde::Serialize)]
- struct Event<'a>{schema:u8,unix_seconds:u64,outcome:&'static str,intake_ms:Option<u64>,metadata_reads:u8,body_reads:u8,cycle:&'a CycleTiming}
+ struct Event<'a>{schema:u8,unix_seconds:u64,outcome:&'static str,intake_ms:Option<u64>,metadata_reads:u8,body_reads:u8,cycle:&'a CycleTiming,
+  #[serde(skip_serializing_if="docs_intake_empty")] docs_intake:&'a [DocsIntakeDiagnostic]}
+ fn docs_intake_empty(v:&&[DocsIntakeDiagnostic])->bool{v.is_empty()}
  pub struct TimingLog(File);
  impl TimingLog {
   pub fn open(root:&Path)->io::Result<Self>{
@@ -135,8 +147,12 @@ pub mod timing_log {
    Ok(())
   }
   pub fn record(&mut self,unix_seconds:u64,outcome:&'static str,intake:Option<Duration>,metadata_reads:u8,body_reads:u8,cycle:&CycleTiming)->io::Result<()>{
+   self.record_with_docs(unix_seconds,outcome,intake,metadata_reads,body_reads,cycle,&[])
+  }
+  pub fn record_with_docs(&mut self,unix_seconds:u64,outcome:&'static str,intake:Option<Duration>,metadata_reads:u8,body_reads:u8,cycle:&CycleTiming,docs_intake:&[DocsIntakeDiagnostic])->io::Result<()>{
    Self::check(&self.0)?;
-   let mut data=serde_json::to_vec(&Event{schema:1,unix_seconds,outcome,intake_ms:intake.map(|t|t.as_millis().min(u64::MAX as u128) as u64),metadata_reads,body_reads,cycle}).map_err(io::Error::other)?;
+   if docs_intake.len()>2||docs_intake.iter().any(|d|!matches!(d.provider,"chatgpt"|"gemini")){return Err(io::Error::new(io::ErrorKind::InvalidInput,"Docs diagnostic bounds refused"))}
+   let mut data=serde_json::to_vec(&Event{schema:1,unix_seconds,outcome,intake_ms:intake.map(|t|t.as_millis().min(u64::MAX as u128) as u64),metadata_reads,body_reads,cycle,docs_intake}).map_err(io::Error::other)?;
    data.push(b'\n');
    // One writer, max 128 KiB; timing history is not an execution journal.
    if self.0.metadata()?.len().saturating_add(data.len() as u64)>LIMIT{self.0.set_len(0)?;}
