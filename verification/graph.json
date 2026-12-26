@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "5ff1bb5ac892d62394d5cd7b12a58c10f41c7707",
-    "incremental_method": "Append public combined ACL/profile-only source and ARM64 build evidence. No private runtime or request data."
+    "incremental_from": "0176d5ac1163e021f22fa8b31dc34de9daa6c455",
+    "incremental_method": "Append exact public V2 content-refresh source and successful ARM64 build; no private runtime or request data."
   },
   "nodes": [
     {
@@ -1850,6 +1850,13 @@
       "source_commit": "771f0fbd931d3293759d7d47f6a2cee1d9392074",
       "workflow_run": 51900976422,
       "result": "ARM64 build passed. Owner-only Docs parser accepts exact direct non-inherited owner detail and checks published-view permissions; sanitized stage-specific network/HTTP/parser diagnostics. Optional separately signed timestamp-only refresh policy pins exact directory identity, approved tool bytes/aliases and first-hit resolution; changes restricted to explicitly enrolled Mode7 prefix, no scope or rights change. Bounded classified receipt-lock Busy retry, generic Receipt stays fail-closed. Source fixtures included; no full regression or live enrollment claim."
+    },
+    {
+      "id": "evidence:owner-local-bin-content-refresh-v2-build",
+      "type": "evidence",
+      "source_commit": "6b3bb7abaae11eb3c8cf44abcefda269e2aa8c8e",
+      "workflow_run": 51912147775,
+      "result": "ARM64 release workflow compiled exact core and helper. Separate owner-enrolled V2 domain handles scoped, non-shadowing owner-only sidecar file and cache-directory content drift, while exact directory device/inode/owner/mode and approved tool hashes, aliases and first-hit resolution remain pinned. Legacy V1 policy semantics unchanged; source review hardened ownership, duplicate inventory and canonical names. No installed V2 or live execution claim; separate dashboard workflow failed."
     }
   ],
   "edges": [
@@ -3865,6 +3872,16 @@
     },
     {
       "source": "evidence:owner-profile-refresh-docs-acl-consolidated-build",
+      "target": "invariant:native-artifact-authorization",
+      "type": "preserves"
+    },
+    {
+      "source": "evidence:owner-local-bin-content-refresh-v2-build",
+      "target": "evidence:owner-profile-refresh-docs-acl-consolidated-build",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:owner-local-bin-content-refresh-v2-build",
       "target": "invariant:native-artifact-authorization",
       "type": "preserves"
     }
