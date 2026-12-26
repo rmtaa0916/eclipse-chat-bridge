@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "d4a425edb7a8afd1a4edae2c24b77b0737191f79",
-    "incremental_method": "Append public source and CI evidence for compatible clients, current guard, and additive dashboard/artifact helper candidate; private device details remain private."
+    "incremental_from": "bc744486360cb8c10e51c6b02f04efc37c3e19b9",
+    "incremental_method": "Append public source and verified ARM64 build evidence for standing artifact maintenance and managed ingress resilience. Private device/receipt/probe findings remain private."
   },
   "nodes": [
     {
@@ -1829,6 +1829,20 @@
       "source_commit": "3ff1873cc96ea744d129e195831dc7d72fca9919",
       "workflow_run": 51892952757,
       "result": "Owner-local exact directory timestamp rebind preserves original logical profile digest and rehashes approved tools with PATH-shadow checks. Explicit owner-signed Docs enrollment pins owner-only Drive ACL, capability/root, provider and expiry. ARM64 package built; live enrollment/execution not established."
+    },
+    {
+      "id": "evidence:standing-same-scope-maintenance-build",
+      "type": "evidence",
+      "source_commit": "cc36c323d085f06482c12650d1733e0eda1c57e7",
+      "workflow_run": 51894800245,
+      "result": "ARM64 build passed for exact artifact successor authorization, enrolled release signer, signed request with bounded expiry and core freeze/drain handoff; exit-ready does not establish lock release or native V3 idle. Independent native lifecycle supervisor/noninteractive startup not supplied. No live deployment claim."
+    },
+    {
+      "id": "evidence:managed-ingress-bounded-retry-build",
+      "type": "evidence",
+      "source_commit": "0d618af5b0373e2034b24e8e6caf8fcd4cf2aa8b",
+      "workflow_run": 51897284787,
+      "result": "ARM64 build passed. Single managed transport supervisor retries only after confirmed child reaping, with bounded 2–60s backoff and fresh signed marker/config/executable/scope validation. Missing/revoked enrollment, freeze, integrity hold and shutdown suppress restart. Sanitized failure label and Docs enrollment stage diagnostic; no live recovery claim."
     }
   ],
   "edges": [
@@ -3810,6 +3824,26 @@
     {
       "source": "evidence:profile-exact-rebind-and-docs-enrollment-build",
       "target": "component:registered-private-docs-transport",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:standing-same-scope-maintenance-build",
+      "target": "evidence:profile-exact-rebind-and-docs-enrollment-build",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:standing-same-scope-maintenance-build",
+      "target": "invariant:native-artifact-authorization",
+      "type": "preserves"
+    },
+    {
+      "source": "evidence:managed-ingress-bounded-retry-build",
+      "target": "component:bridge-managed-registered-transport",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:managed-ingress-bounded-retry-build",
+      "target": "evidence:standing-same-scope-maintenance-build",
       "type": "extends"
     }
   ]
