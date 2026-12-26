@@ -57,13 +57,53 @@ fn validate_additive(old: &Registry, next: &Registry, sponsor: Client, new: Clie
 
 // The legacy pin is explicit, not derived from rule iteration order. The
 // transition must preserve every existing provider's pin unchanged.
-fn validate_legacy_transition(old:&BTreeMap<Provider,Client>, next:&BTreeMap<Provider,Client>,
- registry:&Registry)->Result<(),Refusal>{
- if old!=next{return Err(Refusal::ChangedExisting)}
- if old.iter().any(|(provider,client)|client.provider!=*provider||!registry.contains_key(client)){
-  return Err(Refusal::Invalid)
- }
- Ok(())
+type LegacyPins = BTreeMap<Provider, Client>;
+
+// Validate the explicit map against every represented provider, independently
+// of iteration order. A missing provider cannot be repaired by guessing a key.
+fn validate_legacy_map(registry: &Registry, pins: &LegacyPins) -> Result<(), Refusal> {
+    valid_registry(registry)?;
+    if registry.keys().any(|client| !pins.contains_key(&client.provider))
+        || pins.iter().any(|(provider, client)| {
+            client.provider != *provider || !registry.contains_key(client)
+        })
+    {
+        return Err(Refusal::Invalid);
+    }
+    Ok(())
+}
+
+// Initial migration is only from a verified one-pin-per-provider legacy
+// registry. The explicit map must name precisely those original identities.
+// An already multi-client registry needs retained authenticated map evidence;
+// it cannot bootstrap a new legacy pin by selecting one of several candidates.
+fn validate_legacy_bootstrap(registry: &Registry, pins: &LegacyPins) -> Result<(), Refusal> {
+    validate_legacy_map(registry, pins)?;
+    if registry.len() != pins.len() {
+        return Err(Refusal::Invalid);
+    }
+    Ok(())
+}
+
+fn validate_legacy_transition(
+    old: &LegacyPins, next: &LegacyPins, old_registry: &Registry, next_registry: &Registry,
+) -> Result<(), Refusal> {
+    if old != next {
+        return Err(Refusal::ChangedExisting);
+    }
+    validate_legacy_map(old_registry, old)?;
+    validate_legacy_map(next_registry, next)
+}
+
+// Structural checks are one decision, not independent optional gates. The
+// authenticated owner approval, key possession, signed scope digests, expiry,
+// and atomic persistence remain prerequisites outside this isolated model.
+fn validate_enrollment(
+    old: &Registry, next: &Registry, old_pins: &LegacyPins, next_pins: &LegacyPins,
+    sponsor: Client, new: Client,
+) -> Result<(), Refusal> {
+    validate_additive(old, next, sponsor, new)?;
+    validate_legacy_transition(old_pins, next_pins, old, next)
 }
 fn legacy_status_allowed(pins:&BTreeMap<Provider,Client>,client:Client)->bool{
  pins.get(&client.provider)==Some(&client)
@@ -100,12 +140,12 @@ mod tests {
     #[test] fn legacy_pin_stays_bound_when_new_client_is_enrolled() {
         let old:BTreeMap<Provider,Client>=[(Provider::ChatGpt,client(1))].into_iter().collect();
         let next=old.clone();
-        assert_eq!(validate_legacy_transition(&old,&next,&proposed()),Ok(()));
+        assert_eq!(validate_legacy_transition(&old,&next,&original(),&proposed()),Ok(()));
         assert!(legacy_status_allowed(&next,client(1)));
         assert!(!legacy_status_allowed(&next,client(2)));
         let changed:BTreeMap<Provider,Client>=[(Provider::ChatGpt,client(2))].into_iter().collect();
-        assert_eq!(validate_legacy_transition(&old,&changed,&proposed()),Err(Refusal::ChangedExisting));
-        assert_eq!(validate_legacy_transition(&old,&next,&Registry::new()),Err(Refusal::Invalid));
+        assert_eq!(validate_legacy_transition(&old,&changed,&original(),&proposed()),Err(Refusal::ChangedExisting));
+        assert_eq!(validate_legacy_transition(&old,&next,&Registry::new(),&proposed()),Err(Refusal::Invalid));
     }
     #[test] fn rejects_unknown_pin() { assert!(!authorizes(&proposed(),client(3),&scope("read"))); }
     #[test] fn rejects_expansion() {
@@ -142,5 +182,45 @@ mod tests {
         assert_eq!(valid_registry(&next),Err(Refusal::Invalid));
         let next:Registry=(1..=9).map(|n|(client(n),grants(&["read"]))).collect();
         assert_eq!(valid_registry(&next),Err(Refusal::Capacity));
+    }
+
+    fn legacy() -> LegacyPins {
+        [(Provider::ChatGpt,client(1))].into_iter().collect()
+    }
+    #[test] fn exact_bootstrap_refuses_missing_or_ambiguous_legacy_identity() {
+        assert_eq!(validate_legacy_bootstrap(&original(),&legacy()),Ok(()));
+        assert_eq!(validate_legacy_bootstrap(&original(),&LegacyPins::new()),Err(Refusal::Invalid));
+        assert_eq!(validate_legacy_bootstrap(&proposed(),&legacy()),Err(Refusal::Invalid));
+        let wrong: LegacyPins = [(Provider::ChatGpt,client(2))].into_iter().collect();
+        assert_eq!(validate_legacy_bootstrap(&original(),&wrong),Err(Refusal::Invalid));
+    }
+    #[test] fn complete_legacy_map_covers_each_provider() {
+        let gem = Client{provider:Provider::Gemini,public_pin:[3;32]};
+        let mut old=original(); old.insert(gem,grants(&["read"]));
+        let mut next=old.clone(); next.insert(client(2),grants(&["read"]));
+        assert_eq!(validate_enrollment(&old,&next,&legacy(),&legacy(),client(1),client(2)),Err(Refusal::Invalid));
+        let mut pins=legacy(); pins.insert(Provider::Gemini,gem);
+        assert_eq!(validate_legacy_bootstrap(&old,&pins),Ok(()));
+        assert_eq!(validate_enrollment(&old,&next,&pins,&pins,client(1),client(2)),Ok(()));
+        let wrong: LegacyPins = [(Provider::ChatGpt,client(1)),(Provider::Gemini,client(1))].into_iter().collect();
+        assert_eq!(validate_legacy_bootstrap(&old,&wrong),Err(Refusal::Invalid));
+        assert_eq!(validate_enrollment(&old,&next,&pins,&wrong,client(1),client(2)),Err(Refusal::ChangedExisting));
+    }
+    #[test] fn combined_gate_refuses_stale_map_and_changed_grants() {
+        let p=legacy(); let old=original(); let mut next=proposed();
+        assert_eq!(validate_enrollment(&old,&next,&p,&p,client(1),client(2)),Ok(()));
+        let missing=LegacyPins::new();
+        assert_eq!(validate_enrollment(&old,&next,&missing,&missing,client(1),client(2)),Err(Refusal::Invalid));
+        next.insert(client(2),grants(&["delete"]));
+        assert_eq!(validate_enrollment(&old,&next,&p,&p,client(1),client(2)),Err(Refusal::Expansion));
+    }
+    #[test] fn later_enrollment_keeps_exact_original_legacy_identity() {
+        let old=proposed(); let mut next=old.clone(); next.insert(client(3),grants(&["read"]));
+        let p=legacy();
+        assert_eq!(validate_enrollment(&old,&next,&p,&p,client(1),client(3)),Ok(()));
+        let rebound: LegacyPins = [(Provider::ChatGpt,client(2))].into_iter().collect();
+        assert_eq!(validate_enrollment(&old,&next,&p,&rebound,client(1),client(3)),Err(Refusal::ChangedExisting));
+        assert!(legacy_status_allowed(&p,client(1)));
+        assert!(!legacy_status_allowed(&p,client(2)));
     }
 }
