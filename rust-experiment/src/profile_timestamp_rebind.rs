@@ -292,11 +292,12 @@ pub(crate) fn logical_digest(root:&Path,doc:&str)->Result<String>{
 pub(super) struct EffectivePath {
     profile_root:PathBuf,document_sha256:String,
     logical_digest:String,prior:BoundPath,candidate:BoundPath,
-    expires_at:u64,
+    expires_at:u64,standing:Option<StandingPin>,standing_inventory_sha256:Option<String>,
 }
 impl EffectivePath {
     pub(super) fn select<'a>(&'a self,profile:&RuntimeProfile,index:usize,original:&'a BoundPath)->Result<&'a BoundPath>{
         if profile.digest()?!=self.logical_digest||unix_now()?>=self.expires_at{return Err(Error::Changed)}
+        if let Some(pin)=&self.standing{pin.check()?;if self.standing_inventory_sha256.as_deref()!=Some(sha(&typed(&directory_inventory(&self.candidate)?)?).as_str()){return Err(Error::Changed)}}
         if index!=INDEX{return Ok(original)}
         if original!=&self.prior{return Err(Error::Changed)}
         Ok(&self.candidate)
@@ -305,17 +306,47 @@ impl EffectivePath {
 static EFFECTIVE:OnceLock<Mutex<Vec<EffectivePath>>>=OnceLock::new();
 fn mounted()->&'static Mutex<Vec<EffectivePath>>{EFFECTIVE.get_or_init(||Mutex::new(Vec::new()))}
 pub(crate) fn clear_effective()->Result<()>{mounted().lock().map_err(|_|Error::UnsafeState)?.clear();Ok(())}
-pub(super) fn effective_for(root:&Path,doc:&str,digest:&str)->Result<Option<EffectivePath>>{
+fn current_effective(root:&Path,doc:&str,digest:&str)->Result<Option<EffectivePath>>{
     let guard=mounted().lock().map_err(|_|Error::UnsafeState)?;
     let Some(e)=guard.iter().find(|e|e.profile_root==root&&e.document_sha256==sha(doc.as_bytes())&&e.logical_digest==digest)
         else{return Ok(None)};
-    if unix_now()?>=e.expires_at{return Ok(None)}
-    // A new directory timestamp change must never silently rebind again.
+    if unix_now()?>=e.expires_at||e.standing.as_ref().is_some_and(|p|p.check().is_err()){return Ok(None)}
+    if e.standing.is_some(){match directory_inventory(&e.candidate){Ok(rows)=>{if e.standing_inventory_sha256.as_deref()!=Some(sha(&typed(&rows)?).as_str()){return Ok(None)}},Err(Error::Changed)=>return Ok(None),Err(x)=>return Err(x)}}
     match reopen(&e.candidate,true){
         Ok(_)=>Ok(Some(e.clone())),
         Err(Error::Changed)=>Ok(None),
         Err(e)=>Err(e),
     }
+}
+pub(super) fn effective_for(root:&Path,doc:&str,digest:&str)->Result<Option<EffectivePath>>{
+    if let Some(e)=current_effective(root,doc,digest)?{return Ok(Some(e))}
+    let mut standing=standing_state().lock().map_err(|_|Error::UnsafeState)?;
+    let Some(p)=standing.as_mut()else{return Ok(None)};
+    if !p.matches(root,doc,digest)||p.pin.check().is_err()||unix_now()?>=p.policy.expires_at{return Ok(None)}
+    if p.retry_after>Instant::now(){return Ok(None)}
+    // Only the authenticated owner policy can authorize a new measurement.
+    // The probe opens the original immutable profile without attaching an
+    // effective path, so this cannot recursively select a refreshed path.
+    let now=unix_now()?;
+    match p.measure(now){
+        Ok(measured)=>{
+            let mut state=mounted().lock().map_err(|_|Error::UnsafeState)?;
+            state.clear();
+            for e in [&measured.chatgpt,&measured.gemini]{
+                state.push(EffectivePath{profile_root:e.profile_root.clone(),document_sha256:e.document_sha256.clone(),
+                    logical_digest:e.prior_profile_digest.clone(),prior:e.prior_path.clone(),candidate:e.candidate_path.clone(),
+                    expires_at:p.policy.expires_at,standing:Some(p.pin.clone()),standing_inventory_sha256:Some(sha(&typed(&e.directory_inventory)?))});
+            }
+            eprintln!("PROFILE_TIMESTAMP_STANDING_REFRESH_VERIFIED evidence_sha256={}",review_digest(&measured)?);
+            p.last_error=None;drop(state);
+        },
+        Err(e)=>{
+            p.retry_after=Instant::now()+Duration::from_secs(5);
+            if p.last_error!=Some(e){eprintln!("PROFILE_TIMESTAMP_STANDING_REFRESH_HELD reason={e:?}");p.last_error=Some(e);}
+            return Ok(None)
+        }
+    }
+    current_effective(root,doc,digest)
 }
 /// Invoked exclusively by the verified active core artifact chain loader.
 /// A historical signature is not enough: exact live remeasurement must pass
@@ -337,7 +368,7 @@ pub(crate) fn activate_verified_review(verified:&VerifiedCommittedReview,chatgpt
     let mut state=mounted().lock().map_err(|_|Error::UnsafeState)?;
     for e in [&b.chatgpt,&b.gemini]{
         state.push(EffectivePath{profile_root:e.profile_root.clone(),document_sha256:e.document_sha256.clone(),
-            logical_digest:e.prior_profile_digest.clone(),prior:e.prior_path.clone(),candidate:e.candidate_path.clone(),expires_at:b.anchor.existing_expires_at});
+            logical_digest:e.prior_profile_digest.clone(),prior:e.prior_path.clone(),candidate:e.candidate_path.clone(),expires_at:b.anchor.existing_expires_at,standing:None,standing_inventory_sha256:None});
     }
     Ok(true)
 }
@@ -345,6 +376,179 @@ pub(crate) fn activate_verified_review(verified:&VerifiedCommittedReview,chatgpt
 pub(crate) fn verified_effective_ready()->Result<bool>{
     let state=mounted().lock().map_err(|_|Error::UnsafeState)?;
     if state.len()!=2{return Ok(false)}
-    for e in state.iter(){if unix_now()?>=e.expires_at{return Ok(false)}match reopen(&e.candidate,true){Ok(_)=>(),Err(Error::Changed)=>return Ok(false),Err(x)=>return Err(x)}}
+    for e in state.iter(){if unix_now()?>=e.expires_at||e.standing.as_ref().is_some_and(|p|p.check().is_err()){return Ok(false)}match reopen(&e.candidate,true){Ok(_)=>(),Err(Error::Changed)=>return Ok(false),Err(x)=>return Err(x)}}
     Ok(true)
+}
+
+// Separate standing timestamp refresh authority, never an artifact release
+// grant. The fixed namespace is deliberately narrow and not configurable.
+pub(crate) const STANDING_FILE:&str="standing-profile-timestamp-refresh.json";
+pub(crate) const STANDING_REVOKED:&str="standing-profile-timestamp-refresh.revoked";
+pub(crate) const STANDING_DOMAIN:&str="ECLIPSE_STANDING_PROFILE_TIMESTAMP_REFRESH_V1";
+const PREFIX:&str="eclipse-mode7-";
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FirstHit{name:String,index:Option<usize>,canonical:Option<PathBuf>}
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StandingBody{
+ schema_version:u32,anchor:Anchor,committed_review_sha256:String,
+ current_measurement_sha256:String,
+ chatgpt_first_hits:Vec<FirstHit>,gemini_first_hits:Vec<FirstHit>,
+ allowed_unrelated_prefix:String,pub issued_at:u64,pub expires_at:u64,
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignedStanding{pub body:StandingBody,pub signature:String}
+#[derive(Clone,Debug,Eq,PartialEq)]
+struct StandingPin{file:BoundPath,revoked:PathBuf}
+impl StandingPin{
+ fn check(&self)->Result<()>{
+  private_file(&self.file.path)?;reopen(&self.file,false)?;
+  match fs::symlink_metadata(&self.revoked){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),_=>Err(Error::Changed)}
+ }
+}
+struct StandingRuntime{
+ policy:StandingBody,review:VerifiedCommittedReview,pin:StandingPin,chatgpt_doc:String,gemini_doc:String,
+ retry_after:Instant,last_error:Option<Error>,
+}
+static STANDING:OnceLock<Mutex<Option<StandingRuntime>>>=OnceLock::new();
+fn standing_state()->&'static Mutex<Option<StandingRuntime>>{STANDING.get_or_init(||Mutex::new(None))}
+pub(crate) fn clear_standing()->Result<()>{*standing_state().lock().map_err(|_|Error::UnsafeState)?=None;Ok(())}
+fn get_profile(e:&ProfileEvidence)->Result<RuntimeProfile>{
+ let p:RuntimeProfile=serde_json::from_slice(&read_private(&e.profile_root.join("profile.json"),MAX_PROFILE)?).map_err(|_|Error::InvalidProfile)?;
+ if p.digest()?!=e.prior_profile_digest{return Err(Error::Changed)}Ok(p)
+}
+fn first_hits(p:&RuntimeProfile)->Result<Vec<FirstHit>>{
+ let mut approved=std::collections::BTreeMap::new();
+ for t in &p.tools{
+  for name in [t.alias.clone(),profile_relative_name(&t.file.path)?]{
+   if let Some(old)=approved.insert(name,t.file.canonical.clone()){if old!=t.file.canonical{return Err(Error::Changed)}}
+  }
+ }
+ let mut rows=Vec::new();
+ for (name,expected) in approved{
+  let mut first=FirstHit{name:name.clone(),index:None,canonical:None};
+  for (i,d) in p.path.iter().enumerate(){
+   let file=d.path.join(&name);
+   match fs::symlink_metadata(&file){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>continue,Err(_)=>return Err(Error::UnsafePath),Ok(_)=>()}
+   let m=fs::metadata(&file).map_err(|_|Error::Changed)?;
+   if !m.is_file()||m.mode()&0o111==0{continue}
+   let canon=file.canonicalize().map_err(|_|Error::UnsafePath)?;
+   if canon!=expected{return Err(Error::Changed)}
+   first.index=Some(i);first.canonical=Some(canon);break
+  }
+  rows.push(first);
+ }
+ Ok(rows)
+}
+fn acceptable_prefix(e:&DirectoryEntry,uid:u32)->bool{
+ e.name.strip_prefix(PREFIX).is_some_and(|v|!v.is_empty()&&v.len()<=100&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'))&&
+ e.link_target.is_none()&&e.identity.mode&libc::S_IFMT==libc::S_IFREG&&e.identity.uid==uid&&
+ e.identity.nlink==1&&e.identity.mode&0o6022==0&&e.identity.mode&0o111!=0
+}
+fn verify_inventory_delta(prior:&ProfileEvidence,new:&ProfileEvidence,p:&RuntimeProfile)->Result<()>{
+ if prior.profile_root!=new.profile_root||prior.document_sha256!=new.document_sha256||prior.prior_profile_digest!=new.prior_profile_digest||
+  prior.prior_path!=new.prior_path||prior.tool_count!=new.tool_count||prior.reviewed_tools_sha256!=new.reviewed_tools_sha256||
+  !same_except_timestamps(&prior.candidate_path.identity,&new.candidate_path.identity){return Err(Error::Changed)}
+ let a:std::collections::BTreeMap<_,_>=prior.directory_inventory.iter().map(|v|(v.name.as_str(),v)).collect();
+ let b:std::collections::BTreeMap<_,_>=new.directory_inventory.iter().map(|v|(v.name.as_str(),v)).collect();
+ for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>(){
+  let name=*key;
+  if a.get(name)==b.get(name){continue}
+  for e in [a.get(name),b.get(name)].into_iter().flatten(){
+   if !acceptable_prefix(e,new.candidate_path.identity.uid){return Err(Error::Changed)}
+  }
+  // Even a permitted namespace cannot shadow any existing file in an
+  // unchanged PATH directory or a reviewed alias/canonical basename.
+  for (i,d) in p.path.iter().enumerate(){if i==INDEX{continue}
+   match fs::symlink_metadata(d.path.join(name)){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(Error::Changed)}
+  }
+  if p.tools.iter().any(|t|t.alias.as_str()==name||t.file.path.file_name().and_then(|v|v.to_str())==Some(name)){return Err(Error::Changed)}
+ }
+ Ok(())
+}
+fn standing_measure(review:&VerifiedCommittedReview,c:&str,g:&str,now:u64)->Result<(ReviewBody,Vec<FirstHit>,Vec<FirstHit>)>{
+ let prior=&review.0;
+ let fresh=prepare_review(&prior.anchor,c,&prior.chatgpt.prior_profile_digest,g,&prior.gemini.prior_profile_digest,now)?;
+ let mut cp=get_profile(&fresh.chatgpt)?;let mut gp=get_profile(&fresh.gemini)?;
+ verify_inventory_delta(&prior.chatgpt,&fresh.chatgpt,&cp)?;
+ verify_inventory_delta(&prior.gemini,&fresh.gemini,&gp)?;
+ let cf=first_hits(&cp)?;let gf=first_hits(&gp)?;
+ // Independent path and tool checks above cannot authorize a change
+ // racing the measurement. Reopen exact measured directory at end.
+ cp.path[INDEX]=fresh.chatgpt.candidate_path.clone();gp.path[INDEX]=fresh.gemini.candidate_path.clone();
+ cp.verify_identities()?;gp.verify_identities()?;
+ Ok((fresh,cf,gf))
+}
+pub(crate) fn prepare_standing(review:&VerifiedCommittedReview,c:&str,g:&str,issued:u64,expiry:u64)->Result<StandingBody>{
+ if expiry<=issued||expiry>review.0.anchor.existing_expires_at{return Err(Error::Expired)}
+ let (fresh,cf,gf)=standing_measure(review,c,g,issued)?;
+ Ok(StandingBody{schema_version:1,anchor:review.0.anchor.clone(),committed_review_sha256:review_digest(&review.0)?,
+ current_measurement_sha256:review_digest(&fresh)?,chatgpt_first_hits:cf,gemini_first_hits:gf,
+ allowed_unrelated_prefix:PREFIX.into(),issued_at:issued,expires_at:expiry})
+}
+pub(crate) fn standing_digest(body:&StandingBody)->Result<String>{Ok(sha(&typed(body)?))}
+fn verify_standing_body(s:&SignedStanding,review:&VerifiedCommittedReview,now:u64)->Result<()>{
+ let b=&s.body;
+ if b.schema_version!=1||b.anchor!=review.0.anchor||b.committed_review_sha256!=review_digest(&review.0)?||
+  !valid_hash(&b.current_measurement_sha256)||b.allowed_unrelated_prefix!=PREFIX||b.issued_at>now||
+  b.expires_at<=now||b.expires_at<=b.issued_at||b.expires_at>b.anchor.existing_expires_at{return Err(Error::Changed)}
+ validate_anchor(&b.anchor)?;
+ let mut bytes=format!("{STANDING_DOMAIN}\n").into_bytes();bytes.extend(typed(b)?);bytes.push(b'\n');
+ UnparsedPublicKey::new(&ED25519,hex_bytes::<32>(&b.anchor.server_public_key)?)
+  .verify(&bytes,&hex_bytes::<64>(&s.signature)?).map_err(|_|Error::GrantMismatch)
+}
+impl StandingRuntime{
+ fn matches(&self,root:&Path,doc:&str,digest:&str)->bool{
+  [&self.review.0.chatgpt,&self.review.0.gemini].iter().any(|e|e.profile_root==root&&e.document_sha256==sha(doc.as_bytes())&&e.prior_profile_digest==digest)
+ }
+ fn measure(&self,now:u64)->Result<ReviewBody>{
+  self.pin.check()?;if now>=self.policy.expires_at{return Err(Error::Expired)}
+  let (fresh,cf,gf)=standing_measure(&self.review,&self.chatgpt_doc,&self.gemini_doc,now)?;
+  if cf!=self.policy.chatgpt_first_hits||gf!=self.policy.gemini_first_hits{return Err(Error::Changed)}
+  self.pin.check()?;Ok(fresh)
+ }
+}
+pub(crate) fn activate_standing(stage:&Path,review:&VerifiedCommittedReview,c:&str,g:&str,now:u64)->Result<bool>{
+ clear_standing()?;
+ let path=stage.join(STANDING_FILE);let revoked=stage.join(STANDING_REVOKED);
+ if !matches!(fs::symlink_metadata(&revoked),Err(e)if e.kind()==std::io::ErrorKind::NotFound){return Ok(false)}
+ match fs::symlink_metadata(&path){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),Err(_)=>return Err(Error::UnsafePath),Ok(_)=>()}
+ private_file(&path)?;
+ if path.canonicalize().map_err(|_|Error::UnsafePath)?!=path{return Err(Error::UnsafePath)}
+ let (pin,fd)=bound_pin(&ReviewedPath{path:path.clone(),canonical:path},false)?;
+ let raw=read_private(&pin.path,128*1024)?;
+ if hash_pinned(&fd,&pin.identity,128*1024)?!=sha(&raw){return Err(Error::Changed)}
+ let signed:SignedStanding=serde_json::from_slice(&raw).map_err(|_|Error::InvalidProfile)?;
+ if typed(&signed)?!=raw{return Err(Error::Changed)}
+ verify_standing_body(&signed,review,now)?;
+ let p=StandingRuntime{policy:signed.body,review:review.clone(),pin:StandingPin{file:pin,revoked},
+ chatgpt_doc:c.into(),gemini_doc:g.into(),retry_after:Instant::now(),last_error:None};
+ p.pin.check()?;
+ *standing_state().lock().map_err(|_|Error::UnsafeState)?=Some(p);
+ Ok(true)
+}
+
+#[cfg(test)]
+mod standing_profile_tests{
+ use super::*;
+ fn fixture_identity()->Identity{Identity{dev:1,ino:2,len:4096,mode:libc::S_IFREG|0o700,uid:7,nlink:1,mtime:1,mtime_ns:0,ctime:1,ctime_ns:0}}
+ #[test]fn mode7_namespace_only_regular_owner_executable(){
+  let mut e=DirectoryEntry{name:"eclipse-mode7-rust".into(),identity:fixture_identity(),link_target:None};
+  assert!(acceptable_prefix(&e,7));
+  e.name="git".into();assert!(!acceptable_prefix(&e,7));
+  e.name="eclipse-mode7-rust".into();e.identity.uid=8;assert!(!acceptable_prefix(&e,7));
+  e.identity=fixture_identity();e.identity.mode|=0o020;assert!(!acceptable_prefix(&e,7));
+  e.identity=fixture_identity();e.identity.nlink=2;assert!(!acceptable_prefix(&e,7));
+  e.identity=fixture_identity();e.link_target=Some("other".into());assert!(!acceptable_prefix(&e,7));
+ }
+ #[test]fn timestamps_never_authorize_inode_mode_owner_size_or_links(){
+  let a=fixture_identity();let mut b=a.clone();b.mtime+=1;b.ctime_ns+=2;assert!(same_except_timestamps(&a,&b));
+  let mut changed=b.clone();changed.len+=1;assert!(!same_except_timestamps(&a,&changed));
+  changed=b.clone();changed.ino+=1;assert!(!same_except_timestamps(&a,&changed));
+  changed=b.clone();changed.mode|=0o020;assert!(!same_except_timestamps(&a,&changed));
+  changed=b.clone();changed.uid+=1;assert!(!same_except_timestamps(&a,&changed));
+  changed=b;changed.nlink+=1;assert!(!same_except_timestamps(&a,&changed));
+ }
 }

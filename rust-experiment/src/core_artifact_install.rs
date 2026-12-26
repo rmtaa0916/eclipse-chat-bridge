@@ -313,6 +313,7 @@ fn verify_chain(args:&[String])->R<ChainState>{
  Ok(ChainState{head,authority,selected,selected_seq,selected_raw:active_raw,head_raw,interrupted,selected_rebind,heads,standing_ids})
 }
 pub(crate) fn verify_committed_marker(args:&[String])->R<()>{
+ profile_rebind::clear_standing().map_err(|_|"Standing profile refresh state refused")?;
  let state=verify_chain(args)?;
  if state.head.sequence()==0{return Err("Missing committed direct core record".into())}
  if state.interrupted{eprintln!("Direct core installation interrupted before launcher switch; exact previous signed artifact retained. Owner-local recovery required.");}
@@ -322,10 +323,12 @@ pub(crate) fn verify_committed_marker(args:&[String])->R<()>{
   let routes=LocalReviewRoutes::load_private(Path::new(&args[2])).map_err(|_|"Profile rebind route refused")?;
   if routes.route_digest()!=state.authority.routes_sha256{return Err("Profile rebind route changed".into())}
   let n=unix_now().map_err(|_|"Clock unavailable")?;
-  match profile_rebind::activate_verified_review(rebind,routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini),n){
-   Ok(true)=>(),
-   Ok(false)=>eprintln!("Execution profile timestamp attestation no longer matches; affected requests remain blocked."),
-   Err(e)=>return Err(format!("Exact committed profile rebind refused: {e:?}")),
+  let ready=profile_rebind::activate_verified_review(rebind,routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini),n).map_err(|e|format!("Exact committed profile rebind refused: {e:?}"))?;
+  let stage=Path::new(&args[13]).parent().ok_or("Profile refresh stage refused")?;
+  match profile_rebind::activate_standing(stage,rebind,routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini),n){
+   Ok(true)=>{if !ready{eprintln!("Signed timestamp refresh policy loaded; exact live measurement required before profile-bound execution.");}},
+   Ok(false)=>{if !ready{eprintln!("Execution profile timestamp attestation no longer matches; affected requests remain blocked.");}},
+   Err(e)=>{eprintln!("Standing timestamp refresh held: {e:?}. Existing exact profile approval unchanged.");}
   }
  }else{profile_rebind::clear_effective().map_err(|_|"Profile rebind state refused")?;}
  Ok(())
@@ -394,13 +397,70 @@ fn standing_context(stage:&Path)->R<(Vec<String>,ChainState,Ingress,String)>{
  let roots=RootPolicy::load_private(Path::new(&args[3])).map_err(|_|"Roots refused")?;
  let history=HistoryBinding::new(Path::new(&args[4]),&args[5]).map_err(|_|"History refused")?;
  let scope=Scope::new(&args[6],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|_|"Scope refused")?;
- let _selected=production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&roots,&args).map_err(|e|format!("Current signed generation refused: {e:?}"))?;
+ let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+ loop{
+  match production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&roots,&args){
+   Ok(_)=>break,
+   Err(production_controller::Error::StorageBusy) if std::time::Instant::now()<deadline=>std::thread::sleep(std::time::Duration::from_millis(100)),
+   Err(e)=>return Err(format!("Current signed generation refused: {e:?}")),
+  }
+ }
  let state=verify_chain(&args)?;if state.interrupted{return Err("Finish exact interrupted release recovery before standing enrollment".into())}
  let ingress=Ingress::open(Path::new(&args[12]),&routes,&roots).map_err(|_|"Active ingress refused")?;
  let live=ingress.registered_only_public_setup().map_err(|_|"Active signed setup unavailable")?;
  if live["transport_scope_digest"]!=state.authority.scope_digest||live["server_public_key"]!=state.authority.server_public_key{return Err("Current standing release signer/scope differs".into())}
  Ok((args,state,ingress,hash(&commit_raw)))
 }
+// Independent optional standing timestamp-only refresh. No artifact,
+// runtime profile, grant, scope, registry or native policy is rewritten.
+fn enroll_profile_refresh(a:&[String])->R<()>{
+ if a.len()!=2{return Err("Usage: --enroll-profile-refresh PRIVATE_STAGE EXPIRY_UNIX".into())}
+ if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Exact owner local TTY required for standing profile enrollment".into())}
+ let stage=Path::new(&a[0]);let(args,state,ingress,activation)=standing_context(stage)?;
+ let lock=standing_lock(stage,true)?;
+ let path=stage.join(profile_rebind::STANDING_FILE);let revoked=stage.join(profile_rebind::STANDING_REVOKED);
+ if !absent(&path)||!absent(&revoked){return Err("Existing profile refresh enrollment or revocation retained".into())}
+ let review=state.selected_rebind.as_ref().ok_or("Exact prior committed profile timestamp review required")?;
+ let routes=LocalReviewRoutes::load_private(Path::new(&args[2])).map_err(|_|"Profile refresh routes refused")?;
+ let c=routes.doc_for(Protocol::Chatgpt);let g=routes.doc_for(Protocol::Gemini);
+ let issued=unix_now().map_err(|_|"Clock unavailable")?;
+ let expiry=a[1].parse().map_err(|_|"Exact expiry required")?;
+ let body=profile_rebind::prepare_standing(review,c,g,issued,expiry).map_err(|e|format!("Profile refresh evidence refused: {e:?}"))?;
+ let digest=profile_rebind::standing_digest(&body).map_err(|_|"Profile refresh digest refused")?;
+ println!("Authorize only future timestamp-only refresh of the exact reviewed /root/.local/bin directory, with unchanged dev/inode/owner/mode/link count/size and all approved tool bytes/aliases/first hits. Changes limited to unrelated eclipse-mode7- regular owner executables; no new command, scope, profile digest, expiry or grant. Revocable.\n{}",serde_json::to_string_pretty(&body).map_err(|_|"Profile refresh review display refused")?);
+ if !owner_confirm(&format!("ENROLL PROFILE REFRESH {digest}"))?{return Err("Cancelled; no profile refresh policy written".into())}
+ lock.check()?;
+ let(_,next,_,act)=standing_context(stage)?;
+ let next_review=next.selected_rebind.as_ref().ok_or("Prior profile review changed")?;
+ let now=unix_now().map_err(|_|"Clock unavailable")?;
+ if now>=expiry||now.saturating_sub(issued)>300||act!=activation||next.head.record_sha256()!=state.head.record_sha256()||next.authority!=state.authority||
+    profile_rebind::prepare_standing(next_review,c,g,issued,expiry).map_err(|e|format!("Profile refresh evidence changed: {e:?}"))?!=body||
+    !absent(&path)||!absent(&revoked){return Err("Profile refresh enrollment evidence changed".into())}
+ let key=ingress.server_key().map_err(|_|"Owner signer unavailable")?;
+ let signature=signed(&key,profile_rebind::STANDING_DOMAIN,&body)?;
+ let raw=serde_json::to_vec(&profile_rebind::SignedStanding{body,signature}).map_err(|_|"Profile refresh policy encode refused")?;
+ if raw.len()>128*1024{return Err("Profile refresh policy capacity refused".into())}
+ create(&path,&raw,0o600)?;sync_dir(stage)?;
+ if private(&path,128*1024)?!=raw||!profile_rebind::activate_standing(stage,next_review,c,g,now).map_err(|e|format!("Profile refresh readback refused: {e:?}"))?{return Err("Profile refresh policy readback refused; no execution".into())}
+ println!("STANDING_PROFILE_TIMESTAMP_REFRESH_ENROLLED {}. Existing signed profile and grants unchanged; future matching drift may be freshly measured without another local prompt.",hash(&raw));
+ Ok(())
+}
+fn revoke_profile_refresh(stage:&Path)->R<()>{
+ if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Exact owner local TTY required for profile refresh revocation".into())}
+ let(_,_,ingress,_)=standing_context(stage)?;let lock=standing_lock(stage,false)?;
+ let path=stage.join(profile_rebind::STANDING_FILE);let revoked=stage.join(profile_rebind::STANDING_REVOKED);
+ let raw=private(&path,128*1024)?;
+ if !absent(&revoked){return Err("Profile refresh revocation retained".into())}
+ let body=json!({"schema_version":1,"policy_sha256":hash(&raw),"revoked_at":unix_now().map_err(|_|"Clock unavailable")?});
+ if !owner_confirm(&format!("REVOKE PROFILE REFRESH {}",hash(&serde_json::to_vec(&body).map_err(|_|"Profile refresh revoke digest refused")?)))?{return Err("Cancelled; no change".into())}
+ lock.check()?;if private(&path,128*1024)?!=raw||!absent(&revoked){return Err("Profile refresh policy changed".into())}
+ let key=ingress.server_key().map_err(|_|"Owner signer unavailable")?;
+ let signature=signed(&key,"ECLIPSE_STANDING_PROFILE_TIMESTAMP_REFRESH_REVOKE_V1",&body)?;
+ create(&revoked,&serde_json::to_vec(&json!({"body":body,"signature":signature})).map_err(|_|"Profile refresh revoke encode refused")?,0o600)?;sync_dir(stage)?;
+ profile_rebind::clear_standing().map_err(|_|"Profile refresh state refused")?;
+ println!("STANDING_PROFILE_TIMESTAMP_REFRESH_REVOKED. Future automatic refresh refused; existing exact approval unchanged.");Ok(())
+}
+
 fn enroll_standing(a:&[String])->R<()>{
  if a.len()!=8{return Err("Usage: core_artifact_install_preflight --enroll-release-policy PRIVATE_STAGE RELEASE_CLIENT_PUBLIC_KEY OWNER/REPO REFS/HEADS/BRANCH .github/workflows/BUILD.yml WORKFLOW_SHA256 EXPIRY_UNIX LAST_SEQUENCE".into())}
  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("One genuine owner-local TTY enrollment is required".into())}
@@ -499,6 +559,8 @@ pub fn run_cli()->R<()>{
  if a.first().is_some_and(|v|v=="--sign-standing-release"){return sign_standing_release(&a[1..])}
  if a.first().is_some_and(|v|v=="--verify-standing-request"||v=="--request-maintenance"){return verify_standing_request(&a[1..],a[0]=="--request-maintenance")}
  if a.first().is_some_and(|v|v=="--maintenance-status"){if a.len()!=3{return Err("Usage: --maintenance-status PRIVATE_STAGE REQUEST_ID".into())}let(args,_,_,_)=standing_context(Path::new(&a[1]))?;let state=maintenance::status(&args,&a[2])?;println!("{}",serde_json::to_string(&state).map_err(|_|"Maintenance status encode refused")?);return Ok(())}
+ if a.first().is_some_and(|v|v=="--enroll-profile-refresh"){return enroll_profile_refresh(&a[1..])}
+ if a.first().is_some_and(|v|v=="--revoke-profile-refresh"){if a.len()!=2{return Err("Usage: --revoke-profile-refresh PRIVATE_STAGE".into())}return revoke_profile_refresh(Path::new(&a[1]))}
  if a.first().is_some_and(|v|v=="--enroll-release-policy"){return enroll_standing(&a[1..])}
  if a.first().is_some_and(|v|v=="--revoke-release-policy"){if a.len()!=2{return Err("Usage: --revoke-release-policy PRIVATE_STAGE".into())}return revoke_standing(Path::new(&a[1]))}
  let standing=a.first().is_some_and(|s|s=="--install-standing");

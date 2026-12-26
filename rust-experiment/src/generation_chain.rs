@@ -47,8 +47,8 @@ impl RetainedGenerationChain{
   let manifest:ArchiveChainManifest=serde_json::from_slice(&raw).map_err(|_|Error::Scope)?;
   if serde_json::to_vec(&manifest).map_err(|_|Error::Scope)?!=raw||manifest.schema_version!=1||manifest.route_digest!=routes.route_digest()||manifest.epoch!=scope.epoch||manifest.history_sha256!=history.sha256||!(1..=MAX_GENERATIONS).contains(&manifest.links.len()){return Err(Error::Scope)}
   let gate=ProductionGateStatusReader::open(&paths.gate,scope.clone(),history.clone(),routes).map_err(|_|Error::History)?;
-  let dispatch=ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Receipt)?;
-  let journal=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Receipt)?;
+  let dispatch=ProductionDispatcherStatusReader::open(&paths.dispatcher,routes,scope).map_err(|e|if e==crate::production_dispatch::Error::Busy{Error::StorageBusy}else{Error::Receipt})?;
+  let journal=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|e|if e==crate::production_receipts::Error::Busy{Error::StorageBusy}else{Error::Receipt})?;
   let mut layers=Vec::new();let mut ids=RetiredIdentities::default();let mut owner=BTreeMap::new();
   let mut queue_paths=BTreeSet::new();let mut manifest_paths=BTreeSet::new();let mut ingress_paths=BTreeSet::new();
   for (index,l) in manifest.links.iter().enumerate(){
