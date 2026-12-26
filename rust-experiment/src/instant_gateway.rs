@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 const MAX_FRAME: usize = 4096;
 const TTL: u64 = 120;
 const DOMAIN: &[u8] = b"ECLIPSE_INSTANT_SITE_GATEWAY_V1\n";
+const REPLY_DOMAIN: &[u8] = b"ECLIPSE_INSTANT_SITE_REPLY_V1\n";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Denied, Malformed, Expired, Conflict, Held, Storage, Verification }
 type R<T> = Result<T, Error>;
@@ -75,7 +76,7 @@ impl BoundIntent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Status { pub id: String, pub state: String, pub receipt_digest: Option<String> }
+pub struct Status { pub id: String, pub state: String, pub receipt_digest: Option<String>, pub receipt_json: Option<String> }
 
 /// Report actual authenticated transport/admission evidence separately.
 pub enum SubmitOutcome { TransportAccepted, AdmissionVerified, Uncertain, ExpiredUnadmitted }
@@ -84,6 +85,7 @@ pub enum StatusOutcome {
     Terminal {
         success: bool,
         receipt_digest: String,
+        receipt_json: String,
         ack_receipt_digest: String,
         hello_verified: bool,
         admission_verified: bool,
@@ -161,7 +163,7 @@ impl Gateway {
         CREATE TABLE IF NOT EXISTS gateway_intents(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root_alias TEXT NOT NULL,
           relative TEXT NOT NULL,capability TEXT NOT NULL,fingerprint TEXT NOT NULL,scope TEXT NOT NULL,
           signer TEXT NOT NULL,server TEXT NOT NULL,deadline INTEGER NOT NULL,state TEXT NOT NULL,
-          receipt TEXT);
+          receipt TEXT,receipt_json TEXT);
         ")?;
         Ok(Self{db})
     }
@@ -185,10 +187,10 @@ impl Gateway {
         if n!=1 { return Err(Error::Held); } Ok(())
     }
     fn lookup(&self,id:&str,owner:&str)->R<(BoundIntent,Status)>{
-        self.db.query_row("SELECT id,owner,root_alias,relative,capability,fingerprint,scope,signer,server,deadline,state,receipt FROM gateway_intents WHERE id=?1 AND owner=?2",
+        self.db.query_row("SELECT id,owner,root_alias,relative,capability,fingerprint,scope,signer,server,deadline,state,receipt,receipt_json FROM gateway_intents WHERE id=?1 AND owner=?2",
             params![id,owner],|r|Ok((BoundIntent{id:r.get(0)?,owner:r.get(1)?,root_alias:r.get(2)?,relative:r.get(3)?,capability_id:r.get(4)?,
                 fingerprint:r.get(5)?,scope:r.get(6)?,signer:r.get(7)?,server:r.get(8)?,deadline:r.get(9)?},
-                Status{id:r.get(0)?,state:r.get(10)?,receipt_digest:r.get(11)?})))
+                Status{id:r.get(0)?,state:r.get(10)?,receipt_digest:r.get(11)?,receipt_json:r.get(12)?})))
             .optional()?.ok_or(Error::Held)
     }
     fn observe_nonce(tx:&rusqlite::Transaction<'_>,f:&Frame)->R<()>{
@@ -205,6 +207,22 @@ impl Gateway {
     /// including one from another chat, can never obtain a second permit.
     pub fn handle(&mut self,client:&mut impl TrustedV3Client,e:&Enrollment,secret:&[u8],raw:&[u8],now:u64)->R<Status>{
         let f=verify_frame(raw,secret,e,now)?;
+        self.handle_verified(client,e,f,now)
+    }
+    /// Response is authenticated independently of the HTTPS relay and bound
+    /// to this exact Site nonce. The listener must return this envelope as
+    /// private JSON and never send the service credential.
+    pub fn handle_signed(&mut self,client:&mut impl TrustedV3Client,e:&Enrollment,secret:&[u8],raw:&[u8],now:u64)->R<Vec<u8>>{
+        let f=verify_frame(raw,secret,e,now)?;
+        let nonce=f.nonce.clone();
+        let status=self.handle_verified(client,e,f,now)?;
+        #[derive(Serialize)]struct Reply<'a>{version:u8,nonce:&'a str,status:&'a Status}
+        let body_json=serde_json::to_string(&Reply{version:1,nonce:&nonce,status:&status}).map_err(|_|Error::Malformed)?;
+        let mut message=REPLY_DOMAIN.to_vec();message.extend(body_json.as_bytes());
+        let mac:String=hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256,secret),&message).as_ref().iter().map(|b|format!("{b:02x}")).collect();
+        serde_json::to_vec(&serde_json::json!({"body_json":body_json,"mac":mac})).map_err(|_|Error::Malformed)
+    }
+    fn handle_verified(&mut self,client:&mut impl TrustedV3Client,e:&Enrollment,f:Frame,now:u64)->R<Status>{
         self.ready(e)?;
         client.verify_scope(e,now)?;
         if f.method==Method::Status {
@@ -227,7 +245,7 @@ impl Gateway {
             return self.status_only(client,e,&f.request_id,now);
         }
         // Mark consumed before any client call; process loss is status-only.
-        tx.execute("INSERT INTO gateway_intents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'DISPATCHING',NULL)",
+        tx.execute("INSERT INTO gateway_intents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'DISPATCHING',NULL,NULL)",
             params![&f.request_id,&f.owner,&e.root_alias,relative,&e.capability_id,&fingerprint,&e.scope_digest,&e.signer_pin,&e.server_pin,f.expires_at])?;
         tx.commit()?;
         let (intent,_)=self.lookup(&f.request_id,&f.owner)?;
@@ -239,27 +257,32 @@ impl Gateway {
             Ok(SubmitOutcome::Uncertain)|Err(_)=>"UNCERTAIN",
         };
         if self.db.execute("UPDATE gateway_intents SET state=?1 WHERE id=?2 AND state='DISPATCHING'",params![state,&f.request_id])?!=1{return Err(Error::Held);}
-        Ok(Status{id:f.request_id,state:state.into(),receipt_digest:None})
+        Ok(Status{id:f.request_id,state:state.into(),receipt_digest:None,receipt_json:None})
     }
     fn status_only(&mut self,client:&mut impl TrustedV3Client,e:&Enrollment,id:&str,now:u64)->R<Status>{
         let (intent,old)=self.lookup(id,&e.owner)?;
         if intent.scope!=e.scope_digest||intent.signer!=e.signer_pin||intent.server!=e.server_pin{return Err(Error::Held);}
         if matches!(old.state.as_str(),"COMPLETE"|"FAILED"|"EXPIRED_UNADMITTED"){return Ok(old);}
-        let (state,receipt)=match client.verify_status_only(&intent,now)?{
+        let (state,receipt,receipt_json)=match client.verify_status_only(&intent,now)?{
             StatusOutcome::Pending=>return Ok(old),
-            StatusOutcome::AdmissionVerified=>("ADMITTED",None),
+            StatusOutcome::AdmissionVerified=>("ADMITTED",None,None),
             StatusOutcome::Uncertain if old.state=="ADMITTED"=>return Ok(old),
-            StatusOutcome::Uncertain=>("UNCERTAIN",None),
+            StatusOutcome::Uncertain=>("UNCERTAIN",None,None),
             StatusOutcome::ExpiredUnadmitted if old.state=="ADMITTED"=>return Err(Error::Verification),
-            StatusOutcome::ExpiredUnadmitted=>("EXPIRED_UNADMITTED",None),
-            StatusOutcome::Terminal{success,receipt_digest,ack_receipt_digest,hello_verified,admission_verified,terminal_signature_verified,inner_ack_verified,outer_ack_verified}=>{
+            StatusOutcome::ExpiredUnadmitted=>("EXPIRED_UNADMITTED",None,None),
+            StatusOutcome::Terminal{success,receipt_digest,receipt_json,ack_receipt_digest,hello_verified,admission_verified,terminal_signature_verified,inner_ack_verified,outer_ack_verified}=>{
                 if !digest(&receipt_digest)||receipt_digest!=ack_receipt_digest||!hello_verified||!admission_verified||
                    !terminal_signature_verified||!inner_ack_verified||!outer_ack_verified{return Err(Error::Verification);}
-                (if success{"COMPLETE"}else{"FAILED"},Some(receipt_digest))
+                if receipt_json.len()>48*1024 || hash(receipt_json.as_bytes())!=receipt_digest{return Err(Error::Verification);}
+                let receipt_value:serde_json::Value=serde_json::from_str(&receipt_json).map_err(|_|Error::Verification)?;
+                if receipt_value["request_id"].as_str()!=Some(id)||receipt_value["status"].as_str()!=Some(if success{"completed"}else{"failed"}){
+                    return Err(Error::Verification);
+                }
+                (if success{"COMPLETE"}else{"FAILED"},Some(receipt_digest),Some(receipt_json))
             }
         };
-        if self.db.execute("UPDATE gateway_intents SET state=?1,receipt=?2 WHERE id=?3 AND state=?4",params![state,&receipt,id,&old.state])?!=1{return Err(Error::Conflict);}
-        Ok(Status{id:id.into(),state:state.into(),receipt_digest:receipt})
+        if self.db.execute("UPDATE gateway_intents SET state=?1,receipt=?2,receipt_json=?3 WHERE id=?4 AND state=?5",params![state,&receipt,&receipt_json,id,&old.state])?!=1{return Err(Error::Conflict);}
+        Ok(Status{id:id.into(),state:state.into(),receipt_digest:receipt,receipt_json})
     }
 }
 
@@ -271,8 +294,10 @@ mod tests {
         fn verify_scope(&self,_:&Enrollment,_:u64)->R<()>{Ok(())}
         fn verify_retained_history(&self,_:&Enrollment,_:&[u8])->R<History>{Ok(History{digest:"a".repeat(64),retired_ids:vec!["retired_demo_01".into()]})}
         fn submit_once(&mut self,_:&BoundIntent,_:u64)->R<SubmitOutcome>{self.calls+=1;Ok(SubmitOutcome::TransportAccepted)}
-        fn verify_status_only(&mut self,_:&BoundIntent,_:u64)->R<StatusOutcome>{
-            Ok(StatusOutcome::Terminal{success:true,receipt_digest:"c".repeat(64),ack_receipt_digest:"c".repeat(64),
+        fn verify_status_only(&mut self,intent:&BoundIntent,_:u64)->R<StatusOutcome>{
+            let receipt_json=serde_json::json!({"request_id":intent.id(),"status":"completed","result":{"entries":["fixture.txt"]}}).to_string();
+            let receipt_digest=hash(receipt_json.as_bytes());
+            Ok(StatusOutcome::Terminal{success:true,receipt_digest:receipt_digest.clone(),receipt_json,ack_receipt_digest:receipt_digest,
                 hello_verified:true,admission_verified:true,terminal_signature_verified:true,inner_ack_verified:true,outer_ack_verified:self.ack})
         }
     }
@@ -296,7 +321,9 @@ mod tests {
         assert_eq!(g.handle(&mut c,&e,&secret,&another,101).unwrap_err(),Error::Verification);
         assert_eq!(c.calls,1);c.ack=true;
         let status=frame("instant_demo_01",Method::Status,None,3,&secret);
-        assert_eq!(g.handle(&mut c,&e,&secret,&status,102).unwrap().state,"COMPLETE");
+        let result=g.handle(&mut c,&e,&secret,&status,102).unwrap();
+        assert_eq!(result.state,"COMPLETE");
+        assert_eq!(hash(result.receipt_json.as_deref().unwrap().as_bytes()),result.receipt_digest.unwrap());
         assert_eq!(c.calls,1);
     }
     #[test] fn wrong_service_secret_path_retired_id_and_conflicting_reuse_never_submit(){
@@ -335,6 +362,20 @@ mod tests {
             assert_eq!(c.calls,1);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test] fn signed_site_reply_is_bound_to_authenticated_request_nonce(){
+        let e=enrollment();let secret=[1;32];let mut c=Fixture{calls:0,ack:true};let mut g=Gateway::open(Connection::open_in_memory().unwrap()).unwrap();
+        g.initialize(&c,&e,b"fixture",100).unwrap();
+        let first=frame("instant_mac_01",Method::NativeList,Some("project/src"),9,&secret);
+        let raw=g.handle_signed(&mut c,&e,&secret,&first,100).unwrap();
+        let response:Envelope=serde_json::from_slice(&raw).unwrap();
+        let mut bytes=REPLY_DOMAIN.to_vec();bytes.extend(response.body_json.as_bytes());
+        let mac=crate::tunnel_discovery::bytes::<32>(&response.mac).unwrap();
+        hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256,&secret),&bytes,&mac).unwrap();
+        let body:serde_json::Value=serde_json::from_str(&response.body_json).unwrap();
+        assert_eq!(body["nonce"],"09".repeat(32));assert_eq!(body["status"]["id"],"instant_mac_01");
+        assert_eq!(body["status"]["state"],"SUBMITTED");
     }
 
 }
