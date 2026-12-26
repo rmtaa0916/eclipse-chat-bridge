@@ -427,7 +427,7 @@ fn enroll_profile_refresh(a:&[String])->R<()>{
  let expiry=a[1].parse().map_err(|_|"Exact expiry required")?;
  let body=profile_rebind::prepare_standing(review,c,g,issued,expiry).map_err(|e|format!("Profile refresh evidence refused: {e:?}"))?;
  let digest=profile_rebind::standing_digest(&body).map_err(|_|"Profile refresh digest refused")?;
- println!("Authorize only future timestamp-only refresh of the exact reviewed /root/.local/bin directory, with unchanged dev/inode/owner/mode/link count/size and all approved tool bytes/aliases/first hits. Changes limited to unrelated eclipse-mode7- regular owner executables; no new command, scope, profile digest, expiry or grant. Revocable.\n{}",serde_json::to_string_pretty(&body).map_err(|_|"Profile refresh review display refused")?);
+ println!("Authorize future content-metadata refresh of the exact reviewed owner-private /root/.local/bin directory. Directory size/link count may change for unrelated, non-shadowing owner-only eclipse- regular files and the private __pycache__ directory; device/inode/owner/mode and all approved tool bytes/aliases/first hits remain exact. No new command, scope, profile digest, expiry or grant. Revocable.\n{}",serde_json::to_string_pretty(&body).map_err(|_|"Profile refresh review display refused")?);
  if !owner_confirm(&format!("ENROLL PROFILE REFRESH {digest}"))?{return Err("Cancelled; no profile refresh policy written".into())}
  lock.check()?;
  let(_,next,_,act)=standing_context(stage)?;

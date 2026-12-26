@@ -297,12 +297,14 @@ impl RuntimeProfile{
     fn path_timestamp_drift_only(&self)->Result<bool>{
         let mut probe=self.clone();
         let mut changed=false;
-        for (old,slot) in self.path.iter().zip(&mut probe.path){
+        for (index,(old,slot)) in self.path.iter().zip(&mut probe.path).enumerate(){
             let fresh=bind_dir(&ReviewedPath{path:old.path.clone(),canonical:old.canonical.clone()})?;
             if &fresh==old{continue}
             let (a,b)=(&old.identity,&fresh.identity);
-            if old.path!=fresh.path||old.canonical!=fresh.canonical||
-               (a.dev,a.ino,a.len,a.mode,a.uid,a.nlink)!=(b.dev,b.ino,b.len,b.mode,b.uid,b.nlink){
+            let ordinary=(a.dev,a.ino,a.len,a.mode,a.uid,a.nlink)==(b.dev,b.ino,b.len,b.mode,b.uid,b.nlink);
+            let local_bin_hold=index==3 && old.path==Path::new("/root/.local/bin") && old.canonical==old.path &&
+                profile_timestamp_rebind::same_local_bin_directory(a,b);
+            if old.path!=fresh.path||old.canonical!=fresh.canonical||!(ordinary||local_bin_hold){
                 return Err(Error::Changed)
             }
             *slot=fresh;changed=true;
