@@ -92,3 +92,5 @@ mod tests {
             status:"INTERRUPTED".into(),result:None,result_sha256:None})),("hold",200));
     }
 }
+
+pub mod instant_request_factory;

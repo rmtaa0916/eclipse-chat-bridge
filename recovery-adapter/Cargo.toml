@@ -10,3 +10,4 @@ recovery_core = { package = "eclipse-bridge-rust-experiment", path = "../rust-ex
 # No private V3 source is copied into this public recovery repository.
 auth_core = { package = "eclipse-bridge-rust-experiment", git = "https://github.com/rmtaa0916/eclipse-chat-bridge.git", rev = "771f0fbd931d3293759d7d47f6a2cee1d9392074" }
 serde_json = "1"
+ring = "=0.17.14"

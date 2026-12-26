@@ -140,6 +140,7 @@ version = "0.1.0"
 dependencies = [
  "eclipse-bridge-rust-experiment 0.1.0",
  "eclipse-bridge-rust-experiment 0.1.0 (git+https://github.com/rmtaa0916/eclipse-chat-bridge.git?rev=771f0fbd931d3293759d7d47f6a2cee1d9392074)",
+ "ring",
  "serde_json",
 ]
 
