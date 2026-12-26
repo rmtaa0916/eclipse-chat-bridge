@@ -341,3 +341,10 @@ pub(crate) fn activate_verified_review(verified:&VerifiedCommittedReview,chatgpt
     }
     Ok(true)
 }
+
+pub(crate) fn verified_effective_ready()->Result<bool>{
+    let state=mounted().lock().map_err(|_|Error::UnsafeState)?;
+    if state.len()!=2{return Ok(false)}
+    for e in state.iter(){if unix_now()?>=e.expires_at{return Ok(false)}match reopen(&e.candidate,true){Ok(_)=>(),Err(Error::Changed)=>return Ok(false),Err(x)=>return Err(x)}}
+    Ok(true)
+}
