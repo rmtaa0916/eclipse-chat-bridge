@@ -14,13 +14,17 @@
  #[cfg(target_os="linux")]
 --- a/rust-experiment/src/https_ingress.rs
 +++ b/rust-experiment/src/https_ingress.rs
-@@ -653,6 +653,59 @@
+@@ -653,6 +653,63 @@
    if self.generation_preview_at(candidate_policy,prior_registry,candidate_registry,profile_parent,routes_path,candidate_roots_path,manifest_sha,duration,owner.issued_at)?!=*preview{return Err(Error::Conflict)}
    self.materialize_exact_generation(new_root,candidate_policy,candidate_registry,routes_path,candidate_roots_path,manifest_sha,preview,owner)
   }
 + /// A client-key replacement is an explicit successor, never a mutable pin
 + /// override. The current signed activation is checked against this ingress's
 + /// exact persisted setup; the candidate must prove possession of its new key.
++ pub fn verify_client_replacement_native_scope(&self,cap:&crate::owner_capabilities::CapabilityPolicy,issuer:&crate::production_native_fs::NativeFsIssuer)->R<()>{
++  if self.capability_policy_digest()?.as_deref()!=Some(cap.digest()){return Err(Error::Scope)}
++  cap.verify_native_transport(issuer,&self.routes,&self.policy).map_err(|_|Error::Scope)
++ }
 + pub fn preview_client_pin_replacement(&self,registry:&RegisteredRegistry,prior_commit_raw:&[u8],prior_approval:&serde_json::Value,candidate:&serde_json::Value)->R<serde_json::Value>{
 +  use crate::owner_client_rotation as rotation;
 +  if prior_commit_raw.len()>65536||candidate.as_object().is_none_or(|m|m.len()!=5)||candidate["schema_version"]!=1||candidate["candidate_only"]!=true{return Err(Error::Malformed)}
@@ -74,7 +78,7 @@
   fn materialize_exact_generation(&self,new_root:&Path,candidate_policy:&RootPolicy,candidate_registry:&RegisteredRegistry,routes_path:&Path,candidate_roots_path:&Path,manifest_sha:&str,preview:&serde_json::Value,owner:ParityPolicy)->R<serde_json::Value>{
    let disabled=OwnerPolicy{schema_version:0,route_digest:owner.route_digest.clone(),root_policy_digest:owner.root_policy_digest.clone(),registry_digest:candidate_registry.digest().into(),issued_at:owner.issued_at,expires_at:owner.issued_at,rules:vec![]};
    let pkcs8=crate::runtime_profile::read_owner_recipe(&self.root.join("server-key.pk8")).map_err(|_|Error::Scope)?;
-@@ -667,7 +720,12 @@
+@@ -667,7 +724,12 @@
     let renewal=renewal::install_generation_renewal(&active,routes_path,candidate_roots_path,horizon)?;
     setup["transport_renewal"]=renewal["transport_renewal"].clone();
    }
@@ -88,7 +92,7 @@
    let raw=serde_json::to_string(&body).map_err(|_|Error::Malformed)?;
    let signature=hex(active.server_key()?.sign(format!("ECLIPSE_HTTPS_GENERATION_REBIND_V1\n{raw}\n").as_bytes()).as_ref());
    setup["generation_rebind"]=serde_json::json!({"body":body,"signature":signature});
-@@ -1292,6 +1350,19 @@
+@@ -1292,6 +1354,19 @@
    let pin=prior["server_public_key"].as_str().ok_or(Error::Scope)?;
    if old.registered_only.is_none()||new.registered_only.is_none()||old_digest==new_digest||old.route_digest!=new.route_digest||
     prior["transport_scope_digest"].as_str()!=Some(old_digest.as_str())||next["transport_scope_digest"].as_str()!=Some(new_digest.as_str())||next["server_public_key"].as_str()!=Some(pin){return Err(Error::Scope)}
@@ -108,7 +112,7 @@
    let old_reg=old.registered_only.as_ref().ok_or(Error::Scope)?;let new_reg=new.registered_only.as_ref().ok_or(Error::Scope)?;
    let mut retired=old_reg.historical_status_recipes.clone();
    for b in &old_reg.recipes{
-@@ -1312,7 +1383,9 @@
+@@ -1312,7 +1387,9 @@
     }else if old_reg.historical_capability_scopes!=new_reg.historical_capability_scopes{return Err(Error::Scope)}
    }else if !new_reg.historical_capability_scopes.is_empty(){return Err(Error::Scope)}
    if old_reg.capability_scope.is_none()&&new_reg.capability_scope.is_some()&&old.root_policy_digest==new.root_policy_digest&&(old_reg.recipes!=new_reg.recipes||old_reg.registry_digest!=new_reg.registry_digest){return Err(Error::Scope)}
@@ -119,7 +123,7 @@
    let cert=&next["generation_rebind"];
    if cert["body"]!=expected{return Err(Error::Scope)}
    let raw=serde_json::to_string(&expected).map_err(|_|Error::Malformed)?;
-@@ -1524,6 +1597,23 @@
+@@ -1524,6 +1601,23 @@
    assert!(verify_generation_rebind(&before,&tampered,&manifest).is_err());
   }
  
@@ -143,3 +147,254 @@
   #[test]fn same_rights_renewal_old_capability_is_status_only(){
    let raw=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();let key=Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();let pin=public_key(&key);let n=now().unwrap();
    let old_cap=CapabilityTransportScope{policy_digest:"1".repeat(64),bindings:vec![CapabilityTransportBinding{provider:"chatgpt".into(),root_alias:"fixture-root".into(),capability_id:"fixture-read".into()}]};
+--- a/rust-experiment/src/bin/production_registered_release_check.rs
++++ b/rust-experiment/src/bin/production_registered_release_check.rs
+@@ -6,14 +6,14 @@
+  use std::{env,path::Path,io::{self,IsTerminal,BufRead,Read,Write}};
+  let a:Vec<_>=env::args().skip(1).collect();
+  if a.as_slice()==["--help"]{println!("production_registered_release_check activate|rollback ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH\\nreconcile-prepermit-incident ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH MANIFEST MANIFEST_SHA PROFILE_PARENT\nreview-abandoned-registered ROOT ROUTES ROOT_POLICY HISTORY_DB HISTORY_SHA EPOCH MANIFEST MANIFEST_SHA PROFILE_PARENT ID FINGERPRINT\npreview-coldwatch-generation ROOT ROUTES OLD_POLICY HISTORY_DB HISTORY_SHA EPOCH DRAIN_MANIFEST DRAIN_SHA PROFILE_PARENT OLD_REGISTRY CANDIDATE_POLICY CANDIDATE_REGISTRY OLD_INGRESS NEW_INGRESS PRIVATE_STAGE ACTIVE_REVIEW_ROOT ACTIVE_LAUNCHER LAUNCHER_TEMPLATE OLD_LAUNCHER_SHA SOURCE_SHA DURATION_HOURS EXPECTED_NEW_BINARY_SHA\nrender-coldwatch-generation-template ROOT ROUTES HISTORY_DB EPOCH CANDIDATE_POLICY CANDIDATE_REGISTRY OLD_INGRESS NEW_INGRESS PRIVATE_STAGE CANDIDATE_BINARY_PATH\napprove-coldwatch-generation SAME_PREVIEW_ARGUMENTS V3_PLAN\ncommit-coldwatch-generation SAME_PREVIEW_ARGUMENTS V3_PLAN V3_RECEIPT");return Ok(())}
+- if matches!(a.first().map(String::as_str),Some("render-coldwatch-generation-template"|"render-capability-generation-template"|"render-initial-capability-generation-template"|"render-renewal-generation-template"|"render-script-expansion-generation-template")){return render_coldwatch_generation_template(&a)}
+- if !(((a.len()==23&&matches!(a[0].as_str(),"preview-coldwatch-generation"|"preview-capability-generation"|"preview-initial-capability-generation"|"preview-renewal-generation"|"preview-script-expansion-generation"))||(a.len()==24&&matches!(a[0].as_str(),"approve-coldwatch-generation"|"approve-capability-generation"|"approve-initial-capability-generation"|"approve-renewal-generation"|"approve-script-expansion-generation"))||(a.len()==25&&matches!(a[0].as_str(),"commit-coldwatch-generation"|"commit-capability-generation"|"commit-initial-capability-generation"|"commit-renewal-generation"|"commit-script-expansion-generation")))||(a.len()==7&&matches!(a[0].as_str(),"activate"|"rollback"))||(a.len()==10&&a[0]=="reconcile-prepermit-incident")||(a.len()==12&&a[0]=="review-abandoned-registered")){return Err("Explicit local release configuration required.".into())}
++ if matches!(a.first().map(String::as_str),Some("render-coldwatch-generation-template"|"render-capability-generation-template"|"render-initial-capability-generation-template"|"render-renewal-generation-template"|"render-script-expansion-generation-template"|"render-client-pin-replacement-generation-template")){return render_coldwatch_generation_template(&a)}
++ if !(((a.len()==23&&matches!(a[0].as_str(),"preview-coldwatch-generation"|"preview-capability-generation"|"preview-initial-capability-generation"|"preview-renewal-generation"|"preview-script-expansion-generation"|"preview-client-pin-replacement-generation"))||(a.len()==24&&matches!(a[0].as_str(),"approve-coldwatch-generation"|"approve-capability-generation"|"approve-initial-capability-generation"|"approve-renewal-generation"|"approve-script-expansion-generation"|"approve-client-pin-replacement-generation"))||(a.len()==25&&matches!(a[0].as_str(),"commit-coldwatch-generation"|"commit-capability-generation"|"commit-initial-capability-generation"|"commit-renewal-generation"|"commit-script-expansion-generation"|"commit-client-pin-replacement-generation")))||(a.len()==7&&matches!(a[0].as_str(),"activate"|"rollback"))||(a.len()==10&&a[0]=="reconcile-prepermit-incident")||(a.len()==12&&a[0]=="review-abandoned-registered")){return Err("Explicit local release configuration required.".into())}
+  let paths=WorkerPaths::under(Path::new(&a[1])).map_err(|e|format!("Worker path refused: {e:?}"))?;
+  let routes=LocalReviewRoutes::load_private(Path::new(&a[2])).map_err(|e|format!("Routes refused: {e:?}"))?;
+  let policy=RootPolicy::load_private(Path::new(&a[3])).map_err(|e|format!("Roots refused: {e:?}"))?;
+  let history=HistoryBinding::new(Path::new(&a[4]),&a[5]).map_err(|e|format!("History refused: {e:?}"))?;
+  let scope=Scope::new(&a[6],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|e|format!("Epoch refused: {e:?}"))?;
+- if matches!(a[0].as_str(),"preview-coldwatch-generation"|"approve-coldwatch-generation"|"commit-coldwatch-generation"|"preview-capability-generation"|"preview-initial-capability-generation"|"preview-renewal-generation"|"preview-script-expansion-generation"|"approve-capability-generation"|"approve-initial-capability-generation"|"approve-renewal-generation"|"approve-script-expansion-generation"|"commit-capability-generation"|"commit-initial-capability-generation"|"commit-renewal-generation"|"commit-script-expansion-generation"){return preview_coldwatch_generation(&a,&paths,&routes,&policy,&history,&scope)}
++ if matches!(a[0].as_str(),"preview-coldwatch-generation"|"approve-coldwatch-generation"|"commit-coldwatch-generation"|"preview-capability-generation"|"preview-initial-capability-generation"|"preview-renewal-generation"|"preview-script-expansion-generation"|"preview-client-pin-replacement-generation"|"approve-capability-generation"|"approve-initial-capability-generation"|"approve-renewal-generation"|"approve-script-expansion-generation"|"approve-client-pin-replacement-generation"|"commit-capability-generation"|"commit-initial-capability-generation"|"commit-renewal-generation"|"commit-script-expansion-generation"|"commit-client-pin-replacement-generation"){return preview_coldwatch_generation(&a,&paths,&routes,&policy,&history,&scope)}
+  if matches!(a[0].as_str(),"reconcile-prepermit-incident"|"review-abandoned-registered"){
+   use eclipse_bridge_rust_experiment::{production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now};
+   if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner terminal required; no changes".into())}
+@@ -136,7 +136,7 @@
+  let root=Path::new(&a[1]);let routes=Path::new(&a[2]);let history=Path::new(&a[3]);let epoch=&a[4];let policy=Path::new(&a[5]);let registry=Path::new(&a[6]);let old=Path::new(&a[7]);let new=Path::new(&a[8]);let stage=Path::new(&a[9]);let binary=Path::new(&a[10]);
+  let c=routes.parent().ok_or("Routes parent unavailable")?;let m=fs::symlink_metadata(stage).map_err(|_|"Private stage missing")?;
+  if !generation_safe_path(stage)||stage.canonicalize().map_err(|_|"Stage canonical path unavailable")?!=stage||!m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o700||routes!=c.join("routes.json")||policy!=stage.join("roots.candidate.json")||registry!=stage.join("registered-recipes.unapproved-candidate.json")||new.parent()!=old.parent()||new==old||!new.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("rust-https-ingress-generation-")){return Err("Exact staged launcher inputs refused".into())}
+- let bytes=canonical_generation_launcher(c,binary,root,history,epoch,policy,registry,new,old)?;let profile=select_profile_refresh(stage,&c.join("rust-production-profiles-main"))?;let bytes=profile_generation_launcher(&bytes,profile.as_ref())?;let bytes=if matches!(a[0].as_str(),"render-capability-generation-template"|"render-initial-capability-generation-template"|"render-renewal-generation-template"|"render-script-expansion-generation-template"){let n=CapabilityGenerationInput::load(stage)?;if n.current_args.is_empty()!=(a[0]=="render-initial-capability-generation-template"){return Err("Generation template predecessor mismatch".into())}n.launcher(&bytes)?}else{bytes};
++ let bytes=canonical_generation_launcher(c,binary,root,history,epoch,policy,registry,new,old)?;let profile=select_profile_refresh(stage,&c.join("rust-production-profiles-main"))?;let bytes=profile_generation_launcher(&bytes,profile.as_ref())?;let bytes=if matches!(a[0].as_str(),"render-capability-generation-template"|"render-initial-capability-generation-template"|"render-renewal-generation-template"|"render-script-expansion-generation-template"|"render-client-pin-replacement-generation-template"){let n=CapabilityGenerationInput::load(stage)?;if n.current_args.is_empty()!=(a[0]=="render-initial-capability-generation-template"){return Err("Generation template predecessor mismatch".into())}n.launcher(&bytes)?}else{bytes};
+  let p=stage.join("bridge-launch.generation-plan.sh");let mut out=OpenOptions::new().write(true).create_new(true).mode(0o700).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&p).map_err(|_|"Existing launcher candidate retained")?;out.write_all(&bytes).and_then(|_|out.sync_all()).map_err(|_|"Stage launcher write refused")?;File::open(stage).and_then(|f|f.sync_all()).map_err(|_|"Stage launcher sync refused")?;
+  println!("COLDWATCH_GENERATION_TEMPLATE_PREPARED {:x}\nCandidate only; no launcher or worker changed.",Sha256::digest(&bytes));Ok(())
+ }
+@@ -184,7 +184,7 @@
+  use sha2::{Digest,Sha256};
+  let held=plan["retained_delivery_holds"].as_array().ok_or("Exact retained V3 HOLD inventory missing")?;
+  let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(held).map_err(|_|"V3 HOLD inventory encoding refused")?));
+- if !matches!(flag,"same_rights_renewal"|"script_scope_expansion")||plan[flag]!=true||plan["prior_activation_commit_sha256"].as_str()!=Some(prior_commit_sha)||prior_commit_sha.len()!=64||!prior_commit_sha.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||held.len()>4||plan["retained_hold_count"].as_u64()!=Some(held.len()as u64)||plan["retained_hold_witness_sha256"].as_str()!=Some(digest.as_str()){return Err("V3 same-rights renewal does not bind exact prior activation and retained HOLD inventory".into())}Ok(())
++ if !matches!(flag,"same_rights_renewal"|"script_scope_expansion"|"client_pin_replacement")||["same_rights_renewal","script_scope_expansion","client_pin_replacement"].iter().filter(|k|plan[**k]==true).count()!=1||plan[flag]!=true||plan["prior_activation_commit_sha256"].as_str()!=Some(prior_commit_sha)||prior_commit_sha.len()!=64||!prior_commit_sha.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||held.len()>4||plan["retained_hold_count"].as_u64()!=Some(held.len()as u64)||plan["retained_hold_witness_sha256"].as_str()!=Some(digest.as_str()){return Err("V3 same-rights renewal does not bind exact prior activation and retained HOLD inventory".into())}Ok(())
+ }
+ #[cfg(target_os="linux")]
+ fn verify_native_receipt_fields(receipt:&serde_json::Value,plan:&serde_json::Value)->Result<(),String>{
+@@ -281,7 +281,7 @@
+  use eclipse_bridge_rust_experiment::{production_controller::{self,GenerationReviewSelection},production_review::{RootPolicy,ApprovalQueue},installed_recipes::RegisteredRegistry,production_drain::DrainGuard,production_interlock::{self,Interlock},approved_runner::unix_now,https_ingress::Ingress,tunnel_discovery_state};
+  use std::{path::Path,fs::{self,File,OpenOptions,Metadata},io::{self,Read,Write,IsTerminal},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}}};
+  use sha2::{Digest,Sha256};use serde_json::{json,Value};
+- let renewal_mode=a[0].ends_with("-renewal-generation");let script_expansion_mode=a[0].ends_with("-script-expansion-generation");let successor_mode=renewal_mode||script_expansion_mode;let successor_flag=if script_expansion_mode{"script_scope_expansion"}else{"same_rights_renewal"};let cap_mode=a[0].ends_with("-capability-generation")||successor_mode;let first_cap=a[0].contains("-initial-capability-generation");let chain_cap=cap_mode&&!first_cap;let is_preview=a[0].starts_with("preview-");let is_approve=a[0].starts_with("approve-");let is_commit=a[0].starts_with("commit-");
++ let renewal_mode=a[0].ends_with("-renewal-generation");let script_expansion_mode=a[0].ends_with("-script-expansion-generation");let rotation_mode=a[0].ends_with("-client-pin-replacement-generation");let successor_mode=renewal_mode||script_expansion_mode||rotation_mode;let successor_flag=if rotation_mode{"client_pin_replacement"}else if script_expansion_mode{"script_scope_expansion"}else{"same_rights_renewal"};let cap_mode=a[0].ends_with("-capability-generation")||successor_mode;let first_cap=a[0].contains("-initial-capability-generation");let chain_cap=cap_mode&&!first_cap;let is_preview=a[0].starts_with("preview-");let is_approve=a[0].starts_with("approve-");let is_commit=a[0].starts_with("commit-");
+  fn hash(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
+  fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+ 
+@@ -352,7 +352,10 @@
+   let old_cap=eclipse_bridge_rust_experiment::owner_capabilities::CapabilityPolicy::load(Path::new(&old_input.capability_policy_path),&old_input.capability_policy_sha256,routes,old_policy).map_err(|_|"Prior capability policy refused")?;
+   let (new_issuer,new_cap)=native_context.as_ref().ok_or("Candidate native scope missing")?;
+   let expiry=new_cap.expires_at();
+-  if script_expansion_mode{
++  if rotation_mode{
++   if prior.digest()!=candidate.digest()||old_cap.digest()!=new_cap.digest()||old_issuer.policy_digest()!=new_issuer.policy_digest()||old_input.native_policy_path!=n.native_policy_path||old_input.native_issuer_key_path!=n.native_issuer_key_path||expiry!=old_cap.expires_at(){return Err("Client replacement cannot change existing registry, native key/policy, capabilities or expiry".into())}
++   prior_ingress.verify_client_replacement_native_scope(&old_cap,&old_issuer).map_err(|_|"Exact unchanged native scope refused")?;
++  }else if script_expansion_mode{
+    if prior.digest()!=candidate.digest()||old_issuer.policy_digest()!=new_issuer.policy_digest()||old_input.native_policy_path!=n.native_policy_path||old_input.native_issuer_key_path!=n.native_issuer_key_path||expiry!=old_cap.expires_at(){return Err("Script expansion cannot change registry, native policy/key or expiry".into())}
+    old_cap.verify_script_scope_expansion(new_cap,routes,old_policy,active_profile_parent).map_err(|_|"Exact owner-reviewed script expansion refused")?;
+   }else{
+@@ -376,7 +379,7 @@
+  production_controller::preview_coldwatch_scope_generation(paths,routes,scope,history,old_policy,&candidate_policy,&prior,&candidate).map_err(|e|format!("Exact additive scope refused: {e:?}"))?;}
+  match fs::symlink_metadata(queue){Err(e) if e.kind()==io::ErrorKind::NotFound=>{ApprovalQueue::create_generation_candidate(queue,routes,&candidate_policy).map_err(|e|format!("Empty candidate approval queue refused: {e:?}"))?;},Ok(_)=>(),Err(_)=>return Err("Candidate queue path unavailable".into())}
+  let(manifest,manifest_sha,archive_chain_sha)=if let (Some(n),Some(selected),Some((issuer,capabilities)))=(&native_input,&old_selection,&native_context){
+-  let(m,d,chain,chain_sha)=if let Some((old_issuer,old_cap,expiry))=&renewal_context{if script_expansion_mode{production_controller::prepare_script_scope_expansion_successor(paths,routes,scope,history,selected,&n.current_args,old_policy,&prior,&candidate,old_cap,capabilities,issuer,active_profile_parent,&prior_ingress,new_ingress,queue,&stage.join("generation-manifest.json"),&guard)}else{production_controller::prepare_same_rights_renewal_successor(paths,routes,scope,history,selected,&n.current_args,old_policy,&prior,&candidate,old_cap,capabilities,old_issuer,issuer,*expiry,&prior_ingress,new_ingress,queue,&stage.join("generation-manifest.json"),&guard)}}else{production_controller::prepare_capability_chain_successor(paths,routes,scope,history,selected,&n.current_args,old_policy,&prior,&candidate,capabilities,issuer,&prior_ingress,new_ingress,queue,&stage.join("generation-manifest.json"),&guard)}.map_err(|e|format!("Successor manifest refused: {e:?}"))?;
++  let(m,d,chain,chain_sha)=if rotation_mode{production_controller::prepare_capability_chain_successor(paths,routes,scope,history,selected,&n.current_args,old_policy,&prior,&candidate,capabilities,issuer,&prior_ingress,new_ingress,queue,&stage.join("generation-manifest.json"),&guard)}else if let Some((old_issuer,old_cap,expiry))=&renewal_context{if script_expansion_mode{production_controller::prepare_script_scope_expansion_successor(paths,routes,scope,history,selected,&n.current_args,old_policy,&prior,&candidate,old_cap,capabilities,issuer,active_profile_parent,&prior_ingress,new_ingress,queue,&stage.join("generation-manifest.json"),&guard)}else{production_controller::prepare_same_rights_renewal_successor(paths,routes,scope,history,selected,&n.current_args,old_policy,&prior,&candidate,old_cap,capabilities,old_issuer,issuer,*expiry,&prior_ingress,new_ingress,queue,&stage.join("generation-manifest.json"),&guard)}}else{production_controller::prepare_capability_chain_successor(paths,routes,scope,history,selected,&n.current_args,old_policy,&prior,&candidate,capabilities,issuer,&prior_ingress,new_ingress,queue,&stage.join("generation-manifest.json"),&guard)}.map_err(|e|format!("Successor manifest refused: {e:?}"))?;
+   let raw=serde_json::to_vec(&chain).map_err(|_|"Archive chain encoding refused")?;if hash(&raw)!=chain_sha{return Err("Archive chain digest mismatch".into())}let path=stage.join("archive-chain.json");
+   if is_preview{create(&path,&raw,0o600)?;}else if tunnel_discovery_state::read_private(&path,128*1024).map_err(|_|"Retained archive chain unavailable")?!=raw{return Err("Historical generation evidence changed".into())}
+   (m,d,Some(chain_sha))
+@@ -390,7 +393,19 @@
+  let old_review_path=stage.join("generation-review.unapproved.json");
+  let prior_review_raw=if is_preview{Vec::new()}else{tunnel_discovery_state::read_private(&old_review_path,256*1024).map_err(|_|"Generation review unavailable")?};
+  let prior_review:Value=if is_preview{Value::Null}else{serde_json::from_slice(&prior_review_raw).map_err(|_|"Generation review JSON refused")?};
+- let transport=if let Some((old_issuer,old_cap,expiry))=&renewal_context{
++ let rotation_evidence=if rotation_mode{
++  let native=native_input.as_ref().ok_or("Client replacement predecessor missing")?;
++  let prior_stage=Path::new(&native.current_args[13]).parent().ok_or("Prior activation stage missing")?;
++  let commit=tunnel_discovery_state::read_private(&prior_stage.join("activation-commit.json"),32*1024).map_err(|_|"Prior signed activation unavailable")?;
++  let approval:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(&prior_stage.join("activation-review.approved.json"),32*1024).map_err(|_|"Prior signed approval unavailable")?).map_err(|_|"Prior approval malformed")?;
++  let candidate:Value=serde_json::from_slice(&tunnel_discovery_state::read_private(&stage.join("client-replacement-candidate.json"),64*1024).map_err(|_|"Exact replacement candidate unavailable")?).map_err(|_|"Replacement candidate malformed")?;
++  Some((commit,approval,candidate))
++ }else{None};
++ let transport=if let Some((commit,approval,replacement))=&rotation_evidence{
++  if is_preview{prior_ingress.preview_client_pin_replacement(&candidate,commit,approval,replacement).map_err(|e|format!("Client replacement preview refused: {e:?}"))?}
++  else{let v=prior_review["transport"].clone();if v["replacement_candidate"]!=*replacement||v["prior_activation_commit_sha256"]!=hash(commit){return Err("Replacement candidate changed".into())}
++   if !is_commit&&prior_ingress.preview_client_pin_replacement(&candidate,commit,approval,replacement).map_err(|e|format!("Client replacement recheck refused: {e:?}"))?!=v{return Err("Exact replacement preview changed".into())}v}
++ }else if let Some((old_issuer,old_cap,expiry))=&renewal_context{
+   let (issuer,capabilities)=native_context.as_ref().ok_or("Candidate renewal scope unavailable")?;
+   if script_expansion_mode{if is_preview{prior_ingress.preview_script_scope_expansion(&candidate,old_cap,capabilities,issuer,active_profile_parent).map_err(|e|format!("Script scope preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_script_scope_expansion(&candidate,old_cap,capabilities,issuer,active_profile_parent,&v).map_err(|e|format!("Exact script scope preview changed: {e:?}"))?;}v}}else{if is_preview{prior_ingress.preview_same_rights_renewal(&prior,&candidate,old_cap,capabilities,old_issuer,issuer,*expiry).map_err(|e|format!("Same-rights renewal preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_same_rights_renewal(&prior,&candidate,old_cap,capabilities,old_issuer,issuer,&v).map_err(|e|format!("Exact renewal preview changed: {e:?}"))?;}v}}
+  }else if let Some((issuer,capabilities))=native_context.as_ref().filter(|_|first_cap){if is_preview{prior_ingress.preview_initial_capability_generation(&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration,capabilities,issuer).map_err(|e|format!("Initial capability scope preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_initial_capability_generation(&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,capabilities,issuer,&v).map_err(|e|format!("Recorded initial capability preview changed: {e:?}"))?;}v}}else if let Some((issuer,capabilities))=&native_context{if is_preview{prior_ingress.preview_capability_scope(&prior,capabilities,issuer).map_err(|e|format!("Native capability preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_capability_scope_preview(&prior,capabilities,issuer,&v).map_err(|e|format!("Recorded native scope preview changed: {e:?}"))?;}v}}else if is_preview{prior_ingress.preview_registered_generation(&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,duration).map_err(|e|format!("Signed scope generation preview refused: {e:?}"))?}else{let v=prior_review["transport"].clone();if !is_commit{prior_ingress.validate_registered_generation_preview(&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,&v).map_err(|e|format!("Recorded scope preview changed: {e:?}"))?;}v};
+@@ -424,7 +439,7 @@
+   let n=native_input.as_ref().ok_or("Successor predecessor unavailable")?;let prior_stage=Path::new(&n.current_args[13]).parent().ok_or("Prior activation stage missing")?;
+   let prior_commit=tunnel_discovery_state::read_private(&prior_stage.join("activation-commit.json"),32*1024).map_err(|_|"Prior signed activation commit unavailable")?;
+   if transport[successor_flag]!=true{return Err("Exact successor transport preview missing".into())}verify_successor_hold_witness(&v3_plan,&hash(&prior_commit),successor_flag)?;
+- }else if v3_plan["same_rights_renewal"]==true||v3_plan["script_scope_expansion"]==true{return Err("Successor V3 witness belongs only to explicit successor mode".into())}
++ }else if v3_plan["same_rights_renewal"]==true||v3_plan["script_scope_expansion"]==true||v3_plan["client_pin_replacement"]==true{return Err("Successor V3 witness belongs only to explicit successor mode".into())}
+ 
+  let commit_path=stage.join("activation-commit.json");
+  if Path::new(field("activation_commit_path")?)!=commit_path||!matches!(fs::symlink_metadata(&commit_path),Err(e) if e.kind()==io::ErrorKind::NotFound){return Err("V3 activation commit path invalid or already active".into())}
+@@ -572,7 +587,7 @@
+   let body=json!({"schema_version":1,"review_sha256":review_sha,"generation_manifest_sha256":manifest_sha,"prior_scope_digest":old_scope,"new_scope_digest":new_scope,"server_public_key":server,"v3_plan_sha256":v3_plan_sha,"launcher_sha256":hash(&final_plan),"candidate_binary_sha256":candidate_binary_sha,"candidate_source_sha":a[20],"approved_at":approved_at,"expires_at":expires_at});
+   let approval=prior_ingress.sign_generation_owner_review(&body).map_err(|e|format!("Signed owner review refused: {e:?}"))?;
+   let approval_raw=serde_json::to_vec(&approval).map_err(|_|"Signed approval encoding refused")?;create(&approval_path,&approval_raw,0o600)?;
+-  let setup=if let Some((old_issuer,old_cap,_))=&renewal_context{let(issuer,capabilities)=native_context.as_ref().ok_or("Candidate renewal scope unavailable")?;let chain_sha=archive_chain_sha.as_ref().ok_or("Renewal archive chain missing")?;if script_expansion_mode{prior_ingress.materialize_script_scope_expansion(new_ingress,&candidate,old_cap,capabilities,issuer,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}else{prior_ingress.materialize_same_rights_renewal(new_ingress,&prior,&candidate,old_cap,capabilities,old_issuer,issuer,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}}else if let Some((issuer,capabilities))=native_context.as_ref().filter(|_|first_cap){prior_ingress.materialize_initial_capability_generation(new_ingress,&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,capabilities,issuer,&transport,&activation_review,&approval)}else if let (Some((issuer,capabilities)),Some(chain_sha))=(&native_context,&archive_chain_sha){prior_ingress.materialize_capability_scope_generation(new_ingress,&candidate,capabilities,issuer,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}else{prior_ingress.materialize_registered_generation(new_ingress,&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,&transport)}.map_err(|e|format!("Generation ingress materialization refused: {e:?}"))?;
++  let setup=if let Some((commit,prior_approval,_))=&rotation_evidence{let chain_sha=archive_chain_sha.as_ref().ok_or("Client replacement archive chain missing")?;prior_ingress.materialize_client_pin_replacement(new_ingress,&candidate,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,commit,prior_approval,&transport,&activation_review,&approval)}else if let Some((old_issuer,old_cap,_))=&renewal_context{let(issuer,capabilities)=native_context.as_ref().ok_or("Candidate renewal scope unavailable")?;let chain_sha=archive_chain_sha.as_ref().ok_or("Renewal archive chain missing")?;if script_expansion_mode{prior_ingress.materialize_script_scope_expansion(new_ingress,&candidate,old_cap,capabilities,issuer,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}else{prior_ingress.materialize_same_rights_renewal(new_ingress,&prior,&candidate,old_cap,capabilities,old_issuer,issuer,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}}else if let Some((issuer,capabilities))=native_context.as_ref().filter(|_|first_cap){prior_ingress.materialize_initial_capability_generation(new_ingress,&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,capabilities,issuer,&transport,&activation_review,&approval)}else if let (Some((issuer,capabilities)),Some(chain_sha))=(&native_context,&archive_chain_sha){prior_ingress.materialize_capability_scope_generation(new_ingress,&candidate,capabilities,issuer,Path::new(&a[2]),candidate_policy_path,&manifest_sha,chain_sha,&transport,&activation_review,&approval)}else{prior_ingress.materialize_registered_generation(new_ingress,&candidate_policy,&prior,&candidate,active_profile_parent,Path::new(&a[2]),candidate_policy_path,&manifest_sha,&transport)}.map_err(|e|format!("Generation ingress materialization refused: {e:?}"))?;
+   eclipse_bridge_rust_experiment::https_ingress::verify_generation_rebind(&prior_ingress.registered_only_public_setup().map_err(|_|"Prior setup refused")?,&setup,&manifest_sha).map_err(|e|format!("Signed generation descriptor refused: {e:?}"))?;
+   if renewal_mode{eclipse_bridge_rust_experiment::managed_transport::materialize_same_rights_renewal_autostart(Path::new(&a[13]),new_ingress,routes,old_policy,&manifest_sha,&candidate,&transport,&activation_review,&approval)?;}else{eclipse_bridge_rust_experiment::managed_transport::materialize_generation_autostart(Path::new(&a[13]),new_ingress,routes,old_policy,&candidate_policy,&manifest_sha,&candidate)?;}
+   let setup_raw=serde_json::to_vec(&setup).map_err(|_|"Generation setup encoding refused")?;create(&stage.join("generation-public-setup.json"),&setup_raw,0o600)?;
+--- /dev/null
++++ b/rust-experiment/src/bin/stage_owner_client_pin_replacement.rs
+@@ -0,0 +1,141 @@
++//! Stage exact same-rights owner renewal; never activate or sign authority.
++#![cfg(target_os="linux")]
++use eclipse_bridge_rust_experiment::{production_controller::{self,WorkerPaths},production_review::{LocalReviewRoutes,RootPolicy},global_admission::{HistoryBinding,Scope},protocol::Protocol,installed_recipes::RegisteredRegistry,owner_capabilities::CapabilityPolicy,production_native_fs::NativeFsIssuer,https_ingress::Ingress,tunnel_discovery_state,approved_runner::unix_now};
++use serde_json::{Value,json};use sha2::{Digest,Sha256};
++use std::{fs::{self,File,OpenOptions,Metadata},io::{self,Read,Write,IsTerminal},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}},path::{Path,PathBuf}};
++type R<T>=Result<T,String>;
++fn hash(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
++fn hex(v:&str,n:usize)->bool{v.len()==n&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
++fn safe_path(p:&Path)->bool{p.is_absolute()&&p.to_str().is_some_and(|s|s.bytes().all(|b|b.is_ascii_alphanumeric()||b"/_.-".contains(&b)))&&p.components().all(|c|matches!(c,std::path::Component::RootDir|std::path::Component::Normal(_)))}
++fn same(a:&Metadata,b:&Metadata)->bool{(a.uid(),a.mode(),a.dev(),a.ino(),a.nlink(),a.len(),a.mtime(),a.mtime_nsec(),a.ctime(),a.ctime_nsec())==(b.uid(),b.mode(),b.dev(),b.ino(),b.nlink(),b.len(),b.mtime(),b.mtime_nsec(),b.ctime(),b.ctime_nsec())}
++fn pinned(path:&Path,cap:u64,keep:bool)->R<(String,Vec<u8>)>{
++ if !safe_path(path)||path.canonicalize().map_err(|_|"Artifact canonical path refused")?!=path{return Err("Artifact path refused".into())}
++ let m=fs::symlink_metadata(path).map_err(|_|"Artifact metadata unavailable")?;
++ if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=0o700||m.nlink()!=1||m.len()==0||m.len()>cap{return Err("Artifact owner700 identity refused".into())}
++ let mut f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK).open(path).map_err(|_|"Artifact open refused")?;
++ if !same(&m,&f.metadata().map_err(|_|"Artifact descriptor unavailable")?){return Err("Artifact descriptor differs".into())}
++ let mut h=Sha256::new();let mut raw=Vec::new();let mut buf=[0u8;32768];let mut total=0u64;
++ loop{let n=f.read(&mut buf).map_err(|_|"Artifact read refused")?;if n==0{break}total+=n as u64;if total>m.len(){return Err("Artifact changed length".into())}h.update(&buf[..n]);if keep{raw.extend_from_slice(&buf[..n]);}}
++ if total!=m.len()||!same(&m,&f.metadata().map_err(|_|"Artifact descriptor unavailable")?)||!same(&m,&fs::symlink_metadata(path).map_err(|_|"Artifact path changed")?)||path.canonicalize().map_err(|_|"Artifact path changed")?!=path{return Err("Artifact changed during verification".into())}
++ Ok((format!("{:x}",h.finalize()),raw))
++}
++fn private(path:&Path,cap:u64)->R<Vec<u8>>{tunnel_discovery_state::read_private(path,cap.try_into().map_err(|_|"Private bound refused")?).map_err(|_|format!("Private evidence unavailable: {}",path.file_name().and_then(|v|v.to_str()).unwrap_or("record")))}
++fn canonical(path:&Path,cap:u64)->R<(Value,String,usize)>{
++ let raw=private(path,cap)?;let name=path.file_name().and_then(|s|s.to_str()).unwrap_or("record");
++ let v:Value=serde_json::from_slice(&raw).map_err(|_|format!("Evidence JSON invalid: {name}"))?;
++ if serde_json::to_vec(&v).map_err(|_|"Evidence encoding refused")?!=raw{return Err(format!("Evidence not canonical: {name}"))}Ok((v,hash(&raw),raw.len()))
++}
++/// The generation manifest is serialized from its deny-unknown-fields Rust
++/// type, not from a sorted JSON Value map. Enforce that original typed byte
++/// encoding and retain the raw digest for the signed launcher/activation check.
++fn typed_manifest(raw:&[u8])->R<production_controller::ScopeGenerationManifest>{
++ let manifest:production_controller::ScopeGenerationManifest=serde_json::from_slice(raw).map_err(|_|"Generation manifest JSON invalid")?;
++ if serde_json::to_vec(&manifest).map_err(|_|"Generation manifest encoding refused")?!=raw{return Err("Generation manifest not canonical".into())}
++ Ok(manifest)
++}
++fn field<'a>(v:&'a Value,k:&str)->R<&'a str>{v[k].as_str().ok_or_else(||format!("Missing exact evidence field {k}"))}
++fn path_field(v:&Value,k:&str)->R<PathBuf>{let p=PathBuf::from(field(v,k)?);if !safe_path(&p){return Err(format!("Evidence path refused: {k}"))}Ok(p)}
++fn create(path:&Path,raw:&[u8],mode:u32)->R<()>{
++ let mut f=OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|_|"Existing artifact retained; no overwrite")?;f.write_all(raw).and_then(|_|f.sync_all()).map_err(|_|"Artifact write refused".into())
++}
++fn sync_dir(p:&Path)->R<()>{File::open(p).and_then(|f|f.sync_all()).map_err(|_|"Directory sync refused".into())}
++fn absent(p:&Path)->bool{matches!(fs::symlink_metadata(p),Err(e)if e.kind()==io::ErrorKind::NotFound)}
++fn launcher_binary(raw:&[u8])->R<PathBuf>{
++ let text=std::str::from_utf8(raw).map_err(|_|"Launcher invalid")?;let names=text.lines().filter_map(|l|l.strip_prefix("B=")).collect::<Vec<_>>();
++ if names.len()!=1{return Err("Exact launcher B assignment required".into())}let p=PathBuf::from(names[0]);if !safe_path(&p)||p.file_name().and_then(|f|f.to_str())!=Some("production_bridge_visual"){return Err("Launcher binary path invalid".into())}Ok(p)
++}
++fn assignment(raw:&str,key:&str)->R<String>{
++ let prefix=format!("{key}=");let vals=raw.lines().filter_map(|l|l.strip_prefix(&prefix)).collect::<Vec<_>>();if vals.len()!=1||!safe_path(Path::new(vals[0])){return Err("Exact launcher path assignment required".into())}Ok(vals[0].into())
++}
++/// Literal expansion of only the canonical signed launcher template; never shell evaluation.
++fn review_args(raw:&[u8],history_sha:&str,fence_sha:&str)->R<Vec<String>>{
++ let text=std::str::from_utf8(raw).map_err(|_|"Launcher invalid")?;
++ let c=assignment(text,"C")?;let w=assignment(text,"W")?;let h=assignment(text,"H")?;
++ let run=text.lines().filter_map(|l|l.strip_prefix(" exec \"$B\" resume-generation ")).collect::<Vec<_>>();
++ let status=text.lines().filter_map(|l|l.strip_prefix(" exec \"$B\" status-watch-generation ")).collect::<Vec<_>>();
++ if run.len()!=1||status.len()!=1{return Err("Exact signed launcher resume/status lines missing".into())}
++ let parse=|s:&str|->R<Vec<String>>{let mut out=vec!["review-generation".into()];for token in s.split_ascii_whitespace(){let literal=if token.starts_with('"')&&token.ends_with('"')&&token.len()>2{&token[1..token.len()-1]}else{token};let v=match literal{"$W"=>w.clone(),"$H"=>h.clone(),"$HASH"=>history_sha.into(),"$M"=>fence_sha.into(),v if v.starts_with("$C/")=>format!("{c}/{}", &v[3..]),v=>v.into()};if v.contains('$')||v.contains('"')||v.bytes().any(|b|!b.is_ascii_alphanumeric()&&!b"/_.-".contains(&b)){return Err("Unexpected signed launcher argument".into())}out.push(v)}Ok(out)};
++ let res=parse(run[0])?;let stat=parse(status[0])?;
++ if stat.len()!=19||res.len()<19||res[..19]!=stat[..]{return Err("Signed launcher resume/status scope differs".into())}
++ if res.len()>19&&(res.len()!=26||res[19]!="--native-fs"||res[23]!="--capability-policy"){return Err("Unexpected native capability flags".into())}
++ Ok(stat)
++}
++fn run()->R<()>{
++ let a=std::env::args().skip(1).collect::<Vec<_>>();
++ if a.len()!=3{return Err("Usage: stage_owner_client_pin_replacement CURRENT_STAGE NEW_EMPTY_PRIVATE_STAGE REPLACEMENT_CANDIDATE_JSON".into())}
++ let current=Path::new(&a[0]);let stage=Path::new(&a[1]);
++ if current==stage||!safe_path(current)||!safe_path(stage)||current.canonicalize().map_err(|_|"Current stage unavailable")?!=current||stage.canonicalize().map_err(|_|"Candidate stage unavailable")?!=stage{return Err("Exact separate owner-private stages required".into())}
++ for p in [current,stage]{let m=fs::symlink_metadata(p).map_err(|_|"Stage unavailable")?;if !m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=0o700{return Err("Private stage required".into())}}
++ if fs::read_dir(stage).map_err(|_|"Candidate stage unavailable")?.next().is_some(){return Err("Candidate stage must be empty; no overwrite".into())}
++ let(review,rsha,_)=canonical(&current.join("activation-review.unapproved.json"),64*1024)?;let(approval,_,_)=canonical(&current.join("activation-review.approved.json"),8192)?;
++ if approval["body"]["review_sha256"]!=rsha{return Err("Current review differs from signed approval".into())}
++ let active=path_field(&review["generation_review"],"active_launcher")?;let(_,raw)=pinned(&active,32768,true)?;let text=std::str::from_utf8(&raw).map_err(|_|"Launcher invalid")?;
++ let c=assignment(text,"C")?;let h=PathBuf::from(assignment(text,"H")?);
++ let mf=current.join("generation-manifest.json");let manifest_raw=private(&mf,128*1024)?;let manifest=typed_manifest(&manifest_raw)?;let msha=hash(&manifest_raw);
++ let hsha=manifest.preview.history_digest.as_str();let fsha=hash(&private(&Path::new(&c).join("fence-manifest.json"),128*1024)?);
++ let mut args=review_args(&raw,hsha,&fsha)?;args[0]="resume-generation".into();
++ if Path::new(&args[13])!=mf||args[14]!=msha||active!=Path::new(&c).join("bridge-launch.sh"){return Err("Active launcher points to different signed generation".into())}
++ let paths=WorkerPaths::under(Path::new(&args[1])).map_err(|e|format!("Worker paths refused: {e:?}"))?;
++ let routes=LocalReviewRoutes::load_private(Path::new(&args[2])).map_err(|e|format!("Routes refused: {e:?}"))?;
++ let roots=RootPolicy::load_private(Path::new(&args[3])).map_err(|e|format!("Root policy refused: {e:?}"))?;
++ let history=HistoryBinding::new(&h,hsha).map_err(|e|format!("History refused: {e:?}"))?;
++ let scope=Scope::new(&args[6],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|e|format!("Scope refused: {e:?}"))?;
++ let selected=production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&roots,&args).map_err(|e|format!("Current signed generation refused: {e:?}"))?;
++ let input=&review["generation_review"]["native_generation_input"];
++ let old_native=field(input,"native_policy_sha256")?;let old_policy=path_field(input,"native_policy_path")?;let issuer_key=path_field(input,"native_issuer_key_path")?;
++ let old_cap_path=path_field(input,"capability_policy_path")?;let old_cap_sha=field(input,"capability_policy_sha256")?;
++ if !selected.capability_generation_authorized(old_cap_sha){return Err("Prior capability exact signed binding refused".into())}
++ let old_cap=CapabilityPolicy::load(&old_cap_path,old_cap_sha,&routes,&roots).map_err(|_|"Prior capability scope unavailable")?;
++ let old_issuer=NativeFsIssuer::load(&old_policy,old_native,&issuer_key).map_err(|_|"Prior native issuer unavailable")?;
++ let expiry=old_cap.expires_at();
++ let candidate_raw=private(Path::new(&a[2]),64*1024)?;let replacement:serde_json::Value=serde_json::from_slice(&candidate_raw).map_err(|_|"Exact replacement candidate JSON refused")?;
++ let commit_raw=private(&current.join("activation-commit.json"),32*1024)?;
++ let old=RegisteredRegistry::load(Path::new(&args[17]),&routes,&roots).map_err(|_|"Prior registered scope unavailable")?;
++ let issued=unix_now().map_err(|_|"Clock unavailable")?;if expiry<=issued||expiry-issued>7*86400{return Err("Owner renewal horizon must not exceed seven days".into())}
++ let root_copy=stage.join("roots.candidate.json");let registry=stage.join("registered-recipes.unapproved-candidate.json");let cap_path=stage.join("owner-capabilities.unapproved-candidate.json");
++ create(&root_copy,&private(Path::new(&args[3]),128*1024)?,0o600)?;
++ create(&registry,&private(Path::new(&args[17]),128*1024)?,0o600)?;let reg_sha=old.digest().to_owned();
++ let cap_sha=old_cap.digest().to_owned();create(&cap_path,&private(&old_cap_path,128*1024)?,0o600)?;
++ let candidate=RegisteredRegistry::load(&registry,&routes,&roots).map_err(|_|"Staged registry unavailable")?;
++ let new_cap=CapabilityPolicy::load(&cap_path,&cap_sha,&routes,&roots).map_err(|_|"Staged capability scope unavailable")?;
++ let ingress=Ingress::open(Path::new(&args[12]),&routes,&roots).map_err(|_|"Current ingress unavailable")?;
++ if candidate.digest()!=reg_sha||new_cap.digest()!=old_cap.digest(){return Err("Exact unchanged registry or capability copy differs".into())}
++ ingress.verify_client_replacement_native_scope(&old_cap,&old_issuer).map_err(|_|"Unchanged native authority refused")?;
++ let preview=ingress.preview_client_pin_replacement(&candidate,&commit_raw,&approval,&replacement).map_err(|e|format!("Exact replacement candidate refused: {e:?}"))?;
++ create(&stage.join("client-replacement-candidate.json"),&candidate_raw,0o600)?;
++ // Struct declaration order intentionally matches the existing canonical
++ // native-generation-input parser (not arbitrary Value key sorting).
++ #[derive(serde::Serialize)]struct Input<'a>{schema_version:u32,current_args:Vec<String>,native_policy_path:&'a Path,native_policy_sha256:&'a str,native_issuer_key_path:&'a Path,capability_policy_path:&'a Path,capability_policy_sha256:&'a str}
++ let input=serde_json::to_vec(&Input{schema_version:1,current_args:args,native_policy_path:&old_policy,native_policy_sha256:old_native,native_issuer_key_path:&issuer_key,capability_policy_path:&cap_path,capability_policy_sha256:&cap_sha}).map_err(|_|"Renewal input encode refused")?;
++ create(&stage.join("native-generation-input.json"),&input,0o600)?;
++ let summary=json!({"schema_version":1,"candidate_only":true,"client_pin_replacement":true,"prior_stage":current,"issued_at":issued,"expires_at":expiry,"prior_registry_digest":old.digest(),"candidate_registry_digest":reg_sha,"prior_capability_policy_digest":old_cap.digest(),"candidate_capability_policy_digest":cap_sha,"prior_native_policy_digest":old_native,"candidate_native_policy_digest":old_native,"replacement_candidate_sha256":hash(&candidate_raw),"scope_preview_digest":hash(&serde_json::to_vec(&preview).map_err(|_|"Scope preview encoding refused")?),"old_grants_reused":false,"profile_refresh":null});
++ create(&stage.join("candidate-review.json"),&serde_json::to_vec(&summary).map_err(|_|"Renewal review encode refused")?,0o600)?;sync_dir(stage)?;
++ println!("CLIENT_PIN_REPLACEMENT_STAGED\nUnchanged registry/capability digests: {reg_sha} {cap_sha}\nExpiry: {expiry}\nNo owner approval, no execution, no live changes.");Ok(())
++}
++fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
++
++#[cfg(test)]
++mod renewal_manifest_tests{
++ use super::*;
++ use production_controller::{ScopeGenerationManifest,ScopeGenerationPreview};
++ fn example()->ScopeGenerationManifest{
++  let digest="a".repeat(64);
++  ScopeGenerationManifest{schema_version:1,preview:ScopeGenerationPreview{
++   schema_version:1,prior_policy_digest:digest.clone(),candidate_policy_digest:digest.clone(),
++   prior_registry_digest:digest.clone(),candidate_registry_digest:digest.clone(),new_root_digest:digest.clone(),
++   prior_queue_identity_digest:digest.clone(),prior_queue_inventory_digest:digest.clone(),
++   expired_approvals:0,reserved_approvals:0,verified_terminal:1,verified_abandoned:0,
++   route_digest:digest.clone(),epoch:"test".into(),history_digest:digest.clone(),owner_review_and_drain_required:true
++  },preview_digest:digest.clone(),prior_review_root:"/tmp/prior".into(),active_review_root:"/tmp/active".into(),
++  active_queue_identity_digest:digest.clone(),prior_inbox_inventory_digest:digest,retired_id_count:1}
++ }
++ #[test]fn manifest_original_typed_bytes_only(){
++  let original=example();let bytes=serde_json::to_vec(&original).unwrap();
++  assert_eq!(typed_manifest(&bytes).unwrap(),original);
++  let sorted=serde_json::to_vec(&serde_json::from_slice::<Value>(&bytes).unwrap()).unwrap();
++  assert_ne!(bytes,sorted);assert!(typed_manifest(&sorted).is_err());
++  let mut extra=bytes.clone();extra.push(b'\n');assert!(typed_manifest(&extra).is_err());
++  let mut changed=serde_json::from_slice::<Value>(&bytes).unwrap();changed["extra"]=json!(1);
++  assert!(typed_manifest(&serde_json::to_vec(&changed).unwrap()).is_err());
++ }
++}
