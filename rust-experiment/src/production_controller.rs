@@ -866,6 +866,14 @@ fn verify_generation_activation_startup(args:&[String],prior:&crate::https_ingre
  let launch_path=Path::new(&args[2]).parent().ok_or(Error::Scope)?.join("bridge-launch.sh");
  let(launcher_sha,launcher)=pinned_release_file(&launch_path,64*1024,true)?;
  let binary=launcher_binary(&launcher)?;let(binary_sha,_)=pinned_release_file(&binary,128*1024*1024,false)?;
+ // A distinct direct artifact successor changes only the exact launcher B
+ // assignment. Ordinary generation scope/history/registry validation below
+ // remains mandatory and no prior signed repair record is overwritten.
+ match fs::symlink_metadata(stage.join("direct-core-install.json")){
+  Ok(_)=>return crate::core_artifact_install::verify_committed_marker(args).map_err(|e|{eprintln!("Direct core artifact successor: {e}");Error::Scope}),
+  Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),
+  Err(_)=>return Err(Error::Scope)
+ }
  let repair_path=stage.join("generation-artifact-recovery.json");let second_path=stage.join("generation-artifact-recovery-2.json");
  match fs::symlink_metadata(&repair_path){
   Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if !matches!(fs::symlink_metadata(&second_path),Err(e)if e.kind()==std::io::ErrorKind::NotFound)||!activation_fields_match(body,&manifest_sha,&prior_setup,&new_setup,&ingress_setup_sha,&launcher_sha,&binary_sha){return Err(Error::Scope)}},
