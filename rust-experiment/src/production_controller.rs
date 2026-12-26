@@ -228,7 +228,15 @@ pub fn https_status(paths:&WorkerPaths,routes:&LocalReviewRoutes,scope:&Scope,hi
  if validated.is_parity(){
   if let Some(p)=proof.as_ref(){
    match ingress.proposal_presence(r){
-    Ok(crate::https_ingress::ProposalPresence::Absent)=>(),
+    // Legacy requests without a signed HTTPS proposal can only be read by
+    // the existing provider pin. Future multi-client enrollment must preserve
+    // an explicit immutable legacy pin; do not enable multiple pins on the
+    // basis of this legacy selector alone.
+    Ok(crate::https_ingress::ProposalPresence::Absent)=>{
+     let provider=match r.protocol{crate::protocol::Protocol::Chatgpt=>"chatgpt",crate::protocol::Protocol::Gemini=>"gemini"};
+     let legacy=ingress.parity_client_pin(provider).map_err(|_|Error::Scope)?;
+     if validated.client_pin()!=legacy{return Err(Error::Scope)}
+    },
     Ok(_)=>match ingress.verify_client_approval_link(validated,p){
      Ok(())=>(),Err(crate::https_ingress::Error::Busy)=>return Ok(busy()),Err(_)=>return Err(Error::Scope)
     },
