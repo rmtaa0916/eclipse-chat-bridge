@@ -75,10 +75,13 @@ fn verify_release(r:&SignedRelease,p:&SignedPolicy,policy_sha:&str,previous:&str
     b.issued_at<t.issued_at||b.expires_at<=b.issued_at||b.expires_at-b.issued_at>TTL||b.expires_at>t.expires_at||approved<b.issued_at||committed<approved||committed>=b.expires_at{return Err("Standing release exact signer artifact/CI/chain/time binding refused".into())}
  verify(&t.release_client_public_key,RELEASE_DOMAIN,b,&r.signature)
 }
-pub(super) fn authorize(stage:&Path,a:&Authority,activation:&str,manifest:&str,heads:&[String],previous:&str,seq:u64,art:&ArtifactIdentity,base:&[u8],request_raw:&[u8],archive_sha:&str,now:u64)->R<Authorized>{
+pub(super) fn authorize(stage:&Path,a:&Authority,activation:&str,manifest:&str,heads:&[String],previous:&str,seq:u64,art:&ArtifactIdentity,base:&[u8],request_raw:&[u8],archive_sha:&str,now:u64)->R<Authorized>{authorize_inner(stage,a,activation,manifest,heads,previous,seq,art,base,request_raw,archive_sha,now,true)}
+/// Core worker validates a signed request for freeze only. It never invokes an installer or signs a release.
+pub(super) fn authorize_freeze(stage:&Path,a:&Authority,activation:&str,manifest:&str,heads:&[String],previous:&str,seq:u64,art:&ArtifactIdentity,base:&[u8],request_raw:&[u8],archive_sha:&str,now:u64)->R<Authorized>{authorize_inner(stage,a,activation,manifest,heads,previous,seq,art,base,request_raw,archive_sha,now,false)}
+fn authorize_inner(stage:&Path,a:&Authority,activation:&str,manifest:&str,heads:&[String],previous:&str,seq:u64,art:&ArtifactIdentity,base:&[u8],request_raw:&[u8],archive_sha:&str,now:u64,require_installer:bool)->R<Authorized>{
  if !absent(&stage.join(REVOKED_FILE)){return Err("Standing release policy revoked or revocation state unavailable".into())}
  let(p,policy_raw)=load_policy(stage,a,activation,manifest,heads)?;let ph=hash(&policy_raw);
- let(installer,installer_sha)=super::current_installer_identity()?;if p.body.installer_path!=installer||p.body.installer_sha256!=installer_sha{return Err("Standing installer is not exact enrolled maintenance helper".into())}
+ if require_installer{let(installer,installer_sha)=super::current_installer_identity()?;if p.body.installer_path!=installer||p.body.installer_sha256!=installer_sha{return Err("Standing installer is not exact enrolled maintenance helper".into())}}
  let r=canonical::<SignedRelease>(request_raw)?;
  verify_release(&r,&p,&ph,previous,seq,art,base,now,now)?;
  if archive_sha!=r.body.artifact_archive_sha256{return Err("Actual downloaded artifact archive differs from signed release".into())}
