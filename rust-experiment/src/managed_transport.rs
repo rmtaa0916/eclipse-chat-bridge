@@ -216,12 +216,14 @@ pub fn child(args:&[String])->Result<(),String>{
  let history=HistoryBinding::new(Path::new(&args[5]),&args[6]).map_err(|_|"History refused")?;
  let scope=Scope::new(&args[7],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|_|"Scope refused")?;
  let registry=if generation{PathBuf::from(&args[18])}else{Path::new(&args[11]).join("registered-recipes.json")};
- let selection=if generation{let mut a=vec!["resume-generation".into()];a.extend_from_slice(&args[2..]);Some(crate::production_controller::generation_from_launch_args_for_worker(&paths,&routes,&scope,&history,&policy,&a).map_err(|_|"Managed generation manifest refused")?)}else{None};
+ let maintenance_args=if generation{let mut a=vec!["resume-generation".into()];a.extend_from_slice(&args[2..]);Some(a)}else{None};
+ let selection=if let Some(a)=maintenance_args.as_ref(){Some(crate::production_controller::generation_from_launch_args_for_worker(&paths,&routes,&scope,&history,&policy,a).map_err(|_|"Managed generation manifest refused")?)}else{None};
  let mut state=PublisherState::open(&cfg.state_dir,&cfg.discovery_doc,&cfg.server_public_key).map_err(|_|"Existing discovery lock/state refused")?;
  let pin=tunnel_discovery::public_key(&state.key);
  let mut publisher=DocsPublisher::open(&cfg.discovery_doc,&cfg.denied_production_docs,&cfg.auth_dir,&pin,&cfg.server_public_key).map_err(|_|"Discovery publisher refused")?;
  let maintenance=ingress.clone();let mut service=IngressService::new(ingress,routes.clone(),policy.clone(),paths,scope,history,registry)?;
  if let Some(s)=selection{service=service.with_generation(s)?;}
+ if let Some(a)=maintenance_args{service=service.with_maintenance(a,parent as u32)?;}
  let listener=wire::bind().map_err(|_|"Existing ingress port busy or unavailable")?;
  static SIGNAL:AtomicBool=AtomicBool::new(false);
  extern "C" fn stop_signal(_:libc::c_int){SIGNAL.store(true,Ordering::Release)}
