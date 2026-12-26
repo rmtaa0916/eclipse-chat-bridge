@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "bc744486360cb8c10e51c6b02f04efc37c3e19b9",
-    "incremental_method": "Append public source and verified ARM64 build evidence for standing artifact maintenance and managed ingress resilience. Private device/receipt/probe findings remain private."
+    "incremental_from": "5ff1bb5ac892d62394d5cd7b12a58c10f41c7707",
+    "incremental_method": "Append public combined ACL/profile-only source and ARM64 build evidence. No private runtime or request data."
   },
   "nodes": [
     {
@@ -1843,6 +1843,13 @@
       "source_commit": "0d618af5b0373e2034b24e8e6caf8fcd4cf2aa8b",
       "workflow_run": 51897284787,
       "result": "ARM64 build passed. Single managed transport supervisor retries only after confirmed child reaping, with bounded 2–60s backoff and fresh signed marker/config/executable/scope validation. Missing/revoked enrollment, freeze, integrity hold and shutdown suppress restart. Sanitized failure label and Docs enrollment stage diagnostic; no live recovery claim."
+    },
+    {
+      "id": "evidence:owner-profile-refresh-docs-acl-consolidated-build",
+      "type": "evidence",
+      "source_commit": "771f0fbd931d3293759d7d47f6a2cee1d9392074",
+      "workflow_run": 51900976422,
+      "result": "ARM64 build passed. Owner-only Docs parser accepts exact direct non-inherited owner detail and checks published-view permissions; sanitized stage-specific network/HTTP/parser diagnostics. Optional separately signed timestamp-only refresh policy pins exact directory identity, approved tool bytes/aliases and first-hit resolution; changes restricted to explicitly enrolled Mode7 prefix, no scope or rights change. Bounded classified receipt-lock Busy retry, generic Receipt stays fail-closed. Source fixtures included; no full regression or live enrollment claim."
     }
   ],
   "edges": [
@@ -3845,6 +3852,21 @@
       "source": "evidence:managed-ingress-bounded-retry-build",
       "target": "evidence:standing-same-scope-maintenance-build",
       "type": "extends"
+    },
+    {
+      "source": "evidence:owner-profile-refresh-docs-acl-consolidated-build",
+      "target": "evidence:managed-ingress-bounded-retry-build",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:owner-profile-refresh-docs-acl-consolidated-build",
+      "target": "component:registered-private-docs-transport",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:owner-profile-refresh-docs-acl-consolidated-build",
+      "target": "invariant:native-artifact-authorization",
+      "type": "preserves"
     }
   ]
 }
