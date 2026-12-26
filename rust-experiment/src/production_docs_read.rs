@@ -147,16 +147,42 @@ impl ProductionReadSession{
     /// Two fresh owner-only ACL observations surround the exact Docs GET.
     /// A verified signed owner enrollment authorizes only the listed subset;
     /// the caller still needs the existing durable local approval/dispatch path.
-    pub(crate) fn enrolled_capability_candidates(&mut self,raw:&[u8],routes:&LocalReviewRoutes,roots:&crate::production_review::RootPolicy,policy:&crate::owner_capabilities::CapabilityPolicy,scope_digest:&str,scope_expiry:u64,owner_pin:&str)->Result<Vec<(crate::protocol::extended::ExtendedRequest,bool)>>{
+    pub(crate) fn enrolled_capability_candidates(&mut self,raw:&[u8],routes:&LocalReviewRoutes,roots:&crate::production_review::RootPolicy,policy:&crate::owner_capabilities::CapabilityPolicy,scope_digest:&str,scope_expiry:u64,owner_pin:&str,scope_bindings:&[crate::docs_owner_enrollment::Binding])->Result<Vec<(crate::protocol::extended::ExtendedRequest,bool)>>{
         if self.route_digest!=routes.route_digest(){return Err(ReadError::Route)}
         let pre=self.wire.owner_only_acl().map_err(|_|ReadError::Authorization)?;
         let doc=self.wire.fetch().map_err(|_|ReadError::Transport)?;
         let post=self.wire.owner_only_acl().map_err(|_|ReadError::Authorization)?;
         let now=crate::approved_runner::unix_now().map_err(|_|ReadError::Policy)?;
         crate::docs_owner_enrollment::same_observation(&pre,&post,now).map_err(|_|ReadError::Authorization)?;
-        let enrollment=crate::docs_owner_enrollment::verify(raw,self.provider,routes,roots,policy,scope_digest,scope_expiry,owner_pin,&post,now).map_err(|_|ReadError::Policy)?;
+        let enrollment=crate::docs_owner_enrollment::verify(raw,self.provider,routes,roots,policy,scope_digest,scope_expiry,owner_pin,scope_bindings,&post,now).map_err(|_|ReadError::Policy)?;
         let inventory=receipt_candidate_inventories(&self.route,&doc)?;
         Ok(inventory.receipts.into_iter().filter_map(|r|enrollment.allows(&r,policy,routes,roots,now).ok().map(|native|(r,native))).collect())
+    }
+    /// Local owner TTY enrollment only, after signed generation preflight in
+    /// the controller. This cannot be invoked by Docs/HTTPS proposal text.
+    pub(crate) fn review_docs_enrollment(&mut self,ingress:&crate::https_ingress::Ingress,policy:&crate::owner_capabilities::CapabilityPolicy)->Result<()>{
+        let acl=self.wire.owner_only_acl().map_err(|_|ReadError::Authorization)?;
+        ingress.install_docs_enrollment(self.provider,policy,&acl,||self.wire.owner_only_acl().map_err(|_|crate::https_ingress::Error::Scope)).map_err(|_|ReadError::Policy)
+    }
+    pub(crate) fn admit_enrolled_capability(&mut self,ingress:&crate::https_ingress::Ingress,routes:&LocalReviewRoutes,roots:&crate::production_review::RootPolicy,policy:&crate::owner_capabilities::CapabilityPolicy,queue:&mut crate::production_review::ApprovalQueue,profile_parent:&std::path::Path)->Result<bool>{
+        let Some(raw)=ingress.read_docs_enrollment(self.provider).map_err(|_|ReadError::Policy)? else{return Ok(false)};
+        if !queue.list_approved().map_err(|_|ReadError::Policy)?.is_empty(){return Ok(false)}
+        let (scope,expiry,pin,bindings)=ingress.docs_capability_context(self.provider,policy).map_err(|_|ReadError::Policy)?;
+        let candidates=self.enrolled_capability_candidates(&raw,routes,roots,policy,&scope,expiry,&pin,&bindings)?;
+        for (r,native) in candidates{
+            // Read the signed sidecar again immediately prior to admission.
+            if ingress.read_docs_enrollment(self.provider).map_err(|_|ReadError::Policy)?.as_deref()!=Some(raw.as_slice()){return Ok(false)}
+            if !native{
+                let a=policy.authorize_tool_extended(&r,routes,roots).map_err(|_|ReadError::Policy)?;
+                let plan=a.tool_plan().ok_or(ReadError::Policy)?;
+                let path=profile_parent.join(if self.provider==Protocol::Chatgpt{"rust-runtime-chatgpt"}else{"rust-runtime-gemini"});
+                let Ok(runner)=crate::runtime_profile::ProfileRunner::open(&path,routes.doc_for(self.provider),&plan.profile_digest)else{continue};
+                if crate::reviewed_tool_execution::candidate(&a,&runner,roots).is_err(){continue}
+            }
+            let decision=if native{queue.approve_native_capability(policy,&r)}else{queue.approve_reviewed_tool_capability(policy,&r)};
+            match decision{Ok(true)=>return Ok(true),Ok(false)|Err(crate::production_review::Error::Expired)=>continue,Err(_)=>return Err(ReadError::Policy)}
+        }
+        Ok(false)
     }
     pub fn last_diagnostic(&self)->Option<HttpDiagnostic>{self.wire.diagnostic()}
 }
