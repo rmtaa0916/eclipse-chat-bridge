@@ -3,6 +3,7 @@
 use crate::{production_controller::{self,WorkerPaths},production_review::{LocalReviewRoutes,RootPolicy},global_admission::{HistoryBinding,Scope},protocol::Protocol,production_drain::DrainGuard,production_interlock::{self,Interlock},https_ingress::{self,Ingress},tunnel_discovery_state,approved_runner::unix_now};
 #[path="core_artifact_successor_verify.rs"] mod successor;
 use successor::{Authority,ArtifactIdentity,Observed};
+use crate::runtime_profile::profile_timestamp_rebind as profile_rebind;
 use serde_json::{Value,json};use serde::{Serialize,Deserialize};use ring::{signature::{Ed25519KeyPair,UnparsedPublicKey,ED25519},rand::{SecureRandom,SystemRandom}};use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions,Metadata},io::{self,Read,Write,IsTerminal},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}},path::{Path,PathBuf}};
 type R<T>=Result<T,String>;
@@ -148,6 +149,7 @@ const MAX_CHAIN:u64=32;
 fn record_path(stage:&Path,seq:u64)->PathBuf{if seq==1{stage.join("direct-core-install.json")}else{stage.join(format!("direct-core-install-{seq}.json"))}}
 fn build_path(stage:&Path,seq:u64)->PathBuf{if seq==1{stage.join("direct-core-install.build-receipt")}else{stage.join(format!("direct-core-install-{seq}.build-receipt"))}}
 fn archive_path(stage:&Path,seq:u64)->PathBuf{stage.join(format!("direct-core-install-{seq}.launcher"))}
+fn profile_rebind_path(stage:&Path,seq:u64)->PathBuf{stage.join(format!("profile-timestamp-rebind-{seq}.json"))}
 fn pending_proof(stage:&Path,seq:u64)->PathBuf{if seq==1{stage.join("direct-core-install.pending")}else{stage.join(format!("direct-core-install-{seq}.pending"))}}
 fn pending_launcher(active:&Path,seq:u64)->PathBuf{if seq==1{active.with_file_name("bridge-launch.direct-install.pending")}else{active.with_file_name(format!("bridge-launch.direct-install-{seq}.pending"))}}
 fn chain_tail(stage:&Path)->R<u64>{
@@ -184,6 +186,9 @@ struct RecoveryBody{plan:RecoveryPlan,committed_at:u64}
 struct SignedRecovery{body:RecoveryBody,signature:String}
 const RECOVERY_DOMAIN:&str="ECLIPSE_CORE_ARTIFACT_SUCCESSOR_RECOVERY_V1";
 fn authority_expiry(a:&Authority)->u64{a.standing_expires_at.min(a.transport_lease_expires_at).min(a.registry_expires_at).min(a.capability_expires_at).min(a.native_policy_expires_at)}
+fn rebind_anchor(args:&[String],activation_sha:&str,authority:&Authority)->profile_rebind::Anchor{
+ profile_rebind::Anchor{activation_commit_sha256:activation_sha.into(),generation_manifest_sha256:args[14].clone(),scope_digest:authority.scope_digest.clone(),history_sha256:args[5].clone(),profile_parent_sha256:authority.profile_parent_sha256.clone(),profile_parent:PathBuf::from(&args[10]),server_public_key:authority.server_public_key.clone(),existing_expires_at:authority_expiry(authority)}
+}
 fn authority_hash(a:&Authority)->R<String>{Ok(hash(&serde_json::to_vec(a).map_err(|_|"Authority digest refused")?))}
 fn decode<const N:usize>(s:&str)->R<[u8;N]>{
  if !hex(s,N*2){return Err("Signature digest encoding refused".into())}
@@ -214,7 +219,7 @@ fn verify_recoveries(stage:&Path,seq:u64,head:&successor::ChainHead,prior:&Artif
  }
  Ok(())
 }
-struct ChainState{head:successor::ChainHead,authority:Authority,selected:ArtifactIdentity,selected_seq:u64,selected_raw:Vec<u8>,head_raw:Vec<u8>,interrupted:bool}
+struct ChainState{head:successor::ChainHead,authority:Authority,selected:ArtifactIdentity,selected_seq:u64,selected_raw:Vec<u8>,head_raw:Vec<u8>,interrupted:bool,selected_rebind:Option<profile_rebind::VerifiedCommittedReview>}
 fn exact_record(stage:&Path,seq:u64)->R<InstallRecord>{
  let raw=private(&record_path(stage,seq),32768)?;
  let r:InstallRecord=serde_json::from_slice(&raw).map_err(|_|"Successor record invalid")?;
@@ -252,6 +257,8 @@ fn verify_chain(args:&[String])->R<ChainState>{
  let mut head=successor::verified_anchor(&commit_raw,&approval_raw,&review_raw,&mraw,&setup_raw,&authority,&authority.server_public_key,&original_artifact).map_err(|e|format!("Original signed successor anchor refused: {e:?}"))?;
  let mut selected=if active_raw==original_raw{Some((0,original_artifact))}else{None};
  let mut head_raw=original_raw.clone();
+ let profile_anchor=rebind_anchor(args,&hash(&commit_raw),&authority);
+ let mut latest_rebind=None;let mut selected_rebind=None;
  let now=unix_now().map_err(|_|"Clock unavailable")?;
  for seq in 1..=tail{
   let r=exact_record(stage,seq)?;
@@ -273,7 +280,17 @@ fn verify_chain(args:&[String])->R<ChainState>{
   let prior=head.artifact().clone();
   head=successor::verify_committed_successor(&head,&rv,&cv,&observed,now).map_err(|e|format!("Signed artifact successor {seq} refused: {e:?}"))?;
   verify_recoveries(stage,seq,&head,&prior,&observed,r.commit.body.committed_at,now)?;
-  if active_raw==raw{selected=Some((seq,art));}
+  let sidecar=profile_rebind_path(stage,seq);
+  match &r.review.body.profile_rebind_review_sha256{
+   Some(expected)=>{
+    let raw=private(&sidecar,2*1024*1024)?;
+    let verified=profile_rebind::verify_committed_review(&raw,&profile_anchor,expected,r.review.body.approved_at,r.commit.body.committed_at)
+      .map_err(|e|format!("Signed profile rebind successor {seq} refused: {e:?}"))?;
+    latest_rebind=Some(verified);
+   },
+   None=>{if !absent(&sidecar){return Err("Unbound profile rebind sidecar refused".into())}},
+  }
+  if active_raw==raw{selected=Some((seq,art));selected_rebind=latest_rebind.clone();}
   head_raw=raw;
  }
  let(selected_seq,selected)=selected.ok_or("Active launcher does not match a retained signed artifact")?;
@@ -281,18 +298,32 @@ fn verify_chain(args:&[String])->R<ChainState>{
  if interrupted{
   if selected_seq.checked_add(1)!=Some(tail)||pinned(&pending_launcher(&active,tail),32768,true)?.1!=head_raw||!absent(&pending_proof(stage,tail)){return Err("Active artifact is not exact retained predecessor of an interrupted switch".into())}
  }else if tail>0&&(!absent(&pending_launcher(&active,tail))||!absent(&pending_proof(stage,tail))){return Err("Ambiguous completed direct core switch".into())}
- Ok(ChainState{head,authority,selected,selected_seq,selected_raw:active_raw,head_raw,interrupted})
+ Ok(ChainState{head,authority,selected,selected_seq,selected_raw:active_raw,head_raw,interrupted,selected_rebind})
 }
 pub(crate) fn verify_committed_marker(args:&[String])->R<()>{
  let state=verify_chain(args)?;
  if state.head.sequence()==0{return Err("Missing committed direct core record".into())}
  if state.interrupted{eprintln!("Direct core installation interrupted before launcher switch; exact previous signed artifact retained. Owner-local recovery required.");}
+ // Only the selected committed launcher ancestry can supply an effective
+ // execution identity. A standalone or pending sidecar is never consulted.
+ if let Some(rebind)=state.selected_rebind.as_ref(){
+  let routes=LocalReviewRoutes::load_private(Path::new(&args[2])).map_err(|_|"Profile rebind route refused")?;
+  if routes.route_digest()!=state.authority.routes_sha256{return Err("Profile rebind route changed".into())}
+  let n=unix_now().map_err(|_|"Clock unavailable")?;
+  match profile_rebind::activate_verified_review(rebind,routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini),n){
+   Ok(true)=>(),
+   Ok(false)=>eprintln!("Execution profile timestamp attestation no longer matches; affected requests remain blocked."),
+   Err(e)=>return Err(format!("Exact committed profile rebind refused: {e:?}")),
+  }
+ }else{profile_rebind::clear_effective().map_err(|_|"Profile rebind state refused")?;}
  Ok(())
 }
 pub fn run_cli()->R<()>{
  let mut a=std::env::args().skip(1).collect::<Vec<_>>();
- let recover=a.first().is_some_and(|s|s=="--recover");let install=recover||a.first().is_some_and(|s|s=="--install");if install{a.remove(0);}
- if a.len()!=5{return Err("Usage: core_artifact_install_preflight [--install|--recover] PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA PRIVATE_BUILD_RECEIPT".into())}
+ let recover=a.first().is_some_and(|s|s=="--recover");
+ let rebind_profile=a.first().is_some_and(|s|s=="--install-profile-rebind");
+ let install=recover||rebind_profile||a.first().is_some_and(|s|s=="--install");if install{a.remove(0);}
+ if a.len()!=5{return Err("Usage: core_artifact_install_preflight [--install|--install-profile-rebind|--recover] PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA PRIVATE_BUILD_RECEIPT".into())}
  let stage=Path::new(&a[0]);let new=Path::new(&a[1]);let build=Path::new(&a[4]);
  if install&&(!io::stdin().is_terminal()||!io::stdout().is_terminal()){return Err("Exact owner local TTY required for installation".into())}
  if !hex(&a[2],64)||!hex(&a[3],40)||!safe_path(stage)||stage.canonicalize().map_err(|_|"Stage refused")?!=stage{return Err("Exact owner-local inputs required".into())}
@@ -323,7 +354,8 @@ pub fn run_cli()->R<()>{
  let roots=RootPolicy::load_private(Path::new(&args[3])).map_err(|e|format!("Current policy refused: {e:?}"))?;
  let history=HistoryBinding::new(&h,hs).map_err(|e|format!("History refused: {e:?}"))?;
  let scope=Scope::new(&args[6],routes.doc_for(Protocol::Chatgpt),routes.doc_for(Protocol::Gemini)).map_err(|e|format!("Scope refused: {e:?}"))?;
- let selected=production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&roots,&args).map_err(|e|format!("Current signed generation refused: {e:?}"))?;
+ let selected=(if rebind_profile{production_controller::generation_from_launch_args_for_worker(&paths,&routes,&scope,&history,&roots,&args)}else{production_controller::generation_from_launch_args(&paths,&routes,&scope,&history,&roots,&args)})
+  .map_err(|e|format!("Current signed generation refused: {e:?}"))?;
  let witness=selected.resume_witness(&paths,&scope,&history).map_err(|e|format!("Current resume witness refused: {e:?}"))?;
  let drain=DrainGuard::acquire_resume(&fence,&fs_sha,&witness,routes.route_digest()).map_err(|e|e.code())?;
  if !drain.matches_history(&history){return Err("History witness differs".into())}
@@ -411,9 +443,24 @@ pub fn run_cli()->R<()>{
  let approved_at=unix_now().map_err(|_|"Clock unavailable")?;
  let expires=approved_at.checked_add(300).ok_or("Clock overflow")?.min(expiry);
  if expires<=approved_at{return Err("Authority expired".into())}
- let body=successor::ReviewBody{schema_version:1,original_activation_sha256:hash(&commit_raw),original_approval_sha256:hash(&approval_raw),generation_manifest_sha256:mh.clone(),previous_record_sha256:anchor.record_sha256().into(),successor_id:successor_id.clone(),sequence,prior_artifact:observed.prior_artifact.clone(),candidate_artifact:observed.candidate_artifact.clone(),authority:auth.clone(),candidate_build_sha256:observed.candidate_build_sha256.clone(),quiescence_witness_sha256:observed.quiescence_witness_sha256.clone(),history_sha256:observed.history_sha256.clone(),ledger_sha256:observed.ledger_sha256.clone(),approved_at,review_expires_at:expires};
+ // The exact physical rebind is a separate owner choice. Derive both
+ // logical digests only from the already verified immutable profile parent.
+ let prepared_rebind=if rebind_profile{
+  let anchor=rebind_anchor(&args,&hash(&commit_raw),auth);
+  let chatgpt_doc=routes.doc_for(Protocol::Chatgpt);let gemini_doc=routes.doc_for(Protocol::Gemini);
+  let chatgpt_digest=profile_rebind::logical_digest(&anchor.profile_parent.join("rust-runtime-chatgpt"),chatgpt_doc).map_err(|e|format!("ChatGPT logical profile refused: {e:?}"))?;
+  let gemini_digest=profile_rebind::logical_digest(&anchor.profile_parent.join("rust-runtime-gemini"),gemini_doc).map_err(|e|format!("Gemini logical profile refused: {e:?}"))?;
+  let review=profile_rebind::prepare_review(&anchor,chatgpt_doc,&chatgpt_digest,gemini_doc,&gemini_digest,approved_at)
+    .map_err(|e|format!("Exact timestamp rebind candidate refused: {e:?}"))?;
+  Some((anchor,chatgpt_digest,gemini_digest,review))
+ }else{None};
+ let profile_rebind_review_sha256=prepared_rebind.as_ref().map(|(_,_,_,r)|profile_rebind::review_digest(r)).transpose().map_err(|e|format!("Profile review digest refused: {e:?}"))?;
+ let body=successor::ReviewBody{schema_version:1,original_activation_sha256:hash(&commit_raw),original_approval_sha256:hash(&approval_raw),generation_manifest_sha256:mh.clone(),previous_record_sha256:anchor.record_sha256().into(),successor_id:successor_id.clone(),sequence,prior_artifact:observed.prior_artifact.clone(),candidate_artifact:observed.candidate_artifact.clone(),authority:auth.clone(),candidate_build_sha256:observed.candidate_build_sha256.clone(),quiescence_witness_sha256:observed.quiescence_witness_sha256.clone(),history_sha256:observed.history_sha256.clone(),ledger_sha256:observed.ledger_sha256.clone(),approved_at,review_expires_at:expires,profile_rebind_review_sha256};
  let body_hash=hash(&serde_json::to_vec(&body).map_err(|_|"Owner review body encode refused")?);
  println!("Install only the exact new core executable and launcher B assignment. Existing scope, expiry, V3 config/marker/run, profile definitions, queue, history and receipts are retained. No new grants, no execution. Original launcher and artifact retained.");
+ if let Some((_,_,_,r))=&prepared_rebind{
+  println!("Additionally rebind ONLY exact reviewed PATH timestamp metadata. Original logical profiles and grants remain unchanged. Review full changed-directory inventory:\n{}",serde_json::to_string_pretty(r).map_err(|_|"Profile review display refused")?);
+ }
  if !owner_confirm(&format!("INSTALL CORE {body_hash}"))?{return Err("Cancelled; no activation file written".into())}
  let marker=record_path(stage,sequence);let proof_pending=pending_proof(stage,sequence);
  let build_dst=build_path(stage,sequence);let tmp=pending_launcher(&active,sequence);
@@ -421,6 +468,11 @@ pub fn run_cli()->R<()>{
   guard.assert_production_intact().map_err(|_|"Core production lock changed")?;drain.assert_fence_intact().map_err(|e|e.code())?;cut.check()?;work.check()?;
   if unix_now().map_err(|_|"Clock unavailable")?>=expires||native_active(&review,&commit,stage)?!=auth.native_v3_state_sha256||pinned(&active,32768,true)?.1!=old_raw||pinned(&original,32768,true)?.1!=original_raw||pinned(&old_binary,512*1024*1024,false)?.0!=observed.prior_artifact.binary_sha256||pinned(new,512*1024*1024,false)?.0!=a[2]||private(build,8192)?!=build_raw{return Err("Artifact or native witness changed after owner review".into())}
   if private(&stage.join("activation-commit.json"),8192)?!=commit_raw||private(&stage.join("activation-review.approved.json"),8192)?!=approval_raw||private(&stage.join("activation-review.unapproved.json"),65536)?!=review_raw||private(&manifest,128*1024)?!=mraw||private(&setup_path,128*1024)?!=setup_raw||!absent(&marker){return Err("Original signed authority changed after owner review".into())}
+  if let Some((anchor,chatgpt_digest,gemini_digest,r))=&prepared_rebind{
+   let measured=profile_rebind::prepare_review(anchor,routes.doc_for(Protocol::Chatgpt),chatgpt_digest,routes.doc_for(Protocol::Gemini),gemini_digest,approved_at)
+     .map_err(|e|format!("Exact profile rebind changed after owner review: {e:?}"))?;
+   if measured!=*r{return Err("Exact profile timestamp review changed".into())}
+  }
   let prior_chain=verify_chain(&args)?;
   if prior_chain.interrupted||prior_chain.head.record_sha256()!=anchor.record_sha256()||prior_chain.authority!=*auth||prior_chain.selected!=observed.prior_artifact||selected.direct_core_install_inventory(&paths,&scope,&history,&ingress).map_err(|e|format!("Core drain changed: {e:?}"))?!=observed.ledger_sha256{return Err("Exact owner scope or durable drained inventory changed".into())}
   Ok(())
@@ -428,6 +480,15 @@ pub fn run_cli()->R<()>{
  recheck()?;
  if !absent(&proof_pending)||!absent(&tmp)||!absent(&build_dst){return Err("Prior incomplete staged install retained; review recovery required".into())}
  let key=ingress.server_key().map_err(|_|"Exact current owner server signer unavailable")?;
+ let rebind_raw=if let Some((anchor,chatgpt_digest,gemini_digest,r))=&prepared_rebind{
+  let message=profile_rebind::signature_message(r).map_err(|e|format!("Profile review signature message refused: {e:?}"))?;
+  let signature=key.sign(&message).as_ref().iter().map(|b|format!("{b:02x}")).collect();
+  let signed=profile_rebind::SignedReview{body:r.clone(),signature};
+  let raw=serde_json::to_vec(&signed).map_err(|_|"Signed profile review encoding refused")?;
+  profile_rebind::verify_review(&raw,anchor,routes.doc_for(Protocol::Chatgpt),chatgpt_digest,routes.doc_for(Protocol::Gemini),gemini_digest,unix_now().map_err(|_|"Clock unavailable")?)
+    .map_err(|e|format!("Signed profile rebind review refused: {e:?}"))?;
+  Some(raw)
+ }else{None};
  let rsig=signed(&key,"ECLIPSE_CORE_ARTIFACT_SUCCESSOR_REVIEW_V1",&body)?;
  let sr=successor::SignedReview{body,signature:rsig};
  let rv=serde_json::to_vec(&sr).map_err(|_|"Signed review encode refused")?;
@@ -440,11 +501,16 @@ pub fn run_cli()->R<()>{
  let raw=serde_json::to_vec(&InstallRecord{review:sr,commit:sc}).map_err(|_|"Core successor record encode refused")?;
  if anchor.sequence()>0{let archive=archive_path(stage,anchor.sequence());if absent(&archive){create(&archive,&old_raw,0o700)?;}else if pinned(&archive,32768,true)?.1!=old_raw{return Err("Prior signed launcher archive differs".into())}}
  let candidate_archive=archive_path(stage,sequence);
- if !absent(&candidate_archive){return Err("Prior incomplete candidate archive retained; review recovery required".into())}
+ let rebind_sidecar=profile_rebind_path(stage,sequence);
+ if !absent(&candidate_archive)||!absent(&rebind_sidecar){return Err("Prior incomplete candidate archive/profile rebind retained; review recovery required".into())}
+ // The profile sidecar is inert until the exact signed artifact record
+ // naming its body digest is committed AND that launcher is selected.
+ if let Some(raw)=&rebind_raw{create(&rebind_sidecar,raw,0o600)?;}
  create(&candidate_archive,&new_raw,0o700)?;create(&build_dst,&build_raw,0o600)?;create(&proof_pending,&raw,0o600)?;create(&tmp,&new_raw,0o700)?;
  sync_dir(stage)?;sync_dir(active.parent().ok_or("Launcher parent unavailable")?)?;
  recheck()?;
  if private(&build_dst,8192)?!=build_raw||private(&proof_pending,32768)?!=raw||pinned(&candidate_archive,32768,true)?.1!=new_raw||pinned(&tmp,32768,true)?.1!=new_raw{return Err("Staged successor readback refused; original launcher retained".into())}
+ match &rebind_raw{Some(expected)=>if private(&rebind_sidecar,2*1024*1024)?!=*expected{return Err("Staged exact profile sidecar changed".into())},None=>if !absent(&rebind_sidecar){return Err("Unbound profile sidecar appeared".into())}}
  // Publish complete signed authority FIRST. If interrupted before the
  // launcher rename, the exact prior signed worker remains selected.
  // Private stage/interlocks held; no normal competing writer may publish.
