@@ -55,6 +55,20 @@ fn validate_additive(old: &Registry, next: &Registry, sponsor: Client, new: Clie
     Ok(())
 }
 
+// The legacy pin is explicit, not derived from rule iteration order. The
+// transition must preserve every existing provider's pin unchanged.
+fn validate_legacy_transition(old:&BTreeMap<Provider,Client>, next:&BTreeMap<Provider,Client>,
+ registry:&Registry)->Result<(),Refusal>{
+ if old!=next{return Err(Refusal::ChangedExisting)}
+ if old.iter().any(|(provider,client)|client.provider!=*provider||!registry.contains_key(client)){
+  return Err(Refusal::Invalid)
+ }
+ Ok(())
+}
+fn legacy_status_allowed(pins:&BTreeMap<Provider,Client>,client:Client)->bool{
+ pins.get(&client.provider)==Some(&client)
+}
+
 // Use only a client authenticated by the handshake and inner signature.
 fn authorizes(registry: &Registry, client: Client, scope: &Scope) -> bool {
     registry.get(&client).is_some_and(|grants| grants.contains(scope))
@@ -82,6 +96,16 @@ mod tests {
         assert!(authorizes(&next,client(1),&scope("build")));
         assert!(authorizes(&next,client(2),&scope("read")));
         assert!(!authorizes(&next,client(2),&scope("build")));
+    }
+    #[test] fn legacy_pin_stays_bound_when_new_client_is_enrolled() {
+        let old:BTreeMap<Provider,Client>=[(Provider::ChatGpt,client(1))].into_iter().collect();
+        let next=old.clone();
+        assert_eq!(validate_legacy_transition(&old,&next,&proposed()),Ok(()));
+        assert!(legacy_status_allowed(&next,client(1)));
+        assert!(!legacy_status_allowed(&next,client(2)));
+        let changed:BTreeMap<Provider,Client>=[(Provider::ChatGpt,client(2))].into_iter().collect();
+        assert_eq!(validate_legacy_transition(&old,&changed,&proposed()),Err(Refusal::ChangedExisting));
+        assert_eq!(validate_legacy_transition(&old,&next,&Registry::new()),Err(Refusal::Invalid));
     }
     #[test] fn rejects_unknown_pin() { assert!(!authorizes(&proposed(),client(3),&scope("read"))); }
     #[test] fn rejects_expansion() {
