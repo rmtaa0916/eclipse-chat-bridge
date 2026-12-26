@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "0176d5ac1163e021f22fa8b31dc34de9daa6c455",
-    "incremental_method": "Append source-only original-core recovery, exact policy/status and client replacement/gateway CI evidence; no private runtime data."
+    "incremental_from": "84926bdfeab0f252799b1b4df56336a5d4107ca1",
+    "incremental_method": "Stable-ID append of public-only signed rotation, exact request factory and verified ARM64 candidate artifact evidence; no live release."
   },
   "nodes": [
     {
@@ -1899,6 +1899,27 @@
       "source_commit": "771f0fbd931d3293759d7d47f6a2cee1d9392074",
       "workflow_run": 51955228456,
       "result": "Exact existing authenticated HTTPS client x86_64 binary built; downloaded artifact and binary SHA256 independently verified, 4d48e7fadc0476c50ea64dfc7eeac07f17f46a4cfe85dfe1ebfcfe64b15917db. Software recovery independently of client signing identity; no live enrollment or request claim."
+    },
+    {
+      "id": "evidence:recovery-site-forwarder-factory-20261226-2207",
+      "type": "evidence",
+      "source_commit": "1d7923699a64855d8ffaa96c57e45073d3e26aee",
+      "workflow_run": 51959179572,
+      "result": "Public source-only typed NativeList request and signing factory compiled against exact pinned current authentication implementation; durable exact original request, fresh status envelope and verified delivery ACK signing. Preceding 654bb0cb6014a3cf7525ab3f8acf22efdb35b0bb authenticated thin Site forwarder and nonce-bound terminal JSON verification passed CI 51958709115. No live gateway or client enrollment."
+    },
+    {
+      "id": "evidence:recovery-client-replacement-core-build-20261226-2240",
+      "type": "evidence",
+      "source_commit": "6e8f9eeedf6abfd7bab5dc602df38bf06be87719",
+      "workflow_run": 51962804074,
+      "result": "Exact retained auth core base 771f0fbd931d3293759d7d47f6a2cee1d9392074 plus source-only patch. Typed new key possession and owner signature, exact prior scope/rebind, unchanged native capability/expiry and drained generation evidence. Actual owner-local release check, generation stager and visual binaries compile; targeted rotation and existing rebind checks pass. No production materialization, owner approval, activation or restart."
+    },
+    {
+      "id": "evidence:recovery-client-replacement-arm64-build-20261226-2257",
+      "type": "evidence",
+      "source_commit": "5693bf6e23a339c25b2782c48005addf01aabcad",
+      "workflow_run": 51963211288,
+      "result": "Public ARM64 artifact 17917897946 verified independently: ZIP SHA256 f92473c48c83dac8ce2c5e3613af55a575c24a647f7003b8e253ee479b49004f; four ELF64 AArch64 manifest matches. production_bridge_visual 6c410a86a031cffbf90c80d3698883f0d19795d434256998d254576f610000db; production_registered_release_check d2f27cd4c286754d6845a2b264f6b6be9afa1e430411e7a6b329a66680adb7fc; stage_owner_client_pin_replacement 2d9be791c1a7011078a7217f8cc48cbda62b33c053a4db56c494589427f801ba; encrypted_carrier_client 9918a06140f9eeaa691625bf4d10a32f8653661801e4f1934e3e2eff9ad5577c. The recovered encrypted carrier client is built from exact public source dc3b80d807588aed57e67353aa39f4ed84ad3661. Not a complete server-side V3 build, no live install/activation."
     }
   ],
   "edges": [
@@ -3971,6 +3992,36 @@
       "source": "evidence:recovery-https-client-rebuilt-20261226",
       "target": "component:https-parity-client",
       "type": "reuses"
+    },
+    {
+      "source": "evidence:recovery-site-forwarder-factory-20261226-2207",
+      "target": "evidence:recovery-instant-persistent-gateway-20261226",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:recovery-site-forwarder-factory-20261226-2207",
+      "target": "evidence:recovery-exact-policy-status-adapter-20261226",
+      "type": "reuses"
+    },
+    {
+      "source": "evidence:recovery-client-replacement-core-build-20261226-2240",
+      "target": "evidence:recovery-client-replacement-review-20261226",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:recovery-client-replacement-core-build-20261226-2240",
+      "target": "component:authorization",
+      "type": "preserves"
+    },
+    {
+      "source": "evidence:recovery-client-replacement-arm64-build-20261226-2257",
+      "target": "evidence:recovery-client-replacement-core-build-20261226-2240",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:recovery-client-replacement-arm64-build-20261226-2257",
+      "target": "evidence:recovery-site-forwarder-factory-20261226-2207",
+      "type": "qualifies"
     }
   ]
 }
