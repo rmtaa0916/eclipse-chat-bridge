@@ -285,6 +285,26 @@ impl RuntimeProfile{
         if serialized.len()>MAX_PROFILE{return Err(Error::Capacity)}
         Ok(sha(&serialized))
     }
+    // Diagnostic only: an otherwise exact profile may be unavailable because
+    // a reviewed PATH directory changed only timestamps. This clone never
+    // leaves this method, creates no grant and cannot be used for execution.
+    fn path_timestamp_drift_only(&self)->Result<bool>{
+        let mut probe=self.clone();
+        let mut changed=false;
+        for (old,slot) in self.path.iter().zip(&mut probe.path){
+            let fresh=bind_dir(&ReviewedPath{path:old.path.clone(),canonical:old.canonical.clone()})?;
+            if &fresh==old{continue}
+            let (a,b)=(&old.identity,&fresh.identity);
+            if old.path!=fresh.path||old.canonical!=fresh.canonical||
+               (a.dev,a.ino,a.len,a.mode,a.uid,a.nlink)!=(b.dev,b.ino,b.len,b.mode,b.uid,b.nlink){
+                return Err(Error::Changed)
+            }
+            *slot=fresh;changed=true;
+        }
+        if changed{probe.verify_identities()?;}
+        Ok(changed)
+    }
+
     pub fn verify_identities(&self)->Result<()>{
         if self.version!=VERSION||!valid_id(&self.id)||self.path.is_empty()||self.path.len()>MAX_PATHS
             ||self.pythonpath.len()>MAX_PATHS||self.tools.is_empty()||self.tools.len()>MAX_TOOLS{return Err(Error::InvalidProfile)}
@@ -576,11 +596,25 @@ impl ProfileRunner{
         Self::open(root,expected_doc,digest)
     }
     pub fn open(root:&Path,expected_doc:&str,expected_digest:&str)->Result<Self>{
+        Self::open_bound(root,expected_doc,expected_digest,false)?.ok_or(Error::Changed)
+    }
+    /// Worker-only readiness: None means independently verified signed profile
+    /// metadata and journal identity, but live PATH timestamps are stale.
+    /// Never returns a runner for stale state. Strict callers use open().
+    pub(crate) fn open_for_worker(root:&Path,expected_doc:&str,expected_digest:&str)->Result<Option<Self>>{
+        Self::open_bound(root,expected_doc,expected_digest,true)
+    }
+    fn open_bound(root:&Path,expected_doc:&str,expected_digest:&str,allow_stale_hold:bool)->Result<Option<Self>>{
         if !valid_doc(expected_doc)||!valid_hash(expected_digest){return Err(Error::WrongDocument)}
         private_dir(root)?;
         if read_private(&root.join("identity"),512)?!=format!("{MARKER}\n{expected_doc}\n{expected_digest}\n").as_bytes(){return Err(Error::WrongDocument)}
         let profile:RuntimeProfile=serde_json::from_slice(&read_private(&root.join("profile.json"),MAX_PROFILE)?).map_err(|_|Error::InvalidProfile)?;
-        if profile.digest()?!=expected_digest{return Err(Error::Changed)}profile.verify_identities()?;
+        if profile.digest()?!=expected_digest{return Err(Error::Changed)}
+        let stale=match profile.verify_identities(){
+            Ok(())=>false,
+            Err(Error::Changed) if allow_stale_hold && profile.path_timestamp_drift_only()?=>true,
+            Err(e)=>return Err(e),
+        };
         private_file(&root.join(DB))?;
         for suffix in ["-journal","-wal","-shm"]{
             let p=root.join(format!("{DB}{suffix}"));
@@ -592,7 +626,8 @@ impl ProfileRunner{
         let total:i64=conn.query_row("SELECT count(*) FROM identity",[],|r|r.get(0))?;
         if count!=1||total!=1{return Err(Error::WrongDocument)}
         private_dir(&root.join("workspace"))?;
-        Ok(Self{root:root.to_owned(),doc:expected_doc.into(),digest:expected_digest.into(),profile,conn})
+        if stale{return Ok(None)}
+        Ok(Some(Self{root:root.to_owned(),doc:expected_doc.into(),digest:expected_digest.into(),profile,conn}))
     }
     pub(crate) fn document_id(&self)->&str{&self.doc}
     pub fn workspace(&self)->PathBuf{self.root.join("workspace")}
