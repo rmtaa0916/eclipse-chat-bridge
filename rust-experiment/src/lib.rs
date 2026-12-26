@@ -110,6 +110,7 @@ pub mod owner_review;
 
 #[cfg(target_os="linux")]
 pub mod production_docs_read;
+#[cfg(target_os="linux")] mod docs_owner_enrollment;
 
 #[cfg(target_os="linux")]
 pub mod production_interlock;
