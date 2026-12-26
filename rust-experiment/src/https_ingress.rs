@@ -710,6 +710,31 @@ impl Ingress{
   let v=self.authenticate_parity(registry,Operation::Submit,&e)?;
   if v.request.id!=id||v.request.protocol!=provider||!self.contains(&v.request)?{return Err(Error::Conflict)}Ok(v)
  }
+ /// Experimental bridge from an authenticated HTTPS session to an existing
+ /// independently verified local approval. This performs no writes and creates
+ /// no new approval. Archived signed proposal ownership must match the session.
+ pub(crate) fn verify_client_approval_link(&self,validated:&ValidatedRequest,proof:&BackgroundProof)->R<()>{
+  if !validated.parity||!validated.matches_proof(proof){return Err(Error::Scope)}
+  let current=canonical_parity(&validated.envelope.payload_json)?;
+  let c=self.db_mode(true)?;
+  let (provider,fingerprint,raw,expires):(String,String,String,u64)=c.query_row(
+   "SELECT provider,fingerprint,envelope,expires_at FROM proposals WHERE id=?1",
+   [&validated.request.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+   .optional().map_err(db)?.ok_or(Error::Scope)?;
+  let original:Envelope=serde_json::from_str(&raw).map_err(|_|Error::Malformed)?;
+  let prior=canonical_parity(&original.payload_json)?;
+  if provider!=current.provider||fingerprint!=validated.request.fingerprint||
+   prior.provider!=current.provider||prior.request!=current.request||
+   prior.route_digest!=current.route_digest||prior.root_policy_digest!=current.root_policy_digest||
+   prior.transport_scope_digest!=current.transport_scope_digest||prior.registry_digest!=current.registry_digest||
+   prior.root_alias!=current.root_alias||prior.profile_digest!=current.profile_digest||prior.expires_at!=expires{
+   return Err(Error::Conflict)
+  }
+  UnparsedPublicKey::new(&ED25519,decode::<32>(validated.client_pin())?)
+   .verify(parity_signature_bytes(Operation::Submit,&original.payload_json).as_bytes(),&decode::<64>(&original.signature)?)
+   .map_err(|_|Error::Authentication)?;
+  Ok(())
+ }
  fn authenticate_any(&self,registry:Option<&RegisteredRegistry>,e:&Envelope)->R<ValidatedRequest>{
   match request_version(e)?{1=>self.authenticate(registry.ok_or(Error::Scope)?,Operation::Submit,e),2=>self.authenticate_parity(registry,Operation::Submit,e),_=>Err(Error::Malformed)}
  }
