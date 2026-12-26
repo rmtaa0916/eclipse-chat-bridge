@@ -1,0 +1,19 @@
+name: Same-scope artifact successor model only
+on:
+  push:
+    branches: [experiment/same-scope-core-artifact-successor-model-20261226]
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile and test standalone decision model
+        run: |
+          rustc --edition=2021 --test rust-experiment/verification/same_scope_core_artifact_successor_model.rs -o /tmp/same_scope_model
+          /tmp/same_scope_model
