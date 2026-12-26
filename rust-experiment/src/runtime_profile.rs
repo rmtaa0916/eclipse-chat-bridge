@@ -1186,6 +1186,23 @@ mod tests{
     }
 
     #[test]
+    fn worker_profile_hold_is_timestamp_only_and_never_returns_runner(){
+        let t=Temp::new();let stale=t.runner(t.profile());
+        let stale_root=stale.root.clone();let digest=stale.profile_digest().to_owned();drop(stale);
+        let independent=Temp::new();let other=independent.runner(independent.profile());
+        let other_root=other.root.clone();let other_digest=other.profile_digest().to_owned();drop(other);
+        std::thread::sleep(Duration::from_millis(20));
+        let marker=t.0.join("bin/temporary-marker");
+        fs::write(&marker,b"temporary").unwrap();fs::remove_file(marker).unwrap();
+        assert!(ProfileRunner::open_for_worker(&stale_root,DOC,&digest).unwrap().is_none());
+        assert!(matches!(ProfileRunner::open(&stale_root,DOC,&digest),Err(Error::Changed)));
+        assert!(ProfileRunner::open_for_worker(&other_root,DOC,&other_digest).unwrap().is_some());
+        fs::write(t.0.join("bin/fake-tool"),b"changed bytes").unwrap();
+        assert!(ProfileRunner::open_for_worker(&stale_root,DOC,&digest).is_err());
+        assert!(ProfileRunner::open_for_worker(&other_root,DOC,&other_digest).unwrap().is_some());
+    }
+
+    #[test]
     fn exact_gemini_refresh_preserves_prior_profile_and_refuses_other_tool_drift(){
         let tmp=Temp::new();let bin=tmp.mkdir("refresh-bin");
         let gemini=tmp.executable("refresh-bin/gemini","#!/bin/sh\nprintf old\n");
