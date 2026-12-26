@@ -26,4 +26,5 @@ jobs:
           CARGO_BUILD_JOBS: "2"
           CARGO_INCREMENTAL: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
-        run: cargo test --locked --lib core_artifact_successor_verify::tests:: -- --nocapture
+        run: |
+          cargo test --locked --lib core_artifact_successor_verify::tests:: -- --nocapture
