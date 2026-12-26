@@ -3,6 +3,7 @@
 use crate::{production_controller::{self,WorkerPaths},production_review::{LocalReviewRoutes,RootPolicy},global_admission::{HistoryBinding,Scope},protocol::Protocol,production_drain::DrainGuard,production_interlock::{self,Interlock},https_ingress::{self,Ingress},tunnel_discovery_state,approved_runner::unix_now};
 #[path="core_artifact_successor_verify.rs"] mod successor;
 #[path="standing_artifact_release.rs"] mod standing_release;
+#[path="core_maintenance.rs"] pub mod maintenance;
 use successor::{Authority,ArtifactIdentity,Observed};
 use crate::runtime_profile::profile_timestamp_rebind as profile_rebind;
 use serde_json::{Value,json};use serde::{Serialize,Deserialize};use ring::{signature::{Ed25519KeyPair,UnparsedPublicKey,ED25519},rand::{SecureRandom,SystemRandom}};use sha2::{Digest,Sha256};
@@ -448,7 +449,7 @@ fn revoke_standing(stage:&Path)->R<()>{
 /// candidate nor stops/restarts a service. An separately authorised local
 /// maintenance supervisor must perform exact drain/stop/start outside both
 /// workers, then call --install-standing using this pinned enrolled helper.
-fn verify_standing_request(a:&[String])->R<()>{
+fn verify_standing_request(a:&[String],publish_maintenance:bool)->R<()>{
  if a.len()!=7{return Err("Usage: --verify-standing-request PRIVATE_STAGE NEW_BINARY NEW_BINARY_SHA256 NEW_SOURCE_SHA PRIVATE_BUILD_RECEIPT SIGNED_RELEASE_REQUEST ARTIFACT_ARCHIVE".into())}
  let stage=Path::new(&a[0]);let new=Path::new(&a[1]);
  if !hex(&a[2],64)||!hex(&a[3],40){return Err("Exact candidate source/binary digest required".into())}
@@ -466,7 +467,11 @@ fn verify_standing_request(a:&[String])->R<()>{
  if state.standing_ids.contains(&attested.request_id){return Err("Standing request already installed".into())}
  lock.check()?;let(_,again,_,act)=standing_context(stage)?;
  if act!=activation||again.head.record_sha256()!=state.head.record_sha256()||again.authority!=state.authority||!absent(&stage.join(standing_release::REVOKED_FILE)){return Err("Standing request scope changed".into())}
- println!("STANDING_RELEASE_REQUEST_VERIFIED\nPolicy: {}\nRequest: {}\nAnchor: {}\nSequence: {}\nExpires: {}\nNo installation or worker change. Invoke --install-standing only after independently authorised exact worker quiescence.",attested.policy_sha256,attested.request_id,state.head.record_sha256(),sequence,attested.expires_at);
+ if publish_maintenance{
+  let trigger=maintenance::Trigger{schema_version:1,sequence,request_id:attested.request_id.clone(),policy_sha256:attested.policy_sha256.clone(),previous_record_sha256:state.head.record_sha256().into(),request_sha256:hash(&request),candidate_path:new.into(),source_sha:a[3].clone(),binary_sha256:a[2].clone(),build_receipt_path:PathBuf::from(&a[4]),signed_request_path:PathBuf::from(&a[5]),archive_path:PathBuf::from(&a[6])};
+  maintenance::publish_trigger(stage,&trigger)?;
+  println!("STANDING_MAINTENANCE_REQUEST_PUBLISHED {}\nLive core must independently authenticate and drain before yielding its locks. No stop, restart or execution performed by this command.",attested.request_id);
+ }else{println!("STANDING_RELEASE_REQUEST_VERIFIED\nPolicy: {}\nRequest: {}\nAnchor: {}\nSequence: {}\nExpires: {}\nNo installation or worker change. Invoke --install-standing only after independently authorised exact worker quiescence.",attested.policy_sha256,attested.request_id,state.head.record_sha256(),sequence,attested.expires_at);}
  Ok(())
 }
 
@@ -492,7 +497,8 @@ pub fn run_cli()->R<()>{
  let mut a=std::env::args().skip(1).collect::<Vec<_>>();
  if a.first().is_some_and(|v|v=="--enroll-docs-chatgpt"){if a.len()!=2{return Err("Usage: core_artifact_install_preflight --enroll-docs-chatgpt PRIVATE_STAGE".into())}return enroll_docs_chatgpt(Path::new(&a[1]))}
  if a.first().is_some_and(|v|v=="--sign-standing-release"){return sign_standing_release(&a[1..])}
- if a.first().is_some_and(|v|v=="--verify-standing-request"){return verify_standing_request(&a[1..])}
+ if a.first().is_some_and(|v|v=="--verify-standing-request"||v=="--request-maintenance"){return verify_standing_request(&a[1..],a[0]=="--request-maintenance")}
+ if a.first().is_some_and(|v|v=="--maintenance-status"){if a.len()!=3{return Err("Usage: --maintenance-status PRIVATE_STAGE REQUEST_ID".into())}let(args,_,_,_)=standing_context(Path::new(&a[1]))?;let state=maintenance::status(&args,&a[2])?;println!("{}",serde_json::to_string(&state).map_err(|_|"Maintenance status encode refused")?);return Ok(())}
  if a.first().is_some_and(|v|v=="--enroll-release-policy"){return enroll_standing(&a[1..])}
  if a.first().is_some_and(|v|v=="--revoke-release-policy"){if a.len()!=2{return Err("Usage: --revoke-release-policy PRIVATE_STAGE".into())}return revoke_standing(Path::new(&a[1]))}
  let standing=a.first().is_some_and(|s|s=="--install-standing");
