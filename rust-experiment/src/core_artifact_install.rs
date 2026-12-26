@@ -493,12 +493,15 @@ pub fn run_cli()->R<()>{
  recheck()?;
  if !absent(&proof_pending)||!absent(&tmp)||!absent(&build_dst){return Err("Prior incomplete staged install retained; review recovery required".into())}
  let key=ingress.server_key().map_err(|_|"Exact current owner server signer unavailable")?;
- let rebind_raw=if let Some((anchor,chatgpt_digest,gemini_digest,r))=&prepared_rebind{
+ let rebind_raw=if let Some((anchor,_,_,r))=&prepared_rebind{
   let message=profile_rebind::signature_message(r).map_err(|e|format!("Profile review signature message refused: {e:?}"))?;
   let signature=key.sign(&message).as_ref().iter().map(|b|format!("{b:02x}")).collect();
   let signed=profile_rebind::SignedReview{body:r.clone(),signature};
   let raw=serde_json::to_vec(&signed).map_err(|_|"Signed profile review encoding refused")?;
-  profile_rebind::verify_review(&raw,anchor,routes.doc_for(Protocol::Chatgpt),chatgpt_digest,routes.doc_for(Protocol::Gemini),gemini_digest,unix_now().map_err(|_|"Clock unavailable")?)
+  // Full profile bytes were just remeasured by recheck(); verify the
+  // canonical signature here, then remeasure again immediately before publication.
+  profile_rebind::verify_committed_review(&raw,anchor,&profile_rebind::review_digest(r).map_err(|_|"Profile review digest refused")?,
+     approved_at,unix_now().map_err(|_|"Clock unavailable")?)
     .map_err(|e|format!("Signed profile rebind review refused: {e:?}"))?;
   Some(raw)
  }else{None};
@@ -535,6 +538,13 @@ pub fn run_cli()->R<()>{
  // The same startup verifier that the installed binary uses must pass
  // while all writer locks are still held. No worker is spawned here.
  verify_committed_marker(&args)?;
+ if rebind_profile{
+  if profile_rebind::verified_effective_ready().map_err(|_|"Profile rebind readiness unavailable")?{
+   println!("PROFILE_TIMESTAMP_REBIND_COMMITTED_METADATA_VERIFIED");
+  }else{
+   println!("PROFILE_TIMESTAMP_REBIND_COMMITTED_PROFILE_HELD");
+  }
+ }
  println!("DIRECT_CORE_INSTALL_COMMITTED {}\nSequence: {sequence}\nOriginal and intermediate signed core artifacts and launchers retained. No V3 or authority change; no execution performed. Resume the exact existing service and Bridge normally for live qualification.",hash(&raw));
  Ok(())
 }
