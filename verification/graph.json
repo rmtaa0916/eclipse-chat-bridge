@@ -1808,6 +1808,27 @@
       "source_commit": "f826b7ee9111fe7e1a2620d2ea04ea9cbe3e1d0a",
       "workflow_run": 51866075033,
       "result": "Dashboard and single exact artifact helper supplement integrated with existing profile and additive scope gate. No default enrollment, old registry/roots/profile/native binding/expiry preserved; ARM64 build 51866281309 passed. Owner review and actual helper delivery pending."
+    },
+    {
+      "id": "evidence:bridge-recoverable-guard-deferral-build",
+      "type": "evidence",
+      "source_commit": "9b858ad63d0e707e9fcb1984ac3d506b1227e371",
+      "workflow_run": 51889050584,
+      "result": "Combined History BUSY retry, exact timestamp-only profile attention, compatible Docs intake and bounded remote reconnect; signed same-scope first artifact installer compiled ARM64. Scope, credentials, history, registry and expiry invariants retained. Build-only evidence."
+    },
+    {
+      "id": "evidence:bridge-storage-multihop-direct-install-build",
+      "type": "evidence",
+      "source_commit": "321bf31532959d6a3ac755e068984f469b5e8f00",
+      "workflow_run": 51890349769,
+      "result": "Distinguishes dispatcher/receipt writer contention from genuine storage integrity failures, bounded retry before dispatch; signed contiguous artifact successors and explicit interrupted-switch recovery. ARM64 package built, no full CI claim."
+    },
+    {
+      "id": "evidence:profile-exact-rebind-and-docs-enrollment-build",
+      "type": "evidence",
+      "source_commit": "3ff1873cc96ea744d129e195831dc7d72fca9919",
+      "workflow_run": 51892952757,
+      "result": "Owner-local exact directory timestamp rebind preserves original logical profile digest and rehashes approved tools with PATH-shadow checks. Explicit owner-signed Docs enrollment pins owner-only Drive ACL, capability/root, provider and expiry. ARM64 package built; live enrollment/execution not established."
     }
   ],
   "edges": [
@@ -3770,6 +3791,26 @@
       "source": "evidence:consolidated-artifact-supplement-focused",
       "target": "evidence:repository-agnostic-artifact-fetch-focused",
       "type": "depends_on"
+    },
+    {
+      "source": "evidence:bridge-recoverable-guard-deferral-build",
+      "target": "evidence:second-signed-artifact-repair-continuity",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:bridge-storage-multihop-direct-install-build",
+      "target": "evidence:bridge-recoverable-guard-deferral-build",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:profile-exact-rebind-and-docs-enrollment-build",
+      "target": "evidence:bridge-storage-multihop-direct-install-build",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:profile-exact-rebind-and-docs-enrollment-build",
+      "target": "component:registered-private-docs-transport",
+      "type": "extends"
     }
   ]
 }
