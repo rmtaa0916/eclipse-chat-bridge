@@ -192,3 +192,6 @@ pub(crate) mod trusted_git_index;
 
 #[cfg(target_os="linux")]
 pub mod trusted_workspace_script;
+
+#[cfg(target_os="linux")]
+pub mod core_artifact_install;
