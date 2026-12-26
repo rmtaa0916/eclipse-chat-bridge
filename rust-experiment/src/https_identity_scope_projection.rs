@@ -8,8 +8,10 @@ use super::{decode, protocol, Error, ParityPolicy, R};
 use std::collections::{BTreeMap,BTreeSet};
 
 const MAX_IDENTITIES: usize = 8;
+#[cfg(test)] #[path="https_identity_enrollment_preview.rs"] mod signed_enrollment_preview;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(tag="kind", rename_all="snake_case", deny_unknown_fields)]
 enum Grant {
     Recipe { root:String, profile:String, selector:String, recipe_digest:String },
     Capability { root:String, selector:String, policy_digest:String },
