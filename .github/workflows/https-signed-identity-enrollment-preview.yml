@@ -1,0 +1,24 @@
+name: Signed identity enrollment preview
+on:
+  push:
+    branches: [experiment/https-signed-identity-enrollment-preview-20261226]
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test signed preview and existing ingress auth regressions
+        run: |
+          cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib 'https_ingress::'
+      - name: Test handshake and durable ownership regressions
+        run: |
+          cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib 'https_ingress_crypto::'
+          cargo test --locked --manifest-path rust-experiment/Cargo.toml --lib 'https_client_ownership::'
