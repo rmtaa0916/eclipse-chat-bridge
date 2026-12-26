@@ -1,0 +1,19 @@
+name: HTTPS multi-client identity model
+on:
+  push:
+    branches: [experiment/https-multi-client-identity-20261226]
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and test isolated model
+        run: |
+          rustc --version
+          rustc --edition=2021 --test -D warnings rust-experiment/verification/multi_client_identity_model.rs -o /tmp/multi-client-identity-model
+          /tmp/multi-client-identity-model
