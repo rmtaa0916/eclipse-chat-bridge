@@ -1,0 +1,36 @@
+name: Recovery HTTPS client artifact
+on:
+  push:
+    branches: [recovery/legacy-core-multi-transport-20261226]
+    paths: ['.github/workflows/recovery-https-client.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 771f0fbd931d3293759d7d47f6a2cee1d9392074
+          persist-credentials: false
+      - name: Build exact existing authenticated client
+        run: |
+          test "$(git rev-parse HEAD)" = 771f0fbd931d3293759d7d47f6a2cee1d9392074
+          cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin https_ingress_client
+          mkdir -m 700 "$RUNNER_TEMP/client-artifact"
+          cp rust-experiment/target/debug/https_ingress_client "$RUNNER_TEMP/client-artifact/"
+          cd "$RUNNER_TEMP/client-artifact"
+          sha256sum https_ingress_client > SHA256SUMS
+          printf '%s\n' 771f0fbd931d3293759d7d47f6a2cee1d9392074 > SOURCE_COMMIT
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recovery-https-client-linux-x86_64
+          path: ${{ runner.temp }}/client-artifact
+          retention-days: 7
