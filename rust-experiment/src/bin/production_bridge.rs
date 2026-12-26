@@ -163,7 +163,7 @@ fn run()->Result<(),String>{
   // Native cycle performs the existing recovery, exact approval and permit
   // gates. A newly accepted proposal should not wait behind two remote
   // Docs provider requests whose combined bounded timeouts may exceed 60s.
-  if history_busy_failures==0&&!receipt_only&&!prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
+  if history_busy_failures==0&&failures==0&&!receipt_only&&!prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
    cadence.started(origin.elapsed());let intake_started=std::time::Instant::now();
    {
     if standing.is_some()&&a.get(11).and_then(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).ok()).is_none(){
@@ -249,8 +249,9 @@ fn run()->Result<(),String>{
   let heartbeat=last_timing.is_none_or(|v|v.elapsed()>=Duration::from_secs(60));
   let repeated_recovery_hold=receipt_only&&matches!(cycle_result,Ok(Cycle::UncertainHold)|Err(Error::Hold));
   let profile_attention=cycle_timing.direct_admission==Some("profile_attention")&&matches!(cycle_result,Ok(Cycle::Deferred));
-  if heartbeat||changed||intake_granted||intake_failed||!docs_intake.is_empty()||(!repeated_recovery_hold&&!profile_attention&&!matches!(cycle_result,Ok(Cycle::Idle))){
-   let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(Error::HistoryBusy)=>"deferred",Err(_)=>"error"};
+  let repeated_remote_retry=failures!=0&&matches!(cycle_result,Err(Error::Remote));
+  if heartbeat||changed||intake_granted||intake_failed||!docs_intake.is_empty()||(!repeated_recovery_hold&&!profile_attention&&!repeated_remote_retry&&!matches!(cycle_result,Ok(Cycle::Idle))){
+   let outcome=match cycle_result{Ok(Cycle::Idle)=>"idle",Ok(Cycle::Deferred)=>"deferred",Ok(Cycle::HistoricalHold)=>"historical_hold",Ok(Cycle::UncertainHold)=>"uncertain_hold",Ok(Cycle::Delivered)=>"delivered",Ok(Cycle::Recovered)=>"recovered",Ok(Cycle::DirectReady)=>"direct_ready",Err(Error::HistoryBusy)=>"deferred",Err(Error::Remote)=>"remote_retry",Err(_)=>"error"};
    if let Some(log)=&mut timing_log{
     if let Ok(now)=unix_now(){if log.record_with_docs(now,outcome,intake_duration,metadata_reads,body_reads,&cycle_timing,&docs_intake).is_err(){timing_log=None;}else{last_timing=Some(std::time::Instant::now());}}
    }
@@ -273,7 +274,7 @@ fn run()->Result<(),String>{
     ui.notice(Notice::Attention);
    },
    Err(Error::Hold)=>{history_busy_failures=0;if !receipt_only{println!("Receipt recovery required. Status stays online; no new work will be admitted until reviewed recovery and restart.");}receipt_only=true;failures=0;ui.notice(Notice::Attention);},
-   Err(Error::Remote)=>{history_busy_failures=0;ui.notice(Notice::Attention);failures=failures.saturating_add(1);if failures>=3{return Err("Bridge connection needs attention; legacy hold retained.".into())}},
+   Err(Error::Remote)=>{history_busy_failures=0;ui.notice(Notice::Attention);failures=failures.saturating_add(1);if failures==1&&!ui.active(){println!("Connection needs attention. Retrying with backoff; existing receipt and execution guards remain active.");}},
    Err(e)=>return Err(format!("Bridge stopped safely: {e:?}. Legacy hold retained.")),
   }
   if failures==0&&history_busy_failures==0 {
@@ -284,7 +285,7 @@ fn run()->Result<(),String>{
   let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some()||ingress.is_some(),confirmed,failures,cycle_started.elapsed());
   let wait=if history_busy_failures!=0{Duration::from_secs((2u64<<history_busy_failures.saturating_sub(1).min(4)).min(30))}else if receipt_only{wait.min(Duration::from_secs(5))}else{wait};
   let deadline=std::time::Instant::now()+wait;
-  while !STOP.load(Ordering::Acquire){if history_busy_failures==0&&ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
+  while !STOP.load(Ordering::Acquire){if history_busy_failures==0&&failures==0&&ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
  }
  drop(transport);
