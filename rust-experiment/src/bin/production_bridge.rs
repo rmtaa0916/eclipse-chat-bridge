@@ -156,11 +156,43 @@ fn run()->Result<(),String>{
  let(mut transport,mut transport_state)=match a.get(12){Some(root)if resume_mode=>match ManagedChild::launch(Path::new(root),&routes,&policy,&a){Ok(Some(v))=>(Some(v),TransportState::Starting),Ok(None)=>(None,TransportState::Off),Err(_)=>(None,TransportState::Unavailable)},_=>(None,TransportState::Off)};
  ui.transport(Some(transport_state));if !ui.active(){println!("{}",transport_state.label());}
  let mut receipt_only=false;
+
+ let mut maintenance_ctx=None;let mut maintenance_reported=None;
+ let mut maintenance_tick=||->(bool,bool){
+  use eclipse_bridge_rust_experiment::core_artifact_install::maintenance;
+  if !generation_mode||!resume_mode||!maintenance::policy_present(&a[..19]){return (false,false)}
+  let (Some(g),Some(h))=(generation.as_ref(),ingress.as_ref())else{return (false,false)};
+  if maintenance_ctx.is_none(){match maintenance::context(&a[..19]){
+   Ok(v)=>maintenance_ctx=Some(v),Err(_)=>return (false,false)
+  }}
+  let Some(ctx)=maintenance_ctx.as_mut()else{return (false,false)};
+  let active=match ctx.poll(){Ok(Some(r))=>r,_=>{
+   // A previously authenticated freeze may survive an invalid/changed
+   // staging file; keep new intake closed until it expires or is revoked.
+   return (maintenance::blocks_submissions(&a[..19],std::process::id()).unwrap_or(false),false)
+  }};
+  if ctx.freeze(&active,h).is_err(){return (false,false)}
+  if maintenance_reported.as_deref()!=Some(active.id()){
+   println!("Authenticated core maintenance freeze. Existing work and receipt recovery continue; new intake paused.");
+   maintenance_reported=Some(active.id().to_owned());
+  }
+  // Never claim lock release or V3 idle. This is an exact drained snapshot
+  // under the current core's held interlock; installer rechecks all locks.
+  if let Ok(inventory)=g.direct_core_install_inventory(&paths,&scope,&history,h){
+   if interlock.assert_production_intact().is_ok()&&drain.assert_fence_intact().is_ok()&&ctx.ready(&active,&inventory,h).is_ok(){
+    println!("CORE_MAINTENANCE_DRAIN_READY {}. Core exiting normally; external supervisor must verify actual lock release and native V3 idle.",active.id());
+    return (true,true)
+   }
+  }
+  (true,false)
+ };
  let registry_path=if generation_mode{Some(Path::new(&a[17]).to_path_buf())}else{profile_parent.map(|p|p.join("registered-recipes.json"))};
  while !STOP.load(Ordering::Acquire){
   if let Some(n)=&notifier{let missed=n.take_missed();if missed>0{log::warn!("Bridge notifications unavailable for {missed} execution events");}}
   if let Some(v)=transport.as_mut(){let state=v.state();if state!=transport_state{transport_state=state;ui.transport(Some(state));if !ui.active(){println!("{}",state.label());}}}
   let ingress_stamp=ingress.as_ref().and_then(|v|v.wake_stamp().ok());
+  let maintenance_stamp=eclipse_bridge_rust_experiment::core_artifact_install::maintenance::wake_stamp(&a);
+  let(maintenance_freeze,maintenance_ready)=maintenance_tick();if maintenance_ready{break}
   drain.assert_fence_intact().map_err(|e|e.code())?;
   interlock.assert_production_intact().map_err(|_|"Production interlock lost")?;
   let registry=registry_path.as_ref().and_then(|p|eclipse_bridge_rust_experiment::installed_recipes::RegisteredRegistry::load(p,&routes,&policy).ok());
@@ -174,7 +206,7 @@ fn run()->Result<(),String>{
   // Native cycle performs the existing recovery, exact approval and permit
   // gates. A newly accepted proposal should not wait behind two remote
   // Docs provider requests whose combined bounded timeouts may exceed 60s.
-  if preflight_busy_failures==0&&failures==0&&!receipt_only&&!prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
+  if preflight_busy_failures==0&&failures==0&&!receipt_only&&!maintenance_freeze&&!prefer_direct&&(standing.is_some()||registry.is_some()||ingress.is_some())&&cadence.due(origin.elapsed()){
    cadence.started(origin.elapsed());let intake_started=std::time::Instant::now();
    {
     if standing.is_some()&&a.get(11).and_then(|p|StandingAuthorization::load(Path::new(p),&routes,&policy).ok()).is_none(){
@@ -300,7 +332,7 @@ fn run()->Result<(),String>{
      // Drop managed transport and retain the interlock until an explicit stop.
      eprintln!("Bridge execution held safely: {e:?}. Legacy hold retained. Restart after reviewed recovery.");
      drop(transport.take());ui.transport(Some(TransportState::Unavailable));ui.notice(Notice::Attention);
-     while !STOP.load(Ordering::Acquire){std::thread::sleep(Duration::from_millis(250));}
+     while !STOP.load(Ordering::Acquire){if maintenance_tick().1{break}std::thread::sleep(Duration::from_millis(250));}
      break
     },
   }
@@ -312,7 +344,7 @@ fn run()->Result<(),String>{
   let wait=cadence.sleep(origin.elapsed(),standing.is_some()||registry.is_some()||ingress.is_some(),confirmed,failures,cycle_started.elapsed());
   let wait=if preflight_busy_failures!=0{Duration::from_secs((2u64<<preflight_busy_failures.saturating_sub(1).min(4)).min(30))}else if receipt_only{wait.min(Duration::from_secs(5))}else{wait};
   let deadline=std::time::Instant::now()+wait;
-  while !STOP.load(Ordering::Acquire){if preflight_busy_failures==0&&failures==0&&ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
+  while !STOP.load(Ordering::Acquire){if eclipse_bridge_rust_experiment::core_artifact_install::maintenance::wake_stamp(&a)!=maintenance_stamp{break}if preflight_busy_failures==0&&failures==0&&ingress.as_ref().and_then(|v|v.wake_stamp().ok())!=ingress_stamp{break}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){break}std::thread::sleep(remaining.min(Duration::from_millis(250)));}
 
  }
  drop(transport);
