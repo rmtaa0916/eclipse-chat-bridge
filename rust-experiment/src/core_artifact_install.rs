@@ -41,7 +41,7 @@ fn assignment(raw:&str,key:&str)->R<String>{
  let prefix=format!("{key}=");let vals=raw.lines().filter_map(|l|l.strip_prefix(&prefix)).collect::<Vec<_>>();if vals.len()!=1||!safe_path(Path::new(vals[0])){return Err("Exact launcher path assignment required".into())}Ok(vals[0].into())
 }
 /// Literal expansion of only the canonical signed launcher template; never shell evaluation.
-fn review_args(raw:&[u8],history_sha:&str,fence_sha:&str)->R<Vec<String>>{
+fn parsed_launcher_args(raw:&[u8],history_sha:&str,fence_sha:&str)->R<(Vec<String>,Vec<String>)>{
  let text=std::str::from_utf8(raw).map_err(|_|"Launcher invalid")?;
  let c=assignment(text,"C")?;let w=assignment(text,"W")?;let h=assignment(text,"H")?;
  let run=text.lines().filter_map(|l|l.strip_prefix(" exec \"$B\" resume-generation ")).collect::<Vec<_>>();
@@ -51,8 +51,9 @@ fn review_args(raw:&[u8],history_sha:&str,fence_sha:&str)->R<Vec<String>>{
  let res=parse(run[0])?;let stat=parse(status[0])?;
  if stat.len()!=19||res.len()<19||res[..19]!=stat[..]{return Err("Signed launcher resume/status scope differs".into())}
  if res.len()>19&&(res.len()!=26||res[19]!="--native-fs"||res[23]!="--capability-policy"){return Err("Unexpected native capability flags".into())}
- Ok(stat)
+ Ok((stat,res))
 }
+fn review_args(raw:&[u8],history_sha:&str,fence_sha:&str)->R<Vec<String>>{Ok(parsed_launcher_args(raw,history_sha,fence_sha)?.0)}
 struct Lock{file:File,path:PathBuf,stamp:Metadata}
 impl Lock{fn take(path:&Path,devino:Option<(u64,u64)>)->R<Self>{
  let m=fs::symlink_metadata(path).map_err(|_|"Existing native lock unavailable")?;
@@ -321,8 +322,42 @@ pub(crate) fn verify_committed_marker(args:&[String])->R<()>{
  }else{profile_rebind::clear_effective().map_err(|_|"Profile rebind state refused")?;}
  Ok(())
 }
+/// Owner-local signed Docs enrollment handoff. Parse only literal reviewed
+/// launcher tokens, verify the selected committed artifact, then invoke its
+/// exact local review command; no shell, replay, launch or policy mutation.
+fn enroll_docs_chatgpt(stage:&Path)->R<()>{
+ if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Exact owner local TTY required for Docs enrollment".into())}
+ if !safe_path(stage)||stage.canonicalize().map_err(|_|"Stage refused")?!=stage{return Err("Exact private stage required".into())}
+ let sm=fs::symlink_metadata(stage).map_err(|_|"Stage unavailable")?;
+ if !sm.is_dir()||sm.uid()!=unsafe{libc::geteuid()}||sm.mode()&0o7777!=0o700{return Err("Private stage required".into())}
+ let (commit,_)=raw_json(&stage.join("activation-commit.json"),8192)?;
+ let (m,mraw)=raw_json(&stage.join("generation-manifest.json"),128*1024)?;
+ let mh=hash(&mraw);if commit["body"]["generation_manifest_sha256"]!=mh{return Err("Exact signed generation manifest changed".into())}
+ let (original_sha,original_raw)=pinned(&stage.join("bridge-launch.generation-final.sh"),32768,true)?;
+ if commit["body"]["launcher_sha256"]!=original_sha{return Err("Original signed launcher changed".into())}
+ let text=std::str::from_utf8(&original_raw).map_err(|_|"Launcher invalid")?;
+ let c=assignment(text,"C")?;let hs=field(&m["preview"],"history_digest")?;
+ let fence=Path::new(&c).join("fence-manifest.json");let fs_sha=hash(&private(&fence,128*1024)?);
+ let (args,resume)=parsed_launcher_args(&original_raw,hs,&fs_sha)?;
+ if Path::new(&args[13])!=stage.join("generation-manifest.json")||args[14]!=mh||resume.len()!=26{return Err("Exact active capability launch arguments required".into())}
+ let state=verify_chain(&args)?;
+ if state.interrupted||state.head.sequence()==0||state.selected_rebind.is_none(){return Err("Finish signed profile rebind before Docs enrollment".into())}
+ let active=Path::new(&c).join("bridge-launch.sh");
+ let (active_sha,active_raw)=pinned(&active,32768,true)?;
+ if active_raw!=state.selected_raw||active_sha!=state.selected.launcher_sha256{return Err("Active signed launcher changed".into())}
+ let binary=launcher_binary(&active_raw)?;
+ if pinned(&binary,512*1024*1024,false)?.0!=state.selected.binary_sha256{return Err("Active signed binary changed".into())}
+ let (_,active_resume)=parsed_launcher_args(&active_raw,hs,&fs_sha)?;
+ if active_resume!=resume{return Err("Active signed scope arguments changed".into())}
+ let mut local=args;
+ local.push("docs-enroll-chatgpt".into());local.extend(resume[19..].iter().cloned());
+ let status=std::process::Command::new(&binary).args(&local).status().map_err(|_|"Exact local Docs review invocation failed")?;
+ if !status.success(){return Err("Docs enrollment not completed; current signed generation retained".into())}
+ Ok(())
+}
 pub fn run_cli()->R<()>{
  let mut a=std::env::args().skip(1).collect::<Vec<_>>();
+ if a.first().is_some_and(|v|v=="--enroll-docs-chatgpt"){if a.len()!=2{return Err("Usage: core_artifact_install_preflight --enroll-docs-chatgpt PRIVATE_STAGE".into())}return enroll_docs_chatgpt(Path::new(&a[1]))}
  let recover=a.first().is_some_and(|s|s=="--recover");
  let rebind_profile=a.first().is_some_and(|s|s=="--install-profile-rebind");
  let install=recover||rebind_profile||a.first().is_some_and(|s|s=="--install");if install{a.remove(0);}
