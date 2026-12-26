@@ -12,7 +12,7 @@ use crate::{approved_runner::unix_now,auth::{AuthProvider,RefreshTransport},
  protocol::Protocol,runtime_profile::RuntimeProfile,action_dispatch::DispatchReceipt};
 use sha2::{Digest,Sha256};
 use std::{fs,os::unix::fs::{DirBuilderExt,MetadataExt},path::{Path,PathBuf}};
-#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Storage,Approval,History,HistoryBusy,Profile,Remote,Lease,Receipt,Hold}
+#[derive(Debug,Clone,Copy,Eq,PartialEq)]pub enum Error{Scope,Storage,Approval,History,HistoryBusy,StorageBusy,Profile,Remote,Lease,Receipt,Hold}
 /// Preserve typed transient lock contention only. All integrity failures
 /// (including clock rollback) remain fatal History.
 pub(crate) fn history_cycle_error(e:crate::global_admission::Error)->Error{
@@ -361,8 +361,16 @@ where T:RefreshTransport,F:FnMut(&BackgroundProof)->Result<Option<RuntimeProfile
  let Some(mut q)=open_review_for_worker(paths,routes,policy,generation).map_err(|e|{eprintln!("Approval stage open_worker_review: {e:?}");e})? else{if https.is_some(){timing.direct_admission=Some("review_queue_busy");}return Ok(Cycle::Deferred)};
  if let Some(capabilities)=capabilities{q.install_generation_capabilities(capabilities);}
  let mut g=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),routes).map_err(history_cycle_error)?;
- let mut d=ProductionDispatcher::open(&paths.dispatcher,routes,scope).map_err(|_|Error::Storage)?;
- let mut j=ProductionReceiptJournal::reopen(&paths.receipts,routes).map_err(|_|Error::Storage)?;
+ let mut d=match ProductionDispatcher::open(&paths.dispatcher,routes,scope){
+  Ok(v)=>v,
+  Err(crate::production_dispatch::Error::Busy)=>{timing.direct_admission=Some("dispatcher_storage_busy");return Err(Error::StorageBusy)},
+  Err(e)=>{timing.direct_admission=Some("dispatcher_open_refused");eprintln!("Storage stage dispatcher_open: {e:?}");return Err(Error::Storage)}
+ };
+ let mut j=match ProductionReceiptJournal::reopen(&paths.receipts,routes){
+  Ok(v)=>v,
+  Err(crate::production_receipts::Error::Busy)=>{timing.direct_admission=Some("receipt_storage_busy");return Err(Error::StorageBusy)},
+  Err(e)=>{timing.direct_admission=Some("receipt_open_refused");eprintln!("Storage stage receipt_open: {e:?}");return Err(Error::Storage)}
+ };
  if let NativeMode::Production{guard,..}=mode{guard.assert_production_intact().map_err(|_|Error::Scope)?}
  g.recover_expired(now()?).map_err(|_|Error::Lease)?;
  // Retired generation is publication-only. No prior request is admitted,
