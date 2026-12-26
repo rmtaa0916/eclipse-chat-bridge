@@ -123,7 +123,7 @@ class BridgeQueue:
         # This legacy API is the existing Docs/local enqueue port. A remote
         # carrier must use the future verified admission adapter, not a label
         # on an ordinary local queue request.
-        if protocol in ("https", "github_v3"):
+        if protocol in ("https", "github_v3", "encrypted_v2"):
             return "REJECTED", "Authenticated carrier admission is not connected"
         raw_payload = _json_dumps_canonical(payload)
         now = time.time()

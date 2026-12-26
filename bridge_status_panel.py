@@ -54,7 +54,7 @@ def snapshot(queue,doc_id,q,now):
     ident=q["request_id"]
     row=queue.get_request(ident)
     reply["request_id"]=ident
-    if not row or row.get("protocol") in ("https", "github_v3") or row.get("doc_id")!=doc_id:
+    if not row or row.get("protocol") in ("https", "github_v3", "encrypted_v2") or row.get("doc_id")!=doc_id:
         reply["status"]="NOT_FOUND"
         return reply
     reply["status"]=row["status"]

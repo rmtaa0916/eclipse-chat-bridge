@@ -1,0 +1,28 @@
+name: Recovery exact-policy status adapter
+on:
+  push:
+    branches: [recovery/legacy-core-multi-transport-20261226]
+    paths:
+      - 'recovery-adapter/**'
+      - '.github/workflows/recovery-status-adapter.yml'
+permissions:
+  contents: read
+jobs:
+  status-adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify binding to exact existing authorization policy
+        run: cargo test --manifest-path recovery-adapter/Cargo.toml --lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recovery-adapter-resolved-lock
+          path: recovery-adapter/Cargo.lock
+          retention-days: 7

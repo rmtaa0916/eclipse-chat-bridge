@@ -26,8 +26,9 @@ pub enum Carrier {
 impl Carrier {
     fn name(self) -> &'static str {
         match self {
-            Self::Https => "https",
-            Self::GithubV3 => "github_v3",
+            // V3 forwards the very same encrypted inner exchange; it is
+            // an outer delivery carrier, not a second authorization lane.
+            Self::Https | Self::GithubV3 => "encrypted_v2",
         }
     }
 }
@@ -83,7 +84,7 @@ fn storage(path: &Path) -> Result<(u64, u64), Error> {
     Ok((file.dev(), file.ino()))
 }
 
-/// Exact lookup, including the carrier, scope-derived route, ID and fingerprint.
+/// Exact lookup of the shared encrypted inner protocol, scope-derived route, ID and fingerprint.
 /// Unknown or mismatched bindings are indistinguishable and yield None.
 pub fn observe(
     db: &Path, carrier: Carrier, route_digest: &str, id: &str, fingerprint: &str,
@@ -171,17 +172,18 @@ mod tests {
     fn exact_receipt_and_wrong_route_never_leak() {
         let f = Fixture::new();
         let raw = r#"{"status":"completed","result":{"exit_code":0}}"#;
-        f.row("https", "COMPLETED", Some(raw));
+        f.row("encrypted_v2", "COMPLETED", Some(raw));
         let v = f.read(Carrier::Https, &"a".repeat(64), &"b".repeat(64)).unwrap().unwrap();
         assert_eq!(v.result_sha256, Some(format!("{:x}", Sha256::digest(raw.as_bytes()))));
-        assert!(f.read(Carrier::GithubV3, &"a".repeat(64), &"b".repeat(64)).unwrap().is_none());
+        let same = f.read(Carrier::GithubV3, &"a".repeat(64), &"b".repeat(64)).unwrap().unwrap();
+        assert_eq!(same.result_sha256, v.result_sha256);
         assert!(f.read(Carrier::Https, &"c".repeat(64), &"b".repeat(64)).unwrap().is_none());
         assert!(f.read(Carrier::Https, &"a".repeat(64), &"c".repeat(64)).unwrap().is_none());
     }
     #[test]
     fn unfinished_or_uncertain_never_exposes_result() {
         let f = Fixture::new();
-        f.row("github_v3", "INTERRUPTED", Some(r#"{"status":"completed"}"#));
+        f.row("encrypted_v2", "INTERRUPTED", Some(r#"{"status":"completed"}"#));
         let v = f.read(Carrier::GithubV3, &"a".repeat(64), &"b".repeat(64)).unwrap().unwrap();
         assert_eq!(v.status, "INTERRUPTED");
         assert!(v.result.is_none() && v.result_sha256.is_none());
@@ -195,7 +197,7 @@ mod tests {
     #[test]
     fn malformed_binding_and_inconsistent_terminal_rejected() {
         let f = Fixture::new();
-        f.row("https", "COMPLETED", Some(r#"{"status":"error"}"#));
+        f.row("encrypted_v2", "COMPLETED", Some(r#"{"status":"error"}"#));
         assert_eq!(f.read(Carrier::Https, "bad", &"b".repeat(64)).unwrap_err(), Error::InvalidBinding);
         assert_eq!(f.read(Carrier::Https, &"a".repeat(64), &"b".repeat(64)).unwrap_err(), Error::InvalidReceipt);
     }

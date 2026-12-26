@@ -442,7 +442,7 @@ def execute_next_queued_task(
     # A future authenticated transport adapter will supply its own durable
     # admission witness. Until wired, never dispatch a raw carrier-labelled
     # row or send its result to a Google Doc (the old else branch does that).
-    if protocol in ("https", "github_v3"):
+    if protocol in ("https", "github_v3", "encrypted_v2"):
         result = {"status": "error", "action": action,
                   "error": "Authenticated carrier admission is not connected",
                   "executed": False}

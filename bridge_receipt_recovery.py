@@ -78,7 +78,7 @@ class DocsJournal:
         except (urllib.error.URLError,TimeoutError):return False
 def load_candidate(db,results_dir,request_id=None):
     with closing(sqlite3.connect(Path(db).as_uri()+'?mode=ro',uri=True,timeout=2)) as c:
-        sql="select id,status,result,completed_at,doc_id,doc_synced from queue where doc_id=? and protocol NOT IN ('https','github_v3') and doc_synced=0 and status in ('COMPLETED','FAILED')"
+        sql="select id,status,result,completed_at,doc_id,doc_synced from queue where doc_id=? and protocol NOT IN ('https','github_v3','encrypted_v2') and doc_synced=0 and status in ('COMPLETED','FAILED')"
         rows=c.execute(sql+(' and id=?' if request_id else '')+' order by completed_at,id limit 25',(DOC_ID,request_id) if request_id else (DOC_ID,)).fetchall()
     for row in rows:
         try:

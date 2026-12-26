@@ -35,7 +35,7 @@ class CarrierSeamTests(unittest.TestCase):
             )
 
     def test_ordinary_enqueue_cannot_activate_new_carriers(self):
-        for carrier in ("https", "github_v3"):
+        for carrier in ("https", "github_v3", "encrypted_v2"):
             status, _ = self.queue.enqueue_request(self.id, carrier, "bridge:remote:" + "a"*64,
                                                    self.fp, "run", self.payload)
             self.assertEqual(status, "REJECTED")
