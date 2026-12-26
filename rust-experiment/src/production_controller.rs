@@ -892,6 +892,14 @@ fn verify_generation_activation_startup(args:&[String],prior:&crate::https_ingre
  let launch_path=Path::new(&args[2]).parent().ok_or(Error::Scope)?.join("bridge-launch.sh");
  let(launcher_sha,launcher)=pinned_release_file(&launch_path,64*1024,true)?;
  let binary=launcher_binary(&launcher)?;let(binary_sha,_)=pinned_release_file(&binary,128*1024*1024,false)?;
+ // A distinct direct artifact successor changes only the exact launcher B
+ // assignment. Ordinary generation scope/history/registry validation below
+ // remains mandatory and no prior signed repair record is overwritten.
+ match fs::symlink_metadata(stage.join("direct-core-install.json")){
+  Ok(_)=>return crate::core_artifact_install::verify_committed_marker(args).map_err(|e|{eprintln!("Direct core artifact successor: {e}");Error::Scope}),
+  Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),
+  Err(_)=>return Err(Error::Scope)
+ }
  let repair_path=stage.join("generation-artifact-recovery.json");let second_path=stage.join("generation-artifact-recovery-2.json");
  match fs::symlink_metadata(&repair_path){
   Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if !matches!(fs::symlink_metadata(&second_path),Err(e)if e.kind()==std::io::ErrorKind::NotFound)||!activation_fields_match(body,&manifest_sha,&prior_setup,&new_setup,&ingress_setup_sha,&launcher_sha,&binary_sha){return Err(Error::Scope)}},
@@ -1096,6 +1104,37 @@ impl GenerationReviewSelection{
  pub fn resume_witness(&self,paths:&WorkerPaths,scope:&Scope,history:&HistoryBinding)->Result<ResumeWitness>{
   if self.base_review_root()!=paths.review{return Err(Error::Scope)}
   self.retired_identities()?;resume_witness(paths,&self.routes,scope,history,self.chain.as_ref().map(|c|c.base_policy()).unwrap_or(&self.old_policy))
+ }
+ /// Exact drained global inventory for owner-local artifact installation.
+ pub fn direct_core_install_inventory(&self,paths:&WorkerPaths,scope:&Scope,history:&HistoryBinding,active:&crate::https_ingress::Ingress)->Result<String>{
+  verify_generation_drained_release(paths,&self.routes,scope,history,self)?;
+  if active.pending_hint().map_err(|_|Error::Receipt)?.is_some(){return Err(Error::Hold)}
+  let retired=self.retired_identities()?;
+  let q=crate::production_review::ApprovalReadSnapshot::open(&self.manifest.active_review_root,&self.routes,&self.new_policy).map_err(|_|Error::Approval)?;
+  let(retention,ids)=q.retained_identity_set().map_err(|_|Error::Hold)?;
+  let(inbox_digest,inbox_ids)=active.retained_generation_inventory().map_err(|_|Error::Receipt)?;
+  let gate=ProductionGate::reopen(&paths.gate,scope.clone(),history.clone(),&self.routes).map_err(|_|Error::History)?;
+  let mut archive=std::collections::BTreeMap::new();
+  let archived=if let Some(chain)=&self.chain{chain.retained_proofs(&self.routes)?}else{
+   crate::production_review::ApprovalReadSnapshot::open(&self.manifest.prior_review_root,&self.routes,&self.old_policy).map_err(|_|Error::Approval)?.retained_generation().map_err(|_|Error::Hold)?.1
+  };
+  for p in archived.into_iter().chain(q.retained_generation().map_err(|_|Error::Hold)?.1){if archive.insert(p.request().id.clone(),p).is_some(){return Err(Error::Hold)}}
+  let mut states=std::collections::BTreeMap::new();
+  for id in gate.generation_receipt_ids().map_err(|_|Error::History)?{
+   let state=gate.state(&id).map_err(|_|Error::History)?.ok_or(Error::History)?;
+   if !matches!(state.as_str(),"COMPLETED"|"FAILED"|"ABANDONED_HOLD"){return Err(Error::Hold)}
+   let proof=archive.remove(&id).ok_or(Error::Hold)?;
+   let terminal=gate.terminal_digest(proof.doc_id(),proof.request()).map_err(|_|Error::Receipt)?;
+   let receipt=if state=="ABANDONED_HOLD"{if terminal.is_some(){return Err(Error::Hold)}None}else{Some(terminal.ok_or(Error::Receipt)?.receipt_digest)};
+   states.insert(id,serde_json::json!({"state":state,"proof_digest":proof.proof_digest(),"receipt_digest":receipt}));
+  }
+  if !archive.is_empty(){return Err(Error::Hold)}
+  let snapshot=serde_json::json!({"schema_version":1,"manifest_sha256":generation_manifest_digest(&self.manifest)?,
+   "history_sha256":history.sha256,"route_digest":self.routes.route_digest(),"root_policy_digest":self.new_policy.digest(),
+   "active_review":retention,"active_requests":ids.request_ids,"active_grants":ids.grant_ids,
+   "retired_requests":retired.request_ids,"retired_grants":retired.grant_ids,"active_inbox_sha256":inbox_digest,
+   "active_inbox_ids":inbox_ids,"terminal_or_abandoned_states":states});
+  Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(&snapshot).map_err(|_|Error::Receipt)?)))
  }
  /// Transport must first authenticate current signed status through its
  /// active generation. Retired lookup can only project independently
