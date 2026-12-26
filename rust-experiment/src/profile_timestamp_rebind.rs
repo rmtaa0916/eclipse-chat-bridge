@@ -63,7 +63,7 @@ fn same_except_timestamps(a:&Identity,b:&Identity)->bool{
 // signed V2 standing policy only, never implicit execution authorization.
 pub(super) fn same_local_bin_directory(a:&Identity,b:&Identity)->bool{
     a.mode&libc::S_IFMT==libc::S_IFDIR && b.mode&libc::S_IFMT==libc::S_IFDIR &&
-    a.mode&0o022==0 && b.mode&0o022==0 &&
+    a.mode&0o7077==0 && b.mode&0o7077==0 &&
     (a.dev,a.ino,a.mode,a.uid)==(b.dev,b.ino,b.mode,b.uid) &&
     a.nlink>=2 && b.nlink>=2
 }
@@ -465,9 +465,9 @@ fn acceptable_prefix(e:&DirectoryEntry,uid:u32)->bool{
  e.identity.nlink==1&&e.identity.mode&0o6022==0&&e.identity.mode&0o111!=0
 }
 fn acceptable_v2_entry(e:&DirectoryEntry,uid:u32)->bool{
-  if e.link_target.is_some() || e.identity.uid!=uid || e.identity.mode&0o6022!=0{return false}
+  if e.link_target.is_some() || e.identity.uid!=uid || e.identity.mode&0o7022!=0{return false}
   if e.name=="__pycache__"{
-    return e.identity.mode&libc::S_IFMT==libc::S_IFDIR && e.identity.nlink>=2
+    return e.identity.mode==(libc::S_IFDIR|0o700) && e.identity.nlink>=2
   }
   e.name.strip_prefix(V2_PREFIX).is_some_and(|v|!v.is_empty()&&v.len()<=100&&
       v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'))) &&
@@ -480,6 +480,7 @@ fn verify_inventory_delta(prior:&ProfileEvidence,new:&ProfileEvidence,p:&Runtime
      else{same_except_timestamps(&prior.candidate_path.identity,&new.candidate_path.identity)}){return Err(Error::Changed)}
  let a:std::collections::BTreeMap<_,_>=prior.directory_inventory.iter().map(|v|(v.name.as_str(),v)).collect();
  let b:std::collections::BTreeMap<_,_>=new.directory_inventory.iter().map(|v|(v.name.as_str(),v)).collect();
+ if a.len()!=prior.directory_inventory.len()||b.len()!=new.directory_inventory.len(){return Err(Error::Changed)}
  for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>(){
   let name=*key;
   if a.get(name)==b.get(name){continue}
@@ -492,7 +493,7 @@ fn verify_inventory_delta(prior:&ProfileEvidence,new:&ProfileEvidence,p:&Runtime
   for (i,d) in p.path.iter().enumerate(){if i==INDEX{continue}
    match fs::symlink_metadata(d.path.join(name)){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(Error::Changed)}
   }
-  if p.tools.iter().any(|t|t.alias.as_str()==name||t.file.path.file_name().and_then(|v|v.to_str())==Some(name)){return Err(Error::Changed)}
+  if p.tools.iter().any(|t|t.alias.as_str()==name||(version==2&&t.file.canonical.file_name().and_then(|v|v.to_str())==Some(name))||t.file.path.file_name().and_then(|v|v.to_str())==Some(name)){return Err(Error::Changed)}
  }
  Ok(())
 }
@@ -508,6 +509,7 @@ fn standing_measure(review:&VerifiedCommittedReview,c:&str,g:&str,now:u64,versio
  // racing the measurement. Reopen exact measured directory at end.
  cp.path[INDEX]=fresh.chatgpt.candidate_path.clone();gp.path[INDEX]=fresh.gemini.candidate_path.clone();
  cp.verify_identities()?;gp.verify_identities()?;
+ if directory_inventory(&fresh.chatgpt.candidate_path)?!=fresh.chatgpt.directory_inventory{return Err(Error::Changed)}
  Ok((fresh,cf,gf))
 }
 pub(crate) fn prepare_standing(review:&VerifiedCommittedReview,c:&str,g:&str,issued:u64,expiry:u64)->Result<StandingBody>{
@@ -580,6 +582,7 @@ mod standing_profile_tests{
   e.name="git".into();assert!(!acceptable_v2_entry(&e,7));
   e.name="eclipse-chat".into();e.identity.mode|=0o020;assert!(!acceptable_v2_entry(&e,7));
   e.identity.mode=libc::S_IFDIR|0o700;e.name="__pycache__".into();e.identity.nlink=2;assert!(acceptable_v2_entry(&e,7));
+  e.identity.mode|=0o055;assert!(!acceptable_v2_entry(&e,7));e.identity.mode=libc::S_IFDIR|0o700;
   let a=e.identity.clone();let mut b=a.clone();b.nlink=3;b.len+=4096;b.mtime+=1;assert!(same_local_bin_directory(&a,&b));assert!(!same_except_timestamps(&a,&b));
   b.ino+=1;assert!(!same_local_bin_directory(&a,&b));
   e.link_target=Some("elsewhere".into());assert!(!acceptable_v2_entry(&e,7));
