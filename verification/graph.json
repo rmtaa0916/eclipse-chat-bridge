@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "6869ca89a420fa020125576cfc16c0ad694229a0",
-    "incremental_method": "Stable-ID append from public exact source and verified public workflow/artifact metadata only."
+    "incremental_from": "7471c68b6180bae675319c2778fa7ae39081766c",
+    "incremental_method": "Stable-ID append of public current-core rotation source and ARM64 workflow metadata only."
   },
   "nodes": [
     {
@@ -1927,6 +1927,13 @@
       "source_commit": "520e7fd38e6fd676e9bdee00d928ef06cdbee9d5",
       "workflow_run": 52042045309,
       "result": "Public standing-release successor source changes in core_artifact_install.rs, core_maintenance.rs and standing_artifact_release.rs. Exact ARM64 build job 160912798705 completed successfully; artifact 17948242887, 11032838 bytes, archive SHA256 b08b13c99818985f420d1345ec0430e14bffed98a89022f997b8288151ae3f11 confirmed by GitHub metadata. Separate registered-continuity-dashboard run 52042044009 reported failure without exposed jobs; cause unverified. Code/build qualification only; no inference of runtime install, transport enrollment or live delivery."
+    },
+    {
+      "id": "evidence:current-core-combined-client-replacement-arm64-20261227",
+      "type": "evidence",
+      "source_commit": "1d20ec49978b42bf9278eaba66e21f63915805ec",
+      "workflow_run": 52056130999,
+      "result": "Public enrolled branch now has client pin replacement stager and verifier modules integrated on exact 520e7fd38e6fd676e9bdee00d928ef06cdbee9d5 release-client successor core. Stager blob 8ff39b88bf3cc3b43a2c7e7e217b936d223f2d0f, owner rotation verifier blob 58b2ab75c5251a5df9658ad71bdb6c7726e85598. ARM64 build job 160958261243 success; artifact 17954880911, 11194767 bytes, archive SHA256 a407e4dd454f043b5f3ec21a5de8c968b18a9d40d3112dc84195abf4f00c6bda from GitHub metadata. Pinned workflow blob 62878197b9b24c3d29e8341217096a156014c057 builds/packages only production_bridge_visual and core_artifact_install_preflight; no separate stager, release check or V3 binary in this artifact. Dashboard run 52056129643 failed with no jobs exposed; cause unverified. No installation or live receipt implied."
     }
   ],
   "edges": [
@@ -4039,6 +4046,16 @@
       "source": "evidence:standing-release-client-successor-arm64-20261227",
       "target": "component:authorization",
       "type": "preserves"
+    },
+    {
+      "source": "evidence:current-core-combined-client-replacement-arm64-20261227",
+      "target": "evidence:standing-release-client-successor-arm64-20261227",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:current-core-combined-client-replacement-arm64-20261227",
+      "target": "evidence:recovery-client-replacement-core-build-20261226-2240",
+      "type": "extends"
     }
   ]
 }
