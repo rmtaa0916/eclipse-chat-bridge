@@ -77,6 +77,10 @@ pub fn context(args:&[String])->R<Context>{
  let activation=hash(&private(&stage.join("activation-commit.json"),8192)?);
  Ok(Context{stage,args:args.to_vec(),authority:chain.authority,activation,head:chain.head.record_sha256().into(),heads:chain.heads,sequence:chain.head.sequence().checked_add(1).ok_or("Chain capacity refused")?,standing_ids:chain.standing_ids,active:None,rejected:std::collections::BTreeSet::new()})
 }
+pub(super) fn signer_replacement_idle(stage:&Path,seq:u64,now:u64)->R<()>{
+ for(_,path)in entries(stage,"standing-maintenance-freeze-")?{let(s,_)=canonical::<SignedFreeze>(&path)?;if s.body.sequence==seq&&now<s.body.expires_at{return Err("Current maintenance freeze must finish or expire before signer replacement".into())}}
+ for(_,path)in entries(stage,"standing-maintenance-request-")?{let(t,_)=canonical::<Trigger>(&path)?;if t.sequence==seq{let raw=private(&t.signed_request_path,8192)?;let r:serde_json::Value=serde_json::from_slice(&raw).map_err(|_|"Current maintenance request malformed")?;if r["body"]["expires_at"].as_u64().is_none_or(|expiry|now<expiry){return Err("Current maintenance request remains pending; no signer replacement".into())}}}Ok(())
+}
 pub(super) fn publish_trigger(stage:&Path,t:&Trigger)->R<()>{
  if !hex(&t.request_id,64){return Err("Maintenance request ID refused".into())}
  let mut n=0;
@@ -91,7 +95,7 @@ pub(super) fn publish_trigger(stage:&Path,t:&Trigger)->R<()>{
 }
 impl Request{pub fn id(&self)->&str{&self.trigger.request_id}}
 impl Context{
- fn enabled(&self)->bool{absent(&self.stage.join(standing_release::REVOKED_FILE))&&!absent(&self.stage.join(standing_release::POLICY_FILE))}
+ fn enabled(&self)->bool{standing_release::authority_present(&self.stage)}
  fn verify_trigger(&self,id:&str,path:&Path,now:u64)->R<Request>{
   if !self.enabled()||self.standing_ids.contains(id){return Err("Maintenance authority revoked or request consumed".into())}
   let(t,raw)=canonical::<Trigger>(path)?;
@@ -114,7 +118,7 @@ impl Context{
   if !self.enabled(){self.active=None;return Ok(None)}
   if let Some(r)=&self.active{
    if now<r.expires_at{
-    if private(&trigger_path(&self.stage,r.id()),16384).ok().is_some_and(|v|hash(&v)==r.digest){return Ok(Some(r.clone()))}
+    if self.verify_trigger(r.id(),&trigger_path(&self.stage,r.id()),now).is_ok_and(|v|v.digest==r.digest){return Ok(Some(r.clone()))}
    }
   }
   self.active=None;let mut found=None;let mut count=0;
@@ -136,8 +140,8 @@ impl Context{
  fn read_freeze(&self,id:&str,now:u64)->R<(SignedFreeze,Vec<u8>)>{
   let(s,raw)=canonical::<SignedFreeze>(&freeze_path(&self.stage,id))?;
   if s.body.request_id!=id||!self.matches_freeze(&s.body,now)?{return Err("Maintenance freeze no longer matches current live authority".into())}
-  let(p,policy_raw)=standing_release::load_policy(&self.stage,&self.authority,&self.activation,&self.args[14],&self.heads)?;
-  if hash(&policy_raw)!=s.body.policy_sha256||s.body.expires_at>p.body.expires_at{return Err("Maintenance freeze policy changed".into())}
+  let(policy_sha,policy_expiry)=standing_release::active_policy_identity(&self.stage,&self.authority,&self.activation,&self.args[14],&self.heads,self.sequence,now)?;
+  if policy_sha!=s.body.policy_sha256||s.body.expires_at>policy_expiry{return Err("Maintenance freeze policy changed".into())}
   verify(&self.authority.server_public_key,FREEZE_DOMAIN,&s.body,&s.signature)?;Ok((s,raw))
  }
 

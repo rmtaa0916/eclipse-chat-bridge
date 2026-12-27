@@ -6,7 +6,7 @@ use crate::{production_controller::{self,WorkerPaths},production_review::{LocalR
 #[path="core_maintenance.rs"] pub mod maintenance;
 use successor::{Authority,ArtifactIdentity,Observed};
 use crate::runtime_profile::profile_timestamp_rebind as profile_rebind;
-use serde_json::{Value,json};use serde::{Serialize,Deserialize};use ring::{signature::{Ed25519KeyPair,UnparsedPublicKey,ED25519},rand::{SecureRandom,SystemRandom}};use sha2::{Digest,Sha256};
+use serde_json::{Value,json};use serde::{Serialize,Deserialize};use ring::{signature::{Ed25519KeyPair,UnparsedPublicKey,ED25519,KeyPair},rand::{SecureRandom,SystemRandom}};use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions,Metadata},io::{self,Read,Write,IsTerminal},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}},path::{Path,PathBuf}};
 type R<T>=Result<T,String>;
 fn hash(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
@@ -487,10 +487,78 @@ fn enroll_standing(a:&[String])->R<()>{
  if private(&path,8192)?!=raw{return Err("Standing policy readback refused".into())}
  println!("STANDING_CORE_RELEASE_ENROLLED {}\nSigner must authenticate exact requests; subsequent signed same-scope installations need no new local signature prompt until bounded expiry or revocation. No worker or scope change.",hash(&raw));Ok(())
 }
+/// Owner-local release-client recovery; no launcher, worker, grant, or V3
+/// mutation. Only a fresh, independently reviewed core/helper may publish it.
+fn replace_release_client(a:&[String])->R<()>{
+ if a.len()!=5{return Err("Usage: --replace-release-client PRIVATE_STAGE EXPECTED_SCOPE EXPECTED_EXPIRY REVIEWED_ACTIVE_CORE_SHA256 REVIEWED_HELPER_SHA256".into())}
+ if !cfg!(target_arch="aarch64")||!io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Tablet ARM64 owner-local TTY required; no key generated".into())}
+ let stage=Path::new(&a[0]);let(args,state,ingress,activation)=standing_context(stage)?;let lock=standing_lock(stage,false)?;
+ let(p,original)=standing_release::load_policy(stage,&state.authority,&activation,&args[14],&state.heads)?;
+ let expiry=a[2].parse::<u64>().map_err(|_|"Exact expiry required")?;
+ let helper=current_installer_identity()?;
+ if a[1]!=state.authority.scope_digest||expiry!=p.body.expires_at||expiry!=state.authority.standing_expires_at||state.selected.binary_sha256!=a[3]||helper.1!=a[4]||!hex(&a[3],64)||!hex(&a[4],64)||helper.1==p.body.installer_sha256{return Err("Exact independently reviewed scope, expiry, active core and successor verifier required".into())}
+ let first=state.head.sequence().checked_add(1).ok_or("Chain capacity refused")?;
+ if first>p.body.last_sequence||!absent(&pending_proof(stage,first)){return Err("No remaining idle release sequence".into())}
+ let now=unix_now().map_err(|_|"Clock unavailable")?;
+ if now>=expiry{return Err("Original release authority expired".into())}
+ maintenance::signer_replacement_idle(stage,first,now)?;
+ let final_path=stage.join(standing_release::SUCCESSOR_FILE);let pending=stage.join(standing_release::SUCCESSOR_PENDING);let revoked=stage.join(standing_release::REVOKED_FILE);
+ if !absent(&final_path)||!absent(&stage.join(standing_release::SUCCESSOR_REVOKED)){return Err("Release-client successor already consumed; no replacement replay".into())}
+ let key_path=stage.join(standing_release::SUCCESSOR_KEY);
+ // Generate on the exact owner-private tablet stage only. Never display or return secret bytes.
+ if absent(&key_path)&&!absent(&pending){return Err("Pending successor private key missing; no replacement replay".into())}
+ if absent(&key_path){let pk=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_|"Release-client entropy unavailable")?;create(&key_path,pk.as_ref(),0o600)?;sync_dir(stage)?;}
+ let mut raw=private(&key_path,4096)?;let result=Ed25519KeyPair::from_pkcs8(&raw);raw.fill(0);let replacement=result.map_err(|_|"Private release-client key refused")?;
+ let pin=replacement.public_key().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+ if pin==p.body.release_client_public_key||pin==state.authority.server_public_key{return Err("Distinct release-client identity required".into())}
+ let (record,record_raw)=if !absent(&pending){
+  let raw=private(&pending,8192)?;let r=standing_release::verify_successor_record(&original,&raw,&state.heads)?;
+  if r.body.first_sequence!=first||r.body.predecessor_record_sha256!=state.head.record_sha256()||r.body.replacement_release_client_public_key!=pin||r.body.reviewed_core_sha256!=a[3]||r.body.verifier_path!=helper.0||r.body.verifier_sha256!=helper.1{return Err("Interrupted exact successor differs; no replay or overwrite".into())}
+  let d=hash(&raw);if !owner_confirm(&format!("RECOVER RELEASE CLIENT SUCCESSOR {d}"))?{return Err("Cancelled; exact pending authority retained".into())}(r,raw)
+ }else{
+  if !absent(&revoked){return Err("Original release policy already revoked; no re-enrollment".into())}
+  let mut nonce=[0u8;32];SystemRandom::new().fill(&mut nonce).map_err(|_|"Release replacement nonce entropy unavailable")?;
+  // Sign the original policy retirement, but do not publish it before genuine owner review.
+  let owner=ingress.server_key().map_err(|_|"Existing owner authorization signer unavailable")?;
+  let rb=json!({"schema_version":1,"policy_sha256":hash(&original),"activation_commit_sha256":activation,"scope_digest":p.body.scope_digest,"revoked_at":now});
+  let rs=signed(&owner,standing_release::REVOKE_DOMAIN,&rb)?;let old_revocation=json!({"body":rb,"signature":rs});
+  let body=standing_release::ClientSuccessorBody{schema_version:1,predecessor_policy_sha256:hash(&original),activation_commit_sha256:activation.clone(),generation_manifest_sha256:args[14].clone(),scope_digest:p.body.scope_digest.clone(),authority_sha256:p.body.authority_sha256.clone(),prior_release_client_public_key:p.body.release_client_public_key.clone(),replacement_release_client_public_key:pin,predecessor_record_sha256:state.head.record_sha256().into(),first_sequence:first,nonce:nonce.iter().map(|b|format!("{b:02x}")).collect(),activated_at:now,expires_at:expiry,old_revocation_sha256:hash(&serde_json::to_vec(&old_revocation).map_err(|_|"Retirement encode refused")?),reviewed_core_sha256:a[3].clone(),verifier_path:helper.0.clone(),verifier_sha256:helper.1.clone()};
+  let proof=signed(&replacement,standing_release::POSSESSION_DOMAIN,&body)?;
+  let digest=hash(&serde_json::to_vec(&body).map_err(|_|"Successor review encode refused")?);
+  println!("One-use release-client signer replacement; original policy and archives retained. Existing scope, expiry, V3 and execution authority remain unchanged.
+{}",serde_json::to_string_pretty(&body).map_err(|_|"Successor review display refused")?);
+  if !owner_confirm(&format!("REPLACE RELEASE CLIENT {digest}"))?{return Err("Cancelled; no successor or retirement published; private unapproved key retained".into())}
+  let owner_signature=signed(&owner,standing_release::SUCCESSOR_DOMAIN,&body)?;
+  let record=standing_release::ClientSuccessor{body,possession_signature:proof,owner_signature,old_revocation};let raw=serde_json::to_vec(&record).map_err(|_|"Successor encode refused")?;
+  standing_release::verify_successor_record(&original,&raw,&state.heads)?;(record,raw)
+ };
+ lock.check()?;let(_,again,_,act)=standing_context(stage)?;let t=unix_now().map_err(|_|"Clock unavailable")?;
+ if t>=expiry||t<record.body.activated_at||act!=activation||again.head.record_sha256()!=state.head.record_sha256()||again.authority!=state.authority||again.selected!=state.selected||current_installer_identity()?!=helper||private(&stage.join(standing_release::POLICY_FILE),8192)?!=original||!absent(&final_path){return Err("Exact release-client replacement evidence changed".into())}
+ maintenance::signer_replacement_idle(stage,first,t)?;
+ let retirement=standing_release::verified_retirement(&record)?;
+ // Existing helper must refuse the old signer even if it cannot understand the successor.
+ // Stage signed record before retirement; interrupted transitions fail closed and can be resumed only exactly.
+ if absent(&pending){create(&pending,&record_raw,0o600)?;sync_dir(stage)?;}else if private(&pending,8192)?!=record_raw{return Err("Pending successor differs".into())}
+ if absent(&revoked){create(&revoked,&retirement,0o600)?;sync_dir(stage)?;}else if private(&revoked,8192)?!=retirement{return Err("Original retirement differs".into())}
+ if private(&pending,8192)?!=record_raw||private(&revoked,8192)?!=retirement||!absent(&final_path){return Err("Release-client successor publication evidence differs".into())}
+ fs::rename(&pending,&final_path).map_err(|_|"Exact pending successor retained; owner-local recovery required")?;sync_dir(stage)?;
+ if private(&final_path,8192)?!=record_raw{return Err("Successor readback refused".into())}
+ standing_release::active_policy_identity(stage,&again.authority,&activation,&args[14],&again.heads,first,t)?;
+ println!("STANDING_RELEASE_CLIENT_SUCCESSOR_COMMITTED {}\nOriginal policy/receipts retained; no service change or execution.",hash(&record_raw));Ok(())
+}
 fn revoke_standing(stage:&Path)->R<()>{
  if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("Owner-local TTY required for revocation".into())}
  let(args,state,ingress,activation)=standing_context(stage)?;let lock=standing_lock(stage,false)?;
  let(_,raw)=standing_release::load_policy(stage,&state.authority,&activation,&args[14],&state.heads)?;
+ let successor_path=stage.join(standing_release::SUCCESSOR_FILE);
+ if !absent(&successor_path){
+  let sr=private(&successor_path,8192)?;let sc=standing_release::verify_successor_record(&raw,&sr,&state.heads)?;
+  let d=hash(&sr);if !owner_confirm(&format!("REVOKE RELEASE CLIENT SUCCESSOR {d}"))?{return Err("Cancelled; successor unchanged".into())}
+  lock.check()?;if private(&successor_path,8192)?!=sr{return Err("Release-client successor changed".into())}
+  let key=ingress.server_key().map_err(|_|"Owner signer unavailable")?;
+  let rr=standing_release::successor_revocation(stage,&sr,&sc,&key,unix_now().map_err(|_|"Clock unavailable")?)?;let path=stage.join(standing_release::SUCCESSOR_REVOKED);create(&path,&rr,0o600)?;sync_dir(stage)?;
+  if private(&path,8192)?!=rr{return Err("Successor revocation readback refused".into())}println!("RELEASE_CLIENT_SUCCESSOR_REVOKED; history retained");return Ok(())
+ }
  let path=stage.join(standing_release::REVOKED_FILE);if !absent(&path){return Err("Standing revocation already retained".into())}
  let body=json!({"schema_version":1,"policy_sha256":hash(&raw),"activation_commit_sha256":activation,"scope_digest":state.authority.scope_digest,"revoked_at":unix_now().map_err(|_|"Clock unavailable")?});
  let digest=hash(&serde_json::to_vec(&body).map_err(|_|"Revocation review encode refused")?);
@@ -526,7 +594,7 @@ fn verify_standing_request(a:&[String],publish_maintenance:bool)->R<()>{
  let attested=standing_release::authorize(stage,&state.authority,&activation,&args[14],&state.heads,state.head.record_sha256(),sequence,&art,&base,&request,&archive,unix_now().map_err(|_|"Clock unavailable")?)?;
  if state.standing_ids.contains(&attested.request_id){return Err("Standing request already installed".into())}
  lock.check()?;let(_,again,_,act)=standing_context(stage)?;
- if act!=activation||again.head.record_sha256()!=state.head.record_sha256()||again.authority!=state.authority||!absent(&stage.join(standing_release::REVOKED_FILE)){return Err("Standing request scope changed".into())}
+ if act!=activation||again.head.record_sha256()!=state.head.record_sha256()||again.authority!=state.authority||!standing_release::authority_present(stage){return Err("Standing request scope changed".into())}
  if publish_maintenance{
   let trigger=maintenance::Trigger{schema_version:1,sequence,request_id:attested.request_id.clone(),policy_sha256:attested.policy_sha256.clone(),previous_record_sha256:state.head.record_sha256().into(),request_sha256:hash(&request),candidate_path:new.into(),source_sha:a[3].clone(),binary_sha256:a[2].clone(),build_receipt_path:PathBuf::from(&a[4]),signed_request_path:PathBuf::from(&a[5]),archive_path:PathBuf::from(&a[6])};
   maintenance::publish_trigger(stage,&trigger)?;
@@ -535,8 +603,12 @@ fn verify_standing_request(a:&[String],publish_maintenance:bool)->R<()>{
  Ok(())
 }
 
-fn sign_standing_release(a:&[String])->R<()>{
- if a.len()!=8{return Err("Usage: --sign-standing-release OWNER_PUBLIC_KEY SIGNED_POLICY PRIVATE_CLIENT_KEY PREPARED_RELEASE_BODY_JSON BASE_BUILD_RECEIPT CANDIDATE_BINARY ARTIFACT_ARCHIVE OUTPUT_REQUEST".into())}
+fn sign_standing_release(a:&[String],successor:bool)->R<()>{
+ if a.len()!=(if successor{9}else{8}){return Err("Usage: --sign-standing-release OWNER_PUBLIC_KEY SIGNED_POLICY PRIVATE_CLIENT_KEY PREPARED_RELEASE_BODY_JSON BASE_BUILD_RECEIPT CANDIDATE_BINARY ARTIFACT_ARCHIVE OUTPUT_REQUEST; --sign-successor-release appends the signed successor record".into())}
+ if successor{
+  let record=Path::new(&a[8]);let stage=record.parent().ok_or("Exact tablet stage required")?;
+  if !cfg!(target_arch="aarch64")||record!=stage.join(standing_release::SUCCESSOR_FILE)||Path::new(&a[1])!=stage.join(standing_release::POLICY_FILE)||Path::new(&a[2])!=stage.join(standing_release::SUCCESSOR_KEY)||!standing_release::authority_present(stage){return Err("Successor signing requires exact committed tablet-local private stage".into())}
+ }
  let policy=private(Path::new(&a[1]),8192)?;let mut key_raw=private(Path::new(&a[2]),8192)?;
  let parsed=Ed25519KeyPair::from_pkcs8(&key_raw);key_raw.fill(0);let key=parsed.map_err(|_|"Enrolled release client key refused")?;
  let body=private(Path::new(&a[3]),8192)?;let base=private(Path::new(&a[4]),8192)?;
@@ -548,7 +620,8 @@ fn sign_standing_release(a:&[String])->R<()>{
  if !safe_path(out)||parent.canonicalize().map_err(|_|"Request parent unavailable")?!=parent{return Err("Exact request output path required".into())}
  let m=fs::symlink_metadata(parent).map_err(|_|"Request parent unavailable")?;
  if !m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o7777!=0o700{return Err("Private request output directory required".into())}
- let raw=standing_release::sign_client_request(&key,&a[0],&policy,&body,&base,&bsha,&asha,unix_now().map_err(|_|"Clock unavailable")?)?;
+ let now=unix_now().map_err(|_|"Clock unavailable")?;
+ let raw=if successor{let sr=private(Path::new(&a[8]),8192)?;standing_release::sign_client_successor_request(&key,&a[0],&policy,&sr,&body,&base,&bsha,&asha,now)?}else{standing_release::sign_client_request(&key,&a[0],&policy,&body,&base,&bsha,&asha,now)?};
  create(out,&raw,0o600)?;sync_dir(parent)?;
  if private(out,8192)?!=raw{return Err("Signed request readback refused".into())}
  println!("STANDING_RELEASE_REQUEST_SIGNED {}\nTrusted client attested exact candidate and supplied CI identity. This does not install or execute anything.",hash(&raw));Ok(())
@@ -556,7 +629,8 @@ fn sign_standing_release(a:&[String])->R<()>{
 pub fn run_cli()->R<()>{
  let mut a=std::env::args().skip(1).collect::<Vec<_>>();
  if a.first().is_some_and(|v|v=="--enroll-docs-chatgpt"){if a.len()!=2{return Err("Usage: core_artifact_install_preflight --enroll-docs-chatgpt PRIVATE_STAGE".into())}return enroll_docs_chatgpt(Path::new(&a[1]))}
- if a.first().is_some_and(|v|v=="--sign-standing-release"){return sign_standing_release(&a[1..])}
+ if a.first().is_some_and(|v|v=="--replace-release-client"){return replace_release_client(&a[1..])}
+ if a.first().is_some_and(|v|v=="--sign-standing-release"||v=="--sign-successor-release"){return sign_standing_release(&a[1..],a[0]=="--sign-successor-release")}
  if a.first().is_some_and(|v|v=="--verify-standing-request"||v=="--request-maintenance"){return verify_standing_request(&a[1..],a[0]=="--request-maintenance")}
  if a.first().is_some_and(|v|v=="--maintenance-status"){if a.len()!=3{return Err("Usage: --maintenance-status PRIVATE_STAGE REQUEST_ID".into())}let(args,_,_,_)=standing_context(Path::new(&a[1]))?;let state=maintenance::status(&args,&a[2])?;println!("{}",serde_json::to_string(&state).map_err(|_|"Maintenance status encode refused")?);return Ok(())}
  if a.first().is_some_and(|v|v=="--enroll-profile-refresh"){return enroll_profile_refresh(&a[1..])}
