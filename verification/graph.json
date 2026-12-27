@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "84926bdfeab0f252799b1b4df56336a5d4107ca1",
-    "incremental_method": "Stable-ID append of public-only signed rotation, exact request factory and verified ARM64 candidate artifact evidence; no live release."
+    "incremental_from": "6869ca89a420fa020125576cfc16c0ad694229a0",
+    "incremental_method": "Stable-ID append from public exact source and verified public workflow/artifact metadata only."
   },
   "nodes": [
     {
@@ -1920,6 +1920,13 @@
       "source_commit": "5693bf6e23a339c25b2782c48005addf01aabcad",
       "workflow_run": 51963211288,
       "result": "Public ARM64 artifact 17917897946 verified independently: ZIP SHA256 f92473c48c83dac8ce2c5e3613af55a575c24a647f7003b8e253ee479b49004f; four ELF64 AArch64 manifest matches. production_bridge_visual 6c410a86a031cffbf90c80d3698883f0d19795d434256998d254576f610000db; production_registered_release_check d2f27cd4c286754d6845a2b264f6b6be9afa1e430411e7a6b329a66680adb7fc; stage_owner_client_pin_replacement 2d9be791c1a7011078a7217f8cc48cbda62b33c053a4db56c494589427f801ba; encrypted_carrier_client 9918a06140f9eeaa691625bf4d10a32f8653661801e4f1934e3e2eff9ad5577c. The recovered encrypted carrier client is built from exact public source dc3b80d807588aed57e67353aa39f4ed84ad3661. Not a complete server-side V3 build, no live install/activation."
+    },
+    {
+      "id": "evidence:standing-release-client-successor-arm64-20261227",
+      "type": "evidence",
+      "source_commit": "520e7fd38e6fd676e9bdee00d928ef06cdbee9d5",
+      "workflow_run": 52042045309,
+      "result": "Public standing-release successor source changes in core_artifact_install.rs, core_maintenance.rs and standing_artifact_release.rs. Exact ARM64 build job 160912798705 completed successfully; artifact 17948242887, 11032838 bytes, archive SHA256 b08b13c99818985f420d1345ec0430e14bffed98a89022f997b8288151ae3f11 confirmed by GitHub metadata. Separate registered-continuity-dashboard run 52042044009 reported failure without exposed jobs; cause unverified. Code/build qualification only; no inference of runtime install, transport enrollment or live delivery."
     }
   ],
   "edges": [
@@ -4022,6 +4029,16 @@
       "source": "evidence:recovery-client-replacement-arm64-build-20261226-2257",
       "target": "evidence:recovery-site-forwarder-factory-20261226-2207",
       "type": "qualifies"
+    },
+    {
+      "source": "evidence:standing-release-client-successor-arm64-20261227",
+      "target": "evidence:standing-same-scope-maintenance-build",
+      "type": "extends"
+    },
+    {
+      "source": "evidence:standing-release-client-successor-arm64-20261227",
+      "target": "component:authorization",
+      "type": "preserves"
     }
   ]
 }
