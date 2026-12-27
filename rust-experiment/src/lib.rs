@@ -154,6 +154,11 @@ pub mod https_ingress_service;
 pub mod tunnel_discovery;
 
 #[cfg(target_os="linux")]
+pub mod owner_client_rotation;
+#[cfg(target_os="linux")]
+pub mod owner_client_rotation_shape;
+
+#[cfg(target_os="linux")]
 pub mod tunnel_discovery_docs;
 
 #[cfg(target_os="linux")]
