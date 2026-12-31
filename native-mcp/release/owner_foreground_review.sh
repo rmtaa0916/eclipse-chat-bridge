@@ -83,7 +83,17 @@ done
 cp "$TMP/approval.txt" "$TMP/package/owner-approval.txt"
 cp "$TMP/approval.sig" "$TMP/package/owner-approval.sig"
 printf '[4/4] Signed installation\n'
-"$TMP/package/device-installer" "$OPERATION" "$TMP/package"
+# Retain the exact signed package before invoking the installer.
+RECOVERY="$DIR/device-recovery-$nonce"
+mv -- "$TMP/package" "$RECOVERY"
+sync -f "$DIR"
+if "$RECOVERY/device-installer" "$OPERATION" "$RECOVERY"; then
+ rm -rf -- "$RECOVERY"
+else
+ printf 'INSTALLER_FAILED; signed recovery package retained: %s\\n' "$RECOVERY" >&2
+ printf 'Recover the exact transaction in native foreground; do not sign a replacement.\\n' >&2
+ exit 1
+fi
 receipt=$(printf 'DEVICE_READINESS_OPERATION_COMPLETE\nOPERATION=%s\nMANIFEST_SHA256=%s\nELAPSED_SECONDS=%s\n' "$OPERATION" "$EXPECTED" "$((SECONDS-START))")
 printf '%s\n' "$receipt"
 if command -v termux-clipboard-set >/dev/null && printf '%s' "$receipt" | termux-clipboard-set && [[ $(termux-clipboard-get) == "$receipt" ]]; then echo RECEIPT_DELIVERY=CLIPBOARD_VERIFIED; else echo RECEIPT_DELIVERY=MANUAL_REQUIRED; fi
