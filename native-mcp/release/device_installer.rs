@@ -114,7 +114,9 @@ fn install(pkg:&Path)->io::Result<()>{
             format!("{}:{}",m.commit,sha(&base.join(p).join("manifest.txt"))?)
         }
     };
-    let nonce=verify_owner(pkg,&predecessor,true)?;
+    let envelope=fs::read_to_string(pkg.join("owner-approval.txt"))?;
+    let signed_predecessor=envelope.lines().nth(3).and_then(|v|v.strip_prefix("predecessor=")).ok_or_else(||err("missing signed predecessor"))?;
+    let nonce=verify_owner(pkg,signed_predecessor,false)?;
     let approved_digest=sha(&pkg.join("manifest.txt"))?;
     let used=base.join("consumed");
     fs::create_dir_all(&used)?;
@@ -124,11 +126,11 @@ fn install(pkg:&Path)->io::Result<()>{
     // Reconcile only an already-published exact transaction; never reapply it.
     if marker_path.exists(){
         let record=fs::read_to_string(&marker_path)?;
-        let pending=format!("PENDING {} {}\n",m.commit,approved_digest);
+        let pending=format!("PENDING {} {} {}\n",m.commit,approved_digest,signed_predecessor);
         if record==pending && fs::read_link(&current).ok().as_ref()==Some(&desired){
             let installed=base.join(&desired);
             checked(&installed)?;
-            verify_owner(&installed,&predecessor,false)?;
+            verify_owner(&installed,signed_predecessor,false)?;
             if sha(&installed.join("manifest.txt"))?!=approved_digest {return Err(err("recovery digest mismatch"))}
             let done=used.join(format!(".{}.reconcile",nonce));
             let _=fs::remove_file(&done);
@@ -143,9 +145,19 @@ fn install(pkg:&Path)->io::Result<()>{
         return Err(err("approval already consumed; fresh foreground approval required"))
     }
 
+    // Reject unrelated pending transactions before consuming another approval.
+    for entry in fs::read_dir(&used)? {
+        let entry=entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {continue}
+        if fs::read_to_string(entry.path())?.starts_with("PENDING ") {
+            return Err(err("CONFLICTING_PENDING_TRANSACTION: reconcile exact prior transaction first"))
+        }
+    }
+    if signed_predecessor!=predecessor{return Err(err("approval predecessor mismatch"))}
+    verify_owner(pkg,&predecessor,true)?;
     // A consumed approval is never replayed, even after interruption.
     let marker=OpenOptions::new().write(true).create_new(true).open(&marker_path)?;
-    (&marker).write_all(format!("PENDING {} {}\n",m.commit,approved_digest).as_bytes())?;
+    (&marker).write_all(format!("PENDING {} {} {}\n",m.commit,approved_digest,signed_predecessor).as_bytes())?;
     marker.sync_all()?;
     File::open(&used)?.sync_all()?;
     let target=base.join("versions").join(&m.commit);
