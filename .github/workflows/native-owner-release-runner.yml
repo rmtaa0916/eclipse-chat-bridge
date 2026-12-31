@@ -1,0 +1,17 @@
+name: Native owner release runner
+on:
+  push:
+    branches: ['development/native-owner-release-runner']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-runner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --manifest-path rust-experiment/Cargo.toml --bin native_release_runner
+      - run: cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin native_release_runner
+      - run: |
+          rust-experiment/target/debug/native_release_runner --help
+          if rust-experiment/target/debug/native_release_runner serve; then exit 1; fi
