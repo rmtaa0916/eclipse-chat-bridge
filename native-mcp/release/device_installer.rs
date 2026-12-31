@@ -195,24 +195,6 @@ fn install(pkg:&Path)->io::Result<()>{
         m.commit,current.display());
     Ok(())
 }
-fn rollback()->io::Result<()>{
-    let base=Path::new(RELEASES);
-    let _hold=lock(base)?;
-    let previous=fs::read_link(base.join("previous"))?;
-    if !previous.starts_with("versions/") || previous.components().count()!=2 {
-        return Err(err("invalid previous version"))
-    }
-    let dir=base.join(&previous);
-    let _m=checked(&dir)?;
-    verify_owner(&dir,false)?;
-    let tmp=base.join(".rollback.next");
-    let _=fs::remove_file(&tmp);
-    symlink(&previous,&tmp)?;
-    fs::rename(tmp,base.join("current"))?;
-    File::open(base)?.sync_all()?;
-    println!("OWNER_NATIVE_ROLLBACK_POINTER_VERIFIED target={}",previous.display());
-    Ok(())
-}
 fn main()->io::Result<()>{
     let args:Vec<_>=env::args().collect();
     match args.as_slice(){
@@ -223,7 +205,7 @@ fn main()->io::Result<()>{
             Ok(())
         }
         [_,command,dir] if command=="install"=>install(Path::new(dir)),
-        [_,command] if command=="rollback"=>rollback(),
+        [_,command] if command=="rollback"=>Err(err("ROLLBACK_APPROVAL_REQUIRED: unsigned rollback disabled pending operation-specific owner authorization")),
         _=>Err(err("usage: device-installer check|install PACKAGE_DIR | rollback (owner native approval mandatory)"))
     }
 }
