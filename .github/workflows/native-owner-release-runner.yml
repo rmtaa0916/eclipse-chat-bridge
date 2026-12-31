@@ -15,3 +15,66 @@ jobs:
       - run: |
           rust-experiment/target/debug/native_release_runner --help
           if rust-experiment/target/debug/native_release_runner serve; then exit 1; fi
+
+  native-android-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select existing Android NDK and Rust target
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$ndk" ]; then
+            ndk="$(find "${ANDROID_HOME:?Android SDK missing}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          fi
+          test -n "$ndk"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$toolchain/aarch64-linux-android24-clang"
+          test -x "$toolchain/llvm-ar"
+          test -x "$toolchain/llvm-readelf"
+          rustup target add aarch64-linux-android
+          echo "ANDROID_SELECTED_NDK=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_LLVM_BIN=$toolchain" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$toolchain/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$toolchain/aarch64-linux-android24-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$toolchain/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$toolchain/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          rustc --version
+          "$toolchain/aarch64-linux-android24-clang" --version
+      - name: Locked native ARM64 build
+        run: cargo build --locked --release --target aarch64-linux-android --manifest-path rust-experiment/Cargo.toml --bin native_release_runner
+      - name: Verify Android artifact and provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          source=rust-experiment/target/aarch64-linux-android/release/native_release_runner
+          test -s "$source" && test -x "$source"
+          mkdir -m 700 native-android-artifact
+          cp "$source" native-android-artifact/native_release_runner
+          chmod 700 native-android-artifact/native_release_runner
+          cd native-android-artifact
+          "$ANDROID_LLVM_BIN/llvm-readelf" -h native_release_runner > elf-header.txt
+          "$ANDROID_LLVM_BIN/llvm-readelf" -l native_release_runner > elf-program-headers.txt
+          "$ANDROID_LLVM_BIN/llvm-readelf" -d native_release_runner > elf-dynamic.txt
+          grep -Eq 'Class:[[:space:]]+ELF64' elf-header.txt
+          grep -Eq 'Machine:[[:space:]]+AArch64' elf-header.txt
+          grep -Eq 'Type:[[:space:]]+DYN' elf-header.txt
+          grep -F '/system/bin/linker64' elf-program-headers.txt
+          sha256sum native_release_runner > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          printf 'source_revision=%s\ntarget=aarch64-linux-android\nandroid_api=24\n' "$GITHUB_SHA" > BUILD_PROVENANCE.txt
+          rustc --version >> BUILD_PROVENANCE.txt
+          "$ANDROID_LLVM_BIN/aarch64-linux-android24-clang" --version >> BUILD_PROVENANCE.txt
+          grep -E '^Pkg.Revision' "$ANDROID_SELECTED_NDK/source.properties" >> BUILD_PROVENANCE.txt
+          cat SHA256SUMS BUILD_PROVENANCE.txt
+      - name: Upload verified Android binary and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-release-runner-android-arm64-${{ github.sha }}
+          path: native-android-artifact/
+          if-no-files-found: error
+          retention-days: 14
