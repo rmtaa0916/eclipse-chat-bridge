@@ -1,4 +1,4 @@
-name: Synthetic streaming snapshot benchmark
+name: Synthetic streaming snapshot ARM64 qualification
 on:
   push:
     branches: [development/bridge-streaming-snapshot]
@@ -7,9 +7,22 @@ permissions:
   contents: read
 jobs:
   benchmark:
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: rustc --version && rustc --edition=2021 -O tools/bridge-snapshot-stream/main.rs -o /tmp/bridge-snapshot-stream
-      - run: python3 tools/bridge-snapshot-stream/synthetic_benchmark.py /tmp/bridge-snapshot-stream
+      - run: |
+          mkdir -p /tmp/stream-arm64
+          rustc --version
+          rustc --edition=2021 -O -C strip=symbols tools/bridge-snapshot-stream/main.rs -o /tmp/stream-arm64/bridge-snapshot-stream
+          readelf -h /tmp/stream-arm64/bridge-snapshot-stream | grep -E 'Class:|Machine:'
+          ldd /tmp/stream-arm64/bridge-snapshot-stream
+          python3 tools/bridge-snapshot-stream/synthetic_benchmark.py /tmp/stream-arm64/bridge-snapshot-stream
+          (cd /tmp/stream-arm64 && sha256sum bridge-snapshot-stream > SHA256SUMS && cat SHA256SUMS && printf '%s\n' "$GITHUB_SHA" > SOURCE_REVISION)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bridge-snapshot-arm64-${{ github.sha }}
+          path: /tmp/stream-arm64/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0

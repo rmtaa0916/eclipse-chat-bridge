@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic parity and bounded benchmark; no production state or credentials."""
-import json, os, pathlib, sqlite3, subprocess, sys, tempfile, hashlib, shutil
+import json, os, pathlib, sqlite3, subprocess, sys, tempfile, hashlib, shutil, fcntl
 ROWS=15000
 def make(path, rows=ROWS):
     path.mkdir(mode=0o700)
@@ -76,6 +76,39 @@ def run(binary):
         # not invoked automatically after an ambiguous helper result.
         legacy.sync_legacy_state_file(out);assert len(json.loads(out.read_bytes()))==2
         print("HOOK_CHANGED_IDENTITY_DEGRADED_NO_FALLBACK_DEDUPE_PASS")
+        # Exact live SQLite WAL read-snapshot contract: keep writer and
+        # sidecars open, qualify without touching any real queue.
+        d4=pathlib.Path(tmp)/"wal";d4.mkdir(mode=0o700)
+        db4=d4/"bridge_queue.db";out4=d4/"requests.json";h4=d4/"bridge-snapshot-stream"
+        q4=BridgeQueue(db4)
+        assert q4.enqueue_request("fixture-committed","chatgpt","fixture",fp,"task",{})[0]=="ENQUEUED"
+        shutil.copyfile(binary,h4);h4.chmod(0o700)
+        q4s=BridgeQueue(db4,snapshot_stream_sha256=hashlib.sha256(h4.read_bytes()).hexdigest())
+        w4=sqlite3.connect(db4)
+        try:
+            assert w4.execute("PRAGMA journal_mode=WAL").fetchone()[0]=="wal"
+            w4.execute("BEGIN IMMEDIATE")
+            w4.execute("INSERT INTO queue(id,protocol,doc_id,sha256,action,payload,status,enqueued_at) VALUES(?,?,?,?,?,?,?,?)",("fixture-uncommitted","chatgpt","fixture",fp,"task","{}","QUEUED",0))
+            assert (d4/"bridge_queue.db-wal").exists() and (d4/"bridge_queue.db-shm").exists()
+            q4s.sync_legacy_state_file(out4)
+            assert not q4s._snapshot_stream_degraded
+            before4=out4.read_bytes()
+            assert set(json.loads(before4))=={"fixture-committed"}
+            w4.commit()
+            q4s.sync_legacy_state_file(out4)
+            assert set(json.loads(out4.read_bytes()))=={"fixture-committed","fixture-uncommitted"}
+            assert not q4s._snapshot_stream_degraded
+            after4=out4.read_bytes()
+            # Another snapshot writer holds lock: reject before publication.
+            with (d4/".requests-stream.lock").open("r+") as lock:
+                fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                q4s.sync_legacy_state_file(out4)
+                assert q4s._snapshot_stream_degraded and out4.read_bytes()==after4
+            q4s.sync_legacy_state_file(out4)
+            assert not q4s._snapshot_stream_degraded and out4.read_bytes()==after4
+            print("REAL_WAL_DESCRIPTOR_COMMIT_BOUNDARY_LOCK_PASS")
+        finally:w4.close()
+
 if __name__=="__main__":
     if sys.argv[1]=="baseline":baseline(pathlib.Path(sys.argv[2]))
     else:run(pathlib.Path(sys.argv[1]).resolve())
