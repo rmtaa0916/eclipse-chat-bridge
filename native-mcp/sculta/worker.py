@@ -17,6 +17,10 @@ def main():
                 result={'content':[{'type':'text','text':json.dumps(result,separators=(',',':'))}],'isError':bool(result['result'].get('isError'))}
             except (ValueError,RuntimeError,TimeoutError,KeyError,TypeError) as e:
                 result={'content':[{'type':'text','text':str(e)[:250]}],'isError':True}
-            print(json.dumps(result,separators=(',',':')),flush=True)
+            encoded=json.dumps(result,separators=(',',':'))
+            if len(encoded.encode('utf-8'))+1>1048576:
+                result={'content':[{'type':'text','text':'RESULT_TOO_LARGE_FOR_MCP_TRANSPORT; recover the exact durable operation ID without replay'}],'isError':True}
+                encoded=json.dumps(result,separators=(',',':'))
+            print(encoded,flush=True)
     finally:pool.close()
 if __name__=='__main__':main()

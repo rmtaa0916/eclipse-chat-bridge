@@ -137,6 +137,10 @@ class Pool:
             if tool=='export' and (p/a['path']).exists():raise ValueError('export already exists')
             if tool in ('eval','tx') and self.db.execute("SELECT count(*) FROM operations WHERE project=? AND status='OK' AND tool IN ('eval','tx')",(project,)).fetchone()[0]>=256:raise RuntimeError('model history limit; use a new project')
             s=self.session(project,p)
+            # Match Session.rpc's exact UTF-8 wire encoding before durable PENDING.
+            candidate=json.dumps(dict(jsonrpc='2.0',id=s.n+1,method='tools/call',
+                params={'name':tool,'arguments':a}),separators=(',',':')).encode()+b'\n'
+            if len(candidate)>65536:raise ValueError('encoded RPC too large before admission')
             self.db.execute("INSERT INTO operations(project,op,fingerprint,tool,args,status) VALUES(?,?,?,?,?,'PENDING')",(project,op,fp,tool,encoded));self.db.commit()
             try:
                 result=s.rpc('tools/call',{'name':tool,'arguments':a})

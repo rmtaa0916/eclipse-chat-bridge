@@ -15,6 +15,10 @@ fn report(id:&str,dir:&Path,wait:bool)->String{
  let deadline=Instant::now()+Duration::from_secs(if wait{12}else{0});
  loop{
   let r=row(id);
+  if r.starts_with("DECLINED|"){
+   let synced=r.split('|').nth(1)==Some("1");
+   return format!(r#"{{"state":"BRIDGE_TERMINAL_RECEIPT","request_id":"{}","queue_state":"DECLINED","doc_synced":{},"receipt_source":"legacy_guarded_docs_queue","bridge_status":"declined","exit_code":null,"output":""}}"#,id,synced)
+  }
   if ["COMPLETED","FAILED","ERROR","INTERRUPTED"].iter().any(|v|r.starts_with(&format!("{}|",v))){
    let mut q=r.split('|');let st=q.next().unwrap_or("UNKNOWN");let sync=q.next().unwrap_or("0");
    let path=Path::new(STATE).join("results").join(format!("{}.json",id));
