@@ -1,52 +1,77 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# ECLIPSE Device Readiness V1 — foreground, non-activating owner review.
-# Does not create signing keys, signatures or run the installer.
 (
-  set -Eeuo pipefail
-  REV=4a070ff9700a6075dd9f386bfb92f34acdc8305d
-  MANIFEST_SHA=0ec3f939f31b9b07154a3a66f335c75127599a68914ebcd23e305ec1cfbc74e7
-  OWNER_SHA=784ac68c843b3aae99453a22cbdfab453a75886e22f4d1c444d326e71c6db85b
-  INSTALLER_SHA=e5ecf6764e7da6a514d92c481ddb639f2bddc8afc495f3d787da647a9d4aacea
-  APP_SHA=73ddb3e9fb8d9752345f078b7d4ed070041c7537b0cb7e982b134047da004569
-  PKG="$HOME/.local/share/eclipse-device-readiness/candidates/$REV"
-  KEY="$HOME/.local/share/eclipse-owner/native-release-public.pem"
-  START=$SECONDS
-  CYAN=''; GREEN=''; AMBER=''; RED=''; RESET=''
-  if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
-    CYAN=$'\e[36m'; GREEN=$'\e[32m'; AMBER=$'\e[33m'; RED=$'\e[31m'; RESET=$'\e[0m'
-  fi
-  pass(){ printf '%sPASS%s | %s\n' "$GREEN" "$RESET" "$1"; }
-  fail(){ printf '%sFAILED%s | %s\n' "$RED" "$RESET" "$1"; exit 1; }
-  printf '%sECLIPSE / DEVICE READINESS V1%s\n' "$CYAN" "$RESET"
-  printf 'Release: %.12s | Objective: native owner review\n' "$REV"
-  printf 'Environment: %s\n' "${PREFIX:-unknown}"
-  printf '[1/4] Native Termux\n'
-  [[ ${PREFIX:-} == /data/data/com.termux/files/usr ]] || fail 'Run in native Termux, not PRoot'
-  pass 'Native Termux'
-  printf '[2/4] Exact artifact integrity\n'
-  [[ -d $PKG && ! -L $PKG ]] || fail 'Candidate absent or unsafe'
-  for item in "manifest.txt:$MANIFEST_SHA" "device-owner:$OWNER_SHA" "device-installer:$INSTALLER_SHA" "appium_server.py:$APP_SHA"; do
-    file=${item%%:*}; digest=${item#*:}
-    [[ -f $PKG/$file && ! -L $PKG/$file ]] || fail "Missing file: $file"
-    printf '%s  %s\n' "$digest" "$PKG/$file" | sha256sum -c - --status || fail "Hash mismatch: $file"
-  done
-  "$PKG/device-installer" check "$PKG" || fail 'Installer integrity refused'
-  pass 'Exact artifact manifest and files'
-  printf '[3/4] Owner authorization\n'
-  STATUS=BLOCKED_NO_OWNER_SIGNATURE
-  if [[ -f $KEY && -f $PKG/owner-approval.sig ]]; then
-    if openssl pkeyutl -verify -rawin -pubin -inkey "$KEY" -in "$PKG/manifest.txt" -sigfile "$PKG/owner-approval.sig" >/dev/null 2>&1; then
-      STATUS=OWNER_SIGNATURE_VERIFIED_NOT_ACTIVATED
-    else
-      STATUS=BLOCKED_SIGNATURE_INVALID
-    fi
-  elif [[ ! -f $KEY ]]; then
-    STATUS=BLOCKED_TRUSTED_OWNER_KEY_UNAVAILABLE
-  fi
-  printf '%s%s%s\n' "$AMBER" "$STATUS" "$RESET"
-  printf '[4/4] Read-only confirmation receipt\n'
-  RECEIPT=$(printf 'ECLIPSE_DEVICE_V1\nREVISION=%s\nMANIFEST_SHA256=%s\nOWNER_AUTHORIZATION=%s\nPRODUCTION_ACTIVATION=NOT_PERFORMED\nELAPSED_SECONDS=%s\n' "$REV" "$MANIFEST_SHA" "$STATUS" "$((SECONDS-START))")
-  printf '%s\n' "$RECEIPT"
-  if command -v termux-clipboard-set >/dev/null && command -v termux-clipboard-get >/dev/null && printf '%s' "$RECEIPT" | termux-clipboard-set && [[ $(termux-clipboard-get) == "$RECEIPT" ]]; then pass 'RECEIPT_DELIVERY=CLIPBOARD_VERIFIED'; else printf '%sWARNING%s | Copy receipt manually\n' "$AMBER" "$RESET"; fi
-  [[ $STATUS == OWNER_SIGNATURE_VERIFIED_NOT_ACTIVATED ]] || exit 2
+set -Eeuo pipefail
+umask 077
+START=$SECONDS
+printf '\033[36mECLIPSE / DEVICE READINESS V1\033[0m\n'
+[[ ${PREFIX:-} == /data/data/com.termux/files/usr && -t 0 && -t 1 ]] || { echo 'Native foreground Termux required'; exit 1; }
+[[ $(ps -o tpgid= -p "$$" | tr -d ' ') == $(ps -o pgid= -p "$$" | tr -d ' ') ]] || { echo 'Foreground process group required'; exit 1; }
+PKG=${1:?Usage: owner_foreground_review.sh PACKAGE EXPECTED_MANIFEST_SHA256}
+EXPECTED=${2:?Expected reviewed manifest SHA256 required}
+[[ $EXPECTED =~ ^[0-9a-f]{64}$ ]]
+[[ -d $PKG && ! -L $PKG ]]
+for f in manifest.txt device-installer device-owner appium_server.py; do [[ -f $PKG/$f && ! -L $PKG/$f ]]; done
+printf '[1/4] Artifact integrity\n'
+[[ $(sha256sum "$PKG/manifest.txt" | cut -d' ' -f1) == "$EXPECTED" ]]
+cat "$PKG/manifest.txt"
+for pair in 'binary_sha256 device-owner' 'installer_sha256 device-installer' 'appium_sha256 appium_server.py'; do
+ read -r field file <<< "$pair"
+ digest=$(sed -n "s/^$field=//p" "$PKG/manifest.txt")
+ [[ $digest =~ ^[0-9a-f]{64}$ ]]
+ [[ $(sha256sum "$PKG/$file" | cut -d' ' -f1) == "$digest" ]]
+done
+printf '[2/4] Owner confirmation\n'
+read -r -p "Type APPROVE $EXPECTED to authorize installation: " answer </dev/tty
+[[ $answer == "APPROVE $EXPECTED" ]]
+DIR="$HOME/.local/share/eclipse-owner"
+mkdir -p "$DIR"
+KEY="$DIR/device-readiness-private.pem"
+PUB="$DIR/device-readiness-public.pem"
+exec 9>"$DIR/.device-readiness-enrollment.lock"
+flock -n 9
+TMP=$(mktemp -d "$DIR/.device-review.XXXXXXXX")
+trap 'rm -rf -- "$TMP"' EXIT
+printf '[3/4] Encrypted owner authority\n'
+if [[ ! -e $KEY && ! -e $PUB ]]; then
+ openssl genpkey -algorithm ED25519 -aes-256-cbc -out "$TMP/private.pem" </dev/tty
+ openssl pkey -in "$TMP/private.pem" -pubout -out "$TMP/public.pem" </dev/tty
+ mv -n "$TMP/private.pem" "$KEY"
+ mv -n "$TMP/public.pem" "$PUB"
+fi
+# Recover a public key publication interrupted after private key installation.
+if [[ -f $KEY && ! -L $KEY && ! -e $PUB && ! -L $PUB ]]; then
+ openssl pkey -in "$KEY" -pubout -out "$TMP/recovered-public.pem" </dev/tty
+ mv -n "$TMP/recovered-public.pem" "$PUB"
+fi
+[[ -f $KEY && ! -L $KEY && -f $PUB && ! -L $PUB ]]
+grep -qx -- '-----BEGIN ENCRYPTED PRIVATE KEY-----' "$KEY"
+# Confirm the enrolled public identity matches the encrypted private identity.
+openssl pkey -in "$KEY" -pubout -outform DER -out "$TMP/private-public.der" </dev/tty
+openssl pkey -pubin -in "$PUB" -outform DER -out "$TMP/enrolled-public.der"
+cmp -s "$TMP/private-public.der" "$TMP/enrolled-public.der" || { echo OWNER_KEY_MISMATCH; exit 1; }
+nonce=$(openssl rand -hex 32)
+expiry=$(( $(date +%s) + 900 ))
+printf 'format=ECLIPSE_DEVICE_APPROVAL_V1\noperation=install\nmanifest_sha256=%s\nnonce=%s\nexpires=%s\n' "$EXPECTED" "$nonce" "$expiry" > "$TMP/approval.txt"
+openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$TMP/approval.txt" -out "$TMP/approval.sig" </dev/tty
+openssl pkeyutl -verify -rawin -pubin -inkey "$PUB" -in "$TMP/approval.txt" -sigfile "$TMP/approval.sig"
+# Publish a complete private package rather than modifying the reviewed input.
+mkdir "$TMP/package"
+for f in manifest.txt device-installer device-owner appium_server.py; do
+ cp -- "$PKG/$f" "$TMP/package/$f"
+done
+chmod 700 "$TMP/package/device-installer" "$TMP/package/device-owner"
+for pair in 'binary_sha256 device-owner' 'installer_sha256 device-installer' 'appium_sha256 appium_server.py'; do
+ read -r field file <<< "$pair"
+ digest=$(sed -n "s/^$field=//p" "$TMP/package/manifest.txt")
+ [[ $digest =~ ^[0-9a-f]{64}$ ]]
+ [[ $(sha256sum "$TMP/package/$file" | cut -d' ' -f1) == "$digest" ]]
+done
+[[ $(sha256sum "$TMP/package/manifest.txt" | cut -d' ' -f1) == "$EXPECTED" ]]
+cp "$TMP/approval.txt" "$TMP/package/owner-approval.txt"
+cp "$TMP/approval.sig" "$TMP/package/owner-approval.sig"
+printf '[4/4] Signed installation\n'
+"$TMP/package/device-installer" install "$TMP/package"
+receipt=$(printf 'DEVICE_READINESS_INSTALL_COMPLETE\nMANIFEST_SHA256=%s\nELAPSED_SECONDS=%s\n' "$EXPECTED" "$((SECONDS-START))")
+printf '%s\n' "$receipt"
+if command -v termux-clipboard-set >/dev/null && printf '%s' "$receipt" | termux-clipboard-set && [[ $(termux-clipboard-get) == "$receipt" ]]; then echo RECEIPT_DELIVERY=CLIPBOARD_VERIFIED; else echo RECEIPT_DELIVERY=MANUAL_REQUIRED; fi
 )

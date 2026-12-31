@@ -1,9 +1,9 @@
 //! Owner-local, signed, versioned Device Readiness V1 installer.
 //! Not exposed as an MCP tool. Native owner approval is mandatory.
 //! No service restarts; switching the version pointer alone never activates a running server.
-use std::{env,fs::{self,File,OpenOptions},io::{self},os::unix::{fs::{symlink,PermissionsExt},io::AsRawFd},path::{Path,PathBuf},process::{Command,Stdio}};
+use std::{env,fs::{self,File,OpenOptions},io::{self,Write},os::unix::{fs::{symlink,PermissionsExt},io::AsRawFd},path::{Path,PathBuf},process::{Command,Stdio}};
 const HOME:&str="/data/data/com.termux/files/home";
-const KEY:&str="/data/data/com.termux/files/home/.local/share/eclipse-owner/native-release-public.pem";
+const KEY:&str="/data/data/com.termux/files/home/.local/share/eclipse-owner/device-readiness-public.pem";
 const RELEASES:&str="/data/data/com.termux/files/home/.local/opt/eclipse-device-readiness";
 unsafe extern "C"{fn flock(fd:i32,op:i32)->i32;}
 struct Lock(File);
@@ -63,46 +63,107 @@ fn checked(pkg:&Path)->io::Result<Manifest>{
     }
     Ok(m)
 }
-fn verify_owner(pkg:&Path)->io::Result<()>{
+// Approval envelope binds the operation to the exact artifact manifest.
+fn approval(input:&str, digest:&str, now:u64, fresh:bool)->io::Result<String>{
+    let fields:Vec<_>=input.lines().collect();
+    if fields.len()!=5 || fields[0]!="format=ECLIPSE_DEVICE_APPROVAL_V1" || fields[1]!="operation=install" {
+        return Err(err("invalid approval scope"))
+    }
+    if fields[2].strip_prefix("manifest_sha256=")!=Some(digest){return Err(err("approval artifact mismatch"))}
+    let nonce=fields[3].strip_prefix("nonce=").ok_or_else(||err("missing nonce"))?;
+    if nonce.len()!=64 || !nonce.bytes().all(|b|b.is_ascii_hexdigit()){return Err(err("invalid nonce"))}
+    let expiry=fields[4].strip_prefix("expires=").and_then(|v|v.parse::<u64>().ok()).ok_or_else(||err("invalid expiry"))?;
+    if fresh && (expiry<=now || expiry-now>900){return Err(err("approval expired or outside validity window"))}
+    Ok(nonce.to_owned())
+}
+fn now()->io::Result<u64>{
+    Ok(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|err("invalid clock"))?.as_secs())
+}
+fn verify_owner(pkg:&Path,fresh:bool)->io::Result<String>{
     // EL30 active-review.json is not a transferable signature or reusable grant.
     // This installer must verify its own artifact-bound owner signing authority.
     let key=Path::new(KEY);
     if !key.is_file(){return Err(err("OWNER_NATIVE_KEY_NOT_ENROLLED: owner review required"))}
+    let envelope=pkg.join("owner-approval.txt");
+    let nonce=approval(&fs::read_to_string(&envelope)?,&sha(&pkg.join("manifest.txt"))?,now()?,fresh)?;
     let signature=pkg.join("owner-approval.sig");
     if !signature.is_file(){return Err(err("OWNER_NATIVE_SIGNATURE_REQUIRED"))}
     let status=Command::new("/data/data/com.termux/files/usr/bin/openssl")
         .args(["pkeyutl","-verify","-rawin","-pubin","-inkey",KEY,"-in"])
-        .arg(pkg.join("manifest.txt")).arg("-sigfile").arg(&signature)
+        .arg(&envelope).arg("-sigfile").arg(&signature)
         .stdout(Stdio::null()).stderr(Stdio::null()).status()?;
     if !status.success(){return Err(err("OWNER_NATIVE_SIGNATURE_INVALID"))}
-    Ok(())
+    Ok(nonce)
 }
 fn install(pkg:&Path)->io::Result<()>{
-    let m=checked(pkg)?;verify_owner(pkg)?;
+    let m=checked(pkg)?;
     let home=Path::new(HOME);
     if !home.is_dir(){return Err(err("requires native Termux home"))}
     let base=Path::new(RELEASES);
     fs::create_dir_all(base.join("versions"))?;
     let _hold=lock(base)?;
+    let nonce=verify_owner(pkg,true)?;
+    let approved_digest=sha(&pkg.join("manifest.txt"))?;
+    let used=base.join("consumed");
+    fs::create_dir_all(&used)?;
+    let marker_path=used.join(&nonce);
+    let current=base.join("current");
+    let desired=PathBuf::from(format!("versions/{}",m.commit));
+    // Reconcile only an already-published exact transaction; never reapply it.
+    if marker_path.exists(){
+        let record=fs::read_to_string(&marker_path)?;
+        let pending=format!("PENDING {} {}\n",m.commit,approved_digest);
+        if record==pending && fs::read_link(&current).ok().as_ref()==Some(&desired){
+            let installed=base.join(&desired);
+            checked(&installed)?;
+            verify_owner(&installed,false)?;
+            if sha(&installed.join("manifest.txt"))?!=approved_digest {return Err(err("recovery digest mismatch"))}
+            let done=used.join(format!(".{}.reconcile",nonce));
+            let _=fs::remove_file(&done);
+            let f=OpenOptions::new().write(true).create_new(true).open(&done)?;
+            (&f).write_all(format!("COMPLETE {} {}\n",m.commit,approved_digest).as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&done,&marker_path)?;
+            File::open(&used)?.sync_all()?;
+            println!("OWNER_NATIVE_TRANSACTION_RECONCILED");
+            return Ok(())
+        }
+        return Err(err("approval already consumed; fresh foreground approval required"))
+    }
+
+    // A consumed approval is never replayed, even after interruption.
+    let marker=OpenOptions::new().write(true).create_new(true).open(&marker_path)?;
+    (&marker).write_all(format!("PENDING {} {}\n",m.commit,approved_digest).as_bytes())?;
+    marker.sync_all()?;
+    File::open(&used)?.sync_all()?;
     let target=base.join("versions").join(&m.commit);
     if target.exists(){
         checked(&target)?;
-        verify_owner(&target)?;
-        if sha(&target.join("manifest.txt"))?!=sha(&pkg.join("manifest.txt"))? {return Err(err("existing revision manifest mismatch"))}
+        verify_owner(&target,false)?;
+        if sha(&target.join("manifest.txt"))?!=approved_digest {return Err(err("existing revision manifest mismatch"))}
     }else{
         let partial=base.join("versions").join(format!(".{}.installing",m.commit));
+        // Only the release lock holder may discard an interrupted staging directory.
+        if partial.exists(){
+            if !fs::symlink_metadata(&partial)?.file_type().is_dir(){return Err(err("invalid staging directory"))}
+            fs::remove_dir_all(&partial)?;
+        }
         fs::create_dir(&partial)?;
-        for name in ["device-owner","device-installer","appium_server.py","manifest.txt","owner-approval.sig"]{
+        for name in ["device-owner","device-installer","appium_server.py","manifest.txt","owner-approval.txt","owner-approval.sig"]{
             fs::copy(pkg.join(name),partial.join(name))?;
         }
         for name in ["device-owner","device-installer"]{
             fs::set_permissions(partial.join(name),fs::Permissions::from_mode(0o700))?;
         }
-        for name in ["manifest.txt","owner-approval.sig","appium_server.py"]{
+        for name in ["manifest.txt","owner-approval.txt","owner-approval.sig","appium_server.py"]{
             fs::set_permissions(partial.join(name),fs::Permissions::from_mode(0o600))?;
         }
-        for name in ["device-owner","device-installer","appium_server.py","manifest.txt","owner-approval.sig"]{
+        for name in ["device-owner","device-installer","appium_server.py","manifest.txt","owner-approval.txt","owner-approval.sig"]{
             File::open(partial.join(name))?.sync_all()?;
+        }
+        checked(&partial)?;
+        if sha(&partial.join("manifest.txt"))?!=approved_digest || verify_owner(&partial,true)?!=nonce {
+            return Err(err("staged approval mismatch"))
         }
         File::open(&partial)?.sync_all()?;
         fs::rename(&partial,&target)?;
@@ -124,6 +185,12 @@ fn install(pkg:&Path)->io::Result<()>{
     symlink(format!("versions/{}",m.commit),&tmp)?;
     fs::rename(tmp,&current)?;
     File::open(base)?.sync_all()?;
+    let done=used.join(format!(".{}.complete",nonce));
+    let f=OpenOptions::new().write(true).create_new(true).open(&done)?;
+    (&f).write_all(format!("COMPLETE {} {}\n",m.commit,approved_digest).as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&done,&marker_path)?;
+    File::open(&used)?.sync_all()?;
     println!("OWNER_NATIVE_INSTALL_VERIFIED commit={} active_pointer={} appium_restart=NOT_PERFORMED",
         m.commit,current.display());
     Ok(())
@@ -137,7 +204,7 @@ fn rollback()->io::Result<()>{
     }
     let dir=base.join(&previous);
     let _m=checked(&dir)?;
-    verify_owner(&dir)?;
+    verify_owner(&dir,false)?;
     let tmp=base.join(".rollback.next");
     let _=fs::remove_file(&tmp);
     symlink(&previous,&tmp)?;
@@ -163,6 +230,14 @@ fn main()->io::Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn approval_binding(){
+        let digest="a".repeat(64);
+        let envelope=format!("format=ECLIPSE_DEVICE_APPROVAL_V1\noperation=install\nmanifest_sha256={}\nnonce={}\nexpires=200\n",digest,"b".repeat(64));
+        assert!(approval(&envelope,&digest,100,true).is_ok());
+        assert!(approval(&envelope,&digest,200,true).is_err());
+        assert!(approval(&envelope,"wrong",100,true).is_err());
+        assert!(approval(&envelope,&digest,200,false).is_ok());
+    }
     #[test]fn invalid_manifest(){
         assert!(Manifest::parse("format=UNKNOWN\n").is_err());
         let valid=format!("format=ECLIPSE_DEVICE_V1\ncommit={}\nbinary_sha256={}\nappium_sha256={}\ninstaller_sha256={}\n",
