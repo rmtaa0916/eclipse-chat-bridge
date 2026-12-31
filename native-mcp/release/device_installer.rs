@@ -142,6 +142,17 @@ fn install(pkg:&Path)->io::Result<()>{
             println!("OWNER_NATIVE_TRANSACTION_RECONCILED");
             return Ok(())
         }
+        if record==pending && signed_predecessor==predecessor {
+            // No publication occurred. Cancel the exact transaction durably;
+            // its nonce remains consumed and a fresh foreground grant is required.
+            let cancelled=used.join(format!(".{}.cancel",nonce));
+            let mut f=OpenOptions::new().write(true).create_new(true).open(&cancelled)?;
+            writeln!(f,"CANCELLED {} {} {}",m.commit,approved_digest,signed_predecessor)?;
+            f.sync_all()?;
+            fs::rename(&cancelled,&marker_path)?;
+            File::open(&used)?.sync_all()?;
+            return Err(err("TRANSACTION_CANCELLED_BEFORE_PUBLICATION: obtain fresh foreground approval"))
+        }
         return Err(err("approval already consumed; fresh foreground approval required"))
     }
 
