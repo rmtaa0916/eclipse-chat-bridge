@@ -1,0 +1,7 @@
+# One-time native owner queue release transaction (candidate)
+
+This generic installer is disabled unless compiled with an independently reviewed coordinated-drain contract digest and the owner-private activation plan matches it. The generic artifact in this workflow intentionally cannot activate. It does not generate, import, or use a signing identity or grant remote authority.
+
+The owner-local Android foreground terminal review binds the exact plan, manifest, native installer digest and explicit scoped service stop/start. The same existing managed console lock and owner-private legacy queue reservation prevent competing UI/lifecycle operations. Independent broker reservations require a reviewed write-before-dispatch contract; unverified or active states fail closed. Only the exact managed runit service is stopped without force; files are swapped while stopped with a durable recovery journal and exact prior/candidate hashes. Current queue contents and request history are not modified. Rollback restores only known predecessor bytes and preserves unknown third-party changes. Uncertain startup defers explicit owner recovery, never blindly repeats work.
+
+No device-specific plan, local source, credentials, signing material or private measurements are included. Synthetic tests exercise exact transaction/rollback and interruption boundaries, and generic Android Bionic packaging. Actual native foreground, independent drain contract, source predecessor verification and scoped owner approval are required before a real release can be installed.

@@ -1,0 +1,34 @@
+name: Synthetic native owner queue release transaction
+on:
+  push:
+    branches: [development/bridge-streaming-snapshot]
+    paths: ['tools/bridge-queue-owner-release/**', '.github/workflows/bridge-queue-owner-release.yml']
+permissions:
+  contents: read
+jobs:
+  qualification:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: |
+          rustc --edition=2021 --test tools/bridge-queue-owner-release/main.rs -o /tmp/queue-release-tests
+          /tmp/queue-release-tests
+          rustc --edition=2021 -O tools/bridge-queue-owner-release/main.rs -o /tmp/queue-release-linux
+          if /tmp/queue-release-linux apply /tmp fake fake 2>/dev/null; then exit 1; fi
+      - run: |
+          rustup target add aarch64-linux-android
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          mkdir -p /tmp/queue-owner-arm64
+          rustc --edition=2021 -O -C strip=symbols --target aarch64-linux-android -C linker="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" tools/bridge-queue-owner-release/main.rs -o /tmp/queue-owner-arm64/queue-release-owner
+          readelf -h /tmp/queue-owner-arm64/queue-release-owner | grep -E 'Class:|Machine:'
+          readelf -l /tmp/queue-owner-arm64/queue-release-owner | grep 'Requesting program interpreter'
+          (cd /tmp/queue-owner-arm64 && sha256sum queue-release-owner > SHA256SUMS && cat SHA256SUMS && printf '%s\n' "$GITHUB_SHA" > SOURCE_REVISION)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: queue-owner-release-unqualified-${{ github.sha }}
+          path: /tmp/queue-owner-arm64/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
