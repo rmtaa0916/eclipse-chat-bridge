@@ -96,6 +96,34 @@ fn verify_owner(pkg:&Path,predecessor:&str,fresh:bool,operation:&str)->io::Resul
     if !status.success(){return Err(err("OWNER_NATIVE_SIGNATURE_INVALID"))}
     Ok(nonce)
 }
+// Legacy records were install-only. Never interpret them as rollback grants.
+fn pending_matches(record:&str,operation:&str,commit:&str,digest:&str,predecessor:&str)->bool{
+    record==format!("PENDING {} {} {} {}\n",operation,commit,digest,predecessor)
+        || (operation=="install" && record==format!("PENDING {} {} {}\n",commit,digest,predecessor))
+}
+fn durable_record(dir:&Path,path:&Path,nonce:&str,record:&str)->io::Result<()>{
+    let tmp=dir.join(format!(".{}.journal",nonce));
+    match fs::remove_file(&tmp){Ok(())=>(),Err(e) if e.kind()==io::ErrorKind::NotFound=>(),Err(e)=>return Err(e)}
+    let mut f=OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    f.write_all(record.as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp,path)?;
+    File::open(dir)?.sync_all()
+}
+fn publish_previous(base:&Path,predecessor:&str,desired:&Path)->io::Result<()>{
+    if predecessor=="NONE"{return Ok(())}
+    let (commit,digest)=predecessor.split_once(':').ok_or_else(||err("invalid predecessor identity"))?;
+    if commit.len()!=40 || !commit.bytes().all(|b|b.is_ascii_hexdigit()){return Err(err("invalid predecessor commit"))}
+    let prior=PathBuf::from(format!("versions/{}",commit));
+    if prior==desired{return Ok(())}
+    checked(&base.join(&prior))?;
+    if sha(&base.join(&prior).join("manifest.txt"))?!=digest{return Err(err("predecessor digest mismatch"))}
+    let tmp=base.join(".previous.next");
+    match fs::remove_file(&tmp){Ok(())=>(),Err(e) if e.kind()==io::ErrorKind::NotFound=>(),Err(e)=>return Err(e)}
+    symlink(prior,&tmp)?;
+    fs::rename(tmp,base.join("previous"))?;
+    File::open(base)?.sync_all()
+}
 fn install(pkg:&Path,operation:&str)->io::Result<()>{
     let m=checked(pkg)?;
     let home=Path::new(HOME);
@@ -126,31 +154,20 @@ fn install(pkg:&Path,operation:&str)->io::Result<()>{
     // Reconcile only an already-published exact transaction; never reapply it.
     if marker_path.exists(){
         let record=fs::read_to_string(&marker_path)?;
-        let pending=format!("PENDING {} {} {} {}\n",operation,m.commit,approved_digest,signed_predecessor);
-        if record==pending && fs::read_link(&current).ok().as_ref()==Some(&desired){
+        let pending=pending_matches(&record,operation,&m.commit,&approved_digest,signed_predecessor);
+        if pending && fs::read_link(&current).ok().as_ref()==Some(&desired){
             let installed=base.join(&desired);
             checked(&installed)?;
-            if operation=="install" { verify_owner(&installed,signed_predecessor,false,operation)?; }
             if sha(&installed.join("manifest.txt"))?!=approved_digest {return Err(err("recovery digest mismatch"))}
-            let done=used.join(format!(".{}.reconcile",nonce));
-            let _=fs::remove_file(&done);
-            let f=OpenOptions::new().write(true).create_new(true).open(&done)?;
-            (&f).write_all(format!("COMPLETE {} {}\n",m.commit,approved_digest).as_bytes())?;
-            f.sync_all()?;
-            fs::rename(&done,&marker_path)?;
-            File::open(&used)?.sync_all()?;
+            publish_previous(base,signed_predecessor,&desired)?;
+            durable_record(&used,&marker_path,&nonce,&format!("COMPLETE {} {}\n",m.commit,approved_digest))?;
             println!("OWNER_NATIVE_TRANSACTION_RECONCILED");
             return Ok(())
         }
-        if record==pending && signed_predecessor==predecessor {
+        if pending && signed_predecessor==predecessor {
             // No publication occurred. Cancel the exact transaction durably;
             // its nonce remains consumed and a fresh foreground grant is required.
-            let cancelled=used.join(format!(".{}.cancel",nonce));
-            let mut f=OpenOptions::new().write(true).create_new(true).open(&cancelled)?;
-            writeln!(f,"CANCELLED {} {} {} {}",operation,m.commit,approved_digest,signed_predecessor)?;
-            f.sync_all()?;
-            fs::rename(&cancelled,&marker_path)?;
-            File::open(&used)?.sync_all()?;
+            durable_record(&used,&marker_path,&nonce,&format!("CANCELLED {} {} {} {}\n",operation,m.commit,approved_digest,signed_predecessor))?;
             return Err(err("TRANSACTION_CANCELLED_BEFORE_PUBLICATION: obtain fresh foreground approval"))
         }
         return Err(err("approval already consumed; fresh foreground approval required"))
@@ -175,10 +192,7 @@ fn install(pkg:&Path,operation:&str)->io::Result<()>{
         if sha(&existing.join("manifest.txt"))?!=approved_digest {return Err(err("rollback target mismatch"))}
     }
     // A consumed approval is never replayed, even after interruption.
-    let marker=OpenOptions::new().write(true).create_new(true).open(&marker_path)?;
-    (&marker).write_all(format!("PENDING {} {} {} {}\n",operation,m.commit,approved_digest,signed_predecessor).as_bytes())?;
-    marker.sync_all()?;
-    File::open(&used)?.sync_all()?;
+    durable_record(&used,&marker_path,&nonce,&format!("PENDING {} {} {} {}\n",operation,m.commit,approved_digest,signed_predecessor))?;
     let target=base.join("versions").join(&m.commit);
     if target.exists(){
         checked(&target)?;
@@ -213,27 +227,13 @@ fn install(pkg:&Path,operation:&str)->io::Result<()>{
         File::open(base.join("versions"))?.sync_all()?;
     }
     let current=base.join("current");
-    let previous=base.join("previous");
     let tmp=base.join(".current.next");
-    if current.is_symlink(){
-        let prior=fs::read_link(&current)?;
-        if prior!=PathBuf::from(format!("versions/{}",m.commit)){
-            let ptmp=base.join(".previous.next");
-            let _=fs::remove_file(&ptmp);
-            symlink(prior,&ptmp)?;
-            fs::rename(ptmp,&previous)?;
-        }
-    }
     let _=fs::remove_file(&tmp);
     symlink(format!("versions/{}",m.commit),&tmp)?;
     fs::rename(tmp,&current)?;
     File::open(base)?.sync_all()?;
-    let done=used.join(format!(".{}.complete",nonce));
-    let f=OpenOptions::new().write(true).create_new(true).open(&done)?;
-    (&f).write_all(format!("COMPLETE {} {}\n",m.commit,approved_digest).as_bytes())?;
-    f.sync_all()?;
-    fs::rename(&done,&marker_path)?;
-    File::open(&used)?.sync_all()?;
+    publish_previous(base,signed_predecessor,&desired)?;
+    durable_record(&used,&marker_path,&nonce,&format!("COMPLETE {} {}\n",m.commit,approved_digest))?;
     println!("OWNER_NATIVE_INSTALL_VERIFIED commit={} active_pointer={} appium_restart=NOT_PERFORMED",
         m.commit,current.display());
     Ok(())
@@ -256,6 +256,12 @@ fn main()->io::Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn legacy_pending_scope(){
+        assert!(pending_matches("PENDING c d NONE\n","install","c","d","NONE"));
+        assert!(!pending_matches("PENDING c d NONE\n","rollback","c","d","NONE"));
+        assert!(pending_matches("PENDING rollback c d NONE\n","rollback","c","d","NONE"));
+        assert!(!pending_matches("PENDING install c d NONE\n","rollback","c","d","NONE"));
+    }
     #[test]fn approval_binding(){
         let digest="a".repeat(64);
         let envelope=format!("format=ECLIPSE_DEVICE_APPROVAL_V2\noperation=install\nmanifest_sha256={}\npredecessor=NONE\nnonce={}\nexpires=200\n",digest,"b".repeat(64));
