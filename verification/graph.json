@@ -9,8 +9,8 @@
       "291785eb5985e0e82d90cbdddb28ccb2ec21ffd5"
     ],
     "merge_method": "Stable-ID union; no conflicting IDs. Four explicit cross-branch dependency/constraint links. No generated Graphify scan.",
-    "incremental_from": "7471c68b6180bae675319c2778fa7ae39081766c",
-    "incremental_method": "Stable-ID append of public current-core rotation source and ARM64 workflow metadata only."
+    "incremental_from": "1b7f3dc907ddb8172625c30494fc21251f522141",
+    "incremental_method": "Stable-ID append of public exact source commits and public CI metadata; no private live evidence."
   },
   "nodes": [
     {
@@ -1934,6 +1934,27 @@
       "source_commit": "1d20ec49978b42bf9278eaba66e21f63915805ec",
       "workflow_run": 52056130999,
       "result": "Public enrolled branch now has client pin replacement stager and verifier modules integrated on exact 520e7fd38e6fd676e9bdee00d928ef06cdbee9d5 release-client successor core. Stager blob 8ff39b88bf3cc3b43a2c7e7e217b936d223f2d0f, owner rotation verifier blob 58b2ab75c5251a5df9658ad71bdb6c7726e85598. ARM64 build job 160958261243 success; artifact 17954880911, 11194767 bytes, archive SHA256 a407e4dd454f043b5f3ec21a5de8c968b18a9d40d3112dc84195abf4f00c6bda from GitHub metadata. Pinned workflow blob 62878197b9b24c3d29e8341217096a156014c057 builds/packages only production_bridge_visual and core_artifact_install_preflight; no separate stager, release check or V3 binary in this artifact. Dashboard run 52056129643 failed with no jobs exposed; cause unverified. No installation or live receipt implied."
+    },
+    {
+      "id": "evidence:device-readiness-compiler-address-cap-correction-20261231",
+      "type": "evidence",
+      "source_commit": "79be6e8cc2c20dc20d59249066a02495e80e9ecb",
+      "workflow_run": 52965815249,
+      "result": "Public PR #32 open, exact head. Removes the bounded Rust compiler virtual-address-space cap while retaining timeout and locked staging. Exact PR CI Device Readiness V1 52965815249, BRIDGE offline tests 52965815252 and Selective Eclipse verification 52965815260 all succeeded. Source/CI evidence only; native deployment or production activation not established by this public check."
+    },
+    {
+      "id": "evidence:bridge-streaming-snapshot-arm64-synthetic-20261231",
+      "type": "evidence",
+      "source_commit": "9cb7ae306bcdf64d78a40979f639b768b7d2c9c7",
+      "workflow_run": 52961809137,
+      "result": "Public standard ARM64 synthetic qualification passed: exact streaming JSON mirror output, descriptor execution, live synthetic WAL transaction boundary and lock behavior, authoritative queue/duplicate protection. Benchmark uses generated fixture data; no live deployment or actual user data implied."
+    },
+    {
+      "id": "evidence:bridge-queue-owner-transaction-installer-20261231",
+      "type": "evidence",
+      "source_commit": "171352ea8a454ea250bfbd64acce9328f012cb47",
+      "workflow_run": 52966070488,
+      "result": "Public one-time native foreground transaction installer source and synthetic rollback/unknown-file/plan guards. Public CI completed successfully; Android ARM64 build artifact generic, deliberately unqualified without exact reviewed independent-admission contract. No active installation, production restart or authorized scope change."
     }
   ],
   "edges": [
@@ -4056,6 +4077,36 @@
       "source": "evidence:current-core-combined-client-replacement-arm64-20261227",
       "target": "evidence:recovery-client-replacement-core-build-20261226-2240",
       "type": "extends"
+    },
+    {
+      "source": "evidence:device-readiness-compiler-address-cap-correction-20261231",
+      "target": "component:verification",
+      "type": "qualifies"
+    },
+    {
+      "source": "evidence:device-readiness-compiler-address-cap-correction-20261231",
+      "target": "component:authorization",
+      "type": "preserves"
+    },
+    {
+      "source": "evidence:bridge-streaming-snapshot-arm64-synthetic-20261231",
+      "target": "component:verification",
+      "type": "qualifies"
+    },
+    {
+      "source": "evidence:bridge-streaming-snapshot-arm64-synthetic-20261231",
+      "target": "component:authorization",
+      "type": "preserves"
+    },
+    {
+      "source": "evidence:bridge-queue-owner-transaction-installer-20261231",
+      "target": "component:verification",
+      "type": "qualifies"
+    },
+    {
+      "source": "evidence:bridge-queue-owner-transaction-installer-20261231",
+      "target": "component:authorization",
+      "type": "preserves"
     }
   ]
 }
