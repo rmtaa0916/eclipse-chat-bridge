@@ -530,12 +530,28 @@ fn upgrade_self(root:&Path,old_sha:&str,new_sha:&str,grant_sha:&str)->R<()>{
  replace_runner_file(current,&backup,old_sha,&bytes,new_sha)?;
  println!("{}",serde_json::json!({"state":"SUCCESSOR_INSTALLED","old_sha256":old_sha,"new_sha256":new_sha,"grant_sha256":grant_sha,"service_restart":"owner must explicitly restart only native release service","bridge_restart":false}));Ok(())
 }
+fn rollback_self(root:&Path,current_sha:&str,backup_sha:&str,grant_sha:&str)->R<()>{
+ let _tty=tty()?;
+ if !hex(current_sha,64)||!hex(backup_sha,64)||!hex(grant_sha,64)||current_sha==backup_sha{return Err("exact distinct current, backup and grant hashes required".into())}
+ let _lock=lock(root)?;let current=Path::new(RUNNER);
+ let backups=root.join("runner-backups");private_dir(&backups)?;
+ let backup=backups.join(backup_sha);let bytes=read(&backup,64*1024*1024,true)?;
+ if hash(&bytes)!=backup_sha||hash(&read(current,64*1024*1024,false)?)!=current_sha||hash(&read(&root.join("grant.json"),LIMIT,true)?)!=grant_sha{return Err("reviewed rollback identity mismatch".into())}
+ let svc=Path::new(SERVICE);private_dir(svc)?;
+ if read(&svc.join("run"),8192,false)?!=service_script().as_bytes(){return Err("native service entrypoint changed".into())}
+ let db=database(root,false)?;let active:u64=db.query_row("SELECT count(*) FROM requests WHERE state='RUNNING'",[],|r|r.get(0)).map_err(e)?;
+ if active!=0{return Err("native operation uncertain; reconcile before rollback".into())}
+ confirm(&format!("Restore exact prior native runner ONLY. Current SHA256 {current_sha}\nBackup SHA256 {backup_sha}\nGrant SHA256 {grant_sha}\nService {SERVICE}\nNo Bridge restart. A prior binary may lack receipt recovery improvements."))?;
+ if read(&backup,64*1024*1024,true)?!=bytes||hash(&read(&root.join("grant.json"),LIMIT,true)?)!=grant_sha||read(&svc.join("run"),8192,false)?!=service_script().as_bytes(){return Err("reviewed rollback state changed".into())}
+ replace_runner_file(current,&backups,current_sha,&bytes,backup_sha)?;
+ println!("{}",serde_json::json!({"state":"RUNNER_ROLLED_BACK","old_sha256":current_sha,"new_sha256":backup_sha,"grant_sha256":grant_sha,"service_restart":"owner must explicitly restart only native release service","bridge_restart":false}));Ok(())
+}
 fn run()->R<()>{
  let a:Vec<String>=std::env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA. Exact version-pinned sqlite/libsqlite and EL30 owner installer only. Native Termux; no Bridge restart.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA | rollback-self CURRENT_SHA BACKUP_SHA GRANT_SHA. Exact version-pinned sqlite/libsqlite and EL30 owner installer only. Native Termux; no Bridge restart.");return Ok(())}
  if !native(){return Err("native Termux UID and environment required; PRoot not accepted".into())}
  let root=Path::new(ROOT);
- if let [op,old,new,grant]=a.as_slice(){if op=="upgrade-self"{return upgrade_self(root,old,new,grant)}}
+ if let [op,old,new,grant]=a.as_slice(){if op=="upgrade-self"{return upgrade_self(root,old,new,grant)}if op=="rollback-self"{return rollback_self(root,old,new,grant)}}
  if let [op,input]=a.as_slice(){if op=="enroll"{return enroll(root,Path::new(input))}}
  if a.as_slice()==["serve"]{return serve(root)}
  if let [op,id]=a.as_slice(){if op=="status"{println!("{}",status_receipt(&status_db(root)?,id)?);return Ok(())}}
@@ -600,6 +616,7 @@ mod tests{
    assert!(replace_runner_file(&current,&backups,&hash(b"wrong"),b"new",&hash(b"new")).is_err());
    replace_runner_file(&current,&backups,&hash(b"old"),b"new",&hash(b"new")).unwrap();
    assert_eq!(fs::read(&current).unwrap(),b"new");assert_eq!(fs::read(backups.join(hash(b"old"))).unwrap(),b"old");
+   replace_runner_file(&current,&backups,&hash(b"new"),b"old",&hash(b"old")).unwrap();assert_eq!(fs::read(&current).unwrap(),b"old");assert_eq!(fs::read(backups.join(hash(b"new"))).unwrap(),b"new");
  }
  #[test] fn actual_ed25519_signature_and_tamper_refusal(){
    let t=temp();let openssl=Path::new("/usr/bin/openssl");let private=t.0.join("private.pem");let public=t.0.join("public.pem");let msg=t.0.join("message");let sig=t.0.join("signature");
