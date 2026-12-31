@@ -285,3 +285,5 @@ impl Scheduler{
  }
  pub fn events(&self,o:&str,id:&str)->Result<Vec<(i64,String,i64)>>{let mut s=self.conn.prepare("SELECT attempt,event,at FROM events WHERE o=?1 AND id=?2 ORDER BY seq")?;let r=s.query_map(params![o,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;r.collect()}
 }
+
+include!("github_v3_scheduler_abandon.inc.rs");

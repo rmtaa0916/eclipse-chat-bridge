@@ -192,3 +192,12 @@ pub(crate) mod trusted_git_index;
 
 #[cfg(target_os="linux")]
 pub mod trusted_workspace_script;
+
+#[cfg(target_os="linux")]
+pub mod github_slot_queue;
+#[cfg(target_os="linux")]
+pub mod github_v3_broker;
+#[cfg(target_os="linux")]
+pub mod github_v3_execution;
+#[cfg(target_os="linux")]
+pub mod github_v3_release;
