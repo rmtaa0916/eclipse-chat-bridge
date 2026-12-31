@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 import urllib.request
+from bridge_docs_cooldown import docs_cooldown
 
 CORE = Path(os.environ.get('ECLIPSE_CORE_DIR', '/root/projects/chat-run-docs')).resolve()
 if not CORE.exists():
@@ -80,14 +81,20 @@ def get_doc_metadata(client: Any, doc_id: str) -> Optional[Dict[str, Any]]:
         with client.opener.open(req, timeout=10) as resp:
             return json.loads(resp.read().decode('utf-8'))
     except Exception:
-        return None
+        # A failed metadata request is not permission for an immediate full read.
+        raise
 
 
 def sync_response_to_doc(client: Any, doc_id: str, request_id: str, result: Dict[str, Any]) -> bool:
     """Update only the dedicated replaceable latest-diagnostic slot for ChatGPT doc."""
+    if docs_cooldown.remaining():
+        return False
     try:
-        return bool(replace_latest_diagnostic(client, doc_id, request_id, result))
+        synced = bool(replace_latest_diagnostic(client, doc_id, request_id, result))
+        if synced: docs_cooldown.success()
+        return synced
     except Exception as exc:
+        docs_cooldown.fail(exc)
         print(f'Warning: latest diagnostic slot could not be updated: {exc}', file=sys.stderr, flush=True)
         return False
 
@@ -200,6 +207,9 @@ def run_script(request: Dict[str, Any], cwd: Path, directory: Path) -> Dict[str,
 
 def execute(request: Dict[str, Any], result_dir: Path) -> Dict[str, Any]:
     op = request.get('action')
+    if op in ('installation_submit', 'installation_status'):
+        from bridge_installation_intake import handle_installation_request
+        return handle_installation_request(request, STATE_DIR)
     if op == 'context_snapshot':
         return save_context_snapshot(request, result_dir, ROOT, CORE)
     if op == 'read_result':
@@ -357,16 +367,39 @@ def _resolve_monitored_doc_ids(specified_doc_id: str, gemini_doc_id: str = "") -
     return doc_ids
 
 
+# Local queue observation cache; it does not hold document bodies or credentials.
+_status_observations = {}
+STATUS_REFRESH_INTERVAL = 30.0
+
+def _local_status_signature(queue, doc_id, batch):
+    from bridge_status_panel import snapshot
+    return [snapshot(queue, doc_id, q, 0) for q in batch]
+
+def _status_refresh_due(queue, doc_id):
+    cached = _status_observations.get(doc_id)
+    if not cached:
+        return False
+    batch, previous, checked = cached
+    now = time.monotonic()
+    if not batch or now-checked < STATUS_REFRESH_INTERVAL:
+        return False
+    _status_observations[doc_id] = (batch, previous, now)
+    return _local_status_signature(queue, doc_id, batch) != previous
+
 def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, last_revisions: Dict[str, str]) -> int:
     """Fetch documents, parse requests for both protocols, and enqueue into SQLite."""
     enqueued_count = 0
     for doc_id in doc_ids:
+        if docs_cooldown.remaining():
+            break
         try:
             meta = get_doc_metadata(client, doc_id)
             revision = meta.get('revisionId') if isinstance(meta, dict) else None
             last_rev = last_revisions.get(doc_id)
             if revision is not None and last_rev is not None and revision == last_rev:
-                continue
+                if not _status_refresh_due(queue, doc_id):
+                    docs_cooldown.success()
+                    continue
 
             doc_payload = client.get_doc(doc_id)
 
@@ -391,9 +424,15 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
                 elif status == 'REJECTED':
                     print(f'Refused changed request with reused ID: {req_id}', flush=True)
             try:
-                from bridge_status_panel import process_status_panel
+                from bridge_status_panel import (process_status_panel, span, queries,
+                                                  REQUEST_START, REQUEST_END)
+                qspan = span(text, REQUEST_START, REQUEST_END)
+                batch = queries(text[qspan[0]:qspan[1]].strip()) if qspan else []
+                before = _local_status_signature(queue, doc_id, batch)
                 process_status_panel(client, doc_id, doc_payload, queue)
+                _status_observations[doc_id] = (batch, before, time.monotonic())
             except Exception as status_exc:
+                docs_cooldown.fail(status_exc)
                 print("Status panel deferred: "+type(status_exc).__name__, file=sys.stderr, flush=True)
                 last_revisions.pop(doc_id, None)
                 continue
@@ -402,7 +441,9 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
                 last_revisions[doc_id] = doc_payload['revisionId']
             else:
                 last_revisions.pop(doc_id, None)
+            docs_cooldown.success()
         except Exception as exc:
+            docs_cooldown.fail(exc)
             print(f'Polling error for doc {doc_id}: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
     return enqueued_count
 
@@ -415,6 +456,8 @@ def execute_next_queued_task(
     execution_mode: str,
     no_sync_doc: bool,
     housekeeping_enabled: bool,
+    gemini_doc_id: str = '',
+    primary_monitored: bool = True,
 ) -> bool:
     """Atomically fetch and execute the next task in FIFO order."""
     from bridge_device_lifecycle import AuthenticationPending
@@ -424,7 +467,8 @@ def execute_next_queued_task(
         if not no_sync_doc:
             try:
                 from bridge_receipt_recovery import recover_one
-                recover_one(client, state_path, results_dir)
+                recover_one(client, state_path, results_dir,
+                            gemini_doc_id=gemini_doc_id, primary_monitored=primary_monitored)
             except Exception as recovery_exc:
                 print('receipt recovery failed closed: '+type(recovery_exc).__name__, flush=True)
         return False
@@ -450,6 +494,9 @@ def execute_next_queued_task(
 
     try:
         from bridge_device_lifecycle import execute_with_device, record_lifecycle
+        if action in ('installation_submit', 'installation_status') and (
+                protocol != 'chatgpt' or source_doc != DOC_ID):
+            raise PermissionError('Installation requests require the configured primary bridge document.')
         exec_res = execute_with_device(
             req_payload, lambda: execute(req_payload, results_dir),
             authentication_attempted=queue.authentication_attempted(req_id),
@@ -465,18 +512,23 @@ def execute_next_queued_task(
     save_json(results_dir / (req_id + '.json'), result)
 
     synced = False
-    if not no_sync_doc:
-        if protocol == 'gemini':
-            synced = sync_gemini_response_to_doc(client, source_doc, req_id, result)
-        else:
-            synced = sync_response_to_doc(client, source_doc, req_id, result)
+    if not no_sync_doc and not docs_cooldown.remaining():
+        try:
+            if protocol == 'gemini':
+                synced = sync_gemini_response_to_doc(client, source_doc, req_id, result)
+            else:
+                synced = sync_response_to_doc(client, source_doc, req_id, result)
+        except Exception as exc:
+            docs_cooldown.fail(exc)
+            print("Result sync deferred: "+type(exc).__name__,file=sys.stderr,flush=True)
 
-        if synced and housekeeping_enabled:
+        if synced and housekeeping_enabled and not docs_cooldown.remaining():
             try:
                 from bridge_housekeeping_auto import maintain
                 summary = maintain(client, source_doc, state_path, apply=True, max_blocks=30)
                 print(f'{req_id}: housekeeping {summary}', flush=True)
             except Exception as cleanup_exc:
+                docs_cooldown.fail(cleanup_exc)
                 print(f'Warning: housekeeping failed closed: {cleanup_exc}', file=sys.stderr, flush=True)
 
     if result.get('status') == 'completed':
@@ -535,13 +587,16 @@ def main() -> int:
         client = GoogleDocsClient()
         doc_ids = _resolve_monitored_doc_ids(args.doc_id, getattr(args, 'gemini_doc_id', ''))
 
-        if args.housekeeping:
+        if args.housekeeping and not args.no_sync_doc:
             for d_id in doc_ids:
+                if docs_cooldown.remaining():
+                    break
                 try:
                     from bridge_housekeeping_auto import maintain
                     summary = maintain(client, d_id, state_path, apply=True, max_blocks=30)
                     print(f'Startup housekeeping ({d_id}): {summary}', flush=True)
                 except Exception as cleanup_exc:
+                    docs_cooldown.fail(cleanup_exc)
                     print(f'Warning: startup housekeeping failed closed: {cleanup_exc}', file=sys.stderr, flush=True)
 
         print(f'Watching Google Doc(s) {", ".join(doc_ids)}; scripts: {args.execution}; interval: {args.interval}s. Ctrl+C stops.', flush=True)
@@ -568,6 +623,8 @@ def main() -> int:
                     execution_mode=args.execution,
                     no_sync_doc=args.no_sync_doc,
                     housekeeping_enabled=args.housekeeping,
+                    gemini_doc_id=args.gemini_doc_id.strip(),
+                    primary_monitored=DOC_ID in doc_ids,
                 ):
                     break
             return 0
@@ -634,6 +691,8 @@ def main() -> int:
                     execution_mode=args.execution,
                     no_sync_doc=args.no_sync_doc,
                     housekeeping_enabled=args.housekeeping,
+                    gemini_doc_id=args.gemini_doc_id.strip(),
+                    primary_monitored=DOC_ID in doc_ids,
                 )
                 if not ran:
                     try:

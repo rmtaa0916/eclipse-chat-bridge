@@ -18,6 +18,15 @@ class Recovery(unittest.TestCase):
         self.row[-1]=1;self.assertRaises(ValueError,envelope,self.row)
     def test_oversize(self):
         self.assertRaises(ValueError,envelope,self.row,10)
+    def test_large_result_has_a_bounded_receipt_with_full_digest(self):
+        self.row[2] = json.dumps({'action':'read_file','status':'completed',
+                                 'result':{'content':'x' * 17000}})
+        reference = envelope(self.row, reference_oversize=True)
+        self.assertEqual(reference['version'], 2)
+        self.assertNotIn('result', reference)
+        self.assertTrue(matches(reference, copy.deepcopy(reference)))
+        changed = dict(reference, result_sha256='0' * 64)
+        self.assertFalse(matches(reference, changed))
     def test_bad_json(self):
         self.row[2]='not-json';self.assertRaises(ValueError,envelope,self.row)
     def test_status_mismatch(self):
@@ -62,6 +71,40 @@ class Tests(unittest.TestCase):
         self.f.rows=[self.r,self.r];self.assertEqual(self.runit(),'CONFLICT')
 
 class AdapterTests(unittest.TestCase):
+    def test_deferred_receipt_is_recovered_only_into_configured_gemini_document(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from bridge_receipt_recovery import DocsJournal, recover
+
+        gemini_doc = 'configured-gemini-doc'
+        result = {'action':'run', 'status':'completed', 'result':{'exit_code':0}}
+        row = ('request_123','COMPLETED',json.dumps(result),1,gemini_doc,0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = root / 'queue.db'
+            with sqlite3.connect(db) as conn:
+                conn.execute('create table queue(id,status,result,completed_at,doc_id,doc_synced)')
+                conn.execute('insert into queue values(?,?,?,?,?,?)', row)
+            (root / 'request_123.json').write_text(json.dumps(result))
+            journal = Fake()
+            with patch.object(DocsJournal, 'read', side_effect=journal.read), \
+                 patch.object(DocsJournal, 'append', side_effect=journal.append):
+                self.assertEqual(recover(None, db, root), 'NO_ELIGIBLE')
+                with self.assertRaises(ValueError):
+                    recover(None, db, root, doc_id=gemini_doc)
+                journal.lost = True
+                self.assertEqual(recover(None, db, root, doc_id=gemini_doc,
+                                         gemini_doc_id=gemini_doc), 'UNCONFIRMED')
+                journal.lost = False
+                self.assertEqual(recover(None, db, root, doc_id=gemini_doc,
+                                         gemini_doc_id=gemini_doc), 'SYNCED')
+                self.assertEqual(recover(None, db, root, doc_id=gemini_doc,
+                                         gemini_doc_id=gemini_doc), 'NO_ELIGIBLE')
+            self.assertEqual(journal.rows, [envelope(row)])
+            self.assertEqual(journal.latest, 'newer request')
+
     def test_revision_required(self):
         from bridge_receipt_recovery import read_journal
         with self.assertRaises(ValueError):

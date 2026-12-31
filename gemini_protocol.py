@@ -335,6 +335,10 @@ def _find_gemini_diagnostic_span(doc_payload: Dict[str, Any]) -> Optional[Tuple[
 
 def sync_gemini_response_to_doc(client: Any, doc_id: str, req_id: str, result: Dict[str, Any]) -> bool:
     """Sync Gemini formatted response to Google Doc."""
+    from bridge_docs_cooldown import docs_cooldown
+
+    if docs_cooldown.remaining():
+        return False
     try:
         response_block = format_gemini_response(req_id, result)
         doc_payload = client.get_doc(doc_id)
@@ -378,6 +382,7 @@ def sync_gemini_response_to_doc(client: Any, doc_id: str, req_id: str, result: D
             ack = json.loads(resp.read().decode("utf-8"))
             return ack.get("documentId") == doc_id
     except Exception as exc:
+        docs_cooldown.fail(exc)
         print(f"Warning: Gemini doc sync failed: {exc}", file=sys.stderr, flush=True)
         return False
 
