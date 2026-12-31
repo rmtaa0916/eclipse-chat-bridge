@@ -273,15 +273,116 @@ fn stage_service(root:&Path,runner_sha:&str)->R<()>{
  println!("NATIVE_SERVICE_STAGED={} (down; start only this service with sv up)",svc.display());
  sync(root)
 }
+// An exact admitted ID is authoritative even after signature/grant expiry.
+// Recovery never reaches package or release execution.
+fn ledger_record(db:&Connection,id:&str)->R<Option<(String,String,String,Option<String>)>>{
+ if !valid_id(id){return Err("invalid ID".into())}
+ db.query_row("SELECT sha,grant,state,receipt FROM requests WHERE id=?1",[id],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?,x.get(3)?))).optional().map_err(e)
+}
+fn decode_terminal(id:&str,sha:&str,grant:&str,state:&str,receipt:&str)->R<serde_json::Value>{
+ if !valid_id(id)||!hex(sha,64)||!hex(grant,64)||!matches!(state,"VERIFIED"|"UNCERTAIN"){return Err("invalid admitted receipt identity".into())}
+ let v:serde_json::Value=serde_json::from_str(receipt).map_err(e)?;
+ if v["id"]!=id||v["request_sha256"]!=sha||v["grant_sha256"]!=grant||v["state"]!=state||v["replayed"]!=false{return Err("durable receipt identity mismatch".into())}
+ Ok(v)
+}
+fn recover_exact(db:&Connection,r:&Request,raw:&[u8])->R<Option<serde_json::Value>>{
+ let Some((sha,grant,state,receipt))=ledger_record(db,&r.id)? else{return Ok(None)};
+ if sha!=hash(raw)||grant!=r.grant_sha256{return Err("changed admitted ID refused".into())}
+ if let Some(raw)=receipt{return decode_terminal(&r.id,&sha,&grant,&state,&raw).map(Some)}
+ if state!="RUNNING"{return Err("missing durable terminal receipt".into())}
+ Ok(Some(serde_json::json!({"id":r.id,"state":"UNCERTAIN","request_sha256":sha,"grant_sha256":grant,"replayed":false})))
+}
+fn delivery_schema(db:&Connection)->R<()>{
+ db.execute_batch("CREATE TABLE IF NOT EXISTS receipt_delivery(id TEXT PRIMARY KEY, receipt_sha TEXT NOT NULL, delivered_at INTEGER NOT NULL);").map_err(e)
+}
+fn delivery_mark(db:&Connection,id:&str,v:&serde_json::Value)->R<()>{
+ let receipt=serde_json::to_vec(v).map_err(e)?;let sha=hash(&receipt);
+ let existing:Option<String>=db.query_row("SELECT receipt_sha FROM receipt_delivery WHERE id=?1",[id],|r|r.get(0)).optional().map_err(e)?;
+ if let Some(old)=existing{if old!=sha{return Err("receipt delivery identity conflict".into())}return Ok(())}
+ db.execute("INSERT INTO receipt_delivery VALUES(?1,?2,?3)",params![id,sha,now()?]).map_err(e)?;Ok(())
+}
+fn rename_noreplace(source:&Path,dest:&Path)->R<()>{
+ use std::{ffi::CString,os::unix::ffi::OsStrExt};
+ let source=CString::new(source.as_os_str().as_bytes()).map_err(e)?;
+ let dest=CString::new(dest.as_os_str().as_bytes()).map_err(e)?;
+ // Same-directory atomic rename; no hard link and no overwrite fallback.
+ // Android/Linux kernels support renameat2 RENAME_NOREPLACE on native filesystems.
+ const RENAME_NOREPLACE:u32=1;
+ let rc=unsafe{libc::syscall(libc::SYS_renameat2,libc::AT_FDCWD,source.as_ptr(),libc::AT_FDCWD,dest.as_ptr(),RENAME_NOREPLACE)};
+ if rc!=0{return Err(format!("receipt rename_noreplace failed: {}",io::Error::last_os_error()))}Ok(())
+}
+fn publish_receipt(outbox:&Path,id:&str,v:&serde_json::Value,terminal:bool)->R<()>{
+ private_dir(outbox)?;
+ if !valid_id(id)||v["id"]!=id{return Err("receipt publication identity mismatch".into())}
+ let buf=serde_json::to_vec(v).map_err(e)?;
+ if buf.len() as u64>LIMIT{return Err("receipt publication size limit".into())}
+ let dest=outbox.join(format!("{id}.json"));
+ let prior=match fs::symlink_metadata(&dest){
+  Ok(_)=>{let old:serde_json::Value=serde_json::from_slice(&read(&dest,LIMIT,true)?).map_err(e)?;
+   if old==*v{sync(outbox)?;return Ok(())}
+   if !terminal||!matches!(old["state"].as_str(),Some("OWNER_NATIVE_RELEASE_REVIEW_REQUIRED"|"UNCERTAIN"))||old["id"]!=v["id"]||old["request_sha256"]!=v["request_sha256"]||old["grant_sha256"]!=v["grant_sha256"]{return Err("existing receipt differs; no overwrite".into())}
+   Some(old)
+  },Err(x) if x.kind()==io::ErrorKind::NotFound=>None,Err(x)=>return Err(e(x))
+ };
+ let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|"entropy unavailable")?;
+ let staged=outbox.join(format!(".receipt-{}",hash(&nonce)));put(&staged,&buf)?;
+ let result=(||->R<()>{
+  if let Some(expected)=prior{
+   let actual:serde_json::Value=serde_json::from_slice(&read(&dest,LIMIT,true)?).map_err(e)?;
+   if actual!=expected{return Err("pending receipt changed; no overwrite".into())}
+   // Sole explicit replacement: exact earlier pending status -> proved terminal.
+   fs::rename(&staged,&dest).map_err(e)?;
+  }else{rename_noreplace(&staged,&dest)?;}
+  sync(outbox)
+ })();
+ if result.is_err(){let _=fs::remove_file(&staged);}result
+}
+type Deferred=std::collections::BTreeMap<String,(Instant,u32)>;
+fn defer(deferred:&mut Deferred,id:&str,reason:&str){
+ let n=deferred.get(id).map_or(1,|x|x.1.saturating_add(1));
+ if deferred.len()>=SPOOL_SCAN_LIMIT&&!deferred.contains_key(id){deferred.pop_first();}
+ let wait=2u64.saturating_mul(1u64<<n.min(5)).min(60);
+ deferred.insert(id.into(),(Instant::now()+Duration::from_secs(wait),n));
+ // Only bounded stage/errno and the already public signed operation ID.
+ eprintln!("NATIVE_RECEIPT_RECOVERY_DEFERRED id={id} retry_seconds={wait} reason={}",reason.chars().take(180).collect::<String>());
+}
+fn ready(deferred:&Deferred,id:&str)->bool{deferred.get(id).map_or(true,|x|Instant::now()>=x.0)}
+fn recover_delivery(root:&Path,db:&Connection,deferred:&mut Deferred)->R<usize>{
+ delivery_schema(db)?;
+ let mut q=db.prepare("SELECT r.id,r.sha,r.grant,r.state,r.receipt FROM requests r LEFT JOIN receipt_delivery d ON d.id=r.id WHERE r.receipt IS NOT NULL AND d.id IS NULL ORDER BY r.rowid LIMIT ?1").map_err(e)?;
+ let rows=q.query_map([SPOOL_SCAN_LIMIT as u32],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+ drop(q);
+ for (id,sha,grant,state,receipt) in rows{
+  if !ready(deferred,&id){continue}
+  let result=(||->R<()>{
+   let v=decode_terminal(&id,&sha,&grant,&state,&receipt)?;
+   publish_receipt(&root.join("outbox"),&id,&v,true)?;
+   delivery_mark(db,&id,&v)?;
+   // If an old inbox survives, discard only the exact previously admitted
+   // request. Missing or expired input is irrelevant to a durable receipt.
+   let path=root.join("inbox").join(format!("{id}.json"));
+   if let Ok(raw)=read(&path,LIMIT,true){
+    if let Ok((env,_))=transport_envelope(&raw,&id){
+     if hash(env.request_json.as_bytes())==sha{fs::remove_file(&path).map_err(e)?;sync(&root.join("inbox"))?;}
+    }
+   }
+   Ok(())
+  })();
+  match result{Ok(())=>{deferred.remove(&id);return Ok(1)},Err(reason)=>defer(deferred,&id,&reason)}
+ }
+ Ok(0)
+}
 fn status_receipt(db:&Connection,id:&str)->R<serde_json::Value>{
  if !valid_id(id){return Err("invalid ID".into())}
  let row:Option<(String,Option<String>)>=db.query_row("SELECT state,receipt FROM requests WHERE id=?1",[id],|x|Ok((x.get(0)?,x.get(1)?))).optional().map_err(e)?;
  Ok(match row{None=>serde_json::json!({"id":id,"state":"NOT_OBSERVED"}),Some((_,Some(s)))=>serde_json::from_str(&s).map_err(e)?,Some((_state,None))=>serde_json::json!({"id":id,"state":"UNCERTAIN","replayed":false})})
 }
 fn perform(root:&Path,db:&mut Connection,raw:&[u8],sig:&[u8],daemon:bool)->R<serde_json::Value>{
+ let r:Request=serde_json::from_slice(raw).map_err(e)?;
+ if let Some(v)=recover_exact(db,&r,raw)?{return Ok(v)}
  let grant=read(&root.join("grant.json"),LIMIT,true)?;let gd=hash(&grant);let g:Grant=serde_json::from_slice(&grant).map_err(e)?;
  let t=now()?;grant_check(&g,t)?;
- let r:Request=serde_json::from_slice(raw).map_err(e)?;request_check(&r,&g,&gd,t)?;
+ request_check(&r,&g,&gd,t)?;
  verify_signature(root,&g,raw,sig)?;
  let t=now()?;grant_check(&g,t)?;request_check(&r,&g,&gd,t)?;
  if matches!(r.action,Action::El30Release{..}){
@@ -299,28 +400,38 @@ fn transport_envelope(raw:&[u8],id:&str)->R<(Envelope,Vec<u8>)>{
  if !matches!(env.transport.as_str(),"http"|"v3")||env.transport_request_id!=id||r.id!=id||!valid_id(id){return Err("transport identity mismatch".into())}
  let sig=STANDARD.decode(&env.signature_base64).map_err(e)?;if sig.len()!=64{return Err("invalid signature size".into())}Ok((env,sig))
 }
-fn serve_once(root:&Path,db:&mut Connection)->R<usize>{
+fn serve_once(root:&Path,db:&mut Connection,deferred:&mut Deferred)->R<usize>{
  spool_dirs(root)?;
+ if recover_delivery(root,db,deferred)?>0{return Ok(1)}
  let inbox=root.join("inbox");let outbox=root.join("outbox");
  let mut n=0;let mut scanned=0;
  for file in fs::read_dir(&inbox).map_err(e)?{
   scanned+=1;if scanned>SPOOL_SCAN_LIMIT||n>=SPOOL_LIMIT{break;}
   let f=file.map_err(e)?;let name=f.file_name();let Some(id)=name.to_str().and_then(|n|n.strip_suffix(".json")).filter(|id|valid_id(id)) else{continue};
-  let receipt=outbox.join(format!("{id}.json"));
-  if fs::symlink_metadata(&receipt).is_ok(){continue} // status/recovery, never overwrite
-  let v=match read(&f.path(),LIMIT,true).and_then(|x|transport_envelope(&x,id)).and_then(|(env,sig)|perform(root,db,env.request_json.as_bytes(),&sig,true)){
-      Ok(v)=>v,Err(_)=>{
-        // An unverified signature must not reserve an ID or poison its outbox.
-        // Only the private ingress file is discarded; database remains authoritative.
-        fs::remove_file(f.path()).map_err(e)?;sync(&inbox)?;n+=1;continue
+  if !ready(deferred,id){continue}
+  let result=(||->R<bool>{
+   let raw=read(&f.path(),LIMIT,true)?;let (env,sig)=transport_envelope(&raw,id)?;
+   let r:Request=serde_json::from_str(&env.request_json).map_err(e)?;
+   let prior=recover_exact(db,&r,env.request_json.as_bytes())?;
+   if prior.is_none()&&fs::symlink_metadata(outbox.join(format!("{id}.json"))).is_ok(){return Ok(false)}
+   // Only a previously admitted exact identity bypasses expiry for status delivery.
+   // An unobserved request still goes through the original full signature/scope gate.
+   let v=match prior{
+    Some(v)=>v,
+    None=>match perform(root,db,env.request_json.as_bytes(),&sig,true){
+      Ok(v)=>v,Err(reason)=>{
+       if ledger_record(db,id)?.is_some(){return Err(reason)}
+       fs::remove_file(f.path()).map_err(e)?;sync(&inbox)?;return Ok(true)
       }
-  };
-  // A result is delivered only after the durable operation ledger has committed.
-  // Rejected/owner-review-required responses cannot authorize another operation.
-  let buf=serde_json::to_vec(&v).map_err(e)?;
-  let temp=scratch(root)?;let staged=temp.0.join("receipt");put(&staged,&buf)?;
-  fs::hard_link(&staged,&receipt).map_err(e)?;fs::remove_file(&staged).map_err(e)?;sync(&outbox)?;
-  if v["state"]!="OWNER_NATIVE_RELEASE_REVIEW_REQUIRED"{fs::remove_file(f.path()).map_err(e)?;sync(&inbox)?;}n+=1;
+    }
+   };
+   let terminal=ledger_record(db,id)?.is_some_and(|x|x.3.is_some());
+   publish_receipt(&outbox,id,&v,terminal)?;
+   if terminal{delivery_mark(db,id,&v)?;}
+   if v["state"]!="OWNER_NATIVE_RELEASE_REVIEW_REQUIRED"{fs::remove_file(f.path()).map_err(e)?;sync(&inbox)?;}
+   Ok(true)
+  })();
+  match result{Ok(processed)=>{deferred.remove(id);if processed{n+=1}},Err(reason)=>defer(deferred,id,&reason)}
  }
  Ok(n)
 }
@@ -332,16 +443,17 @@ fn review_pending(root:&Path,db:&mut Connection,id:&str)->R<serde_json::Value>{
  let old:serde_json::Value=serde_json::from_slice(&read(&out,LIMIT,true)?).map_err(e)?;
  if old["state"]!="OWNER_NATIVE_RELEASE_REVIEW_REQUIRED"||old["request_sha256"]!=hash(env.request_json.as_bytes()){return Err("owner review pending identity not established".into())}
  let v=perform(root,db,env.request_json.as_bytes(),&sig,false)?;
- let t=scratch(root)?;let p=t.0.join("receipt");put(&p,&serde_json::to_vec(&v).map_err(e)?)?;
- fs::rename(&p,&out).map_err(e)?;sync(&root.join("outbox"))?;
+ if !ledger_record(db,id)?.is_some_and(|x|x.3.is_some()){return Ok(v)}
+ delivery_schema(db)?;publish_receipt(&root.join("outbox"),id,&v,true)?;delivery_mark(db,id,&v)?;
  fs::remove_file(&pending).map_err(e)?;sync(&root.join("inbox"))?;Ok(v)
 }
 fn serve(root:&Path)->R<()>{
+ let mut deferred=Deferred::new();
  loop{
   // Release the runner lock between bounded polling cycles; owner-local revoke
   // and status remain possible. One worker holds the lock across every mutation.
   if let Ok(_l)=lock(root){
-    let mut db=database(root,false)?;serve_once(root,&mut db)?;
+    let mut db=database(root,false)?;if let Err(reason)=serve_once(root,&mut db,&mut deferred){eprintln!("NATIVE_SPOOL_CHECK_DEFERRED: {}",reason.chars().take(180).collect::<String>());std::thread::sleep(Duration::from_secs(30));}
   }
   std::thread::sleep(Duration::from_secs(2));
  }
@@ -379,11 +491,51 @@ fn renew(root:&Path,db:&mut Connection,input:&Path)->R<()>{
  tx.commit().map_err(e)?;
  println!("{}",serde_json::json!({"state":"NATIVE_GRANT_RENEWED","grant_sha256":d,"expires_at":g.expires_at}));Ok(())
 }
+fn replace_runner_file(current:&Path,backup_dir:&Path,old_sha:&str,new_bytes:&[u8],new_sha:&str)->R<()>{
+ if !hex(old_sha,64)||!hex(new_sha,64)||hash(new_bytes)!=new_sha{return Err("invalid successor digest".into())}
+ private_dir(backup_dir)?;
+ let old=read(current,64*1024*1024,false)?;
+ if hash(&old)!=old_sha{return Err("existing runner identity changed".into())}
+ let backup=backup_dir.join(old_sha);
+ if fs::symlink_metadata(&backup).is_ok(){if read(&backup,64*1024*1024,true)?!=old{return Err("retained runner backup differs".into())}}
+ else{put(&backup,&old)?;sync(backup_dir)?;}
+ let parent=current.parent().ok_or("runner directory missing")?;
+ let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|"entropy unavailable")?;
+ let temp=parent.join(format!(".native-release-successor-{}",hash(&nonce)));
+ let result=(||->R<()>{
+   let mut file=OpenOptions::new().create_new(true).write(true).mode(0o700).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&temp).map_err(e)?;
+   file.write_all(new_bytes).and_then(|_|file.sync_all()).map_err(e)?;
+   if hash(&read(&temp,64*1024*1024,false)?)!=new_sha||hash(&read(current,64*1024*1024,false)?)!=old_sha{return Err("reviewed runner changed during staging".into())}
+   fs::rename(&temp,current).map_err(e)?;sync(parent)?;
+   if hash(&read(current,64*1024*1024,false)?)!=new_sha{return Err("successor hash verification failed".into())}
+   Ok(())
+ })();
+ if result.is_err(){let _=fs::remove_file(&temp);}result
+}
+fn upgrade_self(root:&Path,old_sha:&str,new_sha:&str,grant_sha:&str)->R<()>{
+ let _tty=tty()?;if !hex(old_sha,64)||!hex(new_sha,64)||!hex(grant_sha,64){return Err("exact runner and grant hashes required".into())}
+ let _lock=lock(root)?;
+ let current=Path::new(RUNNER);let staged=std::env::current_exe().map_err(e)?;
+ if staged==current||staged.canonicalize().map_err(e)?!=staged{return Err("private staged successor executable required".into())}
+ private_dir(staged.parent().ok_or("staging parent missing")?)?;
+ let bytes=read(&staged,64*1024*1024,true)?;
+ if hash(&bytes)!=new_sha||hash(&read(current,64*1024*1024,false)?)!=old_sha||hash(&read(&root.join("grant.json"),LIMIT,true)?)!=grant_sha{return Err("reviewed successor, prior binary or grant mismatch".into())}
+ let svc=Path::new(SERVICE);private_dir(svc)?;
+ if read(&svc.join("run"),8192,false)?!=service_script().as_bytes(){return Err("native service entrypoint changed; no install".into())}
+ let db=database(root,false)?;let active:u64=db.query_row("SELECT count(*) FROM requests WHERE state='RUNNING'",[],|r|r.get(0)).map_err(e)?;
+ if active!=0{return Err("native operation uncertain; reconcile before successor".into())}
+ confirm(&format!("Native runner successor ONLY. No Bridge restart or grant change.\nCurrent SHA256 {old_sha}\nSuccessor SHA256 {new_sha}\nGrant SHA256 {grant_sha}\nService {SERVICE}\nOld executable retained for owner-reviewed rollback."))?;
+ if hash(&read(&root.join("grant.json"),LIMIT,true)?)!=grant_sha||read(&staged,64*1024*1024,true)?!=bytes||read(&svc.join("run"),8192,false)?!=service_script().as_bytes(){return Err("reviewed state changed".into())}
+ let backup=root.join("runner-backups");if fs::symlink_metadata(&backup).is_ok(){private_dir(&backup)?;}else{mkdir(&backup)?;}
+ replace_runner_file(current,&backup,old_sha,&bytes,new_sha)?;
+ println!("{}",serde_json::json!({"state":"SUCCESSOR_INSTALLED","old_sha256":old_sha,"new_sha256":new_sha,"grant_sha256":grant_sha,"service_restart":"owner must explicitly restart only native release service","bridge_restart":false}));Ok(())
+}
 fn run()->R<()>{
  let a:Vec<String>=std::env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | renew PRIVATE_GRANT | revoke | serve. Exact version-pinned sqlite/libsqlite and EL30 owner installer only. Native Termux; no Bridge restart.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA. Exact version-pinned sqlite/libsqlite and EL30 owner installer only. Native Termux; no Bridge restart.");return Ok(())}
  if !native(){return Err("native Termux UID and environment required; PRoot not accepted".into())}
  let root=Path::new(ROOT);
+ if let [op,old,new,grant]=a.as_slice(){if op=="upgrade-self"{return upgrade_self(root,old,new,grant)}}
  if let [op,input]=a.as_slice(){if op=="enroll"{return enroll(root,Path::new(input))}}
  if a.as_slice()==["serve"]{return serve(root)}
  if let [op,id]=a.as_slice(){if op=="status"{println!("{}",status_receipt(&status_db(root)?,id)?);return Ok(())}}
@@ -407,6 +559,48 @@ mod tests{
  #[test] fn durable_claim_no_replay_and_revocation(){let t=temp();let mut c=database(&t.0,true).unwrap();let d="d".repeat(64);c.execute("INSERT INTO policy VALUES(?1,100,0)",[&d]).unwrap();let r=r();let raw=serde_json::to_vec(&r).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,120).unwrap().is_none());assert_eq!(claim(&mut c,&g(),&d,&r,&raw,121).unwrap().unwrap()["state"],"UNCERTAIN");assert!(claim(&mut c,&g(),&d,&r,b"changed",121).is_err());let v=serde_json::json!({"id":r.id,"state":"VERIFIED","result":{"exit_code":0}});terminal(&c,&r.id,&v).unwrap();assert_eq!(status_receipt(&c,&r.id).unwrap(),v);let _held=lock(&t.0).unwrap();assert_eq!(status_receipt(&status_db(&t.0).unwrap(),&r.id).unwrap(),v);drop(_held);drop(c);let mut c=database(&t.0,false).unwrap();assert_eq!(claim(&mut c,&g(),&d,&r,&raw,122).unwrap(),Some(v));c.execute("UPDATE policy SET revoked=1",[]).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,123).is_err());}
  #[test] fn signed_request_envelope_identity_is_bound(){let r=r();let raw=serde_json::to_string(&r).unwrap();let env=serde_json::json!({"transport":"v3","transport_request_id":r.id,"request_json":raw,"signature_base64":STANDARD.encode([0u8;64])});assert!(transport_envelope(&serde_json::to_vec(&env).unwrap(),&r.id).is_ok());assert!(transport_envelope(&serde_json::to_vec(&env).unwrap(),"different-id").is_err());}
  #[test] fn native_release_scope_and_shell_denied(){let mut r=r();r.action=Action::El30Release{revision:"a".repeat(40),manifest_sha256:"b".repeat(64),helper_sha256:"c".repeat(64)};assert!(request_check(&r,&g(),&"d".repeat(64),120).is_ok());let mut g=g();g.el30_release=false;assert!(request_check(&r,&g,&"d".repeat(64),120).is_err());assert!(serde_json::from_str::<Action>(r#"{"type":"shell","command":"id"}"#).is_err());}
+ #[test] fn receipt_rename_is_no_clobber_and_terminal_recovery_is_exact(){
+   let t=temp();let out=t.0.join("outbox");mkdir(&out).unwrap();
+   let src=out.join(".first");let dest=out.join("fixed");put(&src,b"first").unwrap();put(&dest,b"existing").unwrap();
+   assert!(rename_noreplace(&src,&dest).is_err());assert_eq!(fs::read(&dest).unwrap(),b"existing");assert_eq!(fs::read(&src).unwrap(),b"first");
+   let id="native-unit-01";let sha="a".repeat(64);let grant="b".repeat(64);
+   let v=serde_json::json!({"id":id,"state":"VERIFIED","request_sha256":sha,"grant_sha256":grant,"replayed":false});
+   publish_receipt(&out,id,&v,true).unwrap();publish_receipt(&out,id,&v,true).unwrap();
+   let mut changed=v.clone();changed["request_sha256"]=serde_json::json!("c".repeat(64));assert!(publish_receipt(&out,id,&changed,true).is_err());
+   assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(out.join(format!("{id}.json"))).unwrap()).unwrap(),v);
+ }
+ #[test] fn expired_or_missing_inbox_receipt_recovers_from_durable_row_without_replay(){
+   let t=temp();mkdir(&t.0.join("inbox")).unwrap();mkdir(&t.0.join("outbox")).unwrap();
+   let mut c=database(&t.0,true).unwrap();let grant="d".repeat(64);c.execute("INSERT INTO policy VALUES(?1,100,0)",[&grant]).unwrap();
+   let r=r();let raw=serde_json::to_vec(&r).unwrap();assert!(claim(&mut c,&g(),&grant,&r,&raw,120).unwrap().is_none());
+   let v=serde_json::json!({"id":r.id,"state":"VERIFIED","request_sha256":hash(&raw),"grant_sha256":grant,"result":{"no_install_needed":true},"replayed":false});
+   terminal(&c,&r.id,&v).unwrap();assert_eq!(recover_exact(&c,&r,&raw).unwrap(),Some(v.clone()));
+   assert!(recover_exact(&c,&r,b"changed").is_err());
+   let mut d=Deferred::new();assert_eq!(recover_delivery(&t.0,&c,&mut d).unwrap(),1);
+   let p=t.0.join("outbox").join(format!("{}.json",r.id));assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&p).unwrap()).unwrap(),v);
+   assert_eq!(recover_delivery(&t.0,&c,&mut d).unwrap(),0);fs::remove_file(p).unwrap();assert_eq!(recover_delivery(&t.0,&c,&mut d).unwrap(),0);
+   assert_eq!(status_receipt(&c,&r.id).unwrap(),v);
+ }
+ #[test] fn pending_owner_receipt_only_replaced_by_exact_terminal_proof(){
+   let t=temp();let out=t.0.join("outbox");mkdir(&out).unwrap();let id="native-unit-01";
+   let mut v=serde_json::json!({"id":id,"state":"OWNER_NATIVE_RELEASE_REVIEW_REQUIRED","request_sha256":"a".repeat(64),"grant_sha256":"b".repeat(64),"replayed":false});
+   publish_receipt(&out,id,&v,false).unwrap();v["state"]=serde_json::json!("VERIFIED");assert!(publish_receipt(&out,id,&v,false).is_err());
+   publish_receipt(&out,id,&v,true).unwrap();assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(out.join(format!("{id}.json"))).unwrap()).unwrap(),v);
+ }
+ #[test] fn recovery_publication_failure_retains_row_and_defers_instead_of_crashing(){
+   let t=temp();mkdir(&t.0.join("inbox")).unwrap();mkdir(&t.0.join("outbox")).unwrap();
+   let mut c=database(&t.0,true).unwrap();let grant="d".repeat(64);c.execute("INSERT INTO policy VALUES(?1,100,0)",[&grant]).unwrap();let r=r();let raw=serde_json::to_vec(&r).unwrap();
+   claim(&mut c,&g(),&grant,&r,&raw,120).unwrap();let v=serde_json::json!({"id":r.id,"state":"VERIFIED","request_sha256":hash(&raw),"grant_sha256":grant,"replayed":false});
+   terminal(&c,&r.id,&v).unwrap();let path=t.0.join("outbox").join(format!("{}.json",r.id));put(&path,b"invalid conflict").unwrap();
+   let mut d=Deferred::new();assert_eq!(recover_delivery(&t.0,&c,&mut d).unwrap(),0);assert!(d.contains_key(&r.id));assert_eq!(status_receipt(&c,&r.id).unwrap(),v);assert_eq!(fs::read(&path).unwrap(),b"invalid conflict");
+   fs::remove_file(&path).unwrap();d.clear();assert_eq!(recover_delivery(&t.0,&c,&mut d).unwrap(),1);
+ }
+ #[test] fn runner_successor_preserves_exact_backup_and_denies_wrong_hash(){
+   let t=temp();let current=t.0.join("runner");put(&current,b"old").unwrap();let backups=t.0.join("backups");mkdir(&backups).unwrap();
+   assert!(replace_runner_file(&current,&backups,&hash(b"wrong"),b"new",&hash(b"new")).is_err());
+   replace_runner_file(&current,&backups,&hash(b"old"),b"new",&hash(b"new")).unwrap();
+   assert_eq!(fs::read(&current).unwrap(),b"new");assert_eq!(fs::read(backups.join(hash(b"old"))).unwrap(),b"old");
+ }
  #[test] fn actual_ed25519_signature_and_tamper_refusal(){
    let t=temp();let openssl=Path::new("/usr/bin/openssl");let private=t.0.join("private.pem");let public=t.0.join("public.pem");let msg=t.0.join("message");let sig=t.0.join("signature");
    assert!(Command::new(openssl).args(["genpkey","-algorithm","ED25519","-out"]).arg(&private).status().unwrap().success());
