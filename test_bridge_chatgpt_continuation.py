@@ -320,6 +320,26 @@ class TestMonitorAndBridgeQueue(unittest.TestCase):
         self.assertEqual(resolved["goal_context"], "Deploy observer and certify.")
         self.assertEqual(resolved["stop_marker"], "BRIDGE_OBSERVER_CERT_9988AABB")
 
+    def test_missing_target_never_wakes_device(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            enroll_session(
+                state_dir,
+                tab_url="https://chatgpt.com/c/6b0bdaee",
+                goal_context="Keep existing work",
+                prompt_mode="smart",
+            )
+            readiness = MagicMock()
+            readiness.state.return_value = MagicMock(awake=False, authenticated=None)
+            with patch("bridge_chatgpt_continuation.find_target_tab",return_value=None), patch(
+                "bridge_device_lifecycle.device_aware_enabled",return_value=True), patch(
+                "bridge_device_lifecycle.AndroidReadiness",return_value=readiness), patch(
+                "bridge_device_lifecycle.execute_with_device") as execute:
+                _LAST_TICK_TS.clear()
+                _LAST_WAKE_TS.clear()
+                result = continuation_tick(state_dir, driver_factory=lambda _:self.fail("CDP driver created"))
+                self.assertEqual(result.action,"tab_not_found")
+                execute.assert_not_called()
     def test_asleep_skips_wake_when_streaming_and_wakes_when_settled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
@@ -360,6 +380,8 @@ class TestMonitorAndBridgeQueue(unittest.TestCase):
                 self.assertEqual(r_settled.action, "settling")
                 mock_exec.assert_called_once()
                 self.assertTrue(mock_exec.call_args[0][0]["requires_auth"])
+                self.assertEqual(mock_exec.call_args[0][0]["device_requirement"], "authenticated")
+                self.assertEqual(mock_exec.call_args[0][0]["action"], "run")
 
 
 if __name__ == "__main__":

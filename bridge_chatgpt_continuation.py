@@ -1213,6 +1213,8 @@ def continuation_tick(
                     # 1. Silent probe first: if CDP responds and ChatGPT is still streaming, do NOT wake.
                     try:
                         target = find_target_tab(cdp_http, cfg.tab_title, tab_url=cfg.tab_url or None)
+                        if target is None:
+                            return StepResult("tab_not_found", "Configured ChatGPT tab is absent; no device wake.")
                         if target:
                             probe_drv = factory(str(target["webSocketDebuggerUrl"]))
                             try:
@@ -1235,7 +1237,8 @@ def continuation_tick(
                     try:
                         return execute_with_device(
                             {
-                                "action": "chatgpt_continue",
+                                "action": "run",
+                                "device_requirement": "authenticated",
                                 "provider": "ChatGPT",
                                 "requires_device": True,
                                 "requires_auth": True,

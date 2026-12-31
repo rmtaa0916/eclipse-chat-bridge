@@ -1,0 +1,27 @@
+name: Device Readiness V1
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'native-mcp/**'
+      - 'bridge_device_lifecycle.py'
+      - 'bridge_chatgpt_continuation.py'
+      - 'test_bridge_chatgpt_continuation.py'
+      - 'verification/runner/**'
+      - '.github/workflows/device-readiness-v1.yml'
+  push:
+    branches: ['development/device-readiness-v1']
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout qualified candidate
+        uses: actions/checkout@v4
+      - name: Provision CDP test dependencies
+        run: python3 -m pip install --disable-pip-version-check requests websocket-client
+      - name: Build repository-owned Rust verification runner
+        run: cargo build --locked --manifest-path verification/runner/Cargo.toml --bins
+      - name: Execute consolidated native readiness acceptance
+        run: verification/runner/target/debug/device_readiness

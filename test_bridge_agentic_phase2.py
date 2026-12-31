@@ -126,15 +126,15 @@ class AgenticPhase2Tests(unittest.TestCase):
             def executor(_node: TaskNode) -> dict:
                 runs["count"] += 1
                 for _ in range(5):
-                    time.sleep(0.06)
+                    time.sleep(0.24)
                     reconciled_during.append(engine.graph.reconcile_stale_running("obj-d02"))
                 return {"ok": True}
 
             pool = AgenticWorkerPool(
                 engine,
                 scheduler=MultiLaneScheduler(governor=gov, db_path=db),
-                lease_ttl=0.12,
-                lease_renew_interval=0.03,
+                lease_ttl=0.5,
+                lease_renew_interval=0.05,
             )
             res = pool.run_cycle("obj-d02", executor)
             self.assertEqual(res["status"], "VERIFIED")

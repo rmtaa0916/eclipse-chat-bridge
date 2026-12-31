@@ -114,7 +114,12 @@ class QueueAuthenticationTests(unittest.TestCase):
         self.assertEqual(status,"DUPLICATE")
         self.assertEqual(self.q.get_request(self.payload["id"])["status"],"WAITING_AUTH")
     def test_watcher_preserves_resumes_and_executes_once(self):
-        import watch
+        try:
+            import watch
+        except ModuleNotFoundError as exc:
+            if exc.name == "chat_docs_core":
+                self.skipTest("requires owner-local chat_docs_core unavailable on hosted CI")
+            raise
         b=Backend(succeeds=False);self.base.joinpath("results").mkdir()
         options=dict(client=Mock(),queue=self.q,results_dir=self.base/"results",
             state_path=self.base/"requests.json",execution_mode="auto",
