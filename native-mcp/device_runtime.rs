@@ -175,12 +175,15 @@ fn fingerprint(request:&str)->io::Result<String>{
     Ok(fp.into())
 }
 #[derive(Debug,Clone)]
-pub struct ResultState{pub state:String,pub error:bool,pub woke:bool,pub duplicate:bool}
+pub struct ResultState{pub state:String,pub error:bool,pub woke:bool,pub duplicate:bool,
+    pub awake:Option<bool>,pub unlocked:Option<bool>}
 impl ResultState {
     pub fn new(s:&str)->Self{Self{state:s.into(),error:!matches!(s,"READY"|"NOT_REQUIRED"|"RESTORED"|"OBSERVED"),
-        woke:false,duplicate:false}}
+        woke:false,duplicate:false,awake:None,unlocked:None}}
     pub fn json(&self)->String{
-        format!(r#"{{"state":"{}","woke":{},"duplicate":{}}}"#,self.state,self.woke,self.duplicate)
+        let json_bool=|v:Option<bool>|match v{Some(true)=>"true",Some(false)=>"false",None=>"null"};
+        format!(r#"{{"state":"{}","woke":{},"duplicate":{},"awake":{},"unlocked":{}}}"#,
+            self.state,self.woke,self.duplicate,json_bool(self.awake),json_bool(self.unlocked))
     }
 }
 fn resume<D:Device>(d:&D,r:&mut Record,root:&Path,id:&str)->io::Result<ResultState>{
@@ -203,8 +206,10 @@ fn guard_restore<D:Device>(d:&D,before:&Observation,after:&Observation)->String{
 pub fn perform<D:Device>(d:&D,root:&Path,lease:&Path,name:&str,id:&str,
     requirement:&str,request:&str)->ResultState{
     if name=="device_status"{
-        let mut r=ResultState::new("OBSERVED");
-        if d.power().is_none(){r=ResultState::new("OBSERVATION_UNAVAILABLE")}
+        let awake=d.power();
+        let mut r=ResultState::new(if awake.is_some(){"OBSERVED"}else{"OBSERVATION_UNAVAILABLE"});
+        r.awake=awake;
+        r.unlocked=if awake==Some(true){d.unlocked()}else{None};
         return r
     }
     if !valid_id(id){return ResultState::new("INVALID_OPERATION_ID")}
@@ -227,7 +232,9 @@ pub fn perform<D:Device>(d:&D,root:&Path,lease:&Path,name:&str,id:&str,
         let mut receipt=Record::new(record.fingerprint.clone());
         if save_journal(&receipts,id,&receipt.encode()).is_err(){return ResultState::new("STATE_UNAVAILABLE")}
         let state=if !record.woke && record.state=="READY"{"NOT_REQUIRED".to_owned()}
-            else if let (Some(before),Some(after))=(&record.before,&record.after){
+            else if record.user.is_none() || record.user!=d.user() {
+                "SKIPPED_OWNER_CHANGED".to_owned()
+            } else if let (Some(before),Some(after))=(&record.before,&record.after){
                 guard_restore(d,before,after)
             }else{"SKIPPED_UNVERIFIED".to_owned()};
         receipt.state=state.clone();

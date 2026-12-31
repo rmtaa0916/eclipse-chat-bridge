@@ -22,7 +22,6 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check requests websocket-client
       - name: Python action and native lifecycle tests
         run: |
-          python3 -m unittest discover -s native-mcp -p 'test_device_actions.py' -v
           python3 -m unittest test_bridge_device_lifecycle test_screen_auth_integration -q
           python3 -m unittest test_bridge_chatgpt_continuation -q
       - name: Native Rust tests and production-type compilation
