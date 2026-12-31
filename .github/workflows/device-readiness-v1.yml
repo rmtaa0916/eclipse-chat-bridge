@@ -7,6 +7,7 @@ on:
       - 'bridge_device_lifecycle.py'
       - 'bridge_chatgpt_continuation.py'
       - 'test_bridge_chatgpt_continuation.py'
+      - 'verification/runner/**'
       - '.github/workflows/device-readiness-v1.yml'
   push:
     branches: ['development/device-readiness-v1']
@@ -18,17 +19,9 @@ jobs:
     steps:
       - name: Checkout qualified candidate
         uses: actions/checkout@v4
-      - name: Install narrow CI-only CDP test dependencies
+      - name: Provision CDP test dependencies
         run: python3 -m pip install --disable-pip-version-check requests websocket-client
-      - name: Python action and native lifecycle tests
-        run: |
-          python3 -m unittest discover -s native-mcp/appium -p 'test_screen_adapter.py' -q
-          python3 -m unittest test_bridge_device_lifecycle test_screen_auth_integration -q
-          python3 -m unittest test_bridge_chatgpt_continuation -q
-      - name: Native Rust tests and production-type compilation
-        run: |
-          mkdir -p /tmp/eclipse-device-ci
-          rustc --edition=2021 --test native-mcp/owner_run.rs -o /tmp/eclipse-device-ci/tests
-          /tmp/eclipse-device-ci/tests --test-threads=1
-          rustc --edition=2021 native-mcp/owner_run.rs -o /tmp/eclipse-device-ci/native-run
-          sha256sum /tmp/eclipse-device-ci/native-run
+      - name: Build repository-owned Rust verification runner
+        run: cargo build --locked --manifest-path verification/runner/Cargo.toml --bins
+      - name: Execute consolidated native readiness acceptance
+        run: verification/runner/target/debug/device_readiness
