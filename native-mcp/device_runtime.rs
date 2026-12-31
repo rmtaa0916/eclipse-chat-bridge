@@ -329,6 +329,118 @@ mod tests{
         fs::create_dir_all(&base).unwrap();fs::set_permissions(&base,fs::Permissions::from_mode(0o700)).unwrap();
         (base.join("operations"),base.join("device.lock"))
     }
+    struct Filtered<'a>{
+        inner:&'a Fake, power:Option<bool>, unlocked:Option<bool>, user:Option<u32>,
+    }
+    impl Device for Filtered<'_>{
+        fn power(&self)->Option<bool>{self.power}
+        fn unlocked(&self)->Option<bool>{self.unlocked}
+        fn user(&self)->Option<u32>{self.user}
+        fn observation(&self)->Option<Observation>{self.inner.observation()}
+        fn wake(&self)->io::Result<()>{self.inner.wake()}
+        fn sleep_display(&self)->io::Result<()>{self.inner.sleep_display()}
+    }
+    #[test]fn awake_status_has_grounded_flags(){
+        let f=Fake{awake:std::cell::Cell::new(true),wakes:std::cell::Cell::new(0)};
+        let (root,lease)=fresh("status");
+        let result=perform(&f,&root,&lease,"device_status","","","");
+        assert_eq!(result.state,"OBSERVED");
+        assert_eq!(result.awake,Some(true));
+        assert_eq!(result.unlocked,Some(true));
+        assert!(result.json().contains(r#""awake":true"#));
+        assert!(!lease.exists());
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn unknown_device_never_wakes(){
+        let f=Fake{awake:std::cell::Cell::new(false),wakes:std::cell::Cell::new(0)};
+        let d=Filtered{inner:&f,power:None,unlocked:None,user:None};
+        let (root,lease)=fresh("unknown");
+        let out=perform(&d,&root,&lease,"device_wake","wake-12345678","","opaque");
+        assert_eq!(out.state,"READINESS_UNAVAILABLE");
+        assert_eq!(f.wakes.get(),0);
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn locked_owner_is_never_bypassed(){
+        let f=Fake{awake:std::cell::Cell::new(true),wakes:std::cell::Cell::new(0)};
+        let d=Filtered{inner:&f,power:Some(true),unlocked:Some(false),user:Some(0)};
+        let (root,lease)=fresh("locked");
+        let out=perform(&d,&root,&lease,"device_prepare","prep-12345678","authenticated","opaque");
+        assert_eq!(out.state,"WAITING_AUTHENTICATION");
+        let resume=perform(&d,&root,&lease,"device_prepare","prep-12345678","authenticated","opaque");
+        assert_eq!(resume.state,"OWNER_UNLOCK_REQUIRED");
+        assert_eq!(f.wakes.get(),0);
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn no_wake_for_already_awake(){
+        let f=Fake{awake:std::cell::Cell::new(true),wakes:std::cell::Cell::new(0)};
+        let (root,lease)=fresh("ready");
+        assert_eq!(perform(&f,&root,&lease,"device_wake","wake-12345678","","opaque").state,"READY");
+        assert_eq!(f.wakes.get(),0);
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn restore_requires_original_record(){
+        let f=Fake{awake:std::cell::Cell::new(true),wakes:std::cell::Cell::new(0)};
+        let (root,lease)=fresh("no-origin");
+        assert_eq!(perform(&f,&root,&lease,"device_restore","wake-12345678","","").state,
+            "OPERATION_NOT_FOUND");
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn restore_refuses_different_owner(){
+        let f=Fake{awake:std::cell::Cell::new(false),wakes:std::cell::Cell::new(0)};
+        let (root,lease)=fresh("switch");
+        assert_eq!(perform(&f,&root,&lease,"device_wake","wake-12345678","","opaque").state,"READY");
+        let changed=Filtered{inner:&f,power:Some(true),unlocked:Some(true),user:Some(10)};
+        let r=perform(&changed,&root,&lease,"device_restore","wake-12345678","","");
+        assert_eq!(r.state,"SKIPPED_OWNER_CHANGED");
+        assert_eq!(f.power(),Some(true));
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn crashed_started_record_never_replays(){
+        let f=Fake{awake:std::cell::Cell::new(false),wakes:std::cell::Cell::new(0)};
+        let (root,lease)=fresh("crash");
+        let rec=Record::new(fingerprint("opaque").unwrap());
+        save_journal(&root,"wake-12345678",&rec.encode()).unwrap();
+        let r=perform(&f,&root,&lease,"device_wake","wake-12345678","","opaque");
+        assert_eq!(r.state,"OPERATION_UNCERTAIN_NO_REPLAY");
+        assert_eq!(f.wakes.get(),0);
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn conflicting_lease_never_wakes(){
+        let f=Fake{awake:std::cell::Cell::new(false),wakes:std::cell::Cell::new(0)};
+        let (root,lease)=fresh("lease");
+        let _held=hold(&lease).unwrap();
+        assert_eq!(perform(&f,&root,&lease,"device_wake","wake-12345678","","opaque").state,
+            "LEASE_UNAVAILABLE");
+        assert_eq!(f.wakes.get(),0);
+    }
+    #[test]fn symbolic_link_journal_rejected(){
+        let f=Fake{awake:std::cell::Cell::new(false),wakes:std::cell::Cell::new(0)};
+        let (root,lease)=fresh("symlink");
+        secure_root(&root).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd",root.join("wake-12345678")).unwrap();
+        assert_eq!(perform(&f,&root,&lease,"device_wake","wake-12345678","","opaque").state,
+            "STATE_UNAVAILABLE");
+        assert_eq!(f.wakes.get(),0);
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn duplicate_restoration_never_sleeps_twice(){
+        let f=Fake{awake:std::cell::Cell::new(false),wakes:std::cell::Cell::new(0)};
+        let (root,lease)=fresh("restore-twice");
+        assert_eq!(perform(&f,&root,&lease,"device_wake","wake-12345678","","req").state,"READY");
+        assert_eq!(perform(&f,&root,&lease,"device_restore","wake-12345678","","").state,"RESTORED");
+        let duplicate=perform(&f,&root,&lease,"device_restore","wake-12345678","","");
+        assert_eq!(duplicate.state,"RESTORED");assert!(duplicate.duplicate);
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn canonical_json_rejects_extra_fields(){
+        assert!(decode_request(r#"{"name":"device_wake","arguments":{"operation_id":"wake-12345678","unexpected":true}}"#).is_none());
+        assert!(decode_request(r#"{"name":"device_prepare","arguments":{"operation_id":"wake-12345678","requirement":"bypass"}}"#).is_none());
+        assert!(decode_request(r#"{"name":"device_status","arguments":{}}"#).is_some());
+    }
+    #[test]fn unsafe_power_observation_rejected(){
+        assert!(parse_observation("mWakefulness=Awake\nmStayOn=false\nmWakeLockSummary=0x1").is_none());
+        assert!(parse_observation("mWakefulness=Awake\nmWakefulness=Asleep\nmStayOn=false\nmWakeLockSummary=0x1").is_none());
+    }
     #[test]fn parser_fails_closed(){
         assert!(parse_observation("mWakefulness=Awake").is_none());
         assert!(!valid_id("../escape"));
