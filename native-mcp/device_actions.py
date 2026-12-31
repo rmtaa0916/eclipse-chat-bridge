@@ -136,8 +136,9 @@ def execute(request, *, backend=None, root=None, lease=None, sleep=time.sleep):
                     return _resume(root, identity, existing, backend)
                 if existing["state"] == "STARTED":
                     return response("OPERATION_UNCERTAIN_NO_REPLAY", True)
-                return {k: v for k, v in existing.items() if k not in
-                        {"fingerprint", "before", "after"}}
+                return response(existing["state"],
+                                existing["state"] not in {"READY", "WAITING_AUTHENTICATION"},
+                                woke=bool(existing.get("woke")), duplicate=True)
 
             record = {"fingerprint": digest, "state": "STARTED", "woke": False,
                       "before": None, "after": None}
@@ -191,14 +192,13 @@ def _restore(root, identity, backend, sleep):
     original = _read(root, identity)
     if original is None:
         return response("OPERATION_NOT_FOUND", True)
-    restoration_id = "restore-" + identity
-    if len(restoration_id) > 96:
-        return response("INVALID_OPERATION_ID", True)
-    prior = _read(root, restoration_id)
+    # Separate internal namespace: caller operation IDs may begin with "restore-".
+    restoration_root = root / "restoration-receipts"
+    prior = _read(restoration_root, identity)
     if prior is not None:
         return response(prior["state"], prior.get("error", False), duplicate=True)
     record = {"state": "STARTED", "error": True}
-    _save(root, restoration_id, record)
+    _save(restoration_root, identity, record)
     result = "SKIPPED_UNVERIFIED"
     try:
         if original.get("woke") and original.get("before") and original.get("after"):
@@ -211,7 +211,7 @@ def _restore(root, identity, backend, sleep):
     except (TypeError, ValueError, DeviceNotReady, OSError):
         result = "UNVERIFIED"
     record = {"state": result, "error": result not in {"RESTORED", "NOT_REQUIRED"}}
-    _save(root, restoration_id, record)
+    _save(restoration_root, identity, record)
     return response(result, record["error"])
 
 
