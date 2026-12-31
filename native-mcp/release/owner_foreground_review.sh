@@ -21,8 +21,19 @@ for pair in 'binary_sha256 device-owner' 'installer_sha256 device-installer' 'ap
  [[ $(sha256sum "$PKG/$file" | cut -d' ' -f1) == "$digest" ]]
 done
 printf '[2/4] Owner confirmation\n'
-read -r -p "Type APPROVE $EXPECTED to authorize installation: " answer </dev/tty
-[[ $answer == "APPROVE $EXPECTED" ]]
+BASE="$HOME/.local/opt/eclipse-device-readiness"
+predecessor=NONE
+if [[ -e $BASE/current || -L $BASE/current ]]; then
+ [[ -L $BASE/current ]]
+ prior=$(readlink "$BASE/current")
+ [[ $prior =~ ^versions/([0-9a-f]{40})$ ]]
+ prior_commit=${BASH_REMATCH[1]}
+ prior_digest=$(sha256sum "$BASE/$prior/manifest.txt" | cut -d' ' -f1)
+ predecessor="$prior_commit:$prior_digest"
+fi
+printf 'Expected predecessor: %s\n' "$predecessor"
+read -r -p "Type APPROVE $EXPECTED $predecessor to authorize installation: " answer </dev/tty
+[[ $answer == "APPROVE $EXPECTED $predecessor" ]]
 DIR="$HOME/.local/share/eclipse-owner"
 mkdir -p "$DIR"
 KEY="$DIR/device-readiness-private.pem"
@@ -51,7 +62,7 @@ openssl pkey -pubin -in "$PUB" -outform DER -out "$TMP/enrolled-public.der"
 cmp -s "$TMP/private-public.der" "$TMP/enrolled-public.der" || { echo OWNER_KEY_MISMATCH; exit 1; }
 nonce=$(openssl rand -hex 32)
 expiry=$(( $(date +%s) + 900 ))
-printf 'format=ECLIPSE_DEVICE_APPROVAL_V1\noperation=install\nmanifest_sha256=%s\nnonce=%s\nexpires=%s\n' "$EXPECTED" "$nonce" "$expiry" > "$TMP/approval.txt"
+printf 'format=ECLIPSE_DEVICE_APPROVAL_V2\noperation=install\nmanifest_sha256=%s\npredecessor=%s\nnonce=%s\nexpires=%s\n' "$EXPECTED" "$predecessor" "$nonce" "$expiry" > "$TMP/approval.txt"
 openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$TMP/approval.txt" -out "$TMP/approval.sig" </dev/tty
 openssl pkeyutl -verify -rawin -pubin -inkey "$PUB" -in "$TMP/approval.txt" -sigfile "$TMP/approval.sig"
 # Publish a complete private package rather than modifying the reviewed input.
