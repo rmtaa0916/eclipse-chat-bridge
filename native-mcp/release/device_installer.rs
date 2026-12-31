@@ -49,7 +49,9 @@ impl Manifest{
 fn checked(pkg:&Path)->io::Result<Manifest>{
     let meta=fs::symlink_metadata(pkg)?;
     if !meta.is_dir()||meta.file_type().is_symlink(){return Err(err("unsafe package directory"))}
-    let text=fs::read_to_string(pkg.join("manifest.txt"))?;
+    let manifest=pkg.join("manifest.txt");
+    if !fs::symlink_metadata(&manifest)?.file_type().is_file(){return Err(err("unsafe manifest file"))}
+    let text=fs::read_to_string(manifest)?;
     let m=Manifest::parse(&text)?;
     for (name,expected) in [("device-owner",&m.binary),("appium_server.py",&m.appium),
         ("device-installer",&m.installer)]{
@@ -85,6 +87,8 @@ fn install(pkg:&Path)->io::Result<()>{
     let target=base.join("versions").join(&m.commit);
     if target.exists(){
         checked(&target)?;
+        verify_owner(&target)?;
+        if sha(&target.join("manifest.txt"))?!=sha(&pkg.join("manifest.txt"))? {return Err(err("existing revision manifest mismatch"))}
     }else{
         let partial=base.join("versions").join(format!(".{}.installing",m.commit));
         fs::create_dir(&partial)?;
