@@ -1,8 +1,9 @@
 //! Build-only, Android-native Device Readiness release packager.
 //! It never signs for the owner, installs, activates, or restarts services.
 use sha2::{Digest,Sha256};
-use std::{env,fs::{self,File},io::{self,Read,Write},os::unix::fs::{DirBuilderExt,PermissionsExt},path::{Path,PathBuf},process::{Command,Stdio},time::Instant};
+use std::{env,fs::{self,File},io::{self,Read,Write},os::unix::fs::{DirBuilderExt,PermissionsExt},path::{Path,PathBuf},time::Instant};
 
+include!("../device_bounded.inc.rs");
 const NATIVE:&str="/data/data/com.termux/files/usr/bin/rustc";
 const CLANG:&str="/data/data/com.termux/files/usr/bin/clang";
 const ROOT:&str="/data/data/com.termux/files/home/.local/share/eclipse-device-readiness/candidates";
@@ -14,9 +15,7 @@ fn digest(path:&Path)->Result<String,String>{
 }
 fn exec(label:&str,exe:&str,args:&[&str],cwd:&Path)->Result<(),String>{
     let t=Instant::now();
-    let out=Command::new(exe).args(args).current_dir(cwd)
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).output()
-        .map_err(|e|format!("{label}: {e}"))?;
+    let out=bounded(exe,args,cwd)?;
     println!("DEVICE_RELEASE_STAGE={} RESULT={} ELAPSED_MS={}",
         label,if out.status.success(){"PASS"}else{"FAILED"},t.elapsed().as_millis());
     if !out.status.success(){
@@ -40,26 +39,30 @@ fn build(root:&Path,sha:&str,source:&str,out:&Path)->Result<(),String>{
 }
 fn main_inner()->Result<(),String>{
     let root=env::current_dir().map_err(|e|e.to_string())?;
-    let out=Command::new("git").args(["rev-parse","HEAD"]).current_dir(&root)
-        .output().map_err(|e|e.to_string())?;
+    let out=bounded("git",&["rev-parse","HEAD"],&root)?;
     if !out.status.success(){return Err("source commit not verified".into())}
     let commit=String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if commit.len()!=40||!commit.bytes().all(|b|b.is_ascii_hexdigit()){
         return Err("invalid source commit".into())
     }
-    let status=Command::new("git").args(["status","--porcelain"]).current_dir(&root)
-        .output().map_err(|e|e.to_string())?;
+    let status=bounded("git",&["status","--porcelain"],&root)?;
     if !status.status.success()||!status.stdout.is_empty(){
         return Err("dirty source checkout; release refused".into())
     }
     let base=Path::new(ROOT);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(base).map_err(|e|e.to_string())?;
     let final_dir=base.join(&commit);
-    if final_dir.exists(){
-        println!("RELEASE_CHECKPOINT_REUSED={}",final_dir.display());
-        return Ok(())
-    }
+    let lock=fs::OpenOptions::new().create(true).write(true).open(base.join(".release.lock")).map_err(|e|e.to_string())?;
+    use std::os::fd::AsRawFd;
+    unsafe extern "C"{fn flock(fd:i32,op:i32)->i32;}
+    if unsafe{flock(lock.as_raw_fd(),6)}!=0{return Err("release build locked".into())}
     let pending=base.join(format!(".{}.building",commit));
+    if pending.exists(){if !fs::symlink_metadata(&pending).map_err(|e|e.to_string())?.is_dir(){return Err("invalid staging path".into())}fs::remove_dir_all(&pending).map_err(|e|e.to_string())?;}
+    if final_dir.exists(){
+        let installer=final_dir.join("device-installer");
+        exec("checkpoint-integrity",installer.to_str().ok_or("invalid installer path")?,&["check",final_dir.to_str().ok_or("invalid package path")?],&root)?;
+        return archive_release(base,&final_dir,&commit,&root);
+    }
     fs::create_dir(&pending).map_err(|e|e.to_string())?;
     fs::set_permissions(&pending,fs::Permissions::from_mode(0o700)).map_err(|e|e.to_string())?;
     let result=(||{
@@ -79,10 +82,10 @@ fn main_inner()->Result<(),String>{
             Status: OWNER_NATIVE_SIGNATURE_PENDING\n\
             This bundle is NOT authorized for activation.\n\
             Native owner must approve this exact manifest and supply owner-approval.sig.\n\
-            Existing enrolled native approval key is mandatory; no new credentials are created.\n\
+            First-use enrollment creates a dedicated encrypted key only in the native foreground owner workflow.\n\
             Installer: device-installer check PACKAGE_DIR (read-only)\n\
             Activation: device-installer install PACKAGE_DIR (native owner only)\n\
-            Rollback: device-installer rollback (native owner only)\n\
+            Rollback: device-installer rollback PACKAGE_DIR (fresh rollback-scoped owner approval; foreground helper rollback argument)\n\
             The installer switches only version pointers and never restarts Bridge or Appium.\n");
         let mut f=File::create(pending.join("README.txt")).map_err(|e|e.to_string())?;
         f.write_all(readme.as_bytes()).and_then(|_|f.sync_all()).map_err(|e|e.to_string())?;
@@ -92,18 +95,27 @@ fn main_inner()->Result<(),String>{
         File::open(&pending).and_then(|f|f.sync_all()).map_err(|e|e.to_string())?;
         fs::rename(&pending,&final_dir).map_err(|e|e.to_string())?;
         File::open(base).and_then(|f|f.sync_all()).map_err(|e|e.to_string())?;
-        let archive=base.join(format!("device-readiness-{}.tar.gz",commit));
-        exec("deterministic-archive","tar",&["--sort=name","--mtime=@0",
-            "--owner=0","--group=0","--numeric-owner","-czf",
-            archive.to_str().ok_or("non-UTF8 archive")?,
-            "-C",base.to_str().ok_or("non-UTF8 base")?,&commit],&root)?;
-        println!("CANDIDATE_DIR={} ARCHIVE={} SHA256={} MANIFEST_SHA256={} OWNER_SIGNATURE=PENDING_NATIVE_APPROVAL",
-            final_dir.display(),archive.display(),digest(&archive)?,
-            digest(&final_dir.join("manifest.txt"))?);
+        archive_release(base,&final_dir,&commit,&root)?;
         Ok(())
     })();
     if result.is_err(){let _=fs::remove_dir_all(&pending);}
     result
+}
+fn archive_release(base:&Path,final_dir:&Path,commit:&str,root:&Path)->Result<(),String>{
+        let archive=base.join(format!("device-readiness-{}.tar.gz",commit));
+        let tmp=base.join(format!(".device-readiness-{}.tar.gz.tmp",commit));
+        if tmp.exists(){fs::remove_file(&tmp).map_err(|e|e.to_string())?;}
+        exec("deterministic-archive","tar",&["--sort=name","--mtime=@0",
+            "--owner=0","--group=0","--numeric-owner","-czf",
+            tmp.to_str().ok_or("non-UTF8 archive")?,
+            "-C",base.to_str().ok_or("non-UTF8 base")?,commit],root)?;
+        File::open(&tmp).and_then(|f|f.sync_all()).map_err(|e|e.to_string())?;
+        fs::rename(&tmp,&archive).map_err(|e|e.to_string())?;
+        File::open(base).and_then(|f|f.sync_all()).map_err(|e|e.to_string())?;
+        println!("CANDIDATE_DIR={} ARCHIVE={} SHA256={} MANIFEST_SHA256={} OWNER_SIGNATURE=PENDING_NATIVE_APPROVAL",
+            final_dir.display(),archive.display(),digest(&archive)?,
+            digest(&final_dir.join("manifest.txt"))?);
+    Ok(())
 }
 fn main(){
     if let Err(e)=main_inner(){eprintln!("DEVICE_RELEASE_BLOCKED: {e}");std::process::exit(1)}

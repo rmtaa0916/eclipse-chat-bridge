@@ -1,12 +1,11 @@
 //! Device Readiness V1: consolidated, no-shell CI qualification runner.
 //! Invoked by GitHub Actions after tool provisioning; no deployment side effects.
-use std::{env,fs,path::{Path,PathBuf},process::{Command,Stdio},time::Instant};
+use std::{env,fs,path::{Path,PathBuf},time::Instant};
 
+include!("../device_bounded.inc.rs");
 fn run(label:&str,cmd:&str,args:&[&str],cwd:&Path)->Result<(),String>{
     let start=Instant::now();
-    let output=Command::new(cmd).args(args).current_dir(cwd)
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).output()
-        .map_err(|e|format!("{label}: spawn failed: {e}"))?;
+    let output=bounded(cmd,args,cwd)?;
     let tail=|bytes:&[u8]|{
         let s=String::from_utf8_lossy(bytes);
         let len=s.len();
