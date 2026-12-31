@@ -1,7 +1,7 @@
 //! Owner-local, signed, versioned Device Readiness V1 installer.
 //! Not exposed as an MCP tool. Native owner approval is mandatory.
 //! No service restarts; switching the version pointer alone never activates a running server.
-use std::{env,fs::{self,File,OpenOptions},io::{self,Write},os::unix::{fs::{symlink,PermissionsExt},io::AsRawFd},path::{Path,PathBuf},process::{Command,Stdio}};
+use std::{env,fs::{self,File,OpenOptions},io::{self},os::unix::{fs::{symlink,PermissionsExt},io::AsRawFd},path::{Path,PathBuf},process::{Command,Stdio}};
 const HOME:&str="/data/data/com.termux/files/home";
 const KEY:&str="/data/data/com.termux/files/home/.local/share/eclipse-owner/native-release-public.pem";
 const RELEASES:&str="/data/data/com.termux/files/home/.local/opt/eclipse-device-readiness";
