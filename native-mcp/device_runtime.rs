@@ -25,7 +25,7 @@ fn scalar<'a>(text:&'a str,key:&str)->Option<&'a str>{
 pub fn parse_observation(report:&str)->Option<Observation>{
     let power=match scalar(report,"mWakefulness")?{
         "Awake"=>Power::Awake,"Asleep"=>Power::Asleep,
-        "Dozing"=>Power::Asleep,"Dreaming"=>Power::Asleep,_=>return None,
+        "Dozing"|"Dreaming"=>return None,_=>return None,
     };
     let number=|key|->Option<u64>{
         scalar(report,key)?.split_whitespace().next()?.parse().ok()
@@ -107,7 +107,7 @@ fn secure_root(root:&Path)->io::Result<()>{
 }
 unsafe extern "C"{fn getuid()->u32;}
 fn valid_id(id:&str)->bool{
-    id.len()>=8 && id.len()<=96 && id.bytes().next().is_some_and(|c|c.is_ascii_alphanumeric()) &&
+    id!="restoration-receipts" && id.len()>=8 && id.len()<=96 && id.bytes().next().is_some_and(|c|c.is_ascii_alphanumeric()) &&
         id.bytes().all(|c|c.is_ascii_alphanumeric()||b"._-".contains(&c))
 }
 fn read_journal(root:&Path,id:&str)->io::Result<Option<String>>{
@@ -436,6 +436,15 @@ mod tests{
         assert!(decode_request(r#"{"name":"device_wake","arguments":{"operation_id":"wake-12345678","unexpected":true}}"#).is_none());
         assert!(decode_request(r#"{"name":"device_prepare","arguments":{"operation_id":"wake-12345678","requirement":"bypass"}}"#).is_none());
         assert!(decode_request(r#"{"name":"device_status","arguments":{}}"#).is_some());
+    }
+    #[test]fn reserved_journal_namespace_rejected(){
+        assert!(!valid_id("restoration-receipts"));
+    }
+    #[test]fn non_asleep_wakefulness_cannot_authorize_restoration(){
+        for state in ["Dozing","Dreaming"] {
+            let report=format!("mWakefulness={}\nmLastWakeTime=2\nmLastSleepTime=1\nlastUserActivityTime=1\nlastUserActivityTimeNoChangeLights=1\nmStayOn=false\nmWakeLockSummary=0x1",state);
+            assert!(parse_observation(&report).is_none());
+        }
     }
     #[test]fn unsafe_power_observation_rejected(){
         assert!(parse_observation("mWakefulness=Awake\nmStayOn=false\nmWakeLockSummary=0x1").is_none());
