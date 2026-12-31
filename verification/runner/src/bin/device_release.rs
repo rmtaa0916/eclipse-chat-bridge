@@ -27,7 +27,7 @@ fn exec(label:&str,exe:&str,args:&[&str],cwd:&Path)->Result<(),String>{
 }
 fn build(root:&Path,sha:&str,source:&str,out:&Path)->Result<(),String>{
     let runner=out.to_str().ok_or("non-UTF8 native binary path")?;
-    exec("android-rust-compile",NATIVE,&["--edition=2021","-C","opt-level=0",
+    exec("android-rust-compile",NATIVE,&["--edition=2021","-C","opt-level=1",
          "-C",&format!("linker={CLANG}"),source,"-o",runner],root)?;
     let binary=fs::read(out).map_err(|e|e.to_string())?;
     if !binary.starts_with(b"\x7fELF") ||
