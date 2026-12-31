@@ -119,6 +119,28 @@ class Pool:
             except BaseException:s.close();raise
             self.sessions[key]=s
         return self.sessions[key]
+    def pending_operations(self,project):
+        if not isinstance(project,str) or not NAME.fullmatch(project):raise ValueError('invalid project')
+        with self.guard:
+            return [dict(operation_id=op,tool=tool,fingerprint=fp) for op,tool,fp in self.db.execute(
+                "SELECT op,tool,fingerprint FROM operations WHERE project=? AND status='PENDING' ORDER BY seq",(project,))]
+    def reconcile_abandoned(self,project,op,fingerprint):
+        # Local owner maintenance only; deliberately not exposed through NAMES/RPC.
+        # Acknowledges uncertainty, never claims success or replays the operation.
+        if not os.isatty(0) or not os.isatty(1) or os.tcgetpgrp(0)!=os.getpgrp():
+            raise RuntimeError('foreground owner terminal required')
+        if not isinstance(project,str) or not NAME.fullmatch(project) or not isinstance(op,str) or not NAME.fullmatch(op):
+            raise ValueError('invalid project or operation')
+        with self.guard:
+            row=self.db.execute("SELECT fingerprint,tool FROM operations WHERE project=? AND op=? AND status='PENDING'",(project,op)).fetchone()
+            if not row or row[0]!=fingerprint:raise ValueError('exact pending identity required')
+            if input('Type ABANDON '+project+' '+op+' '+fingerprint+': ')!='ABANDON '+project+' '+op+' '+fingerprint:
+                raise RuntimeError('owner confirmation required')
+            session=self.sessions.pop(project,None)
+            if session:session.close()
+            result=json.dumps({'isError':True,'content':[{'type':'text','text':'OWNER_ABANDONED_UNCERTAIN_NO_REPLAY'}]})
+            self.db.execute("UPDATE operations SET status='ABANDONED',result=? WHERE project=? AND op=? AND fingerprint=? AND status='PENDING'",(result,project,op,fingerprint))
+            self.db.commit()
     def call(self,project,op,name,args):
         # project and op come from the authorized host, not an unauthenticated client.
         if name not in NAMES or not isinstance(op,str) or not NAME.fullmatch(op):raise ValueError('invalid tool or operation ID')
