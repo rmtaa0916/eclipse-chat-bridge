@@ -49,7 +49,7 @@ fn atomic(p:&Path,data:&[u8],mode:u32)->R<()>{
  })();if result.is_err(){let _=fs::remove_file(&temp);}result
 }
 #[derive(Clone)]struct Spec{old:String,new:String,mode:u32}
-#[derive(Clone)]struct Gate{rel:String,table:String,column:String,terminal:Vec<String>,empty:Option<String>}
+#[derive(Clone)]struct Gate{rel:String,table:String,column:String,terminal:Vec<String>,empty:Option<String>,empty_null:Option<String>}
 #[derive(Clone)]struct Plan{manifest:String,helper:String,launcher:String,gate_run_rel:String,gate_run_sha:String,gate_exe_rel:String,gate_exe_sha:String,gate_contract:String,gates:Vec<Gate>,files:Vec<Spec>}
 fn ident(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')}
 fn safe_rel(s:&str)->bool{!s.is_empty()&&s.len()<=240&&!s.starts_with('/')&&s.split('/').all(|x|!x.is_empty()&&x!="."&&x!=".."&&x.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.')))}
@@ -67,9 +67,9 @@ fn parse_plan(b:&[u8])->R<Plan>{
  let mut gates=Vec::new();
  for i in 1..=2{
   let get=|m:&mut BTreeMap<&str,&str>,field:&str|->R<String>{Ok(m.remove(format!("gate{i}.{field}").as_str()).ok_or("gate field missing")?.to_owned())};
-  let rel=get(&mut m,"rel")?;let table=get(&mut m,"table")?;let column=get(&mut m,"column")?;let terminal:Vec<String>=get(&mut m,"terminal")?.split(',').map(str::to_owned).collect();let x=get(&mut m,"empty")?;let empty=if x=="-"{None}else{Some(x)};
-  if !safe_rel(&rel)||!rel.ends_with(".db")||!ident(&table)||!ident(&column)||terminal.is_empty()||terminal.len()>8||!terminal.iter().all(|v|ident(v))||empty.as_ref().is_some_and(|v|!ident(v)){return Err(err("independent gate schema invalid"))}
-  gates.push(Gate{rel,table,column,terminal,empty});
+  let rel=get(&mut m,"rel")?;let table=get(&mut m,"table")?;let column=get(&mut m,"column")?;let terminal:Vec<String>=get(&mut m,"terminal")?.split(',').map(str::to_owned).collect();let x=get(&mut m,"empty")?;let empty=if x=="-"{None}else{Some(x)};let y=get(&mut m,"empty_null")?;let empty_null=if y=="-"{None}else{Some(y)};
+  if !safe_rel(&rel)||!rel.ends_with(".db")||!ident(&table)||!ident(&column)||terminal.is_empty()||terminal.len()>8||!terminal.iter().all(|v|ident(v))||empty.as_ref().is_some_and(|v|!ident(v))||empty_null.as_ref().is_some_and(|v|!ident(v))||(empty.is_none()&&empty_null.is_some()){return Err(err("independent gate schema invalid"))}
+  gates.push(Gate{rel,table,column,terminal,empty,empty_null});
  }
  if gates[0].rel==gates[1].rel{return Err(err("independent gate databases must differ"))}
 
@@ -122,7 +122,7 @@ fn foreground()->R<File>{
  if !f.is_terminal()||unsafe{tcgetpgrp(f.as_raw_fd())}!=unsafe{getpgrp()}{return Err(err("native owner foreground controlling TTY required"))}Ok(f)
 }
 fn confirm(mut tty:File,action:&str,manifest:&str,plan_sha:&str)->R<String>{
- let challenge=nonce()?;let desc=format!("ECLIPSE BRIDGE QUEUE\nAction: {action}\nActivation manifest: {manifest}\nExact plan: {plan_sha}\nScope: four verified watcher files and one helper; managed BRIDGE stop/start only if drained; preserve V3, queue history and rollback.\nNo persistent authority, no remote signing.\nChallenge: {challenge}\n");
+ let challenge=nonce()?;let desc=format!("ECLIPSE BRIDGE QUEUE\nAction: {action}\nActivation manifest: {manifest}\nExact plan: {plan_sha}\nScope: four verified watcher files and one helper; managed BRIDGE stop/start only if drained; preserve V3, queue history and rollback.\nNo persistent authority, no remote signing. Independent admission/status route remains running; do not launch new jobs during this brief owner-approved maintenance window. New conflicting work causes deferral.\nChallenge: {challenge}\n");
  let review=sha_bytes(desc.as_bytes())?;let phrase=format!("APPROVE BRIDGE QUEUE {} {} {}",action.to_uppercase(),&review[..16],challenge);
  let mut p=PollFd{fd:tty.as_raw_fd(),events:1,revents:0};let n=unsafe{poll(&mut p,1,0)};if n<0{return Err(err("owner terminal poll failed"))}if n>0&&unsafe{tcflush(tty.as_raw_fd(),0)}!=0{return Err(err("queued input flush failed"))}
  write!(tty,"{desc}Owner review SHA256: {review}\nType exactly (120 seconds; Enter cancels):\n{phrase}\n> ")?;tty.flush()?;
@@ -178,25 +178,44 @@ impl Reservation{
  fn alive(&mut self)->R<()>{if self.child.try_wait()?.is_some(){return Err(err("drain reservation lost"))}Ok(())}
 }
 impl Drop for Reservation{fn drop(&mut self){if let Some(mut s)=self.stdin.take(){let _=s.write_all(b"ROLLBACK;\n.quit\n");}let t=Instant::now();while t.elapsed()<Duration::from_secs(2){if self.child.try_wait().ok().flatten().is_some(){return}thread::sleep(Duration::from_millis(30));}let _=self.child.kill();let _=self.child.wait();}}
-fn reservations(plan:&Plan)->R<Vec<Reservation>>{
- // The compiler embeds only the exact reviewed independent-broker contract
- // digest. A missing or mismatched contract is an unconditional blocker.
+fn independent_pid(plan:&Plan)->R<u32>{
+ let run=Path::new(PREFIX).join("var/service").join(&plan.gate_run_rel);
+ let service=run.parent().ok_or("independent service path missing")?;
+ let mut c=Command::new(format!("{PREFIX}/bin/sv"));c.arg("status").arg(service);
+ let o=bounded_output(c,5)?;let s=std::str::from_utf8(&o.stdout)?;let head=s.split(';').next().ok_or("independent status missing")?;
+ if !o.status.success()||!head.starts_with("run:"){return Err(err("independent service not verified running"))}
+ Ok(head.split_once("(pid ").and_then(|(_,t)|t.split_once(')').map(|(v,_)|v)).ok_or("independent pid missing")?.parse()?)
+}
+fn independent_idle(plan:&Plan,expected:Option<u32>)->R<u32>{
+ // This is a reviewed read-only admission/status carrier contract. Never
+ // reserve its SQLite writer locks: its poll loop may otherwise fail/exit.
+ // This is a bounded conflict check, not a distributed admission lock.
  if !approved_gate(plan){return Err(err("independent drain contract unverified; no activation"))}
+ let pid=independent_pid(plan)?;if expected.is_some_and(|v|v!=pid){return Err(err("independent service identity changed"))}
  let base=Path::new(ROOTFS).join("root/.local/state");
  let svc=Path::new(PREFIX).join("var/service").join(&plan.gate_run_rel);
  let exe=base.join(&plan.gate_exe_rel);
  require_hash(&svc,&plan.gate_run_sha)?;require_hash(&exe,&plan.gate_exe_sha)?;
- let legacy=base.join("eclipse-chat-bridge/bridge_queue.db");
- let mut out=vec![Reservation::take(&legacy,"SELECT count(*) FROM queue WHERE status IS NULL OR status NOT IN ('COMPLETED','FAILED','ERROR','INTERRUPTED','DECLINED');")?];
  for gate in &plan.gates{
-  let db=base.join(&gate.rel);
+  let db=base.join(&gate.rel);regular(&db,1024*1024*1024)?;
   if fs::canonicalize(&db)?!=db{return Err(err("independent journal path identity changed"))}
   let states=gate.terminal.iter().map(|s|format!("'{s}'")).collect::<Vec<_>>().join(",");
-  let extra=gate.empty.as_ref().map(|e|format!("+(SELECT count(*) FROM \"{e}\")")).unwrap_or_default();
+  let extra=gate.empty.as_ref().map(|e|{
+   let predicate=gate.empty_null.as_ref().map(|c|format!(" WHERE \"{c}\" IS NOT NULL")).unwrap_or_default();
+   format!("+(SELECT count(*) FROM \"{e}\"{predicate})")
+  }).unwrap_or_default();
   let sql=format!("SELECT (SELECT count(*) FROM \"{}\" WHERE \"{}\" IS NULL OR \"{}\" NOT IN ({})){};",gate.table,gate.column,gate.column,states,extra);
-  out.push(Reservation::take(&db,&sql)?);
+  let mut c=Command::new(format!("{PREFIX}/bin/sqlite3"));c.args(["-readonly","-cmd",".timeout 1000"]).arg(&db).arg(&sql);
+  let o=bounded_output(c,4)?;
+  if !o.status.success()||o.stdout!=b"0\n"{return Err(err("independent work active or idle state unverified; defer"))}
  }
- Ok(out)
+ if independent_pid(plan)?!=pid{return Err(err("independent service changed during idle read"))}Ok(pid)
+}
+fn reservations(plan:&Plan,v3_pid:u32)->R<Vec<Reservation>>{
+ independent_idle(plan,Some(v3_pid))?;
+ let legacy=Path::new(ROOTFS).join("root/.local/state/eclipse-chat-bridge/bridge_queue.db");
+ let out=vec![Reservation::take(&legacy,"SELECT count(*) FROM queue WHERE status IS NULL OR status NOT IN ('COMPLETED','FAILED','ERROR','INTERRUPTED','DECLINED');")?];
+ independent_idle(plan,Some(v3_pid))?;Ok(out)
 }
 fn check_res(v:&mut[Reservation])->R<()>{for r in v{r.alive()?}Ok(())}
 fn sv(op:&str)->R<()>{if !matches!(op,"down"|"up"){return Err(err("invalid managed lifecycle action"))}let mut c=Command::new(format!("{PREFIX}/bin/sv"));c.args(["-w","8",op,SERVICE]);let o=bounded_output(c,12)?;if !o.status.success(){return Err(err("managed service action failed"))}Ok(())}
@@ -223,20 +242,25 @@ fn run()->R<()>{
  let helper=state.join("bridge-snapshot-stream");let tx=Tx{stage:&stage,target:&target,helper:&helper,plan:&plan};tx.stage_verified()?;
  let current=read_journal(&stage,&plan.manifest)?;
  let action=args[0].as_str();
- if action=="apply"&&current.is_some(){return Err(err("existing journal; use explicit recover/rollback, no replay"))}
+ if action=="apply"&&current.as_deref().is_some_and(|v|!matches!(v,"ROLLBACK_WATCHER_VERIFIED"|"CONFLICT_NO_FILES_CHANGED_PRIOR_SERVICE_RESTORED")){return Err(err("existing journal; use explicit recover/rollback, no replay"))}
  if action=="rollback"&&current.as_deref()!=Some("ACTIVE_WATCHER_VERIFIED"){return Err(err("rollback requires verified active candidate journal"))}
  if action=="recover"&&(current.is_none()||matches!(current.as_deref(),Some("ACTIVE_WATCHER_VERIFIED"|"ROLLBACK_WATCHER_VERIFIED"))){return Err(err("recovery requires incomplete transaction journal"))}
  tx.check(if action=="apply"{"old"}else{"mixed"})?;
- if !approved_gate(&plan){return Err(err("independent drain contract unverified; no owner action permitted"))}
+ if !approved_gate(&plan){return Err(err("independent drain contract unverified; no owner action permitted"))}require_hash(&stage.join("independent-drain-contract.json"),&plan.gate_contract)?;let v3_pid=independent_idle(&plan,None)?;
  let review=confirm(tty,action,&plan.manifest,&args[2])?;
  let _console=console_lock()?;no_build_model()?;
- if read_journal(&stage,&plan.manifest)?!=current||sha_bytes(&read_file(&stage.join("activation-plan.env"),16384)?)?!=args[2]{return Err(err("reviewed transaction changed"))}require_hash(Path::new(BRIDGE),&plan.launcher)?;tx.stage_verified()?;tx.check(if action=="apply"{"old"}else{"mixed"})?;
+ if read_journal(&stage,&plan.manifest)?!=current||sha_bytes(&read_file(&stage.join("activation-plan.env"),16384)?)?!=args[2]{return Err(err("reviewed transaction changed"))}require_hash(Path::new(BRIDGE),&plan.launcher)?;require_hash(&stage.join("independent-drain-contract.json"),&plan.gate_contract)?;tx.stage_verified()?;tx.check(if action=="apply"{"old"}else{"mixed"})?;
  let initial=view(None)?;if action=="apply"&&initial.is_none(){return Err(err("expected running managed predecessor"))}
- let mut locks=reservations(&plan)?;check_res(&mut locks)?;no_build_model()?;
+ let mut locks=reservations(&plan,v3_pid)?;check_res(&mut locks)?;no_build_model()?;
  if view(None)?!=initial{return Err(err("service changed before drain"))}
  journal(&stage,&plan.manifest,&review,"REVIEWED_DRAIN_RESERVED")?;
  if initial.is_some(){if sv("down").and_then(|_|stopped()).is_err(){let _=sv("up");journal(&stage,&plan.manifest,&review,"STOP_UNVERIFIED_NO_FILES_CHANGED")?;return Err(err("managed stop unverified; no files changed"))}}
- journal(&stage,&plan.manifest,&review,"SERVICE_STOPPED")?;if check_res(&mut locks).is_err(){let _=sv("up");journal(&stage,&plan.manifest,&review,"DRAIN_LOST_NO_FILES_CHANGED")?;return Err(err("drain reservation lost; no files changed"))}
+ journal(&stage,&plan.manifest,&review,"SERVICE_STOPPED")?;
+ if check_res(&mut locks).is_err()||independent_idle(&plan,Some(v3_pid)).is_err()||no_build_model().is_err(){
+  let started=if initial.is_some(){sv("up").is_ok()}else{false};drop(locks);
+  if started&&settled(if action=="apply"{"legacy"}else{plan.helper.as_str()}).is_ok(){journal(&stage,&plan.manifest,&review,"CONFLICT_NO_FILES_CHANGED_PRIOR_SERVICE_RESTORED")?;return Err(err("independent work changed; prior service restored without file changes"))}
+  journal(&stage,&plan.manifest,&review,"DRAIN_LOST_NO_FILES_CHANGED")?;return Err(err("drain reservation or independent state changed; no files changed"))
+ }
  let mut event=|n:&str|journal(&stage,&plan.manifest,&review,&format!("FILES_IN_PROGRESS:{n}"));
  let change=if action=="apply"{tx.apply(&mut event)}else{tx.restore(&mut event)};
  if change.is_err(){
@@ -244,6 +268,18 @@ fn run()->R<()>{
   journal(&stage,&plan.manifest,&review,"RECOVERY_REQUIRED")?;return Err(err("file transaction failed; explicit recovery required"))
  }
  check_res(&mut locks)?;journal(&stage,&plan.manifest,&review,"FILES_VERIFIED")?;
+ if independent_idle(&plan,Some(v3_pid)).is_err()||no_build_model().is_err(){
+  if action=="apply"&&check_res(&mut locks).is_ok()&&matches!(view(None),Ok(None))&&tx.restore(&mut event).is_ok(){
+   journal(&stage,&plan.manifest,&review,"CONFLICT_ROLLBACK_FILES_VERIFIED")?;let started=sv("up");drop(locks);
+   if started.is_ok()&&settled("legacy").is_ok(){journal(&stage,&plan.manifest,&review,"ROLLBACK_WATCHER_VERIFIED")?;return Err(err("new independent work observed before start; prior files/watcher restored"))}
+   journal(&stage,&plan.manifest,&review,"ROLLBACK_START_UNVERIFIED_RECOVER")?;return Err(err("prior files restored; watcher start unverified"))
+  }
+  if action!="apply"&&tx.check("old").is_ok()&&matches!(view(None),Ok(None)){
+   let started=sv("up");drop(locks);
+   if started.is_ok()&&settled("legacy").is_ok(){journal(&stage,&plan.manifest,&review,"ROLLBACK_WATCHER_VERIFIED")?;return Err(err("independent work changed; prior files/watcher restored without interruption"))}
+  }
+  journal(&stage,&plan.manifest,&review,"RECOVERY_REQUIRED_NEW_CONFLICT")?;return Err(err("independent work changed during file transaction; owner recovery required"))
+ }
  if sv("up").is_err(){
   if action=="apply"&&check_res(&mut locks).is_ok()&&matches!(view(None),Ok(None))&&tx.restore(&mut event).is_ok(){
    journal(&stage,&plan.manifest,&review,"ROLLED_BACK_FILES_AFTER_START_FAILURE")?;let started=sv("up");drop(locks);
@@ -256,6 +292,7 @@ fn run()->R<()>{
  let expected=if action=="apply"{plan.helper.as_str()}else{"legacy"};
  let v=match settled(expected){Ok(v)=>v,Err(e)=>{journal(&stage,&plan.manifest,&review,"START_UNVERIFIED_RECOVER")?;return Err(e)}};
  journal(&stage,&plan.manifest,&review,if action=="apply"{"ACTIVE_WATCHER_VERIFIED"}else{"ROLLBACK_WATCHER_VERIFIED"})?;
+ if independent_idle(&plan,Some(v3_pid)).is_err(){println!("INDEPENDENT_WORK_RESUMED_OR_STATUS_UNAVAILABLE_AFTER_START; no interruption or rollback");}
  println!("OWNER_REVIEWED_QUEUE_RELEASE action={action} manifest={} review={review} service={} watcher={} remote_dispatch=false",plan.manifest,v.service,v.watch);
  Ok(())
 }
@@ -273,9 +310,9 @@ fn main(){if let Err(e)=run(){eprintln!("QUEUE_RELEASE_BLOCKED: {e}");std::proce
  #[test]fn interrupted_swap_recovers_only_known_files(){let (s,t,h,p)=fixture().unwrap();let tx=Tx{stage:&s,target:&t,helper:&h,plan:&p};assert!(tx.apply(|n|if n==NAMES[1]{Err(err("injected crash boundary"))}else{Ok(())}).is_err());tx.check("mixed").unwrap();tx.restore(|_|Ok(())).unwrap();tx.check("old").unwrap();fs::remove_dir_all(s.parent().unwrap()).unwrap();}
  #[test]fn plan_schema_and_gate_fail_closed(){
   let z="0".repeat(64);let mut p=format!("ECLIPSE_QUEUE_ACTIVATION_V1\nmanifest={z}\nhelper={z}\nlauncher={z}\ngate_run_sha={z}\ngate_exe_sha={z}\ngate_run_rel=fixture/run\ngate_exe_rel=fixture/broker\ngate_contract=UNVERIFIED\n");
-  for i in 1..=2{p.push_str(&format!("gate{i}.rel=fixture/gate{i}.db\ngate{i}.table=tasks\ngate{i}.column=status\ngate{i}.terminal=DONE,FAILED\ngate{i}.empty=-\n"))}
+  for i in 1..=2{p.push_str(&format!("gate{i}.rel=fixture/gate{i}.db\ngate{i}.table=tasks\ngate{i}.column=status\ngate{i}.terminal=DONE,FAILED\ngate{i}.empty=-\ngate{i}.empty_null=-\n"))}
   for n in NAMES{p.push_str(&format!("old.{n}={z}\nnew.{n}={z}\nmode.{n}=644\n"))}
   let plan=parse_plan(p.as_bytes()).unwrap();assert!(!approved_gate(&plan));assert!(parse_plan(p.replace("table=tasks","table=tasks;DROP").as_bytes()).is_err());assert!(parse_plan(format!("{p}manifest={z}\n").as_bytes()).is_err());assert!(parse_plan(p.replace("mode.watch.py=644","mode.watch.py=666").as_bytes()).is_err());
  }
- #[test]fn journal_identity_and_v3_block(){let (s,t,h,p)=fixture().unwrap();journal(&s,&p.manifest,&"a".repeat(64),"SERVICE_STOPPED").unwrap();assert_eq!(read_journal(&s,&p.manifest).unwrap().as_deref(),Some("SERVICE_STOPPED"));assert!(read_journal(&s,&"b".repeat(64)).is_err());assert!(reservations(&p).is_err());let _=(t,h);fs::remove_dir_all(s.parent().unwrap()).unwrap();}
+ #[test]fn journal_identity_and_v3_block(){let (s,t,h,p)=fixture().unwrap();journal(&s,&p.manifest,&"a".repeat(64),"SERVICE_STOPPED").unwrap();assert_eq!(read_journal(&s,&p.manifest).unwrap().as_deref(),Some("SERVICE_STOPPED"));assert!(read_journal(&s,&"b".repeat(64)).is_err());assert!(reservations(&p,0).is_err());let _=(t,h);fs::remove_dir_all(s.parent().unwrap()).unwrap();}
 }
