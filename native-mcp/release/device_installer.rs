@@ -62,6 +62,8 @@ fn checked(pkg:&Path)->io::Result<Manifest>{
     Ok(m)
 }
 fn verify_owner(pkg:&Path)->io::Result<()>{
+    // EL30 active-review.json is not a transferable signature or reusable grant.
+    // This installer must verify its own artifact-bound owner signing authority.
     let key=Path::new(KEY);
     if !key.is_file(){return Err(err("OWNER_NATIVE_KEY_NOT_ENROLLED: owner review required"))}
     let signature=pkg.join("owner-approval.sig");
