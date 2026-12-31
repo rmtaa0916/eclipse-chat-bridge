@@ -51,12 +51,8 @@ mod keyguard_tests {
 }
 
 pub fn observe_keyguard() -> Option<bool> {
-    let o = Command::new("timeout").args(["8","python3","-c",
-        "from bridge_device_lifecycle import AndroidReadiness; print(AndroidReadiness().screen_unlocked())"])
-        .current_dir("/root/projects/eclipse-chat-bridge")
+    let o = Command::new("timeout").args(["8","adb","shell","dumpsys window policy"])
         .stderr(Stdio::null()).output().ok()?;
-    if !o.status.success() { return None; }
-    match std::str::from_utf8(&o.stdout).ok()?.trim() {
-        "True" => Some(false), "False" => Some(true), _ => None
-    }
+    if !o.status.success() || o.stdout.len() > 1048576 { return None; }
+    parse_keyguard(std::str::from_utf8(&o.stdout).ok()?)
 }
