@@ -302,16 +302,32 @@ fn serve_once(root:&Path,db:&mut Connection)->R<usize>{
   let receipt=outbox.join(format!("{id}.json"));
   if fs::symlink_metadata(&receipt).is_ok(){continue} // status/recovery, never overwrite
   let v=match read(&f.path(),LIMIT,true).and_then(|x|transport_envelope(&x,id)).and_then(|(env,sig)|perform(root,db,env.request_json.as_bytes(),&sig,true)){
-      Ok(v)=>v,Err(_)=>serde_json::json!({"id":id,"state":"REJECTED","reason":"signed request not admitted","replayed":false})
+      Ok(v)=>v,Err(_)=>{
+        // An unverified signature must not reserve an ID or poison its outbox.
+        // Only the private ingress file is discarded; database remains authoritative.
+        fs::remove_file(f.path()).map_err(e)?;sync(&inbox)?;n+=1;continue
+      }
   };
   // A result is delivered only after the durable operation ledger has committed.
   // Rejected/owner-review-required responses cannot authorize another operation.
   let buf=serde_json::to_vec(&v).map_err(e)?;
   let temp=scratch(root)?;let staged=temp.0.join("receipt");put(&staged,&buf)?;
   fs::hard_link(&staged,&receipt).map_err(e)?;fs::remove_file(&staged).map_err(e)?;sync(&outbox)?;
-  fs::remove_file(f.path()).map_err(e)?;sync(&inbox)?;n+=1;
+  if v["state"]!="OWNER_NATIVE_RELEASE_REVIEW_REQUIRED"{fs::remove_file(f.path()).map_err(e)?;sync(&inbox)?;}n+=1;
  }
  Ok(n)
+}
+fn review_pending(root:&Path,db:&mut Connection,id:&str)->R<serde_json::Value>{
+ let _tty=tty()?;if !valid_id(id){return Err("invalid ID".into())}
+ spool_dirs(root)?;
+ let pending=root.join("inbox").join(format!("{id}.json"));let out=root.join("outbox").join(format!("{id}.json"));
+ let raw=read(&pending,LIMIT,true)?;let (env,sig)=transport_envelope(&raw,id)?;
+ let old:serde_json::Value=serde_json::from_slice(&read(&out,LIMIT,true)?).map_err(e)?;
+ if old["state"]!="OWNER_NATIVE_RELEASE_REVIEW_REQUIRED"||old["request_sha256"]!=hash(env.request_json.as_bytes()){return Err("owner review pending identity not established".into())}
+ let v=perform(root,db,env.request_json.as_bytes(),&sig,false)?;
+ let t=scratch(root)?;let p=t.0.join("receipt");put(&p,&serde_json::to_vec(&v).map_err(e)?)?;
+ fs::rename(&p,&out).map_err(e)?;sync(&root.join("outbox"))?;
+ fs::remove_file(&pending).map_err(e)?;sync(&root.join("inbox"))?;Ok(v)
 }
 fn serve(root:&Path)->R<()>{
  loop{
@@ -358,13 +374,14 @@ fn renew(root:&Path,db:&mut Connection,input:&Path)->R<()>{
 }
 fn run()->R<()>{
  let a:Vec<String>=std::env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | renew PRIVATE_GRANT | revoke | serve. Exact version-pinned sqlite/libsqlite and EL30 owner installer only. Native Termux; no Bridge restart.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | renew PRIVATE_GRANT | revoke | serve. Exact version-pinned sqlite/libsqlite and EL30 owner installer only. Native Termux; no Bridge restart.");return Ok(())}
  if !native(){return Err("native Termux UID and environment required; PRoot not accepted".into())}
  let root=Path::new(ROOT);
  if let [op,input]=a.as_slice(){if op=="enroll"{return enroll(root,Path::new(input))}}
  if a.as_slice()==["serve"]{return serve(root)}
  let _l=lock(root)?;let mut db=database(root,false)?;
  if let [op,path]=a.as_slice(){if op=="renew"{return renew(root,&mut db,Path::new(path))}}
+ if let [op,id]=a.as_slice(){if op=="review"{let v=review_pending(root,&mut db,id)?;println!("{v}");if v["state"]!="VERIFIED"{return Err("native result not verified".into())}return Ok(())}}
  if let [op,id]=a.as_slice(){if op=="status"{
   println!("{}",status_receipt(&db,id)?);return Ok(())
  }}
