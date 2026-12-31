@@ -73,6 +73,37 @@ class Actions(unittest.TestCase):
     def test_invalid_id(self):
         f=Fake()
         self.assertEqual(self.call(f,"device_wake",{"operation_id":"../escape"})["state"],"INVALID_OPERATION_ID")
+    def test_duplicate_reply_retains_iserror(self):
+        f=Fake()
+        args={"operation_id":"wake-duplicate-12241"}
+        self.call(f,"device_wake",args)
+        replay=self.call(f,"device_wake",args)
+        self.assertFalse(replay["isError"])
+        self.assertTrue(replay["duplicate"])
+        self.assertEqual(f.wakes,0)
+    def test_duplicate_failure_retains_iserror(self):
+        f=Fake()
+        args={"operation_id":"wake-failure-12241"}
+        a._save(self.root,args["operation_id"],{
+            "fingerprint":a._digest("device_wake",args),
+            "state":"READINESS_UNAVAILABLE", "woke":False})
+        replay=self.call(f,"device_wake",args)
+        self.assertTrue(replay["isError"])
+        self.assertTrue(replay["duplicate"])
+    def test_restore_namespace_cannot_collide_with_caller_ids(self):
+        f=Fake()
+        self.call(f,"device_prepare",{"operation_id":"prep-collision-12241","requirement":"awake"})
+        self.call(f,"device_wake",{"operation_id":"restore-prep-collision-12241"})
+        result=self.call(f,"device_restore",{"operation_id":"prep-collision-12241"})
+        self.assertEqual(result["state"],"NOT_REQUIRED")
+        self.assertEqual(f.sleeps,0)
+    def test_owned_wake_restore(self):
+        f=Fake(awake=False)
+        self.assertEqual(self.call(f,"device_prepare",{
+            "operation_id":"prep-owned-12241","requirement":"awake"})["state"],"READY")
+        result=self.call(f,"device_restore",{"operation_id":"prep-owned-12241"})
+        self.assertEqual(result["state"],"RESTORED")
+        self.assertEqual(f.sleeps,1)
     def test_restore_duplicate(self):
         f=Fake()
         self.call(f,"device_prepare",{"operation_id":"prep-12345678","requirement":"awake"})
