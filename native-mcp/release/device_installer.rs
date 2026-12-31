@@ -64,28 +64,29 @@ fn checked(pkg:&Path)->io::Result<Manifest>{
     Ok(m)
 }
 // Approval envelope binds the operation to the exact artifact manifest.
-fn approval(input:&str, digest:&str, now:u64, fresh:bool)->io::Result<String>{
+fn approval(input:&str, digest:&str, predecessor:&str, now:u64, fresh:bool)->io::Result<String>{
     let fields:Vec<_>=input.lines().collect();
-    if fields.len()!=5 || fields[0]!="format=ECLIPSE_DEVICE_APPROVAL_V1" || fields[1]!="operation=install" {
+    if fields.len()!=6 || fields[0]!="format=ECLIPSE_DEVICE_APPROVAL_V2" || fields[1]!="operation=install" {
         return Err(err("invalid approval scope"))
     }
     if fields[2].strip_prefix("manifest_sha256=")!=Some(digest){return Err(err("approval artifact mismatch"))}
-    let nonce=fields[3].strip_prefix("nonce=").ok_or_else(||err("missing nonce"))?;
+    if fields[3].strip_prefix("predecessor=")!=Some(predecessor){return Err(err("approval predecessor mismatch"))}
+    let nonce=fields[4].strip_prefix("nonce=").ok_or_else(||err("missing nonce"))?;
     if nonce.len()!=64 || !nonce.bytes().all(|b|b.is_ascii_hexdigit()){return Err(err("invalid nonce"))}
-    let expiry=fields[4].strip_prefix("expires=").and_then(|v|v.parse::<u64>().ok()).ok_or_else(||err("invalid expiry"))?;
+    let expiry=fields[5].strip_prefix("expires=").and_then(|v|v.parse::<u64>().ok()).ok_or_else(||err("invalid expiry"))?;
     if fresh && (expiry<=now || expiry-now>900){return Err(err("approval expired or outside validity window"))}
     Ok(nonce.to_owned())
 }
 fn now()->io::Result<u64>{
     Ok(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|err("invalid clock"))?.as_secs())
 }
-fn verify_owner(pkg:&Path,fresh:bool)->io::Result<String>{
+fn verify_owner(pkg:&Path,predecessor:&str,fresh:bool)->io::Result<String>{
     // EL30 active-review.json is not a transferable signature or reusable grant.
     // This installer must verify its own artifact-bound owner signing authority.
     let key=Path::new(KEY);
     if !key.is_file(){return Err(err("OWNER_NATIVE_KEY_NOT_ENROLLED: owner review required"))}
     let envelope=pkg.join("owner-approval.txt");
-    let nonce=approval(&fs::read_to_string(&envelope)?,&sha(&pkg.join("manifest.txt"))?,now()?,fresh)?;
+    let nonce=approval(&fs::read_to_string(&envelope)?,&sha(&pkg.join("manifest.txt"))?,predecessor,now()?,fresh)?;
     let signature=pkg.join("owner-approval.sig");
     if !signature.is_file(){return Err(err("OWNER_NATIVE_SIGNATURE_REQUIRED"))}
     let status=Command::new("/data/data/com.termux/files/usr/bin/openssl")
@@ -102,7 +103,18 @@ fn install(pkg:&Path)->io::Result<()>{
     let base=Path::new(RELEASES);
     fs::create_dir_all(base.join("versions"))?;
     let _hold=lock(base)?;
-    let nonce=verify_owner(pkg,true)?;
+    let predecessor=match fs::symlink_metadata(base.join("current")){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>"NONE".to_owned(),
+        Err(e)=>return Err(e),
+        Ok(meta)=>{
+            if !meta.file_type().is_symlink(){return Err(err("invalid current pointer"))}
+            let p=fs::read_link(base.join("current"))?;
+            let m=checked(&base.join(&p))?;
+            if p!=PathBuf::from(format!("versions/{}",m.commit)){return Err(err("invalid current version"))}
+            format!("{}:{}",m.commit,sha(&base.join(p).join("manifest.txt"))?)
+        }
+    };
+    let nonce=verify_owner(pkg,&predecessor,true)?;
     let approved_digest=sha(&pkg.join("manifest.txt"))?;
     let used=base.join("consumed");
     fs::create_dir_all(&used)?;
@@ -116,7 +128,7 @@ fn install(pkg:&Path)->io::Result<()>{
         if record==pending && fs::read_link(&current).ok().as_ref()==Some(&desired){
             let installed=base.join(&desired);
             checked(&installed)?;
-            verify_owner(&installed,false)?;
+            verify_owner(&installed,&predecessor,false)?;
             if sha(&installed.join("manifest.txt"))?!=approved_digest {return Err(err("recovery digest mismatch"))}
             let done=used.join(format!(".{}.reconcile",nonce));
             let _=fs::remove_file(&done);
@@ -139,7 +151,7 @@ fn install(pkg:&Path)->io::Result<()>{
     let target=base.join("versions").join(&m.commit);
     if target.exists(){
         checked(&target)?;
-        verify_owner(&target,false)?;
+        
         if sha(&target.join("manifest.txt"))?!=approved_digest {return Err(err("existing revision manifest mismatch"))}
     }else{
         let partial=base.join("versions").join(format!(".{}.installing",m.commit));
@@ -162,7 +174,7 @@ fn install(pkg:&Path)->io::Result<()>{
             File::open(partial.join(name))?.sync_all()?;
         }
         checked(&partial)?;
-        if sha(&partial.join("manifest.txt"))?!=approved_digest || verify_owner(&partial,true)?!=nonce {
+        if sha(&partial.join("manifest.txt"))?!=approved_digest || verify_owner(&partial,&predecessor,true)?!=nonce {
             return Err(err("staged approval mismatch"))
         }
         File::open(&partial)?.sync_all()?;
@@ -214,11 +226,12 @@ mod tests{
     use super::*;
     #[test]fn approval_binding(){
         let digest="a".repeat(64);
-        let envelope=format!("format=ECLIPSE_DEVICE_APPROVAL_V1\noperation=install\nmanifest_sha256={}\nnonce={}\nexpires=200\n",digest,"b".repeat(64));
-        assert!(approval(&envelope,&digest,100,true).is_ok());
-        assert!(approval(&envelope,&digest,200,true).is_err());
-        assert!(approval(&envelope,"wrong",100,true).is_err());
-        assert!(approval(&envelope,&digest,200,false).is_ok());
+        let envelope=format!("format=ECLIPSE_DEVICE_APPROVAL_V2\noperation=install\nmanifest_sha256={}\npredecessor=NONE\nnonce={}\nexpires=200\n",digest,"b".repeat(64));
+        assert!(approval(&envelope,&digest,"NONE",100,true).is_ok());
+        assert!(approval(&envelope,&digest,"changed",100,true).is_err());
+        assert!(approval(&envelope,&digest,"NONE",200,true).is_err());
+        assert!(approval(&envelope,"wrong","NONE",100,true).is_err());
+        assert!(approval(&envelope,&digest,"NONE",200,false).is_ok());
     }
     #[test]fn invalid_manifest(){
         assert!(Manifest::parse("format=UNKNOWN\n").is_err());
