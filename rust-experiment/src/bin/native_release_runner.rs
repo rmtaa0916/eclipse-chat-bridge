@@ -76,12 +76,13 @@ fn grant_check(g:&Grant,t:u64)->R<()>{
 struct Request{version:u32,id:String,grant_sha256:String,issued_at:u64,expires_at:u64,action:Action}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(tag="type",rename_all="snake_case",deny_unknown_fields)]
-enum Action{InstallDependencies{packages:Vec<Package>},El30Release{revision:String,manifest_sha256:String,helper_sha256:String}}
+enum Action{InstallDependencies{packages:Vec<Package>},El30Release{revision:String,manifest_sha256:String,helper_sha256:String},HybridWakeRelease{revision:String,manifest_sha256:String,helper_sha256:String}}
 fn request_check(r:&Request,g:&Grant,digest:&str,t:u64)->R<()>{
  if r.version!=1||!valid_id(&r.id)||r.grant_sha256!=digest||r.issued_at<g.issued_at||r.issued_at>t||t>=r.expires_at||r.expires_at>g.expires_at||r.expires_at-r.issued_at>300{return Err("invalid, expired or out-of-scope request".into())}
  match &r.action{
   Action::InstallDependencies{packages}=>{if packages.is_empty()||packages.len()>2||packages.iter().enumerate().any(|(i,p)|!valid_package(p)||!g.packages.contains(p)||packages[..i].iter().any(|x|x.name==p.name)){return Err("dependency outside exact standing scope".into())}},
-  Action::El30Release{revision,manifest_sha256,helper_sha256}=>if !g.el30_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("release outside scope".into())}
+  Action::El30Release{revision,manifest_sha256,helper_sha256}=>if !g.el30_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("release outside scope".into())},
+  Action::HybridWakeRelease{revision,manifest_sha256,helper_sha256}=>if !g.hybrid_wake_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("hybrid wake release outside scope".into())}
  }Ok(())
 }
 fn tool(name:&str,expected:&str)->R<PathBuf>{
@@ -130,7 +131,10 @@ fn verify_with_exe(root:&Path,exe:&Path,g:&Grant,raw:&[u8],sig:&[u8])->R<()>{
  if sig.len()!=64{return Err("exact Ed25519 signature required".into())}
  public_key(&g.public_key_pem)?;let t=scratch(root)?;
  put(&t.0.join("key.pem"),g.public_key_pem.as_bytes())?;put(&t.0.join("request.json"),raw)?;put(&t.0.join("signature"),sig)?;
- let mut c=command(exe);c.args(["pkeyutl","-verify","-pubin","-rawin","-inkey"]).arg(t.0.join("key.pem")).arg("-in").arg(t.0.join("request.json")).arg("-sigfile").arg(t.0.join("signature"));
+ let mut c=command(exe);
+ #[cfg(test)]
+ if exe==Path::new("/usr/bin/openssl"){c.env_clear().env("PATH","/usr/bin:/bin").env("LC_ALL","C");}
+ c.args(["pkeyutl","-verify","-pubin","-rawin","-inkey"]).arg(t.0.join("key.pem")).arg("-in").arg(t.0.join("request.json")).arg("-sigfile").arg(t.0.join("signature"));
  if bounded(c,10,false)?.0!=0{return Err("request signature refused".into())}Ok(())
 }
 fn database(root:&Path,create:bool)->R<Connection>{
@@ -385,12 +389,13 @@ fn perform(root:&Path,db:&mut Connection,raw:&[u8],sig:&[u8],daemon:bool)->R<ser
  request_check(&r,&g,&gd,t)?;
  verify_signature(root,&g,raw,sig)?;
  let t=now()?;grant_check(&g,t)?;request_check(&r,&g,&gd,t)?;
- if matches!(r.action,Action::El30Release{..}){
+ if matches!(r.action,Action::El30Release{..}|Action::HybridWakeRelease{..}){
    if daemon{return Ok(serde_json::json!({"id":r.id,"state":"OWNER_NATIVE_RELEASE_REVIEW_REQUIRED","request_sha256":hash(raw),"grant_sha256":gd,"replayed":false}))}
    tty()?;
  }
+ if matches!(r.action,Action::HybridWakeRelease{..}){return Err("hybrid wake installer not enrolled".into())}
  if let Some(v)=claim(db,&g,&gd,&r,raw,t)?{return Ok(v)}
- let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256)};
+ let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256),Action::HybridWakeRelease{..}=>Err("hybrid wake installer not enrolled".into())};
  let v=match result{Ok(v)=>serde_json::json!({"id":r.id,"state":"VERIFIED","request_sha256":hash(raw),"grant_sha256":gd,"result":v,"replayed":false}),Err(_)=>serde_json::json!({"id":r.id,"state":"UNCERTAIN","request_sha256":hash(raw),"grant_sha256":gd,"reason":"native operation not authoritatively verified; reconcile status only","replayed":false})};
  terminal(db,&r.id,&v)?;Ok(v)
 }
@@ -624,9 +629,12 @@ mod tests{
    assert!(Command::new(openssl).args(["pkey","-in"]).arg(&private).args(["-pubout","-out"]).arg(&public).status().unwrap().success());
    put(&msg,b"exact signed request").unwrap();assert!(Command::new(openssl).args(["pkeyutl","-sign","-rawin","-inkey"]).arg(&private).arg("-in").arg(&msg).arg("-out").arg(&sig).status().unwrap().success());
    let mut g=g();g.public_key_pem=fs::read_to_string(public).unwrap();let signature=fs::read(sig).unwrap();
-   assert!(verify_with_exe(&t.0,openssl,&g,b"exact signed request",&signature).is_ok());
+   verify_with_exe(&t.0,openssl,&g,b"exact signed request",&signature).expect("valid Ed25519 signature");
    assert!(verify_with_exe(&t.0,openssl,&g,b"changed signed request",&signature).is_err());
  }
  #[test] fn revoked_clock_and_capacity_fail_closed(){let t=temp();let mut c=database(&t.0,true).unwrap();let d="d".repeat(64);c.execute("INSERT INTO policy VALUES(?1,125,0)",[&d]).unwrap();let r=r();let raw=serde_json::to_vec(&r).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,120).is_err());}
 }
 fn main(){if let Err(err)=run(){eprintln!("NATIVE_RELEASE_STOPPED: {err}");std::process::exit(1)}}
+
+#[cfg(test)]
+mod hybrid_scope_tests { use super::*; #[test] fn action_is_distinct(){let a:Action=serde_json::from_str(r#"{"type":"hybrid_wake_release","revision":"a","manifest_sha256":"b","helper_sha256":"c"}"#).unwrap();assert!(matches!(a,Action::HybridWakeRelease{..}));}}
