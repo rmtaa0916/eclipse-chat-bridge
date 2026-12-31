@@ -9,6 +9,7 @@ pub fn classify(action:&str)->Option<Requirement>{
     match action {
         "appium_status"|"appium_get_session_identity"|"appium_recovery_status"|
         "appium_set_control_mode"|"appium_acquire_control"|"appium_release_control"|
+        "appium_recover"|
         "adb_status"|"cdp_stream_status"|"cdp_tab_status" =>Some(Requirement::Background),
         "appium_get_state"|"appium_refresh"|"appium_screenshot"|
         "adb_screenshot"|"adb_screencap"|"native_visual_capture"|

@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions}, io::{self, Read, Write},
     os::unix::{fs::{OpenOptionsExt, PermissionsExt, MetadataExt, DirBuilderExt}, io::AsRawFd},
-    path::{Path, PathBuf}, process::{Command, Stdio},
+    path::Path, process::{Command, Stdio},
     time::Duration, thread,
 };
 use super::device_readiness::{observe_keyguard, probe, Power};
@@ -177,7 +177,7 @@ fn fingerprint(request:&str)->io::Result<String>{
 #[derive(Debug,Clone)]
 pub struct ResultState{pub state:String,pub error:bool,pub woke:bool,pub duplicate:bool}
 impl ResultState {
-    fn new(s:&str)->Self{Self{state:s.into(),error:!matches!(s,"READY"|"NOT_REQUIRED"|"RESTORED"|"OBSERVED"),
+    pub fn new(s:&str)->Self{Self{state:s.into(),error:!matches!(s,"READY"|"NOT_REQUIRED"|"RESTORED"|"OBSERVED"),
         woke:false,duplicate:false}}
     pub fn json(&self)->String{
         format!(r#"{{"state":"{}","woke":{},"duplicate":{}}}"#,self.state,self.woke,self.duplicate)
@@ -316,7 +316,7 @@ mod tests{
         fn wake(&self)->io::Result<()>{self.wakes.set(self.wakes.get()+1);self.awake.set(true);Ok(())}
         fn sleep_display(&self)->io::Result<()>{self.awake.set(false);Ok(())}
     }
-    fn fresh(name:&str)->(PathBuf,PathBuf){
+    fn fresh(name:&str)->(std::path::PathBuf,std::path::PathBuf){
         let base=std::env::temp_dir().join(format!("eclipse-rust-test-{}-{}",std::process::id(),name));
         let _=fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();fs::set_permissions(&base,fs::Permissions::from_mode(0o700)).unwrap();
