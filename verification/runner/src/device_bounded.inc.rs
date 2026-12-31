@@ -1,4 +1,4 @@
-use std::{io::Read as _,process::{Command as BCommand,Stdio as BStdio,Output as BOutput},path::Path as BPath};
+use std::{process::{Command as BCommand,Stdio as BStdio,Output as BOutput},path::Path as BPath};
 fn bounded(exe:&str,args:&[&str],cwd:&BPath)->Result<BOutput,String>{
     let mut child=BCommand::new("timeout").args(["--kill-after=5s","90s","prlimit","--as=4294967296","--",exe]).args(args)
         .current_dir(cwd).stdin(BStdio::null()).stdout(BStdio::piped()).stderr(BStdio::piped()).spawn().map_err(|e|e.to_string())?;

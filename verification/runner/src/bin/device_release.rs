@@ -1,7 +1,7 @@
 //! Build-only, Android-native Device Readiness release packager.
 //! It never signs for the owner, installs, activates, or restarts services.
 use sha2::{Digest,Sha256};
-use std::{env,fs::{self,File},io::{self,Read,Write},os::unix::fs::{DirBuilderExt,PermissionsExt},path::{Path,PathBuf},time::Instant};
+use std::{env,fs::{self,File},io::{Read,Write},os::unix::fs::{DirBuilderExt,PermissionsExt},path::Path,time::Instant};
 
 include!("../device_bounded.inc.rs");
 const NATIVE:&str="/data/data/com.termux/files/usr/bin/rustc";
@@ -27,7 +27,7 @@ fn exec(label:&str,exe:&str,args:&[&str],cwd:&Path)->Result<(),String>{
 }
 fn build(root:&Path,sha:&str,source:&str,out:&Path)->Result<(),String>{
     let runner=out.to_str().ok_or("non-UTF8 native binary path")?;
-    exec("android-rust-compile",NATIVE,&["--edition=2021","-O",
+    exec("android-rust-compile",NATIVE,&["--edition=2021","-C","opt-level=1",
          "-C",&format!("linker={CLANG}"),source,"-o",runner],root)?;
     let binary=fs::read(out).map_err(|e|e.to_string())?;
     if !binary.starts_with(b"\x7fELF") ||
@@ -57,17 +57,34 @@ fn main_inner()->Result<(),String>{
     unsafe extern "C"{fn flock(fd:i32,op:i32)->i32;}
     if unsafe{flock(lock.as_raw_fd(),6)}!=0{return Err("release build locked".into())}
     let pending=base.join(format!(".{}.building",commit));
-    if pending.exists(){if !fs::symlink_metadata(&pending).map_err(|e|e.to_string())?.is_dir(){return Err("invalid staging path".into())}fs::remove_dir_all(&pending).map_err(|e|e.to_string())?;}
+    if pending.exists() && !fs::symlink_metadata(&pending).map_err(|e|e.to_string())?.is_dir(){return Err("invalid staging path".into())}
     if final_dir.exists(){
         let installer=final_dir.join("device-installer");
         exec("checkpoint-integrity",installer.to_str().ok_or("invalid installer path")?,&["check",final_dir.to_str().ok_or("invalid package path")?],&root)?;
         return archive_release(base,&final_dir,&commit,&root);
     }
-    fs::create_dir(&pending).map_err(|e|e.to_string())?;
+    if !pending.exists(){fs::create_dir(&pending).map_err(|e|e.to_string())?;}
     fs::set_permissions(&pending,fs::Permissions::from_mode(0o700)).map_err(|e|e.to_string())?;
     let result=(||{
-        build(&root,&commit,"native-mcp/owner_run.rs",&pending.join("device-owner"))?;
-        build(&root,&commit,"native-mcp/release/device_installer.rs",&pending.join("device-installer"))?;
+        let stage=env::var("DEVICE_RELEASE_STAGE").unwrap_or_else(|_|"all".into());
+        for (name,source) in [("device-owner","native-mcp/owner_run.rs"),("device-installer","native-mcp/release/device_installer.rs")]{
+            if stage!="all" && stage!="assemble" && stage!=name{continue}
+            let artifact=pending.join(name);
+            let checkpoint=pending.join(format!(".{name}.sha256"));
+            let valid=artifact.is_file() && checkpoint.is_file() && fs::read_to_string(&checkpoint).ok().as_deref()==digest(&artifact).ok().as_deref();
+            if !valid{
+                if stage=="assemble"{return Err(format!("missing verified checkpoint: {name}"))}
+                let tmp=pending.join(format!(".{name}.tmp"));
+                build(&root,&commit,source,&tmp)?;
+                fs::rename(&tmp,&artifact).map_err(|e|e.to_string())?;
+                let mut f=File::create(&checkpoint).map_err(|e|e.to_string())?;
+                f.write_all(digest(&artifact)?.as_bytes()).and_then(|_|f.sync_all()).map_err(|e|e.to_string())?;
+                File::open(&pending).and_then(|f|f.sync_all()).map_err(|e|e.to_string())?;
+            }
+            println!("VERIFIED_CHECKPOINT={name} SHA256={}",digest(&artifact)?);
+        }
+        if stage=="device-owner" || stage=="device-installer"{return Ok(())}
+        if stage!="all" && stage!="assemble"{return Err("invalid stage".into())}
         fs::copy(root.join("native-mcp/appium/owner_qualified_appium_mcp_server.py"),
                  pending.join("appium_server.py")).map_err(|e|e.to_string())?;
         fs::set_permissions(pending.join("appium_server.py"),
@@ -98,7 +115,7 @@ fn main_inner()->Result<(),String>{
         archive_release(base,&final_dir,&commit,&root)?;
         Ok(())
     })();
-    if result.is_err(){let _=fs::remove_dir_all(&pending);}
+    // Retain commit-bound verified checkpoints on failure.
     result
 }
 fn archive_release(base:&Path,final_dir:&Path,commit:&str,root:&Path)->Result<(),String>{
