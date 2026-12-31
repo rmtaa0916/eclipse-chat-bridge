@@ -2,6 +2,7 @@ mod sculta_dispatch;
 mod device_readiness;
 mod device_policy;
 mod device_ledger;
+mod device_runtime;
 mod device_dispatch;
 use std::{env,fs,io::{self,Read,Write},net::{TcpListener,TcpStream},path::Path,process::{Command,Stdio},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 const STATE:&str="/root/.local/state/eclipse-chat-bridge";

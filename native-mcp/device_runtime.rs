@@ -2,7 +2,7 @@
 //! No credentials are entered; caller identity is authenticated by owner_run.
 use std::{
     fs::{self, File, OpenOptions}, io::{self, Read, Write},
-    os::unix::{fs::{OpenOptionsExt, PermissionsExt, MetadataExt}, io::AsRawFd},
+    os::unix::{fs::{OpenOptionsExt, PermissionsExt, MetadataExt, DirBuilderExt}, io::AsRawFd},
     path::{Path, PathBuf}, process::{Command, Stdio},
     time::Duration, thread,
 };
@@ -97,7 +97,7 @@ fn hold(path:&Path)->io::Result<Lease>{
     Ok(Lease(f))
 }
 fn secure_root(root:&Path)->io::Result<()>{
-    fs::create_dir_all(root)?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(root)?;
     let metadata=fs::symlink_metadata(root)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() ||
         metadata.uid()!=unsafe{getuid()} || metadata.permissions().mode()&0o077!=0{
@@ -299,7 +299,7 @@ pub fn decode_request(request:&str)->Option<(String,String,String)>{
         })?;
     if !output.status.success(){return None}
     let t=String::from_utf8(output.stdout).ok()?;
-    let fields:Vec<_>=t.trim().split('\t').collect();
+    let fields:Vec<_>=t.trim_end_matches('\n').split('\t').collect();
     if fields.len()!=3{return None}
     Some((fields[0].to_owned(),fields[1].to_owned(),fields[2].to_owned()))
 }

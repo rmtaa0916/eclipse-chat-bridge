@@ -1,5 +1,5 @@
 use std::process::{Command, Stdio};
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Power { Awake, Asleep, Unknown }
 pub fn parse_power(report: &str) -> Power {
     let mut values = report.lines().filter_map(|l| l.trim().strip_prefix("mWakefulness="));

@@ -1,6 +1,4 @@
-use std::{io::Write,net::TcpStream,process::{Command,Stdio}};
-use super::device_policy::{decide,Decision,Requirement};
-use super::device_readiness::{observe_keyguard,probe,Power};
+use std::net::TcpStream;
 
 pub fn enabled()->bool {
     std::env::var("ECLIPSE_DEVICE_READINESS_ENABLED").as_deref()==Ok("1")
@@ -28,43 +26,18 @@ pub fn dispatch(mut socket:TcpStream,rid:String,request:String){
     if request.len()>8192 {
         json_error(&mut socket,&rid,"REQUEST_TOO_LARGE");return
     }
-    // Read-only policy gating is consistent with the existing lifecycle adapter.
-    let power=probe();
-    let awake=match power{Power::Awake=>Some(true),Power::Asleep=>Some(false),Power::Unknown=>None};
-    let unlocked=observe_keyguard().map(|locked|!locked);
-    let decision=decide(Requirement::Awake,awake,unlocked);
-    if decision==Decision::ObservationUnavailable {
-        json_error(&mut socket,&rid,"READINESS_UNAVAILABLE");return
-    }
-    let script=match std::env::var("ECLIPSE_DEVICE_ACTIONS_SCRIPT"){
-        Ok(path) if path.starts_with("/root/projects/") && path.ends_with("/native-mcp/device_actions.py")
-            =>path,
-        _=>{json_error(&mut socket,&rid,"OWNER_APPROVED_ADAPTER_PATH_REQUIRED");return}
+    let (name,id,requirement)=match super::device_runtime::decode_request(&request){
+        Some(v)=>v,
+        None=>{json_error(&mut socket,&rid,"INVALID_ARGUMENTS");return}
     };
-    let mut child=match Command::new("timeout")
-        .args(["25","python3",script.as_str()])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn(){
-        Ok(c)=>c,Err(_)=>{json_error(&mut socket,&rid,"ADAPTER_UNAVAILABLE");return}
-    };
-    if let Some(mut stdin)=child.stdin.take(){
-        if stdin.write_all(request.as_bytes()).is_err(){
-            let _=child.kill();let _=child.wait();
-            json_error(&mut socket,&rid,"ADAPTER_INPUT_FAILED");return
-        }
-    }
-    match child.wait_with_output(){
-        Ok(out) if out.status.success() && out.stdout.len()<=16384=>{
-            if let Ok(value)=std::str::from_utf8(&out.stdout){
-                let result=value.trim();
-                if result.starts_with("{\"content\":") && result.ends_with('}'){
-                    super::reply(&mut socket,"200 OK",
-                        &format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#,rid,result));return
-                }
-            }
-            json_error(&mut socket,&rid,"INVALID_ADAPTER_RESULT")
-        }
-        _=>json_error(&mut socket,&rid,"ADAPTER_TIMEOUT_OR_FAILURE")
-    }
+    let home=std::env::var("HOME").unwrap_or_else(|_|"/root".to_owned());
+    let root=std::path::Path::new(&home).join(".local/state/eclipse-device-lifecycle/rust-operations");
+    let lease=std::path::Path::new(&home).join(".local/state/eclipse-device-lifecycle/device.lock");
+    let result=super::device_runtime::perform(&super::device_runtime::Android,
+        &root,&lease,&name,&id,&requirement,&request);
+    let payload=format!(r#"{{"content":[{{"type":"text","text":{}}}],"isError":{}}}"#,
+        super::json_string(&result.json()),result.error);
+    super::reply(&mut socket,"200 OK",&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#,rid,payload));
 }
 #[cfg(test)]
 mod tests{
