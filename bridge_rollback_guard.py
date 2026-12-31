@@ -38,17 +38,17 @@ def _private_dir(path):
     except OSError:
         _fail()
 
-def _meta(path, limit):
+def _meta(path, limit, mode=0o600):
     try:
         m = path.lstat()
-        if not stat.S_ISREG(m.st_mode) or m.st_uid != os.geteuid() or m.st_nlink != 1 or stat.S_IMODE(m.st_mode) != 0o600 or m.st_size > limit:
+        if not stat.S_ISREG(m.st_mode) or m.st_uid != os.geteuid() or m.st_nlink != 1 or stat.S_IMODE(m.st_mode) != mode or m.st_size > limit:
             _fail()
         return m
     except OSError:
         _fail()
 
-def _read(path, limit, digest=False):
-    before = _meta(path, limit)
+def _read(path, limit, digest=False, mode=0o600):
+    before = _meta(path, limit, mode)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, "rb") as f:
@@ -71,7 +71,7 @@ def _read(path, limit, digest=False):
                     _fail()
             if _stamp(os.fstat(f.fileno())) != _stamp(before):
                 _fail()
-        if _stamp(_meta(path, limit)) != _stamp(before):
+        if _stamp(_meta(path, limit, mode)) != _stamp(before):
             _fail()
         return out, _stamp(before)
     except OSError:

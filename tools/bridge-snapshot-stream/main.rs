@@ -38,6 +38,12 @@ fn regular(p:&Path)->R<()>{
  let m=fs::symlink_metadata(p)?;
  if !m.is_file()||m.uid()!=unsafe{geteuid()}||m.nlink()!=1||m.mode()&0o077!=0{return Err("snapshot file not private owner regular file".into())}Ok(())
 }
+fn queue_regular(p:&Path)->R<()>{
+ let m=fs::symlink_metadata(p)?;
+ // Existing SQLite databases may have read bits outside owner; the parent
+ // directory is already strictly owner-private. Never allow other writers.
+ if !m.is_file()||m.uid()!=unsafe{geteuid()}||m.nlink()!=1||m.mode()&0o022!=0{return Err("queue database identity unverified".into())}Ok(())
+}
 fn quote(w:&mut impl Write,s:&str)->io::Result<()>{
  w.write_all(b"\"")?;
  for c in s.chars(){match c{
@@ -59,7 +65,7 @@ fn write_snapshot(db:&Path,out:&Path)->R<usize>{
  // Candidate only accepts the existing sibling private queue paths. A future
  // owner-reviewed integration must pass these fixed, authenticated paths.
  if db.parent()!=Some(parent)||db.file_name().and_then(|s|s.to_str())!=Some("bridge_queue.db")||out.file_name().and_then(|s|s.to_str())!=Some("requests.json"){return Err("unexpected snapshot paths".into())}
- private_dir(parent)?;regular(db)?;
+ private_dir(parent)?;queue_regular(db)?;
  match fs::symlink_metadata(out){Ok(_)=>regular(out)?,Err(e) if e.kind()==io::ErrorKind::NotFound=>(),Err(e)=>return Err(e.into())}
  // Single candidate writer; nonblocking to avoid competing snapshots. The
  // existing watcher owns its separate lifetime lock; never mix installations.

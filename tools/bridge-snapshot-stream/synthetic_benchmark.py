@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic parity and bounded benchmark; no production state or credentials."""
-import json, os, pathlib, sqlite3, subprocess, sys, tempfile, hashlib
+import json, os, pathlib, sqlite3, subprocess, sys, tempfile, hashlib, shutil
 ROWS=15000
 def make(path, rows=ROWS):
     path.mkdir(mode=0o700)
@@ -49,6 +49,33 @@ def run(binary):
         p2=pathlib.Path(tmp)/"empty";d2=make(p2,0);o2=p2/"requests.json"
         subprocess.run([binary,d2,o2],check=True); assert o2.read_bytes()==b"{}"
         print("EMPTY_PARITY_PASS")
+        # Exercise the actual candidate BridgeQueue adapter, not a mock.
+        sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[2]))
+        from bridge_queue import BridgeQueue
+        d3=pathlib.Path(tmp)/"hook";d3.mkdir(mode=0o700)
+        db=d3/"bridge_queue.db";out=d3/"requests.json";helper=d3/"bridge-snapshot-stream"
+        legacy=BridgeQueue(db)
+        fp=hashlib.sha256(b"synthetic").hexdigest()
+        assert legacy.enqueue_request("synthetic-first","chatgpt","fixture",fp,"task",{})[0]=="ENQUEUED"
+        legacy.sync_legacy_state_file(out);expected=out.read_bytes()
+        shutil.copyfile(binary,helper);helper.chmod(0o700)
+        digest=hashlib.sha256(helper.read_bytes()).hexdigest()
+        try: BridgeQueue(db,snapshot_stream_sha256="0"*64);raise AssertionError("wrong digest accepted")
+        except Exception as e:
+            assert type(e).__name__=="RollbackGuardError"
+        stream=BridgeQueue(db,snapshot_stream_sha256=digest)
+        stream.sync_legacy_state_file(out);assert out.read_bytes()==expected and not stream._snapshot_stream_degraded
+        print("ACTUAL_QUEUE_HOOK_BYTE_PARITY_PASS")
+        assert stream.enqueue_request("synthetic-second","chatgpt","fixture",fp,"task",{})[0]=="ENQUEUED"
+        helper.unlink();shutil.copyfile(binary,helper);helper.chmod(0o700)
+        stream.sync_legacy_state_file(out)
+        assert stream._snapshot_stream_degraded and out.read_bytes()==expected
+        assert stream.enqueue_request("synthetic-second","chatgpt","fixture",fp,"task",{})[0]=="DUPLICATE"
+        assert stream.enqueue_request("synthetic-second","chatgpt","fixture","f"*64,"task",{})[0]=="REJECTED"
+        # Explicit legacy-mode queue is a separate operator-selected fallback,
+        # not invoked automatically after an ambiguous helper result.
+        legacy.sync_legacy_state_file(out);assert len(json.loads(out.read_bytes()))==2
+        print("HOOK_CHANGED_IDENTITY_DEGRADED_NO_FALLBACK_DEDUPE_PASS")
 if __name__=="__main__":
     if sys.argv[1]=="baseline":baseline(pathlib.Path(sys.argv[2]))
     else:run(pathlib.Path(sys.argv[1]).resolve())

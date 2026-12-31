@@ -15,13 +15,15 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 import sqlite3
 from contextlib import contextmanager, closing
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from bridge_rollback_guard import MARKER, RollbackGuard, RollbackGuardError
+from bridge_rollback_guard import MARKER, RollbackGuard, RollbackGuardError, _private_dir, _read, _stamp, _digest
 
 
 def _json_dumps_canonical(val: Any) -> str:
@@ -29,10 +31,25 @@ def _json_dumps_canonical(val: Any) -> str:
 
 
 class BridgeQueue:
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, snapshot_stream_sha256: Optional[str] = None):
         self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._rollback_guard = RollbackGuard.from_queue_parent(self.db_path.parent)
+        # Explicit reviewed release opt-in only; no marker or environment
+        # discovery, no silent activation from a stray executable.
+        self._snapshot_stream = None
+        self._snapshot_stream_stamp = None
+        self._snapshot_stream_degraded = False
+        if snapshot_stream_sha256 is not None:
+            if not _digest(snapshot_stream_sha256):
+                raise RollbackGuardError("Snapshot helper digest invalid")
+            _private_dir(self.db_path.parent)
+            helper = self.db_path.parent / "bridge-snapshot-stream"
+            actual, stamp = _read(helper, 16 * 1024 * 1024, digest=True, mode=0o700)
+            if actual != snapshot_stream_sha256:
+                raise RollbackGuardError("Snapshot helper digest mismatch")
+            self._snapshot_stream = helper
+            self._snapshot_stream_stamp = stamp
         self._init_db()
 
     def _rollback_holds(self, request_id: str) -> bool:
@@ -460,6 +477,37 @@ class BridgeQueue:
     def sync_legacy_state_file(self, state_path: Path | str) -> None:
         """Atomically synchronize queue state to requests.json for backwards-compatibility."""
         target = Path(state_path)
+        if self._snapshot_stream is not None:
+            # Existing Python application glue only: Rust owns all streaming,
+            # SQLite snapshot, bounded field and atomic publication logic.
+            # Verify immutable descriptor identity established by existing
+            # owner-private artifact verifier; never execute an arbitrary path.
+            try:
+                fd = os.open(self._snapshot_stream, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    if _stamp(os.fstat(fd)) != self._snapshot_stream_stamp:
+                        raise RollbackGuardError("Snapshot helper identity changed")
+                    subprocess.run(
+                        [f"/proc/self/fd/{fd}", str(self.db_path), str(target)],
+                        pass_fds=(fd,), env={}, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        check=True, timeout=25,
+                    )
+                finally:
+                    os.close(fd)
+                if self._snapshot_stream_degraded:
+                    print("Legacy snapshot mirror recovered on new queue transition.", file=sys.stderr, flush=True)
+                    self._snapshot_stream_degraded = False
+            except (OSError, subprocess.SubprocessError, RollbackGuardError):
+                # SQLite is authoritative; do not restart the worker, replay
+                # execution, destroy history, or use the old writer on uncertain
+                # publication. The previous atomic mirror remains valid or
+                # publication may have completed; next distinct transition
+                # is a new snapshot rather than a command replay.
+                if not self._snapshot_stream_degraded:
+                    print("Legacy snapshot mirror degraded; SQLite authoritative; no fallback or replay.", file=sys.stderr, flush=True)
+                    self._snapshot_stream_degraded = True
+            return
         conn = self._get_connection()
         try:
             cur = conn.cursor()

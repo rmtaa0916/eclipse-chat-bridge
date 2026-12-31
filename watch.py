@@ -501,6 +501,7 @@ def main() -> int:
     parser.add_argument('--doc-id', default=os.environ.get('ECLIPSE_DOC_ID', DOC_ID), help='Google Doc ID(s) to monitor')
     parser.add_argument('--gemini-doc-id', default=os.environ.get('ECLIPSE_GEMINI_DOC_ID', ''), help='Optional secondary Google Doc ID for Gemini requests')
     parser.add_argument('--no-sync-doc', action='store_true', help='Do not sync diagnostics to Google Doc; use legacy clipboard delivery instead')
+    parser.add_argument('--snapshot-stream-sha256', default=None, help='Owner-reviewed release opt-in: exact streaming snapshot helper SHA-256 (default legacy writer)')
     parser.add_argument('--housekeeping', action='store_true', help='After completed requests, prune locally acknowledged history (with backups)')
     args = parser.parse_args()
 
@@ -512,7 +513,7 @@ def main() -> int:
     results.mkdir(exist_ok=True, mode=0o700)
     state_path = STATE_DIR / 'requests.json'
     db_path = STATE_DIR / 'bridge_queue.db'
-    queue = BridgeQueue(db_path)
+    queue = BridgeQueue(db_path, snapshot_stream_sha256=args.snapshot_stream_sha256)
 
     with (STATE_DIR / 'watch.lock').open('a+') as lock:
         try:
