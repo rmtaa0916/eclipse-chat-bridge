@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Synthetic parity and bounded benchmark; no production state or credentials."""
+import json, os, pathlib, sqlite3, subprocess, sys, tempfile, hashlib
+ROWS=15000
+def make(path, rows=ROWS):
+    path.mkdir(mode=0o700)
+    db=path/"bridge_queue.db"
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE queue(id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, status TEXT NOT NULL)")
+        c.executemany("INSERT INTO queue VALUES(?,?,?)", [
+            (f"instant-http-{n:08x}-1234-4321-8123-{n:012x}",hashlib.sha256(str(n).encode()).hexdigest(),("COMPLETED","FAILED","RUNNING","INTERRUPTED")[n%4]) for n in range(rows)
+        ])
+        if rows: c.execute("INSERT INTO queue VALUES(?,?,?)", ('synthetic\t"\\\u0001雪', "test\nsha", "WAITING_AUTH"))
+    db.chmod(0o600)
+    return db
+def baseline(path):
+    with sqlite3.connect(path/"bridge_queue.db") as c:
+        c.row_factory=sqlite3.Row
+        cur=c.cursor()
+        cur.execute("SELECT id, sha256, status FROM queue")
+        legacy_dict={}
+        for row in cur.fetchall():legacy_dict[row["id"]]={"sha256":row["sha256"],"status":row["status"].lower()}
+    target=path/"requests.json"
+    tmp=target.with_suffix(f".tmp.{os.getpid()}")
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+    with os.fdopen(fd,"w",encoding="utf-8") as f:
+        json.dump(legacy_dict,f,ensure_ascii=False,indent=2);f.flush();os.fsync(f.fileno())
+    os.replace(tmp,target)
+def timed(cmd):
+    r=subprocess.run(["/usr/bin/time","-f","PEAK_RSS_KIB=%M ELAPSED_S=%e",*map(str,cmd)],capture_output=True,text=True,check=True)
+    print(r.stdout.strip(),r.stderr.strip(),flush=True)
+def run(binary):
+    with tempfile.TemporaryDirectory() as tmp:
+        path=pathlib.Path(tmp)/"fixture";db=make(path);out=path/"requests.json"
+        timed([sys.executable,__file__,"baseline",path]);before=out.read_bytes()
+        timed([binary,db,out]);assert out.read_bytes()==before,"byte parity failed"
+        assert len(json.loads(before))==ROWS+1
+        print("BYTE_PARITY_PASS rows=",ROWS+1,"bytes=",len(before),"sha256=",hashlib.sha256(before).hexdigest())
+        # Exact prior file remains intact on bad field/error.
+        with sqlite3.connect(db) as c:c.execute("INSERT INTO queue VALUES(?,?,?)",("oversize","x"*4097,"COMPLETED"))
+        r=subprocess.run([binary,db,out],capture_output=True);assert r.returncode and out.read_bytes()==before
+        assert not list(path.glob(".requests-stream-*.tmp"))
+        print("OVERSIZE_FAIL_CLOSED_PASS")
+        with sqlite3.connect(db) as c:c.execute("DELETE FROM queue WHERE id='oversize'")
+        # Refuse a symlink, leave the unrelated target unchanged.
+        out.unlink();other=path/"unrelated";other.write_text("keep");out.symlink_to(other)
+        r=subprocess.run([binary,db,out],capture_output=True);assert r.returncode and out.is_symlink() and other.read_text()=="keep"
+        print("SYMLINK_FAIL_CLOSED_PASS")
+        p2=pathlib.Path(tmp)/"empty";d2=make(p2,0);o2=p2/"requests.json"
+        subprocess.run([binary,d2,o2],check=True); assert o2.read_bytes()==b"{}"
+        print("EMPTY_PARITY_PASS")
+if __name__=="__main__":
+    if sys.argv[1]=="baseline":baseline(pathlib.Path(sys.argv[2]))
+    else:run(pathlib.Path(sys.argv[1]).resolve())

@@ -1,0 +1,15 @@
+name: Synthetic streaming snapshot benchmark
+on:
+  push:
+    branches: [development/bridge-streaming-snapshot]
+    paths: ['tools/bridge-snapshot-stream/**', '.github/workflows/bridge-streaming-snapshot.yml']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: rustc --version && rustc --edition=2021 -O tools/bridge-snapshot-stream/main.rs -o /tmp/bridge-snapshot-stream
+      - run: python3 tools/bridge-snapshot-stream/synthetic_benchmark.py /tmp/bridge-snapshot-stream
