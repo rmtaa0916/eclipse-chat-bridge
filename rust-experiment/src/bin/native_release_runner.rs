@@ -140,6 +140,12 @@ fn database(root:&Path,create:bool)->R<Connection>{
  c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;").map_err(e)?;
  if create{c.execute_batch("CREATE TABLE policy(grant TEXT PRIMARY KEY, floor INTEGER NOT NULL, revoked INTEGER NOT NULL CHECK(revoked IN (0,1))); CREATE TABLE grant_history(grant TEXT PRIMARY KEY, body TEXT NOT NULL, replaced INTEGER NOT NULL); CREATE TABLE requests(id TEXT PRIMARY KEY, sha TEXT NOT NULL, grant TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT);").map_err(e)?;}Ok(c)
 }
+fn status_db(root:&Path)->R<Connection>{
+ private_dir(root)?;let p=root.join("journal.sqlite");let m=fs::symlink_metadata(&p).map_err(e)?;
+ if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.nlink()!=1{return Err("unsafe journal".into())}
+ for n in ["journal.sqlite-journal","journal.sqlite-wal","journal.sqlite-shm"]{if let Ok(m)=fs::symlink_metadata(root.join(n)){if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.nlink()!=1{return Err("unsafe journal sidecar".into())}}}
+ Connection::open_with_flags(p,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(e)
+}
 fn claim(c:&mut Connection,g:&Grant,grant:&str,r:&Request,raw:&[u8],t:u64)->R<Option<serde_json::Value>>{
  let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(e)?;
  let (stored,floor,revoked):(String,u64,u32)=tx.query_row("SELECT grant,floor,revoked FROM policy",[],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?))).map_err(e)?;
@@ -245,7 +251,8 @@ fn release_execute(rev:&str,manifest:&str,helper:&str)->R<serde_json::Value>{
 }
 const RUNNER:&str="/data/data/com.termux/files/usr/bin/native_release_runner";
 const SERVICE:&str="/data/data/com.termux/files/usr/var/service/eclipse-native-release";
-const SPOOL_LIMIT:usize=32;
+const SPOOL_LIMIT:usize=1;
+const SPOOL_SCAN_LIMIT:usize=128;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope{transport:String,transport_request_id:String,request_json:String,signature_base64:String}
@@ -297,7 +304,7 @@ fn serve_once(root:&Path,db:&mut Connection)->R<usize>{
  let inbox=root.join("inbox");let outbox=root.join("outbox");
  let mut n=0;let mut scanned=0;
  for file in fs::read_dir(&inbox).map_err(e)?{
-  scanned+=1;if scanned>SPOOL_LIMIT*4||n>=SPOOL_LIMIT{break;}
+  scanned+=1;if scanned>SPOOL_SCAN_LIMIT||n>=SPOOL_LIMIT{break;}
   let f=file.map_err(e)?;let name=f.file_name();let Some(id)=name.to_str().and_then(|n|n.strip_suffix(".json")).filter(|id|valid_id(id)) else{continue};
   let receipt=outbox.join(format!("{id}.json"));
   if fs::symlink_metadata(&receipt).is_ok(){continue} // status/recovery, never overwrite
@@ -379,12 +386,11 @@ fn run()->R<()>{
  let root=Path::new(ROOT);
  if let [op,input]=a.as_slice(){if op=="enroll"{return enroll(root,Path::new(input))}}
  if a.as_slice()==["serve"]{return serve(root)}
+ if let [op,id]=a.as_slice(){if op=="status"{println!("{}",status_receipt(&status_db(root)?,id)?);return Ok(())}}
  let _l=lock(root)?;let mut db=database(root,false)?;
  if let [op,path]=a.as_slice(){if op=="renew"{return renew(root,&mut db,Path::new(path))}}
  if let [op,id]=a.as_slice(){if op=="review"{let v=review_pending(root,&mut db,id)?;println!("{v}");if v["state"]!="VERIFIED"{return Err("native result not verified".into())}return Ok(())}}
- if let [op,id]=a.as_slice(){if op=="status"{
-  println!("{}",status_receipt(&db,id)?);return Ok(())
- }}
+
  if a.as_slice()==["revoke"]{confirm("Revoke this exact native grant permanently; history retained.")?;db.execute("UPDATE policy SET revoked=1",[]).map_err(e)?;println!("NATIVE_GRANT_REVOKED");return Ok(())}
  let [op,request,signature]=a.as_slice() else{return Err("use --help".into())};if op!="run"{return Err("use --help".into())}
  let v=perform(root,&mut db,&read(Path::new(request),LIMIT,false)?,&read(Path::new(signature),64,false)?,false)?;println!("{v}");if v["state"]!="VERIFIED"{return Err("native result not verified".into())}Ok(())
@@ -398,7 +404,7 @@ mod tests{
  fn temp()->Scratch{let mut n=[0;16];getrandom::getrandom(&mut n).unwrap();let p=std::env::temp_dir().join(format!("el-native-{}",hash(&n)));mkdir(&p).unwrap();Scratch(p)}
  #[test] fn exact_scope_and_expiry(){assert!(grant_check(&g(),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),151).is_err());let mut p=r();p.action=Action::InstallDependencies{packages:vec![Package{name:"curl".into(),version:"1".into()}]};assert!(request_check(&p,&g(),&"d".repeat(64),120).is_err());}
  #[test] fn reject_apt_other_package_upgrade_remove(){let p=g().packages;let good=b"0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.\nInst sqlite (3.51.0 stable [aarch64])\nConf sqlite (3.51.0 stable [aarch64])\n";assert!(simulation(good,&p).is_ok());for x in ["Inst curl (3.51.0 stable)","Inst sqlite [3.50] (3.51.0 stable)","Inst sqlite (3.52 stable)","Remv sqlite","Conf curl"]{assert!(simulation(&[good,x.as_bytes()].concat(),&p).is_err());}}
- #[test] fn durable_claim_no_replay_and_revocation(){let t=temp();let mut c=database(&t.0,true).unwrap();let d="d".repeat(64);c.execute("INSERT INTO policy VALUES(?1,100,0)",[&d]).unwrap();let r=r();let raw=serde_json::to_vec(&r).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,120).unwrap().is_none());assert_eq!(claim(&mut c,&g(),&d,&r,&raw,121).unwrap().unwrap()["state"],"UNCERTAIN");assert!(claim(&mut c,&g(),&d,&r,b"changed",121).is_err());let v=serde_json::json!({"id":r.id,"state":"VERIFIED","result":{"exit_code":0}});terminal(&c,&r.id,&v).unwrap();assert_eq!(status_receipt(&c,&r.id).unwrap(),v);drop(c);let mut c=database(&t.0,false).unwrap();assert_eq!(claim(&mut c,&g(),&d,&r,&raw,122).unwrap(),Some(v));c.execute("UPDATE policy SET revoked=1",[]).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,123).is_err());}
+ #[test] fn durable_claim_no_replay_and_revocation(){let t=temp();let mut c=database(&t.0,true).unwrap();let d="d".repeat(64);c.execute("INSERT INTO policy VALUES(?1,100,0)",[&d]).unwrap();let r=r();let raw=serde_json::to_vec(&r).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,120).unwrap().is_none());assert_eq!(claim(&mut c,&g(),&d,&r,&raw,121).unwrap().unwrap()["state"],"UNCERTAIN");assert!(claim(&mut c,&g(),&d,&r,b"changed",121).is_err());let v=serde_json::json!({"id":r.id,"state":"VERIFIED","result":{"exit_code":0}});terminal(&c,&r.id,&v).unwrap();assert_eq!(status_receipt(&c,&r.id).unwrap(),v);let _held=lock(&t.0).unwrap();assert_eq!(status_receipt(&status_db(&t.0).unwrap(),&r.id).unwrap(),v);drop(_held);drop(c);let mut c=database(&t.0,false).unwrap();assert_eq!(claim(&mut c,&g(),&d,&r,&raw,122).unwrap(),Some(v));c.execute("UPDATE policy SET revoked=1",[]).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,123).is_err());}
  #[test] fn signed_request_envelope_identity_is_bound(){let r=r();let raw=serde_json::to_string(&r).unwrap();let env=serde_json::json!({"transport":"v3","transport_request_id":r.id,"request_json":raw,"signature_base64":STANDARD.encode([0u8;64])});assert!(transport_envelope(&serde_json::to_vec(&env).unwrap(),&r.id).is_ok());assert!(transport_envelope(&serde_json::to_vec(&env).unwrap(),"different-id").is_err());}
  #[test] fn native_release_scope_and_shell_denied(){let mut r=r();r.action=Action::El30Release{revision:"a".repeat(40),manifest_sha256:"b".repeat(64),helper_sha256:"c".repeat(64)};assert!(request_check(&r,&g(),&"d".repeat(64),120).is_ok());let mut g=g();g.el30_release=false;assert!(request_check(&r,&g,&"d".repeat(64),120).is_err());assert!(serde_json::from_str::<Action>(r#"{"type":"shell","command":"id"}"#).is_err());}
  #[test] fn actual_ed25519_signature_and_tamper_refusal(){
