@@ -1235,7 +1235,8 @@ def continuation_tick(
                     try:
                         return execute_with_device(
                             {
-                                "action": "chatgpt_continue",
+                                "action": "run",
+                                "device_requirement": "authenticated",
                                 "provider": "ChatGPT",
                                 "requires_device": True,
                                 "requires_auth": True,

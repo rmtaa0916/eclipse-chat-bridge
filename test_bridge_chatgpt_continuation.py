@@ -360,6 +360,8 @@ class TestMonitorAndBridgeQueue(unittest.TestCase):
                 self.assertEqual(r_settled.action, "settling")
                 mock_exec.assert_called_once()
                 self.assertTrue(mock_exec.call_args[0][0]["requires_auth"])
+                self.assertEqual(mock_exec.call_args[0][0]["device_requirement"], "authenticated")
+                self.assertEqual(mock_exec.call_args[0][0]["action"], "run")
 
 
 if __name__ == "__main__":
