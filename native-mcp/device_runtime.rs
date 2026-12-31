@@ -241,6 +241,11 @@ pub fn perform<D:Device>(d:&D,root:&Path,lease:&Path,name:&str,id:&str,
         if save_journal(&receipts,id,&receipt.encode()).is_err(){return ResultState::new("STATE_UNAVAILABLE")}
         return ResultState::new(&state)
     }
+    let canonical;
+    let request=if let Some((n,i,r))=decode_request(request){
+        canonical=format!("{}\n{}\n{}",n,i,r);
+        canonical.as_str()
+    }else{request};
     let fp=match fingerprint(request){Ok(v)=>v,Err(_)=>return ResultState::new("FINGERPRINT_UNAVAILABLE")};
     match read_journal(root,id){
         Ok(Some(s))=>{
@@ -430,6 +435,15 @@ mod tests{
         assert_eq!(perform(&f,&root,&lease,"device_restore","wake-12345678","","").state,"RESTORED");
         let duplicate=perform(&f,&root,&lease,"device_restore","wake-12345678","","");
         assert_eq!(duplicate.state,"RESTORED");assert!(duplicate.duplicate);
+        let _=fs::remove_dir_all(root.parent().unwrap());
+    }
+    #[test]fn equivalent_json_requests_share_identity(){
+        let f=Fake{awake:std::cell::Cell::new(true),wakes:std::cell::Cell::new(0)};
+        let (root,lease)=fresh("canonical");
+        let a=r#"{"name":"device_wake","arguments":{"operation_id":"wake-12345678"}}"#;
+        let b=r#"{"arguments":{"operation_id":"wake-12345678"},"name":"device_wake"}"#;
+        assert_eq!(perform(&f,&root,&lease,"device_wake","wake-12345678","",a).state,"READY");
+        assert!(perform(&f,&root,&lease,"device_wake","wake-12345678","",b).duplicate);
         let _=fs::remove_dir_all(root.parent().unwrap());
     }
     #[test]fn canonical_json_rejects_extra_fields(){
