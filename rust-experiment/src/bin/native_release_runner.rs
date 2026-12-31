@@ -60,14 +60,14 @@ fn valid_package(p:&Package)->bool{
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Grant{version:u32, public_key_pem:String, issued_at:u64,expires_at:u64,max_requests:u32,packages:Vec<Package>,el30_release:bool,apt_sha256:String,dpkg_sha256:String,dpkg_install_sha256:String,dpkg_deb_sha256:String,openssl_sha256:String}
+struct Grant{version:u32, public_key_pem:String, issued_at:u64,expires_at:u64,max_requests:u32,packages:Vec<Package>,el30_release:bool,#[serde(default)] hybrid_wake_release:bool,apt_sha256:String,dpkg_sha256:String,dpkg_install_sha256:String,dpkg_deb_sha256:String,openssl_sha256:String}
 fn public_key(pem:&str)->R<Vec<u8>>{
  let lines:Vec<&str>=pem.lines().collect();if lines.len()!=3||lines[0]!="-----BEGIN PUBLIC KEY-----"||lines[2]!="-----END PUBLIC KEY-----"{return Err("exact Ed25519 PEM required".into())}
  let b=STANDARD.decode(lines[1]).map_err(e)?;
  if b.len()!=44||b[..12]!=[0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00]{return Err("Ed25519 public key required".into())}Ok(b)
 }
 fn grant_check(g:&Grant,t:u64)->R<()>{
- if g.version!=1||g.issued_at>t||t>=g.expires_at||g.expires_at-g.issued_at>30*86400||!(1..=32).contains(&g.max_requests)||g.packages.len()>2||(!g.el30_release&&g.packages.is_empty())||!hex(&g.apt_sha256,64)||!hex(&g.dpkg_sha256,64)||!hex(&g.dpkg_install_sha256,64)||!hex(&g.dpkg_deb_sha256,64)||!hex(&g.openssl_sha256,64){return Err("invalid or expired exact grant".into())}
+ if g.version!=1||g.issued_at>t||t>=g.expires_at||g.expires_at-g.issued_at>30*86400||!(1..=32).contains(&g.max_requests)||g.packages.len()>2||(!g.el30_release&&!g.hybrid_wake_release&&g.packages.is_empty())||!hex(&g.apt_sha256,64)||!hex(&g.dpkg_sha256,64)||!hex(&g.dpkg_install_sha256,64)||!hex(&g.dpkg_deb_sha256,64)||!hex(&g.openssl_sha256,64){return Err("invalid or expired exact grant".into())}
  public_key(&g.public_key_pem)?;
  for (i,p) in g.packages.iter().enumerate(){if !valid_package(p)||g.packages[..i].iter().any(|x|x.name==p.name){return Err("invalid package grant".into())}}Ok(())
 }
@@ -567,7 +567,7 @@ fn run()->R<()>{
 mod tests{
  use super::*;
  fn key()->String{let mut d=vec![0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];d.extend([7u8;32]);format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",STANDARD.encode(d))}
- fn g()->Grant{Grant{version:1,public_key_pem:key(),issued_at:100,expires_at:200,max_requests:3,packages:vec![Package{name:"sqlite".into(),version:"3.51.0".into()}],el30_release:true,apt_sha256:"a".repeat(64),dpkg_sha256:"b".repeat(64),dpkg_install_sha256:"d".repeat(64),dpkg_deb_sha256:"e".repeat(64),openssl_sha256:"c".repeat(64)}}
+ fn g()->Grant{Grant{version:1,public_key_pem:key(),issued_at:100,expires_at:200,max_requests:3,packages:vec![Package{name:"sqlite".into(),version:"3.51.0".into()}],el30_release:true,hybrid_wake_release:false,apt_sha256:"a".repeat(64),dpkg_sha256:"b".repeat(64),dpkg_install_sha256:"d".repeat(64),dpkg_deb_sha256:"e".repeat(64),openssl_sha256:"c".repeat(64)}}
  fn r()->Request{Request{version:1,id:"native-unit-01".into(),grant_sha256:"d".repeat(64),issued_at:101,expires_at:150,action:Action::InstallDependencies{packages:g().packages}}}
  fn temp()->Scratch{let mut n=[0;16];getrandom::getrandom(&mut n).unwrap();let p=std::env::temp_dir().join(format!("el-native-{}",hash(&n)));mkdir(&p).unwrap();Scratch(p)}
  #[test] fn exact_scope_and_expiry(){assert!(grant_check(&g(),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),151).is_err());let mut p=r();p.action=Action::InstallDependencies{packages:vec![Package{name:"curl".into(),version:"1".into()}]};assert!(request_check(&p,&g(),&"d".repeat(64),120).is_err());}
