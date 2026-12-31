@@ -1,6 +1,7 @@
 import sys
 import json
 import hashlib
+import uuid
 import os
 import subprocess
 import urllib.request
@@ -243,6 +244,7 @@ def _handle_tools_call_unchecked(msg_id, name, arguments):
 
 # Prepared candidate only: installation requires native owner approval.
 # The Rust preflight owns state, lease, wake, authentication and restoration.
+_ADAPTER_SESSION_ID = uuid.uuid4().hex
 _BACKGROUND_ACTIONS = frozenset({
     "appium_status", "appium_get_session_identity", "appium_recovery_status",
     "appium_set_control_mode", "appium_acquire_control", "appium_release_control",
@@ -268,7 +270,7 @@ def handle_tools_call(msg_id, name, arguments):
     if not binary.startswith("/") or not os.path.isfile(binary):
         return {"jsonrpc":"2.0","id":msg_id,"result":{"content":[
             {"type":"text","text":"OWNER_APPROVED_RUNTIME_REQUIRED"}],"isError":True}}
-    identity = hashlib.sha256(json.dumps([msg_id,name,arguments],sort_keys=True,
+    identity = hashlib.sha256(json.dumps([_ADAPTER_SESSION_ID,msg_id,name,arguments],sort_keys=True,
                                           separators=(",",":")).encode()).hexdigest()[:40]
     operation_id = "appium-" + identity
     ok, status = _preflight_call(binary, "--screen-preflight", name, operation_id)
