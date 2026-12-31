@@ -76,13 +76,13 @@ fn grant_check(g:&Grant,t:u64)->R<()>{
 struct Request{version:u32,id:String,grant_sha256:String,issued_at:u64,expires_at:u64,action:Action}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(tag="type",rename_all="snake_case",deny_unknown_fields)]
-enum Action{InstallDependencies{packages:Vec<Package>},El30Release{revision:String,manifest_sha256:String,helper_sha256:String},HybridWakeRelease{revision:String,manifest_sha256:String,helper_sha256:String}}
+enum Action{InstallDependencies{packages:Vec<Package>},El30Release{revision:String,manifest_sha256:String,helper_sha256:String},HybridWakeRelease{revision:String,manifest_sha256:String,helper_sha256:String,predecessor_sha256:String}}
 fn request_check(r:&Request,g:&Grant,digest:&str,t:u64)->R<()>{
  if r.version!=1||!valid_id(&r.id)||r.grant_sha256!=digest||r.issued_at<g.issued_at||r.issued_at>t||t>=r.expires_at||r.expires_at>g.expires_at||r.expires_at-r.issued_at>300{return Err("invalid, expired or out-of-scope request".into())}
  match &r.action{
   Action::InstallDependencies{packages}=>{if packages.is_empty()||packages.len()>2||packages.iter().enumerate().any(|(i,p)|!valid_package(p)||!g.packages.contains(p)||packages[..i].iter().any(|x|x.name==p.name)){return Err("dependency outside exact standing scope".into())}},
   Action::El30Release{revision,manifest_sha256,helper_sha256}=>if !g.el30_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("release outside scope".into())},
-  Action::HybridWakeRelease{revision,manifest_sha256,helper_sha256}=>if !g.hybrid_wake_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("hybrid wake release outside scope".into())}
+  Action::HybridWakeRelease{revision,manifest_sha256,helper_sha256,predecessor_sha256}=>if !g.hybrid_wake_release||!hex(predecessor_sha256,64)||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("hybrid wake release outside scope".into())}
  }Ok(())
 }
 fn tool(name:&str,expected:&str)->R<PathBuf>{
@@ -637,4 +637,4 @@ mod tests{
 fn main(){if let Err(err)=run(){eprintln!("NATIVE_RELEASE_STOPPED: {err}");std::process::exit(1)}}
 
 #[cfg(test)]
-mod hybrid_scope_tests { use super::*; #[test] fn action_is_distinct(){let a:Action=serde_json::from_str(r#"{"type":"hybrid_wake_release","revision":"a","manifest_sha256":"b","helper_sha256":"c"}"#).unwrap();assert!(matches!(a,Action::HybridWakeRelease{..}));}}
+mod hybrid_scope_tests { use super::*; #[test] fn action_is_distinct(){let a:Action=serde_json::from_str(r#"{"type":"hybrid_wake_release","revision":"a","manifest_sha256":"b","helper_sha256":"c","predecessor_sha256":"d"}"#).unwrap();assert!(matches!(a,Action::HybridWakeRelease{..}));}}
