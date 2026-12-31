@@ -23,4 +23,20 @@ def main():
                 encoded=json.dumps(result,separators=(',',':'))
             print(encoded,flush=True)
     finally:pool.close()
-if __name__=='__main__':main()
+def owner_maintenance(argv):
+    if not os.isatty(0) or not os.isatty(1) or os.tcgetpgrp(0)!=os.getpgrp():
+        raise SystemExit('foreground owner terminal required')
+    if len(argv) not in (2,4) or argv[0] not in ('pending','abandon'):
+        raise SystemExit('usage: worker.py pending PROJECT | abandon PROJECT OP FINGERPRINT')
+    pool=Pool(pathlib.Path(os.environ.get('ECLIPSE_SCULTA_ROOT',str(ROOT))))
+    try:
+        if argv[0]=='pending' and len(argv)==2:
+            print(json.dumps(pool.pending_operations(argv[1]),indent=2))
+        elif argv[0]=='abandon' and len(argv)==4:
+            pool.reconcile_abandoned(*argv[1:])
+            print('OWNER_ABANDONED_UNCERTAIN_NO_REPLAY')
+        else:raise SystemExit('invalid maintenance arguments')
+    finally:pool.close()
+if __name__=='__main__':
+    if len(sys.argv)>1:owner_maintenance(sys.argv[1:])
+    else:main()
