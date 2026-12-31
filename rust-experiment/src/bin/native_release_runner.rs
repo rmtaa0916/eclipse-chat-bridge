@@ -1,6 +1,6 @@
 //! Native, owner-enrolled maintenance only. Never a shell or Bridge restart route.
 use base64::{engine::general_purpose::STANDARD,Engine};
-use eclipse_bridge_rust_experiment::{approved_runner::unix_now,protocol::valid_id};
+use eclipse_bridge_rust_experiment::protocol::valid_id;
 use rusqlite::{params,Connection,OptionalExtension,TransactionBehavior,OpenFlags};
 use serde::{Deserialize,Serialize};
 use sha2::{Sha256,Digest};
@@ -14,7 +14,7 @@ const LIMIT:u64=65536;
 fn e(x:impl std::fmt::Display)->String{x.to_string()}
 fn hash(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
 fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
-fn now()->R<u64>{unix_now().map_err(|_|"clock unavailable".into())}
+fn now()->R<u64>{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|x|x.as_secs()).map_err(|_|"clock unavailable".into())}
 fn native()->bool{(unsafe{libc::geteuid()})!=0&&std::env::var("HOME").ok().as_deref()==Some(HOME)&&std::env::var("PREFIX").ok().as_deref()==Some(PREFIX)&&Path::new(HOME).canonicalize().ok().as_deref()==Some(Path::new(HOME))}
 fn private_dir(p:&Path)->R<()>{
  let m=fs::symlink_metadata(p).map_err(e)?;if !m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||p.canonicalize().map_err(e)?!=p{return Err("unsafe private directory".into())}Ok(())
@@ -60,14 +60,14 @@ fn valid_package(p:&Package)->bool{
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Grant{version:u32, public_key_pem:String, issued_at:u64,expires_at:u64,max_requests:u32,packages:Vec<Package>,el30_release:bool,apt_sha256:String,dpkg_sha256:String,openssl_sha256:String}
+struct Grant{version:u32, public_key_pem:String, issued_at:u64,expires_at:u64,max_requests:u32,packages:Vec<Package>,el30_release:bool,apt_sha256:String,dpkg_sha256:String,dpkg_install_sha256:String,dpkg_deb_sha256:String,openssl_sha256:String}
 fn public_key(pem:&str)->R<Vec<u8>>{
  let lines:Vec<&str>=pem.lines().collect();if lines.len()!=3||lines[0]!="-----BEGIN PUBLIC KEY-----"||lines[2]!="-----END PUBLIC KEY-----"{return Err("exact Ed25519 PEM required".into())}
  let b=STANDARD.decode(lines[1]).map_err(e)?;
  if b.len()!=44||b[..12]!=[0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00]{return Err("Ed25519 public key required".into())}Ok(b)
 }
 fn grant_check(g:&Grant,t:u64)->R<()>{
- if g.version!=1||g.issued_at>t||t>=g.expires_at||g.expires_at-g.issued_at>30*86400||!(1..=32).contains(&g.max_requests)||g.packages.len()>2||(!g.el30_release&&g.packages.is_empty())||!hex(&g.apt_sha256,64)||!hex(&g.dpkg_sha256,64)||!hex(&g.openssl_sha256,64){return Err("invalid or expired exact grant".into())}
+ if g.version!=1||g.issued_at>t||t>=g.expires_at||g.expires_at-g.issued_at>30*86400||!(1..=32).contains(&g.max_requests)||g.packages.len()>2||(!g.el30_release&&g.packages.is_empty())||!hex(&g.apt_sha256,64)||!hex(&g.dpkg_sha256,64)||!hex(&g.dpkg_install_sha256,64)||!hex(&g.dpkg_deb_sha256,64)||!hex(&g.openssl_sha256,64){return Err("invalid or expired exact grant".into())}
  public_key(&g.public_key_pem)?;
  for (i,p) in g.packages.iter().enumerate(){if !valid_package(p)||g.packages[..i].iter().any(|x|x.name==p.name){return Err("invalid package grant".into())}}Ok(())
 }
@@ -91,15 +91,34 @@ fn tool(name:&str,expected:&str)->R<PathBuf>{
 fn command(path:&Path)->Command{let mut c=Command::new(path);c.env_clear().env("HOME",HOME).env("PREFIX",PREFIX).env("PATH",format!("{PREFIX}/bin")).env("TMPDIR",format!("{PREFIX}/tmp")).env("LD_LIBRARY_PATH",format!("{PREFIX}/lib")).env("LC_ALL","C").env("DEBIAN_FRONTEND","noninteractive");c}
 fn bounded(mut c:Command,seconds:u64,capture:bool)->R<(i32,Vec<u8>)>{
  c.stdin(Stdio::null()).stdout(if capture{Stdio::piped()}else{Stdio::null()}).stderr(Stdio::null()).process_group(0);
- let mut ch=c.spawn().map_err(e)?;
- let reader=ch.stdout.take().map(|out|std::thread::spawn(move||{let mut b=vec![];out.take(LIMIT+1).read_to_end(&mut b).map(|_|b)}));
- let deadline=Instant::now()+Duration::from_secs(seconds);
- let status=loop{match ch.try_wait(){Ok(Some(s))=>break Ok(s),Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(50)),_=>{unsafe{libc::kill(-(ch.id() as i32),libc::SIGKILL)};let _=ch.wait();break Err("native process timeout; reconcile without replay".to_string())}}};
- // Descendants must not keep a capture pipe open after the bounded command.
- unsafe{libc::kill(-(ch.id() as i32),libc::SIGKILL)};
- let status=status?;
- let out=match reader{Some(r)=>r.join().map_err(|_|"capture failed")?.map_err(e)?,None=>vec![]};
- if out.len() as u64>LIMIT{return Err("native output exceeded bound".into())}Ok((status.code().unwrap_or(-1),out))
+ let mut ch=c.spawn().map_err(e)?;let mut pipe=ch.stdout.take();let mut out=vec![];
+ if let Some(p)=&pipe{let fd=p.as_raw_fd();let flags=unsafe{libc::fcntl(fd,libc::F_GETFL)};if flags<0||unsafe{libc::fcntl(fd,libc::F_SETFL,flags|libc::O_NONBLOCK)}<0{let _=ch.kill();let _=ch.wait();return Err("capture setup failed".into())}}
+ let deadline=Instant::now()+Duration::from_secs(seconds);let mut status=None;let mut drain_deadline=None;
+ loop{
+  let mut eof=pipe.is_none();
+  if let Some(p)=&mut pipe{
+   let mut buf=[0u8;4096];
+   loop{match p.read(&mut buf){
+    Ok(0)=>{eof=true;break},Ok(n)=>{out.extend_from_slice(&buf[..n]);if out.len() as u64>LIMIT{break}},
+    Err(x) if x.kind()==io::ErrorKind::WouldBlock=>break,
+    Err(x) if x.kind()==io::ErrorKind::Interrupted=>continue,
+    Err(_)=>{out.resize(LIMIT as usize+1,0);break}
+   }}
+  }
+  if eof{pipe.take();}
+  // Do not signal a process group after its leader is reaped. A descendant
+  // holding the pipe open after normal exit returns uncertain without a kill.
+  if status.is_none(){match ch.try_wait(){Ok(Some(s))=>{status=Some(s);drain_deadline=Some(Instant::now()+Duration::from_millis(200));},Ok(None)=>(),Err(_)=>return Err("native process state unavailable".into())}}
+  if out.len() as u64>LIMIT||Instant::now()>=deadline{
+   if status.is_none(){unsafe{libc::kill(-(ch.id() as i32),libc::SIGKILL)};let _=ch.wait();}
+   return Err("native command exceeded time or output bound; reconcile without replay".into())
+  }
+  if let Some(s)=status{
+   if pipe.is_none(){return Ok((s.code().unwrap_or(-1),out))}
+   if drain_deadline.is_some_and(|t|Instant::now()>=t){return Err("descendant capture still open; no replay".into())}
+  }
+  std::thread::sleep(Duration::from_millis(25));
+ }
 }
 struct Scratch(PathBuf);
 impl Drop for Scratch{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
@@ -161,17 +180,53 @@ fn installed(dpkg:&Path,p:&Package)->R<bool>{
  let(code,out)=bounded(q,10,true)?;
  Ok(code==0&&std::str::from_utf8(&out).map_err(e)?.trim_end()==format!("install ok installed\t{}",p.version))
 }
-fn package_execute(g:&Grant,packages:&[Package])->R<serde_json::Value>{
+fn installed_version(dpkg:&Path,p:&Package)->R<Option<String>>{
+ let mut q=command(dpkg);q.args(["-W","-f=${Status}\t${Version}\n",&p.name]);
+ let(code,out)=bounded(q,10,true)?;
+ if code!=0{return Ok(None)}
+ let txt=std::str::from_utf8(&out).map_err(e)?.trim_end();
+ let (status,version)=txt.split_once('\t').ok_or("unexpected dpkg query")?;
+ if status=="install ok installed"{return Ok(Some(version.into()))}
+ Err("package already in unproven partial state".into())
+}
+fn package_execute(root:&Path,g:&Grant,packages:&[Package])->R<serde_json::Value>{
  let apt=tool("apt-get",&g.apt_sha256)?;let dpkg=tool("dpkg-query",&g.dpkg_sha256)?;
- let checks=packages.iter().map(|p|installed(&dpkg,p)).collect::<R<Vec<_>>>()?;
- if checks.iter().all(|x|*x){return Ok(serde_json::json!({"packages":packages,"exit_code":0,"verified":"dpkg_exact_status","no_install_needed":true}))}
- let mut sim=command(&apt);package_args(&mut sim,packages,true);let(code,out)=bounded(sim,30,true)?;
- if code!=0{return Err("native apt simulation failed; no install".into())}simulation(&out,packages)?;
- let mut a=command(&tool("apt-get",&g.apt_sha256)?);package_args(&mut a,packages,false);let(code,_)=bounded(a,300,false)?;
- if code!=0{return Err("native package operation uncertain; status-only".into())}
- let mut found=vec![];
- for p in packages{if !installed(&dpkg,p)?{return Err("native package exact version not verified".into())}found.push(p.clone());}
- Ok(serde_json::json!({"packages":found,"apt_simulation_sha256":hash(&out),"exit_code":0,"verified":"dpkg_exact_status"}))
+ let mut missing=vec![];
+ for p in packages{match installed_version(&dpkg,p)?{Some(v) if v==p.version=>(),Some(_)=>return Err("existing package upgrade refused".into()),None=>missing.push(p.clone())}}
+ if missing.is_empty(){return Ok(serde_json::json!({"packages":packages,"exit_code":0,"verified":"dpkg_exact_status","no_install_needed":true}))}
+ let mut sim=command(&apt);package_args(&mut sim,&missing,true);let(code,out)=bounded(sim,30,true)?;
+ if code!=0{return Err("native apt simulation failed; no install".into())}simulation(&out,&missing)?;
+ // Apt authenticates repository data and archives, but only downloads into
+ // a private scratch cache. It cannot install a changed dependency plan.
+ let t=scratch(root)?;let cache=t.0.join("archives");mkdir(&cache)?;mkdir(&cache.join("partial"))?;
+ let mut a=command(&tool("apt-get",&g.apt_sha256)?);
+ a.arg("--download-only").arg("-o").arg(format!("Dir::Cache::archives={}/",cache.display()));
+ package_args(&mut a,&missing,false);
+ if bounded(a,180,false)?.0!=0{return Err("signed apt archive download failed; no install".into())}
+ let deb=tool("dpkg-deb",&g.dpkg_deb_sha256)?;let mut archives=std::collections::BTreeMap::new();
+ for f in fs::read_dir(&cache).map_err(e)?{
+  let f=f.map_err(e)?;let p=f.path();if p.extension().and_then(|v|v.to_str())!=Some("deb"){continue}
+  if archives.len()>=missing.len(){return Err("unexpected extra dependency archive".into())}
+  let data=read(&p,64*1024*1024,false)?;
+  let mut q=command(&deb);q.arg("-f").arg(&p).args(["Package","Version"]);let(code,fields)=bounded(q,10,true)?;
+  if code!=0{return Err("archive metadata unavailable".into())}
+  let fields=std::str::from_utf8(&fields).map_err(e)?;
+  let name=fields.lines().find_map(|l|l.strip_prefix("Package: ")).ok_or("archive package absent")?;
+  let version=fields.lines().find_map(|l|l.strip_prefix("Version: ")).ok_or("archive version absent")?;
+  if !missing.iter().any(|x|x.name==name&&x.version==version)||archives.insert(name.to_string(),(p,hash(&data))).is_some(){return Err("unexpected archive package/version or duplicate".into())}
+ }
+ if archives.len()!=missing.len(){return Err("exact signed archives unavailable; no install".into())}
+ // dpkg receives only exact, reviewed archives. No resolver or implicit
+ // additional apt installation runs after the validated download.
+ for p in &missing{if installed_version(&dpkg,p)?.is_some(){return Err("package state changed after download; no install".into())}}
+ let exe=tool("dpkg",&g.dpkg_install_sha256)?;
+ let mut command=command(&exe);command.arg("--install");
+ // libsqlite before sqlite, using deterministic ordered names.
+ for name in ["libsqlite","sqlite"]{if let Some((path,digest))=archives.get(name){if hash(&read(path,64*1024*1024,false)?)!=*digest{return Err("archive changed before installation".into())}command.arg(path);}}
+ if bounded(command,300,false)?.0!=0{return Err("native package operation uncertain; status-only".into())}
+ for p in packages{if !installed(&dpkg,p)?{return Err("native package exact version not verified".into())}}
+ let hashes:std::collections::BTreeMap<_,_>=archives.iter().map(|(k,(_,h))|(k,h)).collect();
+ Ok(serde_json::json!({"packages":packages,"archive_sha256":hashes,"apt_simulation_sha256":hash(&out),"exit_code":0,"verified":"dpkg_exact_status"}))
 }
 fn release_execute(rev:&str,manifest:&str,helper:&str)->R<serde_json::Value>{
  let _tty=tty()?;let base=Path::new(ELROOT);private_dir(base)?;
@@ -227,7 +282,7 @@ fn perform(root:&Path,db:&mut Connection,raw:&[u8],sig:&[u8],daemon:bool)->R<ser
    tty()?;
  }
  if let Some(v)=claim(db,&g,&gd,&r,raw,t)?{return Ok(v)}
- let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256)};
+ let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256)};
  let v=match result{Ok(v)=>serde_json::json!({"id":r.id,"state":"VERIFIED","request_sha256":hash(raw),"grant_sha256":gd,"result":v,"replayed":false}),Err(_)=>serde_json::json!({"id":r.id,"state":"UNCERTAIN","request_sha256":hash(raw),"grant_sha256":gd,"reason":"native operation not authoritatively verified; reconcile status only","replayed":false})};
  terminal(db,&r.id,&v)?;Ok(v)
 }
@@ -272,7 +327,7 @@ fn enroll(root:&Path,input:&Path)->R<()>{
  let raw=read(input,LIMIT,true)?;let g:Grant=serde_json::from_slice(&raw).map_err(e)?;grant_check(&g,now()?)?;
  let canonical=serde_json::to_vec(&g).map_err(e)?;let d=hash(&canonical);
  let runner=std::env::current_exe().map_err(e)?;if runner!=Path::new(RUNNER){return Err("install exact native runner at fixed executable path first".into())}let runner_sha=hash(&read(&runner,64*1024*1024,false)?);
- tool("apt-get",&g.apt_sha256)?;tool("dpkg-query",&g.dpkg_sha256)?;tool("openssl",&g.openssl_sha256)?;
+ tool("apt-get",&g.apt_sha256)?;tool("dpkg-query",&g.dpkg_sha256)?;tool("dpkg",&g.dpkg_install_sha256)?;tool("dpkg-deb",&g.dpkg_deb_sha256)?;tool("openssl",&g.openssl_sha256)?;
  confirm(&format!("Exact native standing scope (not arbitrary shell):\n{}\nGrant SHA256 {d}\nNative service runner hash {runner_sha}\nEL30 still requires native installer approval.",String::from_utf8_lossy(&canonical)))?;
  grant_check(&g,now()?)?;if read(input,LIMIT,true)?!=raw{return Err("reviewed grant changed".into())}
  // No overwrite or silent reenrollment. A revoked/expired history is retained.
@@ -285,7 +340,7 @@ fn renew(root:&Path,db:&mut Connection,input:&Path)->R<()>{
  let g:Grant=serde_json::from_slice(&raw).map_err(e)?;grant_check(&g,now()?)?;
  let bytes=serde_json::to_vec(&g).map_err(e)?;let d=hash(&bytes);
  if d==old_hash{return Err("fresh exact grant required".into())}
- tool("apt-get",&g.apt_sha256)?;tool("dpkg-query",&g.dpkg_sha256)?;tool("openssl",&g.openssl_sha256)?;
+ tool("apt-get",&g.apt_sha256)?;tool("dpkg-query",&g.dpkg_sha256)?;tool("dpkg",&g.dpkg_install_sha256)?;tool("dpkg-deb",&g.dpkg_deb_sha256)?;tool("openssl",&g.openssl_sha256)?;
  confirm(&format!("Replace exact native standing grant {old_hash} with {d}. Historical request IDs remain reserved.\n{}",String::from_utf8_lossy(&bytes)))?;
  let t=now()?;grant_check(&g,t)?;
  if read(input,LIMIT,true)?!=raw||read(&root.join("grant.json"),LIMIT,true)?!=old{return Err("reviewed grant changed".into())}
@@ -321,7 +376,7 @@ fn run()->R<()>{
 mod tests{
  use super::*;
  fn key()->String{let mut d=vec![0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];d.extend([7u8;32]);format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",STANDARD.encode(d))}
- fn g()->Grant{Grant{version:1,public_key_pem:key(),issued_at:100,expires_at:200,max_requests:3,packages:vec![Package{name:"sqlite".into(),version:"3.51.0".into()}],el30_release:true,apt_sha256:"a".repeat(64),dpkg_sha256:"b".repeat(64),openssl_sha256:"c".repeat(64)}}
+ fn g()->Grant{Grant{version:1,public_key_pem:key(),issued_at:100,expires_at:200,max_requests:3,packages:vec![Package{name:"sqlite".into(),version:"3.51.0".into()}],el30_release:true,apt_sha256:"a".repeat(64),dpkg_sha256:"b".repeat(64),dpkg_install_sha256:"d".repeat(64),dpkg_deb_sha256:"e".repeat(64),openssl_sha256:"c".repeat(64)}}
  fn r()->Request{Request{version:1,id:"native-unit-01".into(),grant_sha256:"d".repeat(64),issued_at:101,expires_at:150,action:Action::InstallDependencies{packages:g().packages}}}
  fn temp()->Scratch{let mut n=[0;16];getrandom::getrandom(&mut n).unwrap();let p=std::env::temp_dir().join(format!("el-native-{}",hash(&n)));mkdir(&p).unwrap();Scratch(p)}
  #[test] fn exact_scope_and_expiry(){assert!(grant_check(&g(),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),151).is_err());let mut p=r();p.action=Action::InstallDependencies{packages:vec![Package{name:"curl".into(),version:"1".into()}]};assert!(request_check(&p,&g(),&"d".repeat(64),120).is_err());}
