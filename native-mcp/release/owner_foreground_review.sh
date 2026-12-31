@@ -8,6 +8,8 @@ printf '\033[36mECLIPSE / DEVICE READINESS V1\033[0m\n'
 [[ $(ps -o tpgid= -p "$$" | tr -d ' ') == $(ps -o pgid= -p "$$" | tr -d ' ') ]] || { echo 'Foreground process group required'; exit 1; }
 PKG=${1:?Usage: owner_foreground_review.sh PACKAGE EXPECTED_MANIFEST_SHA256}
 EXPECTED=${2:?Expected reviewed manifest SHA256 required}
+OPERATION=${3:-install}
+[[ $OPERATION == install || $OPERATION == rollback ]]
 [[ $EXPECTED =~ ^[0-9a-f]{64}$ ]]
 [[ -d $PKG && ! -L $PKG ]]
 for f in manifest.txt device-installer device-owner appium_server.py; do [[ -f $PKG/$f && ! -L $PKG/$f ]]; done
@@ -32,8 +34,8 @@ if [[ -e $BASE/current || -L $BASE/current ]]; then
  predecessor="$prior_commit:$prior_digest"
 fi
 printf 'Expected predecessor: %s\n' "$predecessor"
-read -r -p "Type APPROVE $EXPECTED $predecessor to authorize installation: " answer </dev/tty
-[[ $answer == "APPROVE $EXPECTED $predecessor" ]]
+read -r -p "Type APPROVE $OPERATION $EXPECTED $predecessor to authorize operation: " answer </dev/tty
+[[ $answer == "APPROVE $OPERATION $EXPECTED $predecessor" ]]
 DIR="$HOME/.local/share/eclipse-owner"
 mkdir -p "$DIR"
 KEY="$DIR/device-readiness-private.pem"
@@ -62,7 +64,7 @@ openssl pkey -pubin -in "$PUB" -outform DER -out "$TMP/enrolled-public.der"
 cmp -s "$TMP/private-public.der" "$TMP/enrolled-public.der" || { echo OWNER_KEY_MISMATCH; exit 1; }
 nonce=$(openssl rand -hex 32)
 expiry=$(( $(date +%s) + 900 ))
-printf 'format=ECLIPSE_DEVICE_APPROVAL_V2\noperation=install\nmanifest_sha256=%s\npredecessor=%s\nnonce=%s\nexpires=%s\n' "$EXPECTED" "$predecessor" "$nonce" "$expiry" > "$TMP/approval.txt"
+printf 'format=ECLIPSE_DEVICE_APPROVAL_V2\noperation=%s\nmanifest_sha256=%s\npredecessor=%s\nnonce=%s\nexpires=%s\n' "$OPERATION" "$EXPECTED" "$predecessor" "$nonce" "$expiry" > "$TMP/approval.txt"
 openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$TMP/approval.txt" -out "$TMP/approval.sig" </dev/tty
 openssl pkeyutl -verify -rawin -pubin -inkey "$PUB" -in "$TMP/approval.txt" -sigfile "$TMP/approval.sig"
 # Publish a complete private package rather than modifying the reviewed input.
@@ -81,8 +83,8 @@ done
 cp "$TMP/approval.txt" "$TMP/package/owner-approval.txt"
 cp "$TMP/approval.sig" "$TMP/package/owner-approval.sig"
 printf '[4/4] Signed installation\n'
-"$TMP/package/device-installer" install "$TMP/package"
-receipt=$(printf 'DEVICE_READINESS_INSTALL_COMPLETE\nMANIFEST_SHA256=%s\nELAPSED_SECONDS=%s\n' "$EXPECTED" "$((SECONDS-START))")
+"$TMP/package/device-installer" "$OPERATION" "$TMP/package"
+receipt=$(printf 'DEVICE_READINESS_OPERATION_COMPLETE\nOPERATION=%s\nMANIFEST_SHA256=%s\nELAPSED_SECONDS=%s\n' "$OPERATION" "$EXPECTED" "$((SECONDS-START))")
 printf '%s\n' "$receipt"
 if command -v termux-clipboard-set >/dev/null && printf '%s' "$receipt" | termux-clipboard-set && [[ $(termux-clipboard-get) == "$receipt" ]]; then echo RECEIPT_DELIVERY=CLIPBOARD_VERIFIED; else echo RECEIPT_DELIVERY=MANUAL_REQUIRED; fi
 )

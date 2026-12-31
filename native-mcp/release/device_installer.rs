@@ -64,9 +64,9 @@ fn checked(pkg:&Path)->io::Result<Manifest>{
     Ok(m)
 }
 // Approval envelope binds the operation to the exact artifact manifest.
-fn approval(input:&str, digest:&str, predecessor:&str, now:u64, fresh:bool)->io::Result<String>{
+fn approval(input:&str, digest:&str, predecessor:&str, now:u64, fresh:bool, operation:&str)->io::Result<String>{
     let fields:Vec<_>=input.lines().collect();
-    if fields.len()!=6 || fields[0]!="format=ECLIPSE_DEVICE_APPROVAL_V2" || fields[1]!="operation=install" {
+    if fields.len()!=6 || fields[0]!="format=ECLIPSE_DEVICE_APPROVAL_V2" || fields[1]!=format!("operation={}",operation) {
         return Err(err("invalid approval scope"))
     }
     if fields[2].strip_prefix("manifest_sha256=")!=Some(digest){return Err(err("approval artifact mismatch"))}
@@ -80,13 +80,13 @@ fn approval(input:&str, digest:&str, predecessor:&str, now:u64, fresh:bool)->io:
 fn now()->io::Result<u64>{
     Ok(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|err("invalid clock"))?.as_secs())
 }
-fn verify_owner(pkg:&Path,predecessor:&str,fresh:bool)->io::Result<String>{
+fn verify_owner(pkg:&Path,predecessor:&str,fresh:bool,operation:&str)->io::Result<String>{
     // EL30 active-review.json is not a transferable signature or reusable grant.
     // This installer must verify its own artifact-bound owner signing authority.
     let key=Path::new(KEY);
     if !key.is_file(){return Err(err("OWNER_NATIVE_KEY_NOT_ENROLLED: owner review required"))}
     let envelope=pkg.join("owner-approval.txt");
-    let nonce=approval(&fs::read_to_string(&envelope)?,&sha(&pkg.join("manifest.txt"))?,predecessor,now()?,fresh)?;
+    let nonce=approval(&fs::read_to_string(&envelope)?,&sha(&pkg.join("manifest.txt"))?,predecessor,now()?,fresh,operation)?;
     let signature=pkg.join("owner-approval.sig");
     if !signature.is_file(){return Err(err("OWNER_NATIVE_SIGNATURE_REQUIRED"))}
     let status=Command::new("/data/data/com.termux/files/usr/bin/openssl")
@@ -96,7 +96,7 @@ fn verify_owner(pkg:&Path,predecessor:&str,fresh:bool)->io::Result<String>{
     if !status.success(){return Err(err("OWNER_NATIVE_SIGNATURE_INVALID"))}
     Ok(nonce)
 }
-fn install(pkg:&Path)->io::Result<()>{
+fn install(pkg:&Path,operation:&str)->io::Result<()>{
     let m=checked(pkg)?;
     let home=Path::new(HOME);
     if !home.is_dir(){return Err(err("requires native Termux home"))}
@@ -116,7 +116,7 @@ fn install(pkg:&Path)->io::Result<()>{
     };
     let envelope=fs::read_to_string(pkg.join("owner-approval.txt"))?;
     let signed_predecessor=envelope.lines().nth(3).and_then(|v|v.strip_prefix("predecessor=")).ok_or_else(||err("missing signed predecessor"))?;
-    let nonce=verify_owner(pkg,signed_predecessor,false)?;
+    let nonce=verify_owner(pkg,signed_predecessor,false,operation)?;
     let approved_digest=sha(&pkg.join("manifest.txt"))?;
     let used=base.join("consumed");
     fs::create_dir_all(&used)?;
@@ -126,11 +126,11 @@ fn install(pkg:&Path)->io::Result<()>{
     // Reconcile only an already-published exact transaction; never reapply it.
     if marker_path.exists(){
         let record=fs::read_to_string(&marker_path)?;
-        let pending=format!("PENDING {} {} {}\n",m.commit,approved_digest,signed_predecessor);
+        let pending=format!("PENDING {} {} {} {}\n",operation,m.commit,approved_digest,signed_predecessor);
         if record==pending && fs::read_link(&current).ok().as_ref()==Some(&desired){
             let installed=base.join(&desired);
             checked(&installed)?;
-            verify_owner(&installed,signed_predecessor,false)?;
+            if operation=="install" { verify_owner(&installed,signed_predecessor,false,operation)?; }
             if sha(&installed.join("manifest.txt"))?!=approved_digest {return Err(err("recovery digest mismatch"))}
             let done=used.join(format!(".{}.reconcile",nonce));
             let _=fs::remove_file(&done);
@@ -147,7 +147,7 @@ fn install(pkg:&Path)->io::Result<()>{
             // its nonce remains consumed and a fresh foreground grant is required.
             let cancelled=used.join(format!(".{}.cancel",nonce));
             let mut f=OpenOptions::new().write(true).create_new(true).open(&cancelled)?;
-            writeln!(f,"CANCELLED {} {} {}",m.commit,approved_digest,signed_predecessor)?;
+            writeln!(f,"CANCELLED {} {} {} {}",operation,m.commit,approved_digest,signed_predecessor)?;
             f.sync_all()?;
             fs::rename(&cancelled,&marker_path)?;
             File::open(&used)?.sync_all()?;
@@ -165,10 +165,18 @@ fn install(pkg:&Path)->io::Result<()>{
         }
     }
     if signed_predecessor!=predecessor{return Err(err("approval predecessor mismatch"))}
-    verify_owner(pkg,&predecessor,true)?;
+    verify_owner(pkg,&predecessor,true,operation)?;
+    if operation=="rollback" {
+        if fs::read_link(base.join("previous"))?!=desired || predecessor==format!("{}:{}",m.commit,approved_digest) {
+            return Err(err("rollback must target exact previous release"));
+        }
+        let existing=base.join(&desired);
+        checked(&existing)?;
+        if sha(&existing.join("manifest.txt"))?!=approved_digest {return Err(err("rollback target mismatch"))}
+    }
     // A consumed approval is never replayed, even after interruption.
     let marker=OpenOptions::new().write(true).create_new(true).open(&marker_path)?;
-    (&marker).write_all(format!("PENDING {} {} {}\n",m.commit,approved_digest,signed_predecessor).as_bytes())?;
+    (&marker).write_all(format!("PENDING {} {} {} {}\n",operation,m.commit,approved_digest,signed_predecessor).as_bytes())?;
     marker.sync_all()?;
     File::open(&used)?.sync_all()?;
     let target=base.join("versions").join(&m.commit);
@@ -197,7 +205,7 @@ fn install(pkg:&Path)->io::Result<()>{
             File::open(partial.join(name))?.sync_all()?;
         }
         checked(&partial)?;
-        if sha(&partial.join("manifest.txt"))?!=approved_digest || verify_owner(&partial,&predecessor,true)?!=nonce {
+        if sha(&partial.join("manifest.txt"))?!=approved_digest || verify_owner(&partial,&predecessor,true,operation)?!=nonce {
             return Err(err("staged approval mismatch"))
         }
         File::open(&partial)?.sync_all()?;
@@ -239,9 +247,10 @@ fn main()->io::Result<()>{
                 m.commit,if pkg.join("owner-approval.sig").is_file(){"PRESENT_UNVERIFIED"}else{"PENDING"});
             Ok(())
         }
-        [_,command,dir] if command=="install"=>install(Path::new(dir)),
+        [_,command,dir] if command=="install"=>install(Path::new(dir),"install"),
+        [_,command,dir] if command=="rollback"=>install(Path::new(dir),"rollback"),
         [_,command] if command=="rollback"=>Err(err("ROLLBACK_APPROVAL_REQUIRED: unsigned rollback disabled pending operation-specific owner authorization")),
-        _=>Err(err("usage: device-installer check|install PACKAGE_DIR | rollback (owner native approval mandatory)"))
+        _=>Err(err("usage: device-installer check|install PACKAGE_DIR | rollback PACKAGE_DIR (owner native approval mandatory)"))
     }
 }
 #[cfg(test)]
@@ -250,11 +259,15 @@ mod tests{
     #[test]fn approval_binding(){
         let digest="a".repeat(64);
         let envelope=format!("format=ECLIPSE_DEVICE_APPROVAL_V2\noperation=install\nmanifest_sha256={}\npredecessor=NONE\nnonce={}\nexpires=200\n",digest,"b".repeat(64));
-        assert!(approval(&envelope,&digest,"NONE",100,true).is_ok());
-        assert!(approval(&envelope,&digest,"changed",100,true).is_err());
-        assert!(approval(&envelope,&digest,"NONE",200,true).is_err());
-        assert!(approval(&envelope,"wrong","NONE",100,true).is_err());
-        assert!(approval(&envelope,&digest,"NONE",200,false).is_ok());
+        assert!(approval(&envelope,&digest,"NONE",100,true,"install").is_ok());
+        assert!(approval(&envelope,&digest,"NONE",100,true,"rollback").is_err());
+        let rollback=envelope.replace("operation=install","operation=rollback");
+        assert!(approval(&rollback,&digest,"NONE",100,true,"rollback").is_ok());
+        assert!(approval(&rollback,&digest,"NONE",100,true,"install").is_err());
+        assert!(approval(&envelope,&digest,"changed",100,true,"install").is_err());
+        assert!(approval(&envelope,&digest,"NONE",200,true,"install").is_err());
+        assert!(approval(&envelope,"wrong","NONE",100,true,"install").is_err());
+        assert!(approval(&envelope,&digest,"NONE",200,false,"install").is_ok());
     }
     #[test]fn invalid_manifest(){
         assert!(Manifest::parse("format=UNKNOWN\n").is_err());
