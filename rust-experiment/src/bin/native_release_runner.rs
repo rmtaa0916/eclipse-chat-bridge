@@ -254,61 +254,127 @@ fn release_execute(rev:&str,manifest:&str,helper:&str)->R<serde_json::Value>{
  if hash(&actual)!=manifest||review["revision"]!=rev||review["manifest_sha256"]!=manifest||review["remote_dispatch"]!="DISABLED"||!review["owner_review_sha256"].as_str().is_some_and(|x|hex(x,64)){return Err("installed owner release not verified".into())}
  Ok(serde_json::json!({"revision":rev,"manifest_sha256":manifest,"helper_sha256":helper,"owner_review_sha256":review["owner_review_sha256"],"remote_dispatch":false,"verified":"owner_installer_and_active_marker"}))
 }
-fn fastpath_execute(_root:&Path,rev:&str,manifest:&str,predecessor:&str)->R<serde_json::Value>{
+// FASTPATH uses the actual original TV host in Debian's native-visible rootfs.
+// Do not replace its directory: it contains unrelated pairing, token, venv and
+// historical artifacts. Only the reviewed entrypoint is atomically exchanged.
+const FASTPATH_HOST:&str="/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs/root/.local/opt/eclipse-tv-v1";
+const FASTPATH_FILES:&[&str]=&["tv_mcp.py","native_wake_adapter.py","remote_wake.py","wake_providers.py","mcp_adapter.py","play_native.py","smarttube_native.py","checkpoint.py","tv_ready.py","observe_native.py","verification.py","identity.py","parallel_ready.py","catalog.py","cache.py","player_route.py","series_index.py","transactional_install.py"];
+const FASTPATH_FILE_LIMIT:u64=2*1024*1024;
+struct FastpathPlan {
+ manifest:Vec<u8>,
+ files:std::collections::BTreeMap<String,Vec<u8>>,
+ old_host:Vec<u8>,
+}
+fn fastpath_plan(candidate:&Path,live:&Path,rev:&str,manifest:&str,predecessor:&str)->R<FastpathPlan>{
+ private_dir(candidate)?;private_dir(live)?;
+ if !hex(rev,40)||!hex(manifest,64)||!hex(predecessor,64){return Err("exact FASTPATH release bindings required".into())}
+ let raw=read(&candidate.join("manifest.json"),LIMIT,false)?;
+ if hash(&raw)!=manifest{return Err("FASTPATH manifest digest mismatch".into())}
+ let doc:serde_json::Value=serde_json::from_slice(&raw).map_err(e)?;
+ if doc["format"]!="ECLIPSE_FASTPATH_V3_CANDIDATE"||doc["activation"]!="OWNER_APPROVAL_REQUIRED"||doc["source_host_sha256"]!=predecessor||doc["source_commit"]!=rev||doc["runtime_exposure"]!="LOOPBACK_BEARER_ONLY"{return Err("FASTPATH candidate binding mismatch".into())}
+ let files=doc["files"].as_object().ok_or("FASTPATH file list missing")?;
+ if files.len()!=FASTPATH_FILES.len()||FASTPATH_FILES.iter().any(|n|!files.contains_key(*n)){return Err("FASTPATH exact file inventory mismatch".into())}
+ let mut verified=std::collections::BTreeMap::new();
+ for name in FASTPATH_FILES{
+  let expected=files[*name].as_str().filter(|s|hex(s,64)).ok_or("invalid FASTPATH artifact digest")?;
+  let bytes=read(&candidate.join(name),FASTPATH_FILE_LIMIT,false)?;
+  if hash(&bytes)!=expected{return Err("FASTPATH artifact digest mismatch".into())}
+  verified.insert(name.to_string(),bytes);
+ }
+ let old_host=read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?;
+ if hash(&old_host)!=predecessor{return Err("FASTPATH live predecessor mismatch".into())}
+ Ok(FastpathPlan{manifest:raw,files:verified,old_host})
+}
+fn fastpath_plan_equal(a:&FastpathPlan,b:&FastpathPlan)->bool{
+ a.manifest==b.manifest&&a.files==b.files&&a.old_host==b.old_host
+}
+fn fastpath_release_dir(live:&Path,rev:&str)->R<PathBuf>{
+ if !hex(rev,40){return Err("invalid release revision".into())}
+ let parent=live.join("fastpath-v3-releases");
+ if !parent.exists(){mkdir(&parent)?;sync(live)?;}else{private_dir(&parent)?;}
+ Ok(parent.join(rev))
+}
+fn fastpath_publish(live:&Path,rev:&str,r:&Request,raw:&[u8],sig:&[u8],plan:FastpathPlan)->R<serde_json::Value>{
+ let Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}= &r.action else{return Err("wrong release action".into())};
+ if revision!=rev||hash(&plan.manifest)!=*manifest_sha256||hash(&plan.old_host)!=*predecessor_sha256||sig.len()!=64{return Err("FASTPATH reviewed release changed".into())}
+ let candidate_host=plan.files.get("tv_mcp.py").ok_or("missing host artifact")?;
+ let host_hash=hash(candidate_host);
+ let release=fastpath_release_dir(live,rev)?;
+ if fs::symlink_metadata(&release).is_ok(){return Err("FASTPATH exact release already exists; recover, never replay".into())}
+ let releases=release.parent().ok_or("release parent missing")?;
+ let staged=scratch(releases)?;
+ for (name,bytes) in &plan.files{put(&staged.0.join(name),bytes)?;}
+ put(&staged.0.join("manifest.json"),&plan.manifest)?;
+ put(&staged.0.join("predecessor.py"),&plan.old_host)?;
+ put(&staged.0.join("request.json"),raw)?;
+ put(&staged.0.join("request.sig"),sig)?;
+ let record=serde_json::json!({"format":"ECLIPSE_FASTPATH_V3_NATIVE_TRANSACTION","revision":rev,"id":r.id,"request_sha256":hash(raw),"grant_sha256":r.grant_sha256,"manifest_sha256":manifest_sha256,"predecessor_sha256":predecessor_sha256,"host_sha256":host_hash});
+ // Write durable transaction evidence before changing one live entrypoint.
+ // The runtime requires the separately committed native terminal receipt, not
+ // this record alone. Unrelated host data and running processes are untouched.
+ put(&staged.0.join("transaction.json"),&serde_json::to_vec(&record).map_err(e)?)?;
+ sync(&staged.0)?;
+ rename_noreplace(&staged.0,&release)?;sync(releases)?;
+ let temporary=scratch(live)?;let entry=temporary.0.join("tv_mcp.py");
+ put(&entry,candidate_host)?;
+ if hash(&read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?)!=*predecessor_sha256{return Err("FASTPATH predecessor changed; recover without replay".into())}
+ fs::rename(&entry,live.join("tv_mcp.py")).map_err(e)?;sync(live)?;
+ if hash(&read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?)!=host_hash{return Err("FASTPATH active host hash mismatch".into())}
+ Ok(serde_json::json!({"revision":rev,"manifest_sha256":manifest_sha256,"predecessor_sha256":predecessor_sha256,"host_sha256":host_hash,"verified":"signed_foreground_native_entrypoint_installed","bridge_restart":false,"service_restart":false,"live_playback":"NOT_RUN","service_activation":"PENDING_RELOAD","rollback_retained":true}))
+}
+fn fastpath_execute(root:&Path,g:&Grant,r:&Request,raw:&[u8],sig:&[u8],rev:&str,manifest:&str,predecessor:&str)->R<serde_json::Value>{
  let _tty=tty()?;
- // Runner is the only origin of this short-lived descriptor; the parent
- // signed request, TTY gate, and durable operation claim are already verified.
  let base=Path::new(ELROOT).join("fastpath-v3");private_dir(&base)?;
  let incoming=base.join("incoming");private_dir(&incoming)?;
- let candidate=incoming.join(rev);private_dir(&candidate)?;
- let manifest_path=candidate.join("manifest.json");
- if hash(&read(&manifest_path,LIMIT,false)?)!=manifest{return Err("FASTPATH manifest digest mismatch".into())}
- let doc:serde_json::Value=serde_json::from_slice(&read(&manifest_path,LIMIT,false)?).map_err(e)?;
- if doc["format"]!="ECLIPSE_FASTPATH_V3_CANDIDATE"||doc["activation"]!="OWNER_APPROVAL_REQUIRED"||doc["source_host_sha256"]!=predecessor||doc["source_commit"]!=rev{return Err("FASTPATH candidate not bound to reviewed revision and predecessor".into())}
- let installer=base.join("transactional_install.py");
- let installer_bytes=read(&installer,2*1024*1024,false)?;
- let staged_installer=read(&candidate.join("transactional_install.py"),2*1024*1024,false)?;
- if installer_bytes!=staged_installer{return Err("FASTPATH installer mismatch".into())}
- let live=base.join("live");private_dir(&live)?;
- if hash(&read(&live.join("tv_mcp.py"),16*1024*1024,false)?)!=predecessor{return Err("FASTPATH live predecessor mismatch".into())}
- confirm(&format!("FASTPATH V3 native release\nRevision: {rev}\nManifest SHA256: {manifest}\nCurrent host SHA256: {predecessor}\nInstaller SHA256: {}\nAction: install candidate transactionally; Bridge restart: NO; rollback retained",hash(&installer_bytes)))?;
- // Approval occurs only after validating every candidate artifact and the live predecessor.
- if hash(&read(&manifest_path,LIMIT,false)?)!=manifest||hash(&read(&live.join("tv_mcp.py"),16*1024*1024,false)?)!=predecessor{return Err("FASTPATH candidate or predecessor changed during review".into())}
- // Send the one-operation proof only through an inherited OS pipe.
- // A JSON file in a writable directory cannot serve as approval evidence.
- let py=Path::new(PREFIX).join("bin/python3");
- if py.canonicalize().map_err(e)?!=py{return Err("native Python path unavailable".into())}
- let mut pipe_fds=[-1i32;2];
- if unsafe{libc::pipe2(pipe_fds.as_mut_ptr(),libc::O_CLOEXEC)}!=0{return Err("native authorization pipe unavailable".into())}
- let (read_fd,write_fd)=(pipe_fds[0],pipe_fds[1]);
- let attestation=serde_json::json!({"format":"ECLIPSE_FASTPATH_V3_OWNER_RELEASE","manifest_sha256":manifest,"predecessor_sha256":predecessor,"runner_approved":true});
- let proof=serde_json::to_vec(&attestation).map_err(e)?;
- // Only the read end survives into the Python child, explicitly inherited.
- let mut cmd=command(&py);
- cmd.arg(&installer).args(["install","--candidate"]).arg(&candidate).arg("--live").arg(&live)
-    .arg("--approval").arg(format!("fd:{read_fd}"))
-    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
- unsafe{cmd.pre_exec(move || {
-   if libc::close(write_fd)!=0 {return Err(io::Error::last_os_error())}
-   let flags=libc::fcntl(read_fd,libc::F_GETFD);
-   if flags<0||libc::fcntl(read_fd,libc::F_SETFD,flags & !libc::FD_CLOEXEC)<0 {return Err(io::Error::last_os_error())}
-   Ok(())
- });}
- let spawned=cmd.spawn();
- unsafe{libc::close(read_fd)};
- let mut child=match spawned {Ok(child)=>child,Err(err)=>{unsafe{libc::close(write_fd)};return Err(e(err))}};
- // Short proof is bounded and pipe capacity is sufficient for atomic write.
- let mut wire=proof;wire.push(b'\n');
- let n=unsafe{libc::write(write_fd,wire.as_ptr() as *const libc::c_void,wire.len())};
- unsafe{libc::close(write_fd)};
- if n<0||n as usize!=wire.len(){return Err("native authorization proof delivery uncertain".into())}
- let deadline=Instant::now()+Duration::from_secs(60);
- loop{match child.try_wait(){Ok(Some(s)) if s.success()=>break,Ok(Some(_))=>return Err("FASTPATH transactional installer refused; inspect native journal".into()),Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(80)),_=>return Err("FASTPATH install uncertain; inspect exact journal, never replay".into())}}
- let active=base.join("live");
- if hash(&read(&active.join("manifest.json"),LIMIT,false)?)!=manifest{return Err("FASTPATH active manifest verification failed".into())}
- let installed:serde_json::Value=serde_json::from_slice(&read(&active.join("manifest.json"),LIMIT,false)?).map_err(e)?;
- if installed["source_host_sha256"]!=predecessor{return Err("FASTPATH active predecessor verification failed".into())}
- Ok(serde_json::json!({"revision":rev,"manifest_sha256":manifest,"predecessor_sha256":predecessor,"verified":"signed_foreground_native_transactional_install","bridge_restart":false,"service_restart":false}))
+ let candidate=incoming.join(rev);
+ let live=Path::new(FASTPATH_HOST);
+ let before=fastpath_plan(&candidate,live,rev,manifest,predecessor)?;
+ confirm(&format!("FASTPATH V3 original TV native release\nRevision: {rev}\nManifest SHA256: {manifest}\nCurrent host SHA256: {predecessor}\nArtifact count: {}\nAction: replace original TV entrypoint only; preserve pairing, credentials, services and rollback. No automatic service or Bridge restart.",before.files.len()))?;
+ let after=fastpath_plan(&candidate,live,rev,manifest,predecessor)?;
+ if !fastpath_plan_equal(&before,&after){return Err("FASTPATH candidate changed during review".into())}
+ // Recheck exact signed grant/request time after the foreground review, before
+ // any mutation. No caller-controlled descriptor or Python install entrypoint.
+ let t=now()?;grant_check(g,t)?;request_check(r,g,&r.grant_sha256,t)?;
+ if hash(&read(&root.join("grant.json"),LIMIT,true)?)!=r.grant_sha256{return Err("FASTPATH grant changed during review".into())}
+ verify_signature(root,g,raw,sig)?;
+ fastpath_publish(live,rev,r,raw,sig,after)
+}
+fn fastpath_restore(root:&Path,db:&Connection,rev:&str,id:&str)->R<()>{
+ let _tty=tty()?;if !hex(rev,40)||!valid_id(id){return Err("exact rollback bindings required".into())}
+ let live=Path::new(FASTPATH_HOST);private_dir(live)?;
+ let release=live.join("fastpath-v3-releases").join(rev);private_dir(&release)?;
+ let raw=read(&release.join("request.json"),LIMIT,true)?;
+ let sig=read(&release.join("request.sig"),64,true)?;
+ let r:Request=serde_json::from_slice(&raw).map_err(e)?;
+ let Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}= &r.action else{return Err("wrong rollback action".into())};
+ if revision!=rev||r.id!=id{return Err("rollback request identity mismatch".into())}
+ let (request_sha,grant_sha,state,_)=ledger_record(db,id)?.ok_or("original admitted release absent")?;
+ if request_sha!=hash(&raw)||grant_sha!=r.grant_sha256||!matches!(state.as_str(),"RUNNING"|"UNCERTAIN"|"VERIFIED"){return Err("rollback ledger mismatch".into())}
+ // Require a still-valid, explicitly enrolled current FASTPATH grant. Reverify
+ // original request using the pinned owner key; no new remote scope is implied.
+ let grant_raw=read(&root.join("grant.json"),LIMIT,true)?;
+ let g:Grant=serde_json::from_slice(&grant_raw).map_err(e)?;
+ grant_check(&g,now()?)?;
+ if !g.fastpath_v3_release||hash(&grant_raw)!=grant_sha{return Err("exact FASTPATH rollback grant required".into())}
+ let (policy,revoked):(String,u32)=db.query_row("SELECT grant,revoked FROM policy",[],|x|Ok((x.get(0)?,x.get(1)?))).map_err(e)?;
+ if policy!=grant_sha||revoked!=0{return Err("rollback scope revoked or changed".into())}
+ verify_signature(root,&g,&raw,&sig)?;
+ let prior=read(&release.join("predecessor.py"),FASTPATH_FILE_LIMIT,true)?;
+ let candidate=read(&release.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,true)?;
+ let manifest=read(&release.join("manifest.json"),LIMIT,true)?;
+ if hash(&prior)!=*predecessor_sha256||hash(&manifest)!=*manifest_sha256{return Err("rollback evidence mismatch".into())}
+ let doc:serde_json::Value=serde_json::from_slice(&manifest).map_err(e)?;
+ if doc["files"]["tv_mcp.py"]!=hash(&candidate){return Err("rollback candidate digest mismatch".into())}
+ let current=read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?;
+ if current==prior{println!("FASTPATH_ROLLBACK_ALREADY_RESTORED");return Ok(())}
+ if current!=candidate{return Err("unrelated active host change; rollback refused".into())}
+ confirm(&format!("Restore original TV host only\nRevision: {rev}\nOriginal release: {id}\nRestore SHA256: {predecessor_sha256}\nNo Bridge or service restart."))?;
+ grant_check(&g,now()?)?;
+ if read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?!=current{return Err("active host changed during rollback approval".into())}
+ let temp=scratch(live)?;let entry=temp.0.join("tv_mcp.py");put(&entry,&prior)?;
+ fs::rename(&entry,live.join("tv_mcp.py")).map_err(e)?;sync(live)?;
+ if read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?!=prior{return Err("rollback host verification failed".into())}
+ println!("FASTPATH_ROLLBACK_ENTRYPOINT_VERIFIED; service reload not performed");Ok(())
 }
 const RUNNER:&str="/data/data/com.termux/files/usr/bin/native_release_runner";
 const SERVICE:&str="/data/data/com.termux/files/usr/var/service/eclipse-native-release";
@@ -452,7 +518,7 @@ fn perform(root:&Path,db:&mut Connection,raw:&[u8],sig:&[u8],daemon:bool)->R<ser
  }
  if matches!(r.action,Action::HybridWakeRelease{..}){return Err("hybrid wake installer not enrolled".into())}
  if let Some(v)=claim(db,&g,&gd,&r,raw,t)?{return Ok(v)}
- let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256),Action::HybridWakeRelease{..}=>Err("hybrid wake installer not enrolled".into()),Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>fastpath_execute(root,revision,manifest_sha256,predecessor_sha256)};
+ let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256),Action::HybridWakeRelease{..}=>Err("hybrid wake installer not enrolled".into()),Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>fastpath_execute(root,&g,&r,raw,sig,revision,manifest_sha256,predecessor_sha256)};
  let v=match result{Ok(v)=>serde_json::json!({"id":r.id,"state":"VERIFIED","request_sha256":hash(raw),"grant_sha256":gd,"result":v,"replayed":false}),Err(_)=>serde_json::json!({"id":r.id,"state":"UNCERTAIN","request_sha256":hash(raw),"grant_sha256":gd,"reason":"native operation not authoritatively verified; reconcile status only","replayed":false})};
  terminal(db,&r.id,&v)?;Ok(v)
 }
@@ -610,7 +676,7 @@ fn rollback_self(root:&Path,current_sha:&str,backup_sha:&str,grant_sha:&str)->R<
 }
 fn run()->R<()>{
  let a:Vec<String>=std::env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA | rollback-self CURRENT_SHA BACKUP_SHA GRANT_SHA. Exact version-pinned maintenance and scoped owner-reviewed releases only. Native Termux; no Bridge restart.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | fastpath-rollback REV ID | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA | rollback-self CURRENT_SHA BACKUP_SHA GRANT_SHA. Exact version-pinned maintenance and scoped owner-reviewed releases only. Native Termux; no Bridge restart.");return Ok(())}
  if !native(){return Err("native Termux UID and environment required; PRoot not accepted".into())}
  let root=Path::new(ROOT);
  if let [op,old,new,grant]=a.as_slice(){if op=="upgrade-self"{return upgrade_self(root,old,new,grant)}if op=="rollback-self"{return rollback_self(root,old,new,grant)}}
@@ -618,6 +684,7 @@ fn run()->R<()>{
  if a.as_slice()==["serve"]{return serve(root)}
  if let [op,id]=a.as_slice(){if op=="status"{println!("{}",status_receipt(&status_db(root)?,id)?);return Ok(())}}
  let _l=lock(root)?;let mut db=database(root,false)?;
+ if let [op,rev,id]=a.as_slice(){if op=="fastpath-rollback"{return fastpath_restore(root,&db,rev,id)}}
  if let [op,path]=a.as_slice(){if op=="renew"{return renew(root,&mut db,Path::new(path))}}
  if let [op,id]=a.as_slice(){if op=="review"{let v=review_pending(root,&mut db,id)?;println!("{v}");if v["state"]!="VERIFIED"{return Err("native result not verified".into())}return Ok(())}}
 
@@ -636,6 +703,37 @@ mod tests{
  #[test] fn reject_apt_other_package_upgrade_remove(){let p=g().packages;let good=b"0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.\nInst sqlite (3.51.0 stable [aarch64])\nConf sqlite (3.51.0 stable [aarch64])\n";assert!(simulation(good,&p).is_ok());for x in ["Inst curl (3.51.0 stable)","Inst sqlite [3.50] (3.51.0 stable)","Inst sqlite (3.52 stable)","Remv sqlite","Conf curl"]{assert!(simulation(&[good,x.as_bytes()].concat(),&p).is_err());}}
  #[test] fn durable_claim_no_replay_and_revocation(){let t=temp();let mut c=database(&t.0,true).unwrap();let d="d".repeat(64);c.execute("INSERT INTO policy VALUES(?1,100,0)",[&d]).unwrap();let r=r();let raw=serde_json::to_vec(&r).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,120).unwrap().is_none());assert_eq!(claim(&mut c,&g(),&d,&r,&raw,121).unwrap().unwrap()["state"],"UNCERTAIN");assert!(claim(&mut c,&g(),&d,&r,b"changed",121).is_err());let v=serde_json::json!({"id":r.id,"state":"VERIFIED","result":{"exit_code":0}});terminal(&c,&r.id,&v).unwrap();assert_eq!(status_receipt(&c,&r.id).unwrap(),v);let _held=lock(&t.0).unwrap();assert_eq!(status_receipt(&status_db(&t.0).unwrap(),&r.id).unwrap(),v);drop(_held);drop(c);let mut c=database(&t.0,false).unwrap();assert_eq!(claim(&mut c,&g(),&d,&r,&raw,122).unwrap(),Some(v));c.execute("UPDATE policy SET revoked=1",[]).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,123).is_err());}
  #[test] fn signed_request_envelope_identity_is_bound(){let r=r();let raw=serde_json::to_string(&r).unwrap();let env=serde_json::json!({"transport":"v3","transport_request_id":r.id,"request_json":raw,"signature_base64":STANDARD.encode([0u8;64])});assert!(transport_envelope(&serde_json::to_vec(&env).unwrap(),&r.id).is_ok());assert!(transport_envelope(&serde_json::to_vec(&env).unwrap(),"different-id").is_err());}
+ #[test] fn fastpath_transaction_preserves_real_host_siblings_and_refuses_replay(){
+  let tmp=temp();let c=tmp.0.join("candidate");let live=tmp.0.join("live");mkdir(&c).unwrap();mkdir(&live).unwrap();
+  put(&live.join("tv_mcp.py"),b"old host").unwrap();put(&live.join("http.token"),b"test-only-token").unwrap();mkdir(&live.join("venv")).unwrap();
+  let mut files=serde_json::Map::new();
+  for name in FASTPATH_FILES{let bytes=name.as_bytes();put(&c.join(name),bytes).unwrap();files.insert(name.to_string(),serde_json::Value::String(hash(bytes)));}
+  let rev="b".repeat(40);let predecessor=hash(b"old host");
+  let raw_manifest=serde_json::to_vec(&serde_json::json!({"format":"ECLIPSE_FASTPATH_V3_CANDIDATE","activation":"OWNER_APPROVAL_REQUIRED","runtime_exposure":"LOOPBACK_BEARER_ONLY","source_commit":rev,"source_host_sha256":predecessor,"files":files})).unwrap();
+  put(&c.join("manifest.json"),&raw_manifest).unwrap();let manifest=hash(&raw_manifest);
+  let mut req=r();req.action=Action::FastpathV3Release{revision:rev.clone(),manifest_sha256:manifest.clone(),predecessor_sha256:predecessor.clone()};
+  let raw=serde_json::to_vec(&req).unwrap();
+  let before=fastpath_plan(&c,&live,&rev,&manifest,&predecessor).unwrap();
+  let second=fastpath_plan(&c,&live,&rev,&manifest,&predecessor).unwrap();assert!(fastpath_plan_equal(&before,&second));
+  let v=fastpath_publish(&live,&rev,&req,&raw,&[7u8;64],before).unwrap();
+  assert_eq!(v["service_activation"],"PENDING_RELOAD");
+  assert_eq!(read(&live.join("tv_mcp.py"),100,true).unwrap(),b"tv_mcp.py");
+  assert_eq!(read(&live.join("http.token"),100,true).unwrap(),b"test-only-token");
+  assert!(live.join("venv").is_dir());
+  assert_eq!(read(&live.join("fastpath-v3-releases").join(&rev).join("predecessor.py"),100,true).unwrap(),b"old host");
+  assert!(fastpath_publish(&live,&rev,&req,&raw,&[7u8;64],second).is_err());
+ }
+ #[test] fn fastpath_full_candidate_digest_verified_before_review(){
+  let tmp=temp();let c=tmp.0.join("candidate");let live=tmp.0.join("live");mkdir(&c).unwrap();mkdir(&live).unwrap();
+  let predecessor=hash(b"old");put(&live.join("tv_mcp.py"),b"old").unwrap();
+  let rev="b".repeat(40);let mut files=serde_json::Map::new();
+  for name in FASTPATH_FILES{put(&c.join(name),name.as_bytes()).unwrap();files.insert(name.to_string(),serde_json::Value::String(hash(name.as_bytes())));}
+  let m=serde_json::to_vec(&serde_json::json!({"format":"ECLIPSE_FASTPATH_V3_CANDIDATE","activation":"OWNER_APPROVAL_REQUIRED","runtime_exposure":"LOOPBACK_BEARER_ONLY","source_commit":rev,"source_host_sha256":predecessor,"files":files})).unwrap();
+  put(&c.join("manifest.json"),&m).unwrap();assert!(fastpath_plan(&c,&live,&rev,&hash(&m),&predecessor).is_ok());
+  fs::write(c.join("catalog.py"),b"changed").unwrap();
+  assert!(fastpath_plan(&c,&live,&rev,&hash(&m),&predecessor).is_err());
+  assert_eq!(read(&live.join("tv_mcp.py"),100,true).unwrap(),b"old");
+ }
  #[test] fn fastpath_scope_requires_specific_grant_and_exact_hashes(){
   let mut r=r();r.action=Action::FastpathV3Release{revision:"a".repeat(40),manifest_sha256:"b".repeat(64),predecessor_sha256:"c".repeat(64)};
   assert!(request_check(&r,&g(),&"d".repeat(64),120).is_err());
@@ -704,3 +802,4 @@ fn main(){if let Err(err)=run(){eprintln!("NATIVE_RELEASE_STOPPED: {err}");std::
 
 #[cfg(test)]
 mod hybrid_scope_tests { use super::*; #[test] fn action_is_distinct(){let a:Action=serde_json::from_str(r#"{"type":"hybrid_wake_release","revision":"a","manifest_sha256":"b","helper_sha256":"c","predecessor_sha256":"d"}"#).unwrap();assert!(matches!(a,Action::HybridWakeRelease{..}));}}
+
