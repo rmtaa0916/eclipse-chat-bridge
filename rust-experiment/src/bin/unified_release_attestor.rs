@@ -1,0 +1,158 @@
+//! Owner-scoped GitHub release attestor. Separate key from transport signer.
+//! No deploy, remote command, branch write, or generic sign operation is exposed.
+//! A native owner-enrolled policy and independent native validation are still required.
+use serde::{Serialize,Deserialize};use serde_json::{Value,json};use sha2::{Digest,Sha256};use base64::{Engine as _,engine::general_purpose::STANDARD};
+use std::{path::{Path,PathBuf},fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},os::unix::fs::{MetadataExt,OpenOptionsExt,DirBuilderExt},process::{Command,Stdio},time::{SystemTime,UNIX_EPOCH},thread};
+type R<T>=Result<T,String>;
+const ROOT:&str="/root/.local/state/eclipse-release-controller";
+const NATIVE_HOME:&str="/data/data/com.termux/files/home";
+const GH:(&str,&str)=("/usr/bin/gh","e220a46cff9091f8e47deef65473737d427825a8a77a314699e3757ac7f39f9b");
+const GIT:(&str,&str)=("/usr/bin/git","a0e562e4bd3c4c79379e91d8c07a10104b2cefe8fac966dc6bd4874a57a807f3");
+const TIMEOUT:(&str,&str)=("/usr/bin/timeout","bd653cdde85e17eafc0dbb0478f41598b87f24ae26f20a10f2366f1df8d5eb43");
+const OPENSSL:(&str,&str)=("/usr/bin/openssl","00bb32da712af5e39120c4085e36e57936a62ccf25be7c6230fcf6d27132ba39");
+const PYTHON:(&str,&str)=("/usr/bin/python3","bd241b38381974ae27d7d5098a6d0e6dda0a744b5e9fdd6fe3a1ae632588961e");
+const DOMAIN:&str="ECLIPSE_UNIFIED_GITHUB_RELEASE_V1";
+const FILES:&[&str]=&["tv_mcp.py","native_wake_adapter.py","remote_wake.py","wake_providers.py","mcp_adapter.py","play_native.py","smarttube_native.py","checkpoint.py","tv_ready.py","observe_native.py","verification.py","identity.py","parallel_ready.py","catalog.py","cache.py","player_route.py","series_index.py","transactional_install.py"];
+fn e(x:impl std::fmt::Display)->String{x.to_string()}
+fn hash(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
+fn now()->R<u64>{Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(e)?.as_secs())}
+fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c))}
+fn component(s:&str)->bool{!s.is_empty()&&s!="."&&s!=".."&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b))}
+fn repo(s:&str)->bool{s.len()<=240&&s.split_once('/').is_some_and(|(a,b)|component(a)&&component(b))}
+fn reference(s:&str)->bool{s.len()<=240&&s.strip_prefix("refs/heads/").is_some_and(|r|!r.contains("..")&&r.split('/').all(component))}
+fn workflow(s:&str)->bool{s.strip_prefix(".github/workflows/").is_some_and(|p|component(p)&&(p.ends_with(".yml")||p.ends_with(".yaml")))}
+fn valid_id(s:&str)->bool{s.len()>=8&&s.len()<=96&&s.as_bytes()[0].is_ascii_alphanumeric()&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b))}
+fn read(path:&Path,cap:u64,private:bool)->R<Vec<u8>>{
+ let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC).open(path).map_err(|_|"required artifact unavailable")?;
+ let m=f.metadata().map_err(e)?;if !m.is_file()||m.len()>cap||m.nlink()!=1||m.uid()!=unsafe{libc::geteuid()}||m.mode()&(if private{0o077}else{0o022})!=0{return Err("unsafe artifact binding".into())}
+ let mut b=vec![];f.take(cap+1).read_to_end(&mut b).map_err(e)?;if b.len() as u64>cap{return Err("artifact bound exceeded".into())}Ok(b)
+}
+fn dir(p:&Path,create:bool)->R<()>{
+ if create&&!p.exists(){DirBuilder::new().mode(0o700).create(p).map_err(e)?;}
+ let m=fs::symlink_metadata(p).map_err(e)?;if !m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||p.canonicalize().map_err(e)?!=p{return Err("private attestor directory refused".into())}Ok(())
+}
+fn put(p:&Path,b:&[u8])->R<()>{let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p).map_err(e)?;f.write_all(b).and_then(|_|f.sync_all()).map_err(e)}
+struct Scratch(PathBuf);impl Drop for Scratch{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+fn scratch(root:&Path)->R<Scratch>{let mut r=[0u8;16];getrandom::getrandom(&mut r).map_err(|_|"entropy unavailable")?;let p=root.join(format!(".scratch-{}",hash(&r)));dir(&p,true)?;Ok(Scratch(p))}
+fn pin(tool:(&str,&str))->R<()>{let m=fs::metadata(tool.0).map_err(|_|"reviewed tool unavailable")?;if !m.is_file()||m.len()>128*1024*1024||hash(&fs::read(tool.0).map_err(e)?)!=tool.1{return Err(format!("PIN_MISMATCH {}",tool.0))}Ok(())}
+fn output(tool:(&str,&str),args:&[&str],cwd:Option<&Path>,seconds:u64,cap:usize,vars:&[(&str,&str)])->R<Vec<u8>>{
+ pin(tool)?;pin(TIMEOUT)?;
+ let mut c=Command::new(TIMEOUT.0);c.args(["--kill-after=3s",&format!("{seconds}s"),tool.0]).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+ c.env("GH_PROMPT_DISABLED","1").env("GIT_TERMINAL_PROMPT","0").env("GH_NO_UPDATE_NOTIFIER","1").env("PYTHONDONTWRITEBYTECODE","1");for(k,v)in vars{c.env(k,v);}if let Some(p)=cwd{c.current_dir(p);}
+ let mut child=c.spawn().map_err(|_|"reviewed subprocess unavailable")?;let mut out=child.stdout.take().ok_or("missing output")?;
+ let handle=thread::spawn(move ||{let mut b=vec![];let mut buf=[0u8;4096];let mut overflow=false;loop{match out.read(&mut buf){Ok(0)=>break,Ok(n)=>{let keep=n.min(cap.saturating_sub(b.len()));b.extend_from_slice(&buf[..keep]);if keep<n{overflow=true;}},Err(_)=>{overflow=true;break}}}(b,overflow)});
+ let result=child.wait().map_err(e)?;let(data,overflow)=handle.join().map_err(|_|"output worker failed")?;if !result.success(){return Err(format!("REVIEWED_COMMAND_STOPPED {}",result.code().unwrap_or(-1)))}if overflow{return Err("bounded subprocess output exceeded".into())}Ok(data)
+}
+fn string(tool:(&str,&str),args:&[&str],cwd:Option<&Path>,seconds:u64)->R<String>{String::from_utf8(output(tool,args,cwd,seconds,1024*1024,&[])?).map(|s|s.trim().to_owned()).map_err(e)}
+fn api(path:&str,jq:&str)->R<Value>{serde_json::from_slice(&output(GH,&["api",path,"--jq",jq],None,15,1024*1024,&[])?).map_err(e)}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+enum ReleaseAdapter{FastpathV3Original,EclipseLocal,BridgeCore,Coldwatch,Sculta,AppsScript,Render}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnifiedPolicy{
+ version:u32,project:String,adapter:ReleaseAdapter,repository:String,source_ref:String,
+ workflow_path:String,workflow_sha256:String,attestor_public_key_pem:String,
+ grant_sha256:String,initial_predecessor_sha256:String,issued_at:u64,expires_at:u64,max_releases:u32
+}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandingBody{
+ version:u32,policy_sha256:String,project:String,sequence:u32,request_id:String,grant_sha256:String,
+ adapter:ReleaseAdapter,repository:String,source_ref:String,source_sha:String,workflow_path:String,
+ workflow_sha256:String,run_id:u64,run_attempt:u32,conclusion:String,ci_receipt_sha256:String,
+ manifest_sha256:String,predecessor_sha256:String,issued_at:u64,expires_at:u64
+}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttestorConfig{policy:UnifiedPolicy,checkout:String}
+#[derive(Debug,Clone)]
+struct CiQuery{repository:String,source_ref:String,source_sha:String,run_id:u64,run_attempt:u32,workflow_path:String}
+fn check_ci_fields(q:&CiQuery,r:&Value,head:&Value)->R<()>{
+ if r["id"].as_u64()!=Some(q.run_id)||r["run_attempt"].as_u64()!=Some(q.run_attempt as u64)||r["head_sha"]!=q.source_sha||r["head_branch"]!=q.source_ref.strip_prefix("refs/heads/").unwrap_or("")||r["path"]!=q.workflow_path||r["repository"]!=q.repository||r["head_repository"]!=q.repository||r["status"]!="completed"||r["conclusion"]!="success"||!matches!(r["event"].as_str(),Some("push"|"pull_request"|"workflow_dispatch"))||head["ref"]!=q.source_ref||head["object_type"]!="commit"||head["sha"]!=q.source_sha{return Err("CI_RUN_OR_EXACT_SOURCE_REF_NOT_VERIFIED".into())}Ok(())
+}
+fn ci_query(q:&CiQuery)->R<Value>{
+ if !repo(&q.repository)||!reference(&q.source_ref)||!hex(&q.source_sha,40)||!workflow(&q.workflow_path)||q.run_id==0||q.run_attempt==0{return Err("typed GitHub release CI query refused".into())}
+ let owner=q.repository.split_once('/').ok_or("invalid repo")?.0;
+ if string(GH,&["api","user","--jq",".login"],None,12)?!=owner{return Err("authenticated GitHub owner mismatch".into())}
+ let run=api(&format!("repos/{}/actions/runs/{}",q.repository,q.run_id),"{id,run_attempt,head_sha,head_branch,path,status,conclusion,event,repository:.repository.full_name,head_repository:.head_repository.full_name}")?;
+ let head=api(&format!("repos/{}/git/ref/heads/{}",q.repository,q.source_ref.strip_prefix("refs/heads/").unwrap()),"{ref,sha:.object.sha,object_type:.object.type}")?;
+ check_ci_fields(q,&run,&head)?;
+ let file=api(&format!("repos/{}/contents/{}?ref={}",q.repository,q.workflow_path,q.source_sha),"{type,encoding,content,sha}")?;
+ if file["type"]!="file"||file["encoding"]!="base64"{return Err("workflow file evidence refused".into())}
+ let b64=file["content"].as_str().ok_or("workflow content missing")?.chars().filter(|c|!c.is_ascii_whitespace()).collect::<String>();let body=STANDARD.decode(b64).map_err(e)?;
+ if body.len()>256*1024{return Err("workflow evidence exceeds bound".into())}
+ Ok(json!({"schema_version":1,"run":run,"head":head,"workflow_blob_sha":file["sha"],"workflow_sha256":hash(&body),"source_sha":q.source_sha,"repository":q.repository,"scope":"authenticated_read_only_GitHub_CI_exact_ref"}))
+}
+fn config_for(project:&str)->R<AttestorConfig>{
+ if !component(project){return Err("invalid project".into())}
+ let root=Path::new(ROOT);dir(root,false)?;let policies=root.join("policies");dir(&policies,false)?;
+ let raw=read(&policies.join(format!("{project}.json")),65536,true)?;let c:AttestorConfig=serde_json::from_slice(&raw).map_err(e)?;
+ if c.policy.project!=project||c.policy.version!=1||!repo(&c.policy.repository)||!reference(&c.policy.source_ref)||!workflow(&c.policy.workflow_path)||!hex(&c.policy.workflow_sha256,64)||!hex(&c.policy.grant_sha256,64){return Err("policy config mismatch".into())}Ok(c)
+}
+fn exact_checkout(c:&AttestorConfig,source:&str)->R<PathBuf>{
+ let p=PathBuf::from(&c.checkout);if !p.starts_with("/root/projects")||p==Path::new("/root/projects")||p.canonicalize().map_err(e)?!=p{return Err("exact project checkout required".into())}
+ if string(GIT,&["rev-parse","--show-toplevel"],Some(&p),5)?!=c.checkout||string(GIT,&["rev-parse","HEAD"],Some(&p),5)?!=source||!string(GIT,&["status","--porcelain","--untracked-files=no"],Some(&p),8)?.is_empty(){return Err("checkout not clean exact source".into())}
+ let remote=string(GIT,&["remote","get-url","origin"],Some(&p),5)?;
+ let a=format!("https://github.com/{}",c.policy.repository);let b=format!("git@github.com:{}",c.policy.repository);
+ if remote!=a&&remote!=format!("{a}.git")&&remote!=b&&remote!=format!("{b}.git"){return Err("checkout repository identity mismatch".into())}Ok(p)
+}
+fn artifact_preflight(c:&AttestorConfig,source:&str,manifest:&str,predecessor:&str)->R<Value>{
+ if c.policy.adapter!=ReleaseAdapter::FastpathV3Original{return Err("project-specific artifact adapter not enrolled".into())}
+ if !hex(manifest,64)||!hex(predecessor,64)||!hex(source,40){return Err("artifact binding invalid".into())}
+ let p=exact_checkout(c,source)?;let src=p.join("tv-fast");if src.canonicalize().map_err(e)?!=src{return Err("source path refused".into())}
+ let cand=Path::new(NATIVE_HOME).join(".local/share/eclipse-local/fastpath-v3/incoming").join(source);
+ dir(&cand,false)?;let live=Path::new("/root/.local/opt/eclipse-tv-v1/tv_mcp.py");
+ let original=read(live,2*1024*1024,false)?;if hash(&original)!=predecessor{return Err("actual deployed predecessor mismatch".into())}
+ let raw=read(&cand.join("manifest.json"),65536,true)?;if hash(&raw)!=manifest{return Err("candidate manifest digest mismatch".into())}
+ let m:Value=serde_json::from_slice(&raw).map_err(e)?;
+ if m["source_commit"]!=source||m["source_host_sha256"]!=predecessor||m["format"]!="ECLIPSE_FASTPATH_V3_CANDIDATE"||m["standing_release_contract"]!="ECLIPSE_UNIFIED_RELEASE_V1"||m["runtime_exposure"]!="LOOPBACK_BEARER_ONLY"{return Err("candidate missing exact standing adapter contract".into())}
+ let files=m["files"].as_object().ok_or("artifact map missing")?;if files.len()!=FILES.len(){return Err("artifact inventory mismatch".into())}
+ for name in FILES{let expected=files[*name].as_str().filter(|x|hex(x,64)).ok_or("artifact hash missing")?;let b=read(&cand.join(name),2*1024*1024,false)?;if hash(&b)!=expected{return Err("staged candidate bytes differ".into())}if *name!="tv_mcp.py"&&read(&src.join(name),2*1024*1024,false)?!=b{return Err("staged module does not match clean exact source".into())}}
+ // Deterministically regenerate the host into scratch from the pinned current
+ // predecessor and the exact reviewed checkout, without installing anything.
+ let root=Path::new(ROOT);dir(root,false)?;let scratch=scratch(root)?;let generated=scratch.0.join("candidate");let builder=src.join("prepare_integrated_host.py");
+ output(PYTHON,&[builder.to_str().ok_or("builder path")?,live.to_str().unwrap(),generated.to_str().unwrap(),"--expected-sha256",predecessor],Some(&src),30,65536,&[("ECLIPSE_FASTPATH_SOURCE_COMMIT",source)])?;
+ let regenerated=read(&generated.join("manifest.json"),65536,false)?;
+ if regenerated!=raw||read(&generated.join("tv_mcp.py"),2*1024*1024,false)?!=read(&cand.join("tv_mcp.py"),2*1024*1024,true)?{return Err("generated host does not reproduce exact staged manifest".into())}
+ if read(live,2*1024*1024,false)?!=original{return Err("predecessor changed during verification".into())}
+ Ok(json!({"manifest":manifest,"predecessor":predecessor,"source_sha":source,"verified_files":FILES.len(),"deterministic_host":true,"artifact_read_only":true}))
+}
+fn key_path(project:&str,create:bool)->R<PathBuf>{
+ if !component(project){return Err("invalid project key".into())}
+ let root=Path::new(ROOT);dir(root,create)?;let keys=root.join("attestors");dir(&keys,create)?;
+ let p=keys.join(format!("{project}.pem"));
+ if create&&!p.exists(){let t=scratch(&keys)?;let st=t.0.join("key.pem");output(OPENSSL,&["genpkey","-algorithm","ED25519","-out",st.to_str().unwrap()],None,10,4096,&[])?;use std::os::unix::fs::PermissionsExt;fs::set_permissions(&st,fs::Permissions::from_mode(0o600)).map_err(e)?;let b=read(&st,65536,true)?;put(&p,&b)?;File::open(&keys).and_then(|f|f.sync_all()).map_err(e)?;}
+ read(&p,65536,true)?;Ok(p)
+}
+fn public_pin(key:&Path)->R<String>{string(OPENSSL,&["pkey","-in",key.to_str().ok_or("key path")?,"-pubout"],None,10).map(|s|s+"\n")}
+fn attest(project:&str,id:&str,sequence:u32,q:&CiQuery,manifest:&str,predecessor:&str)->R<Value>{
+ let c=config_for(project)?;let p=&c.policy;let t=now()?;
+ if !valid_id(id)||sequence==0||sequence>p.max_releases||t<p.issued_at||t>=p.expires_at||q.repository!=p.repository||q.source_ref!=p.source_ref||q.workflow_path!=p.workflow_path{return Err("standing policy project/range/ref mismatch".into())}
+ let key=key_path(project,false)?;if public_pin(&key)?!=p.attestor_public_key_pem{return Err("attestor key does not match exact enrolled policy pin".into())}
+ let ci=ci_query(q)?;if ci["workflow_sha256"]!=p.workflow_sha256{return Err("reviewed workflow changed; new policy required".into())}
+ let art=artifact_preflight(&c,&q.source_sha,manifest,predecessor)?;
+ let evidence=json!({"ci":ci,"artifact":art});
+ let now=now()?;let expiry=now.saturating_add(180).min(p.expires_at);if expiry<=now{return Err("policy expired".into())}
+ let body=StandingBody{version:1,policy_sha256:hash(&serde_json::to_vec(p).map_err(e)?),project:project.into(),sequence,request_id:id.into(),grant_sha256:p.grant_sha256.clone(),adapter:p.adapter.clone(),repository:q.repository.clone(),source_ref:q.source_ref.clone(),source_sha:q.source_sha.clone(),workflow_path:q.workflow_path.clone(),workflow_sha256:p.workflow_sha256.clone(),run_id:q.run_id,run_attempt:q.run_attempt,conclusion:"success".into(),ci_receipt_sha256:hash(&serde_json::to_vec(&evidence).map_err(e)?),manifest_sha256:manifest.into(),predecessor_sha256:predecessor.into(),issued_at:now,expires_at:expiry};
+ let mut bytes=DOMAIN.as_bytes().to_vec();bytes.push(b'\n');bytes.extend(serde_json::to_vec(&body).map_err(e)?);bytes.push(b'\n');
+ let scratch=scratch(Path::new(ROOT))?;let msg=scratch.0.join("message");let sig=scratch.0.join("sig");put(&msg,&bytes)?;
+ output(OPENSSL,&["pkeyutl","-sign","-rawin","-inkey",key.to_str().unwrap(),"-in",msg.to_str().unwrap(),"-out",sig.to_str().unwrap()],None,10,4096,&[])?;
+ let signature=fs::read(&sig).map_err(e)?;if signature.len()!=64{return Err("signature length mismatch".into())}
+ Ok(json!({"state":"EXACT_CI_AND_ARTIFACT_ATTESTED","standing_release":{"body":body,"signature_base64":STANDARD.encode(signature)},"evidence":evidence,"activation_performed":false}))
+}
+fn query(a:&[String])->R<CiQuery>{if a.len()!=6{return Err("audit-ci requires REPO REF SHA RUN ATTEMPT WORKFLOW".into())}Ok(CiQuery{repository:a[0].clone(),source_ref:a[1].clone(),source_sha:a[2].clone(),run_id:a[3].parse().map_err(e)?,run_attempt:a[4].parse().map_err(e)?,workflow_path:a[5].clone()})}
+fn run()->R<()>{let a=std::env::args().skip(1).collect::<Vec<_>>();match a.first().map(String::as_str){
+ Some("audit-ci")=>{let q=query(&a[1..])?;println!("{}",ci_query(&q)?);},
+ Some("prepare-key") if a.len()==2=>{let p=key_path(&a[1],true)?;println!("{}",json!({"project":a[1],"attestor_public_key_pem":public_pin(&p)?,"state":"PUBLIC_ATTESTOR_PIN_PREPARED","authority_enrolled":false}));},
+ Some("attest") if a.len()==12=>{let q=query(&a[4..10])?;let n=a[3].parse().map_err(e)?;println!("{}",attest(&a[1],&a[2],n,&q,&a[10],&a[11])?);},
+ Some("--help")=>println!("unified_release_attestor audit-ci REPO REF SHA RUN ATTEMPT WORKFLOW | prepare-key PROJECT | attest PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW MANIFEST PREDECESSOR. No deployment or generic signing."),
+ _=>return Err("exact typed operation required; use --help".into())}Ok(())}
+fn main(){if let Err(err)=run(){eprintln!("UNIFIED_ATTESTOR_STOPPED: {err}");std::process::exit(1)}}
+#[cfg(test)]
+mod tests{use super::*;
+ fn fixture()->(CiQuery,Value,Value){let q=CiQuery{repository:"owner/repo".into(),source_ref:"refs/heads/development/release".into(),source_sha:"a".repeat(40),run_id:12,run_attempt:2,workflow_path:".github/workflows/test.yml".into()};let r=json!({"id":12,"run_attempt":2,"head_sha":q.source_sha,"head_branch":"development/release","path":q.workflow_path,"repository":q.repository,"head_repository":q.repository,"status":"completed","conclusion":"success","event":"pull_request"});let h=json!({"ref":q.source_ref,"object_type":"commit","sha":q.source_sha});(q,r,h)}
+ #[test]fn actual_result_must_bind_source_run_ref_workflow(){let(q,mut r,h)=fixture();assert!(check_ci_fields(&q,&r,&h).is_ok());r["run_attempt"]=1.into();assert!(check_ci_fields(&q,&r,&h).is_err());}
+ #[test]fn refuse_failed_fork_or_stale_head(){let(q,mut r,mut h)=fixture();r["conclusion"]="failure".into();assert!(check_ci_fields(&q,&r,&h).is_err());r["conclusion"]="success".into();r["head_repository"]="fork/repo".into();assert!(check_ci_fields(&q,&r,&h).is_err());r["head_repository"]=q.repository.clone().into();h["sha"]="b".repeat(40).into();assert!(check_ci_fields(&q,&r,&h).is_err());}
+ #[test]fn noncanonical_repo_workflow_ref_refused(){assert!(!repo("owner/repo?token=x"));assert!(!reference("refs/heads/../bad"));assert!(!workflow(".github/workflows/../a.yml"));assert!(reference("refs/heads/development/release"));}
+}
