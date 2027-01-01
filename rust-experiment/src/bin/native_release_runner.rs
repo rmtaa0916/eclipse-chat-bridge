@@ -254,7 +254,7 @@ fn release_execute(rev:&str,manifest:&str,helper:&str)->R<serde_json::Value>{
  if hash(&actual)!=manifest||review["revision"]!=rev||review["manifest_sha256"]!=manifest||review["remote_dispatch"]!="DISABLED"||!review["owner_review_sha256"].as_str().is_some_and(|x|hex(x,64)){return Err("installed owner release not verified".into())}
  Ok(serde_json::json!({"revision":rev,"manifest_sha256":manifest,"helper_sha256":helper,"owner_review_sha256":review["owner_review_sha256"],"remote_dispatch":false,"verified":"owner_installer_and_active_marker"}))
 }
-fn fastpath_execute(root:&Path,rev:&str,manifest:&str,predecessor:&str)->R<serde_json::Value>{
+fn fastpath_execute(_root:&Path,rev:&str,manifest:&str,predecessor:&str)->R<serde_json::Value>{
  let _tty=tty()?;
  // Runner is the only origin of this short-lived descriptor; the parent
  // signed request, TTY gate, and durable operation claim are already verified.
@@ -271,13 +271,37 @@ fn fastpath_execute(root:&Path,rev:&str,manifest:&str,predecessor:&str)->R<serde
  if installer_bytes!=staged_installer{return Err("FASTPATH installer mismatch".into())}
  let live=base.join("live");private_dir(&live)?;
  if hash(&read(&live.join("tv_mcp.py"),16*1024*1024,false)?)!=predecessor{return Err("FASTPATH live predecessor mismatch".into())}
- let t=scratch(root)?;let approval=t.0.join("approval.json");
- let attestation=serde_json::json!({"format":"ECLIPSE_FASTPATH_V3_OWNER_RELEASE","manifest_sha256":manifest,"predecessor_sha256":predecessor,"runner_approved":true});
- put(&approval,&serde_json::to_vec(&attestation).map_err(e)?)?;
- // Exact native paths and clean environment; no shell, no outside caller approval.
+ confirm(&format!("FASTPATH V3 native release\nRevision: {rev}\nManifest SHA256: {manifest}\nCurrent host SHA256: {predecessor}\nInstaller SHA256: {}\nAction: install candidate transactionally; Bridge restart: NO; rollback retained",hash(&installer_bytes)))?;
+ // Approval occurs only after validating every candidate artifact and the live predecessor.
+ if hash(&read(&manifest_path,LIMIT,false)?)!=manifest||hash(&read(&live.join("tv_mcp.py"),16*1024*1024,false)?)!=predecessor{return Err("FASTPATH candidate or predecessor changed during review".into())}
+ // Send the one-operation proof only through an inherited OS pipe.
+ // A JSON file in a writable directory cannot serve as approval evidence.
  let py=Path::new(PREFIX).join("bin/python3");
  if py.canonicalize().map_err(e)?!=py{return Err("native Python path unavailable".into())}
- let mut child=command(&py).arg(&installer).args(["install","--candidate"]).arg(&candidate).arg("--live").arg(&live).arg("--approval").arg(&approval).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(e)?;
+ let mut pipe_fds=[-1i32;2];
+ if unsafe{libc::pipe2(pipe_fds.as_mut_ptr(),libc::O_CLOEXEC)}!=0{return Err("native authorization pipe unavailable".into())}
+ let (read_fd,write_fd)=(pipe_fds[0],pipe_fds[1]);
+ let attestation=serde_json::json!({"format":"ECLIPSE_FASTPATH_V3_OWNER_RELEASE","manifest_sha256":manifest,"predecessor_sha256":predecessor,"runner_approved":true});
+ let proof=serde_json::to_vec(&attestation).map_err(e)?;
+ // Only the read end survives into the Python child, explicitly inherited.
+ let mut cmd=command(&py);
+ cmd.arg(&installer).args(["install","--candidate"]).arg(&candidate).arg("--live").arg(&live)
+    .arg("--approval").arg(format!("fd:{read_fd}"))
+    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+ unsafe{cmd.pre_exec(move || {
+   if libc::close(write_fd)!=0 {return Err(io::Error::last_os_error())}
+   let flags=libc::fcntl(read_fd,libc::F_GETFD);
+   if flags<0||libc::fcntl(read_fd,libc::F_SETFD,flags & !libc::FD_CLOEXEC)<0 {return Err(io::Error::last_os_error())}
+   Ok(())
+ });}
+ let spawned=cmd.spawn();
+ unsafe{libc::close(read_fd)};
+ let mut child=match spawned {Ok(child)=>child,Err(err)=>{unsafe{libc::close(write_fd)};return Err(e(err))}};
+ // Short proof is bounded and pipe capacity is sufficient for atomic write.
+ let mut wire=proof;wire.push(b'\n');
+ let n=unsafe{libc::write(write_fd,wire.as_ptr() as *const libc::c_void,wire.len())};
+ unsafe{libc::close(write_fd)};
+ if n<0||n as usize!=wire.len(){return Err("native authorization proof delivery uncertain".into())}
  let deadline=Instant::now()+Duration::from_secs(60);
  loop{match child.try_wait(){Ok(Some(s)) if s.success()=>break,Ok(Some(_))=>return Err("FASTPATH transactional installer refused; inspect native journal".into()),Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(80)),_=>return Err("FASTPATH install uncertain; inspect exact journal, never replay".into())}}
  let active=base.join("live");
