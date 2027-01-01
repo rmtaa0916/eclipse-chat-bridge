@@ -246,13 +246,40 @@ fn prepare(project:&str,id:&str,sequence:u32,q:&CiQuery,predecessor:&str)->R<Val
  // Existing exact staged candidates are reverified, never overwritten or rebuilt.
  attest(project,id,sequence,q,&manifest,predecessor)
 }
+
+fn vu3_observe()->R<Value>{
+ use rusqlite::{Connection,OpenFlags};
+ let root=Path::new(NATIVE_HOME).join(".local/state/eclipse-native-release-runner");dir(&root,false)?;
+ let dbpath=root.join("journal.sqlite");let m=fs::symlink_metadata(&dbpath).map_err(e)?;
+ if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.nlink()!=1{return Err("unsafe native ledger identity".into())}
+ let db=Connection::open_with_flags(dbpath,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(e)?;
+ let (ph,body,next,head,pending,revoked):(String,String,u32,String,Option<String>,u32)=db.query_row("SELECT sha,body,next_sequence,head,pending_id,revoked FROM unified_release_policies WHERE project='vu3-new'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(e)?;
+ let p:UnifiedPolicy=serde_json::from_str(&body).map_err(e)?;
+ if p.project!="vu3-new"||p.adapter!=ReleaseAdapter::Vu3Controller||hash(body.as_bytes())!=ph||next<2||pending.is_some()||revoked!=0{return Err("VU3 verified active release not available".into())}
+ let (id,state,receipt):(String,String,String)=db.query_row("SELECT c.id,r.state,r.receipt FROM unified_release_claims c JOIN requests r ON c.id=r.id WHERE c.project='vu3-new' AND c.policy_sha=?1 AND c.sequence=?2 AND c.state='VERIFIED'",rusqlite::params![ph,next-1],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(e)?;
+ let result:Value=serde_json::from_str(&receipt).map_err(e)?;
+ let live=Path::new("/root/.local/opt/eclipse-tv-vu3");let orig=Path::new("/root/.local/opt/eclipse-tv-v1");let target=vu3_identity(live,orig)?;
+ let alias=live.join("tvctl-release.py");
+ if state!="VERIFIED"||result["id"]!=id||result["state"]!="VERIFIED"||result["result"]["target"]!="VU3"||result["result"]["target_identity_sha256"]!=target||result["result"]["host_sha256"]!=head||result["result"]["standing_policy_sha256"]!=ph||result["result"]["standing_sequence"]!=next-1||p.target_identity_sha256.as_deref()!=Some(target.as_str())||hash(&read(&alias,65536,true)?)!=head{return Err("VU3 live entrypoint and ledger do not agree".into())}
+ const VENV:(&str,&str)=("/root/.local/opt/eclipse-tv-v1/venv/bin/python","bd241b38381974ae27d7d5098a6d0e6dda0a744b5e9fdd6fe3a1ae632588961e");
+ if std::str::from_utf8(&read(&live.join("python.path"),512,true)?).map_err(e)?.trim()!=VENV.0{return Err("VU3 reviewed interpreter path changed".into())}
+ if hash(&read(&orig.join("venv/pyvenv.cfg"),8192,false)?)!="3a0570937ff85bc2b39c81219e405465cb3651238ed577ef55aa236009068250"{return Err("VU3 reviewed environment changed".into())}
+ let info:Value=serde_json::from_slice(&output(PYTHON,&[alias.to_str().ok_or("VU3 path invalid")?,"build-info"],None,10,4096,&[])?).map_err(e)?;
+ if info!=json!({"target":"VU3","controller_sha256":head,"versioned_controller":true,"tv_command_sent":false}){return Err("VU3 installed native controller smoke refused".into())}
+ let status=output(VENV,&[alias.to_str().unwrap(),"status"],None,20,4096,&[("ADB_SERVER_SOCKET","tcp:127.0.0.1:5037"),("PATH","/usr/bin:/bin")]);
+ let mut answer=json!({"state":"VU3_INSTALLED_CONTROLLER_VERIFIED","target":"VU3","controller_sha256":head,"native_receipt":id,"live_read_only_status":"NOT_OBSERVED","tv_control_sent":false});
+ if let Ok(raw)=status{let v:Value=serde_json::from_slice(&raw).map_err(e)?;if v["target"]=="VU3"&&v["command"]=="status"&&v["connected"]==true&&v["tv_on_before"].is_boolean()&&v.get("sent").is_none(){answer["live_read_only_status"]="OBSERVED".into();answer["tv_on"]=v["tv_on_before"].clone();}}
+ if hash(&read(&alias,65536,true)?)!=head||vu3_identity(live,orig)?!=target{return Err("VU3 identity changed during observation".into())}
+ Ok(answer)
+}
 fn query(a:&[String])->R<CiQuery>{if a.len()!=6{return Err("audit-ci requires REPO REF SHA RUN ATTEMPT WORKFLOW".into())}Ok(CiQuery{repository:a[0].clone(),source_ref:a[1].clone(),source_sha:a[2].clone(),run_id:a[3].parse().map_err(e)?,run_attempt:a[4].parse().map_err(e)?,workflow_path:a[5].clone()})}
 fn run()->R<()>{let a=std::env::args().skip(1).collect::<Vec<_>>();match a.first().map(String::as_str){
+ Some("vu3-observe") if a.len()==1=>println!("{}",vu3_observe()?),
  Some("audit-ci")=>{let q=query(&a[1..])?;println!("{}",ci_query(&q)?);},
  Some("prepare-key") if a.len()==2=>{let p=key_path(&a[1],true)?;println!("{}",json!({"project":a[1],"attestor_public_key_pem":public_pin(&p)?,"state":"PUBLIC_ATTESTOR_PIN_PREPARED","authority_enrolled":false}));},
  Some("prepare") if a.len()==11=>{let q=query(&a[4..10])?;let n=a[3].parse().map_err(e)?;println!("{}",prepare(&a[1],&a[2],n,&q,&a[10])?);},
  Some("attest") if a.len()==12=>{let q=query(&a[4..10])?;let n=a[3].parse().map_err(e)?;println!("{}",attest(&a[1],&a[2],n,&q,&a[10],&a[11])?);},
- Some("--help")=>println!("unified_release_attestor audit-ci REPO REF SHA RUN ATTEMPT WORKFLOW | prepare-key PROJECT | prepare PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR | attest PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW MANIFEST PREDECESSOR. No deployment or generic signing."),
+ Some("--help")=>println!("unified_release_attestor vu3-observe | audit-ci REPO REF SHA RUN ATTEMPT WORKFLOW | prepare-key PROJECT | prepare PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR | attest PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW MANIFEST PREDECESSOR. No deployment or generic signing."),
  _=>return Err("exact typed operation required; use --help".into())}Ok(())}
 fn main(){if let Err(err)=run(){eprintln!("UNIFIED_ATTESTOR_STOPPED: {err}");std::process::exit(1)}}
 #[cfg(test)]
