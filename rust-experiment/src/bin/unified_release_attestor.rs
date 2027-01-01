@@ -2,7 +2,7 @@
 //! No deploy, remote command, branch write, or generic sign operation is exposed.
 //! A native owner-enrolled policy and independent native validation are still required.
 use serde::{Serialize,Deserialize};use serde_json::{Value,json};use sha2::{Digest,Sha256};use base64::{Engine as _,engine::general_purpose::STANDARD};
-use std::{path::{Path,PathBuf},fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},os::unix::fs::{MetadataExt,OpenOptionsExt,DirBuilderExt},process::{Command,Stdio},time::{SystemTime,UNIX_EPOCH},thread};
+use std::{path::{Path,PathBuf},fs::{self,File,OpenOptions,DirBuilder},io::{Read,Write},os::unix::{fs::{MetadataExt,OpenOptionsExt,DirBuilderExt},process::CommandExt},process::{Command,Stdio},time::{SystemTime,UNIX_EPOCH},thread};
 type R<T>=Result<T,String>;
 const ROOT:&str="/root/.local/state/eclipse-release-controller";
 const NATIVE_HOME:&str="/data/data/com.termux/files/home";
@@ -37,7 +37,7 @@ fn scratch(root:&Path)->R<Scratch>{let mut r=[0u8;16];getrandom::getrandom(&mut 
 fn pin(tool:(&str,&str))->R<()>{let m=fs::metadata(tool.0).map_err(|_|"reviewed tool unavailable")?;if !m.is_file()||m.len()>128*1024*1024||hash(&fs::read(tool.0).map_err(e)?)!=tool.1{return Err(format!("PIN_MISMATCH {}",tool.0))}Ok(())}
 fn output(tool:(&str,&str),args:&[&str],cwd:Option<&Path>,seconds:u64,cap:usize,vars:&[(&str,&str)])->R<Vec<u8>>{
  pin(tool)?;pin(TIMEOUT)?;
- let mut c=Command::new(TIMEOUT.0);c.args(["--kill-after=3s",&format!("{seconds}s"),tool.0]).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+ let mut c=Command::new(TIMEOUT.0);unsafe{c.pre_exec(||{libc::umask(0o077);Ok(())});}c.args(["--kill-after=3s",&format!("{seconds}s"),tool.0]).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
  c.env("GH_PROMPT_DISABLED","1").env("GIT_TERMINAL_PROMPT","0").env("GH_NO_UPDATE_NOTIFIER","1").env("PYTHONDONTWRITEBYTECODE","1");for(k,v)in vars{c.env(k,v);}if let Some(p)=cwd{c.current_dir(p);}
  let mut child=c.spawn().map_err(|_|"reviewed subprocess unavailable")?;let mut out=child.stdout.take().ok_or("missing output")?;
  let handle=thread::spawn(move ||{let mut b=vec![];let mut buf=[0u8;4096];let mut overflow=false;loop{match out.read(&mut buf){Ok(0)=>break,Ok(n)=>{let keep=n.min(cap.saturating_sub(b.len()));b.extend_from_slice(&buf[..keep]);if keep<n{overflow=true;}},Err(_)=>{overflow=true;break}}}(b,overflow)});
@@ -47,13 +47,14 @@ fn string(tool:(&str,&str),args:&[&str],cwd:Option<&Path>,seconds:u64)->R<String
 fn api(path:&str,jq:&str)->R<Value>{serde_json::from_slice(&output(GH,&["api",path,"--jq",jq],None,15,1024*1024,&[])?).map_err(e)}
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-enum ReleaseAdapter{FastpathV3Original,EclipseLocal,BridgeCore,Coldwatch,Sculta,AppsScript,Render}
+enum ReleaseAdapter{FastpathV3Original,Vu3Controller,EclipseLocal,BridgeCore,Coldwatch,Sculta,AppsScript,Render}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnifiedPolicy{
  version:u32,project:String,adapter:ReleaseAdapter,repository:String,source_ref:String,
  workflow_path:String,workflow_sha256:String,attestor_public_key_pem:String,
- grant_sha256:String,initial_predecessor_sha256:String,issued_at:u64,expires_at:u64,max_releases:u32
+ grant_sha256:String,initial_predecessor_sha256:String,issued_at:u64,expires_at:u64,max_releases:u32,
+ #[serde(default,skip_serializing_if="Option::is_none")] target_identity_sha256:Option<String>
 }
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +98,76 @@ fn exact_checkout(c:&AttestorConfig,source:&str)->R<PathBuf>{
  let a=format!("https://github.com/{}",c.policy.repository);let b=format!("git@github.com:{}",c.policy.repository);
  if remote!=a&&remote!=format!("{a}.git")&&remote!=b&&remote!=format!("{b}.git"){return Err("checkout repository identity mismatch".into())}Ok(p)
 }
+
+const VU3_FORMAT:&str="ECLIPSE_VU3_VERSIONED_CONTROLLER_V1";
+fn vu3_identity(live:&Path,original:&Path)->R<String>{
+ dir(live,false)?;dir(original,false)?;
+ let mut material=Vec::new();
+ for (name,limit) in [("client.pem",8192u64),("pair.state",128),("python.path",512)]{
+  let b=read(&live.join(name),limit,true)?;
+  if name=="pair.state"&&std::str::from_utf8(&b).map_err(e)?.trim()!="CONNECTED"{return Err("VU3 pairing not reviewed".into())}
+  if name=="client.pem"{
+   let x=fs::symlink_metadata(live.join(name)).map_err(e)?;let y=fs::symlink_metadata(original.join(name)).map_err(e)?;
+   if (x.dev()==y.dev()&&x.ino()==y.ino())||hash(&b)==hash(&read(&original.join(name),8192,true)?){return Err("VU3 certificate aliases original TV".into())}
+  }
+  material.extend_from_slice(format!("{name}:{}\n",hash(&b)).as_bytes());
+ }
+ let k=fs::symlink_metadata(live.join("client.key")).map_err(e)?;let old=fs::symlink_metadata(original.join("client.key")).map_err(e)?;
+ if !k.is_file()||k.uid()!=unsafe{libc::geteuid()}||k.mode()&0o077!=0||k.nlink()!=1||(k.dev()==old.dev()&&k.ino()==old.ino()){return Err("unsafe/shared VU3 key metadata".into())}
+ Ok(hash(&material))
+}
+fn vu3_current(live:&Path)->R<Vec<u8>>{
+ match fs::symlink_metadata(live.join("tvctl-release.py")){
+  Ok(_)=>read(&live.join("tvctl-release.py"),65536,true),
+  Err(x) if x.kind()==std::io::ErrorKind::NotFound=>read(&live.join("tvctl.py"),65536,true),
+  Err(x)=>Err(e(x))
+ }
+}
+fn vu3_manifest(c:&AttestorConfig,source:&str,predecessor:&str)->R<(Vec<u8>,Vec<u8>)>{
+ if c.policy.adapter!=ReleaseAdapter::Vu3Controller||c.policy.project!="vu3-new"||!hex(source,40)||!hex(predecessor,64){return Err("VU3 project binding refused".into())}
+ let checkout=exact_checkout(c,source)?;let src=checkout.join("tv-vu3/tvctl.py");
+ if src.canonicalize().map_err(e)?!=src{return Err("VU3 source path refused".into())}
+ let b=read(&src,65536,false)?;
+ let live=Path::new("/root/.local/opt/eclipse-tv-vu3");let orig=Path::new("/root/.local/opt/eclipse-tv-v1");
+ let target=vu3_identity(live,orig)?;
+ if c.policy.target_identity_sha256.as_deref()!=Some(target.as_str()){return Err("VU3 separately enrolled target identity differs".into())}
+ let old=vu3_current(live)?;if hash(&old)!=predecessor{return Err("VU3 actual predecessor changed".into())}
+ let baseline=read(&live.join("tvctl.py"),65536,true)?;
+ for prefix in ["HOST=","TV_SERIAL="]{
+  let line=|b:&[u8]|->R<String>{let t=std::str::from_utf8(b).map_err(e)?;let ls:Vec<_>=t.lines().filter(|x|x.starts_with(prefix)).collect();if ls.len()!=1{return Err("VU3 endpoint binding missing".into())}Ok(ls[0].into())};
+  if line(&b)?!=line(&baseline)?||line(&b)?!=line(&old)?{return Err("VU3 endpoint change refused".into())}
+ }
+ let doc=json!({"format":VU3_FORMAT,"target":"VU3","target_identity_sha256":target,"source_commit":source,"predecessor_sha256":predecessor,"activation":"VERSIONED_CONTROLLER_ONLY","files":{"tvctl.py":hash(&b)}});
+ Ok((serde_json::to_vec(&doc).map_err(e)?,b))
+}
+fn vu3_preflight(c:&AttestorConfig,source:&str,manifest:&str,predecessor:&str)->R<Value>{
+ let (expected,bytes)=vu3_manifest(c,source,predecessor)?;
+ let cand=Path::new(NATIVE_HOME).join(".local/share/eclipse-local/vu3-controller/incoming").join(source);dir(&cand,false)?;
+ let raw=read(&cand.join("manifest.json"),65536,true)?;
+ if raw!=expected||hash(&raw)!=manifest||read(&cand.join("tvctl.py"),65536,true)?!=bytes{return Err("VU3 staged exact artifact mismatch".into())}
+ Ok(json!({"source_sha":source,"predecessor":predecessor,"manifest":manifest,"verified_files":1,"artifact_read_only":true,"deterministic_manifest":true,"target":"VU3"}))
+}
+fn prepare_vu3(c:&AttestorConfig,q:&CiQuery,predecessor:&str)->R<String>{
+ let (manifest,source)=vu3_manifest(c,&q.source_sha,predecessor)?;
+ let incoming=Path::new(NATIVE_HOME).join(".local/share/eclipse-local/vu3-controller/incoming");dir(&incoming,false)?;
+ let destination=incoming.join(&q.source_sha);
+ if !destination.exists(){
+  let scratch=scratch(&incoming)?;let staged=scratch.0.join("candidate");dir(&staged,true)?;
+  put(&staged.join("tvctl.py"),&source)?;put(&staged.join("manifest.json"),&manifest)?;
+  let file=staged.join("tvctl.py");
+  let check:Value=serde_json::from_slice(&output(PYTHON,&[file.to_str().ok_or("VU3 path invalid")?,"build-info"],None,12,4096,&[])?).map_err(e)?;
+  if check!=json!({"target":"VU3","controller_sha256":hash(&source),"versioned_controller":true,"tv_command_sent":false}){return Err("VU3 native non-actuating smoke identity refused".into())}
+  File::open(&staged).and_then(|f|f.sync_all()).map_err(e)?;
+  if vu3_manifest(c,&q.source_sha,predecessor)?!=(manifest.clone(),source.clone()){return Err("VU3 candidate changed during staging".into())}
+  use std::ffi::CString;use std::os::unix::ffi::OsStrExt;
+  let a=CString::new(staged.as_os_str().as_bytes()).map_err(e)?;let b=CString::new(destination.as_os_str().as_bytes()).map_err(e)?;
+  if unsafe{libc::syscall(libc::SYS_renameat2,libc::AT_FDCWD,a.as_ptr(),libc::AT_FDCWD,b.as_ptr(),1u32)}!=0{return Err("VU3 no-clobber stage refused".into())}
+  File::open(&incoming).and_then(|f|f.sync_all()).map_err(e)?;
+ }
+ let digest=hash(&manifest);vu3_preflight(c,&q.source_sha,&digest,predecessor)?;Ok(digest)
+}
 fn artifact_preflight(c:&AttestorConfig,source:&str,manifest:&str,predecessor:&str)->R<Value>{
+ if c.policy.adapter==ReleaseAdapter::Vu3Controller{return vu3_preflight(c,source,manifest,predecessor)}
  if c.policy.adapter!=ReleaseAdapter::FastpathV3Original{return Err("project-specific artifact adapter not enrolled".into())}
  if !hex(manifest,64)||!hex(predecessor,64)||!hex(source,40){return Err("artifact binding invalid".into())}
  let p=exact_checkout(c,source)?;let src=p.join("tv-fast");if src.canonicalize().map_err(e)?!=src{return Err("source path refused".into())}
@@ -144,8 +214,9 @@ fn attest(project:&str,id:&str,sequence:u32,q:&CiQuery,manifest:&str,predecessor
 
 fn prepare(project:&str,id:&str,sequence:u32,q:&CiQuery,predecessor:&str)->R<Value>{
  let c=config_for(project)?;let p=&c.policy;let t=now()?;
- if !valid_id(id)||sequence==0||sequence>p.max_releases||t<p.issued_at||t>=p.expires_at||q.repository!=p.repository||q.source_ref!=p.source_ref||q.workflow_path!=p.workflow_path||p.adapter!=ReleaseAdapter::FastpathV3Original||!hex(predecessor,64){return Err("unified prepare policy/adapter mismatch".into())}
+ if !valid_id(id)||sequence==0||sequence>p.max_releases||t<p.issued_at||t>=p.expires_at||q.repository!=p.repository||q.source_ref!=p.source_ref||q.workflow_path!=p.workflow_path||!matches!(p.adapter,ReleaseAdapter::FastpathV3Original|ReleaseAdapter::Vu3Controller)||!hex(predecessor,64){return Err("unified prepare policy/adapter mismatch".into())}
  let ci=ci_query(q)?;if ci["workflow_sha256"]!=p.workflow_sha256{return Err("reviewed CI changed; new policy required".into())}
+ if p.adapter==ReleaseAdapter::Vu3Controller{let manifest=prepare_vu3(&c,q,predecessor)?;return attest(project,id,sequence,q,&manifest,predecessor)}
  let checkout=exact_checkout(&c,&q.source_sha)?;let source=checkout.join("tv-fast");
  let live=Path::new("/root/.local/opt/eclipse-tv-v1/tv_mcp.py");
  if hash(&read(live,2*1024*1024,false)?)!=predecessor{return Err("current deployed predecessor mismatch".into())}
