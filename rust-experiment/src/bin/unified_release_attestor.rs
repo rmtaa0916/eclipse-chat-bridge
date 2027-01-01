@@ -272,14 +272,93 @@ fn vu3_observe()->R<Value>{
  if hash(&read(&alias,65536,true)?)!=head||vu3_identity(live,orig)?!=target{return Err("VU3 identity changed during observation".into())}
  Ok(answer)
 }
+
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentDelegation{version:u32,grant_sha256:String,repository_owner:String,adapters:Vec<ReleaseAdapter>,registry_attestor_public_key_pem:String,issued_at:u64,expires_at:u64,max_registrations:u32,max_releases_per_project:u32}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentBody{version:u32,delegation_sha256:String,request_id:String,policy:UnifiedPolicy,source_sha:String,run_id:u64,run_attempt:u32,conclusion:String,ci_receipt_sha256:String,issued_at:u64,expires_at:u64}
+const ENROLL_DOMAIN:&str="ECLIPSE_UNIFIED_PROJECT_ENROLLMENT_V1";
+fn native_ledger()->R<rusqlite::Connection>{
+ let root=Path::new(NATIVE_HOME).join(".local/state/eclipse-native-release-runner");dir(&root,false)?;
+ let p=root.join("journal.sqlite");let m=fs::symlink_metadata(&p).map_err(e)?;
+ if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.nlink()!=1{return Err("unsafe native ledger".into())}
+ rusqlite::Connection::open_with_flags(p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(e)
+}
+fn registration_target(project:&str)->R<(ReleaseAdapter,String,String,Option<String>)>{
+ match project{
+  "fastpath-original"=>{let p=Path::new("/root/.local/opt/eclipse-tv-v1/tv_mcp.py");Ok((ReleaseAdapter::FastpathV3Original,"/root/projects/eclipse-unified-fastpath-release".into(),hash(&read(p,2*1024*1024,false)?),None))},
+  "vu3-new"=>{let p=Path::new("/root/.local/opt/eclipse-tv-vu3");Ok((ReleaseAdapter::Vu3Controller,"/root/projects/eclipse-unified-vu3-release".into(),hash(&vu3_current(p)?),Some(vu3_identity(p,Path::new("/root/.local/opt/eclipse-tv-v1"))?)))},
+  _=>Err("no registered protected target; ordinary projects use direct authorized deployment".into())
+ }
+}
+fn enrollment_prepare(project:&str,id:&str,q:&CiQuery,predecessor:&str,max:u32)->R<Value>{
+ use rusqlite::OptionalExtension;
+ let db=native_ledger()?;
+ let(dh,body,used,revoked):(String,String,u32,u32)=db.query_row("SELECT sha,body,used,revoked FROM enrollment_delegation WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|_|"one-time native enrollment delegation not installed")?;
+ let d:EnrollmentDelegation=serde_json::from_str(&body).map_err(e)?;let t=now()?;
+ let grant=read(&Path::new(NATIVE_HOME).join(".local/state/eclipse-native-release-runner/grant.json"),65536,true)?;let gd=hash(&grant);
+ let grant_record:Value=serde_json::from_slice(&grant).map_err(e)?;
+ let (active,global_revoked):(String,u32)=db.query_row("SELECT grant,revoked FROM policy",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(e)?;
+ if !valid_id(id)||hash(body.as_bytes())!=dh||d.version!=1||d.grant_sha256!=gd||active!=gd||global_revoked!=0||revoked!=0||used>=d.max_registrations||t<d.issued_at||t>=d.expires_at||grant_record["expires_at"].as_u64().unwrap_or(0)<d.expires_at||max==0||max>d.max_releases_per_project||q.repository.split_once('/').map(|x|x.0)!=Some(d.repository_owner.as_str()){return Err("delegated enrollment scope refused".into())}
+ let (adapter,checkout,actual,target)=registration_target(project)?;
+ if !d.adapters.contains(&adapter)||actual!=predecessor{return Err("registered target or predecessor mismatch".into())}
+ let registry=key_path("enrollment-registry",false)?;
+ if public_pin(&registry)?!=d.registry_attestor_public_key_pem{return Err("registry attestor pin mismatch".into())}
+ let key=key_path(project,true)?;let pin=public_pin(&key)?;
+ if pin==d.registry_attestor_public_key_pem||grant_record["public_key_pem"]==pin{return Err("project attestor not distinct".into())}
+ let ci=ci_query(q)?;let wf=ci["workflow_sha256"].as_str().ok_or("CI workflow digest missing")?.to_owned();
+ let p=UnifiedPolicy{version:1,project:project.into(),adapter,repository:q.repository.clone(),source_ref:q.source_ref.clone(),workflow_path:q.workflow_path.clone(),workflow_sha256:wf,attestor_public_key_pem:pin,grant_sha256:gd,initial_predecessor_sha256:actual,issued_at:t,expires_at:d.expires_at,max_releases:max,target_identity_sha256:target};
+ let config=AttestorConfig{policy:p.clone(),checkout};exact_checkout(&config,&q.source_sha)?;
+ let old:Option<(String,String,String,u32,Option<String>,u32)>=db.query_row("SELECT sha,body,head,next_sequence,pending_id,revoked FROM unified_release_policies WHERE project=?1",[project],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(e)?;
+ if let Some((sha,body,head,next,pending,revoked))=old{
+  let o:UnifiedPolicy=serde_json::from_str(&body).map_err(e)?;
+  if hash(body.as_bytes())!=sha||pending.is_some()||revoked!=0||(t<o.expires_at&&next<=o.max_releases)||head!=p.initial_predecessor_sha256||o.adapter!=p.adapter||o.repository!=p.repository||o.source_ref!=p.source_ref||o.workflow_path!=p.workflow_path||o.workflow_sha256!=p.workflow_sha256||o.attestor_public_key_pem!=p.attestor_public_key_pem||o.target_identity_sha256!=p.target_identity_sha256{return Err("existing project active, changed, revoked or unresolved".into())}
+ }
+ let now=now()?;let expiry=(now+180).min(d.expires_at);if expiry<=now{return Err("delegation expired".into())}
+ let b=EnrollmentBody{version:1,delegation_sha256:dh,request_id:id.into(),policy:p,source_sha:q.source_sha.clone(),run_id:q.run_id,run_attempt:q.run_attempt,conclusion:"success".into(),ci_receipt_sha256:hash(&serde_json::to_vec(&ci).map_err(e)?),issued_at:now,expires_at:expiry};
+ let mut bytes=ENROLL_DOMAIN.as_bytes().to_vec();bytes.push(b'\n');bytes.extend(serde_json::to_vec(&b).map_err(e)?);bytes.push(b'\n');
+ let tmp=scratch(Path::new(ROOT))?;let msg=tmp.0.join("message");let sig=tmp.0.join("sig");put(&msg,&bytes)?;
+ output(OPENSSL,&["pkeyutl","-sign","-rawin","-inkey",registry.to_str().unwrap(),"-in",msg.to_str().unwrap(),"-out",sig.to_str().unwrap()],None,10,4096,&[])?;
+ let signature=fs::read(&sig).map_err(e)?;if signature.len()!=64{return Err("registry signature length refused".into())}
+ Ok(json!({"state":"EXACT_PROJECT_ENROLLMENT_ATTESTED","enrollment_evidence":{"body":b,"signature_base64":STANDARD.encode(signature)},"ci_evidence":ci,"authority_enrolled":false}))
+}
+fn enrollment_publish(project:&str,id:&str)->R<Value>{
+ // Publish only after the exact independent native atomic registration receipt.
+ let db=native_ledger()?;let(sha,body,_,_,pending,revoked):(String,String,String,u32,Option<String>,u32)=db.query_row("SELECT sha,body,head,next_sequence,pending_id,revoked FROM unified_release_policies WHERE project=?1",[project],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?,x.get(3)?,x.get(4)?,x.get(5)?))).map_err(e)?;
+ let p:UnifiedPolicy=serde_json::from_str(&body).map_err(e)?;
+ let(state,record):(String,String)=db.query_row("SELECT r.state,r.receipt FROM enrollment_receipts e JOIN requests r ON e.id=r.id WHERE e.id=?1 AND e.project=?2 AND e.policy_sha=?3",rusqlite::params![id,project,sha],|x|Ok((x.get(0)?,x.get(1)?))).map_err(e)?;
+ let v:Value=serde_json::from_str(&record).map_err(e)?;
+ if hash(body.as_bytes())!=sha||state!="VERIFIED"||v["state"]!="VERIFIED"||v["id"]!=id||v["result"]["verified"]!="signed_delegated_project_enrollment"||v["result"]["policy_sha256"]!=sha||p.project!=project||pending.is_some()||revoked!=0{return Err("native enrollment not verified".into())}
+ let(adapter,checkout,_,target)=registration_target(project)?;
+ if p.adapter!=adapter||p.target_identity_sha256!=target||public_pin(&key_path(project,false)?)?!=p.attestor_public_key_pem{return Err("enrolled local configuration mismatch".into())}
+ let config=AttestorConfig{policy:p,checkout};let data=serde_json::to_vec(&config).map_err(e)?;
+ let root=Path::new(ROOT);dir(root,false)?;let policies=root.join("policies");dir(&policies,true)?;
+ let path=policies.join(format!("{project}.json"));
+ if path.exists(){
+  let old=read(&path,65536,true)?;if old==data{return Ok(json!({"state":"PROJECT_CONFIG_ALREADY_VERIFIED","project":project,"policy_sha256":sha}))}
+  let previous:AttestorConfig=serde_json::from_slice(&old).map_err(e)?;let prior_sha=hash(&serde_json::to_vec(&previous.policy).map_err(e)?);
+  let n:u64=db.query_row("SELECT count(*) FROM unified_release_policy_history WHERE project=?1 AND sha=?2",rusqlite::params![project,prior_sha],|x|x.get(0)).map_err(e)?;
+  if n!=1||previous.checkout!=config.checkout{return Err("existing project configuration is not verified history".into())}
+  let tmp=scratch(&policies)?;let st=tmp.0.join("next.json");put(&st,&data)?;
+  if read(&path,65536,true)?!=old{return Err("existing config changed".into())}
+  fs::rename(st,&path).map_err(e)?;
+ }else{put(&path,&data)?}
+ File::open(&policies).and_then(|f|f.sync_all()).map_err(e)?;
+ if read(&path,65536,true)?!=data{return Err("project config readback failed".into())}
+ Ok(json!({"state":"PROJECT_CONFIG_PUBLISHED","project":project,"policy_sha256":sha,"native_enrollment_receipt":id}))
+}
 fn query(a:&[String])->R<CiQuery>{if a.len()!=6{return Err("audit-ci requires REPO REF SHA RUN ATTEMPT WORKFLOW".into())}Ok(CiQuery{repository:a[0].clone(),source_ref:a[1].clone(),source_sha:a[2].clone(),run_id:a[3].parse().map_err(e)?,run_attempt:a[4].parse().map_err(e)?,workflow_path:a[5].clone()})}
 fn run()->R<()>{let a=std::env::args().skip(1).collect::<Vec<_>>();match a.first().map(String::as_str){
+ Some("enrollment-prepare") if a.len()==11=>{let q=query(&a[3..9])?;let max=a[10].parse().map_err(e)?;println!("{}",enrollment_prepare(&a[1],&a[2],&q,&a[9],max)?);},
+ Some("enrollment-publish") if a.len()==3=>println!("{}",enrollment_publish(&a[1],&a[2])?),
  Some("vu3-observe") if a.len()==1=>println!("{}",vu3_observe()?),
  Some("audit-ci")=>{let q=query(&a[1..])?;println!("{}",ci_query(&q)?);},
  Some("prepare-key") if a.len()==2=>{let p=key_path(&a[1],true)?;println!("{}",json!({"project":a[1],"attestor_public_key_pem":public_pin(&p)?,"state":"PUBLIC_ATTESTOR_PIN_PREPARED","authority_enrolled":false}));},
  Some("prepare") if a.len()==11=>{let q=query(&a[4..10])?;let n=a[3].parse().map_err(e)?;println!("{}",prepare(&a[1],&a[2],n,&q,&a[10])?);},
  Some("attest") if a.len()==12=>{let q=query(&a[4..10])?;let n=a[3].parse().map_err(e)?;println!("{}",attest(&a[1],&a[2],n,&q,&a[10],&a[11])?);},
- Some("--help")=>println!("unified_release_attestor vu3-observe | audit-ci REPO REF SHA RUN ATTEMPT WORKFLOW | prepare-key PROJECT | prepare PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR | attest PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW MANIFEST PREDECESSOR. No deployment or generic signing."),
+ Some("--help")=>println!("unified_release_attestor enrollment-prepare PROJECT ID REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR MAX_RELEASES | enrollment-publish PROJECT ID | vu3-observe | audit-ci REPO REF SHA RUN ATTEMPT WORKFLOW | prepare-key PROJECT | prepare PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR | attest PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW MANIFEST PREDECESSOR. No deployment or generic signing."),
  _=>return Err("exact typed operation required; use --help".into())}Ok(())}
 fn main(){if let Err(err)=run(){eprintln!("UNIFIED_ATTESTOR_STOPPED: {err}");std::process::exit(1)}}
 #[cfg(test)]
