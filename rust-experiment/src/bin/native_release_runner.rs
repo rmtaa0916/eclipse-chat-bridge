@@ -76,7 +76,7 @@ fn grant_check(g:&Grant,t:u64)->R<()>{
 struct Request{version:u32,id:String,grant_sha256:String,issued_at:u64,expires_at:u64,action:Action,#[serde(default,skip_serializing_if="Option::is_none")] standing_release:Option<StandingEvidence>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(tag="type",rename_all="snake_case",deny_unknown_fields)]
-enum Action{InstallDependencies{packages:Vec<Package>},El30Release{revision:String,manifest_sha256:String,helper_sha256:String},HybridWakeRelease{revision:String,manifest_sha256:String,helper_sha256:String,predecessor_sha256:String},FastpathV3Release{revision:String,manifest_sha256:String,predecessor_sha256:String},Vu3Release{revision:String,manifest_sha256:String,predecessor_sha256:String}}
+enum Action{InstallDependencies{packages:Vec<Package>},El30Release{revision:String,manifest_sha256:String,helper_sha256:String},HybridWakeRelease{revision:String,manifest_sha256:String,helper_sha256:String,predecessor_sha256:String},FastpathV3Release{revision:String,manifest_sha256:String,predecessor_sha256:String},Vu3Release{revision:String,manifest_sha256:String,predecessor_sha256:String},EnrollUnifiedProject{evidence:EnrollmentEvidence}}
 fn request_check(r:&Request,g:&Grant,digest:&str,t:u64)->R<()>{
  if r.version!=1||!valid_id(&r.id)||r.grant_sha256!=digest||r.issued_at<g.issued_at||r.issued_at>t||t>=r.expires_at||r.expires_at>g.expires_at||r.expires_at-r.issued_at>300{return Err("invalid, expired or out-of-scope request".into())}
  match &r.action{
@@ -84,7 +84,8 @@ fn request_check(r:&Request,g:&Grant,digest:&str,t:u64)->R<()>{
   Action::El30Release{revision,manifest_sha256,helper_sha256}=>if !g.el30_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("release outside scope".into())},
   Action::HybridWakeRelease{revision,manifest_sha256,helper_sha256,predecessor_sha256}=>if !g.hybrid_wake_release||!hex(predecessor_sha256,64)||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("hybrid wake release outside scope".into())},
   Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>if !g.fastpath_v3_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(predecessor_sha256,64){return Err("FASTPATH release outside exact scope".into())},
-  Action::Vu3Release{revision,manifest_sha256,predecessor_sha256}=>if r.standing_release.is_none()||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(predecessor_sha256,64){return Err("VU3 requires its own enrolled standing release scope".into())}
+  Action::Vu3Release{revision,manifest_sha256,predecessor_sha256}=>if r.standing_release.is_none()||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(predecessor_sha256,64){return Err("VU3 requires its own enrolled standing release scope".into())},
+  Action::EnrollUnifiedProject{evidence}=>if r.standing_release.is_some()||evidence.body.request_id!=r.id||evidence.body.policy.grant_sha256!=digest||evidence.body.issued_at>t||t>=evidence.body.expires_at||evidence.body.expires_at-evidence.body.issued_at>300||evidence.body.expires_at>r.expires_at{return Err("delegated enrollment request binding refused".into())}
  }Ok(())
 }
 
@@ -212,6 +213,111 @@ fn unified_enroll(root:&Path,c:&Connection,input:&Path)->R<()>{
  }
  tx.execute("INSERT INTO unified_release_policies VALUES(?1,?2,?3,1,?4,NULL,0)",params![p.project,ph,String::from_utf8(body).map_err(e)?,p.initial_predecessor_sha256]).map_err(e)?;tx.commit().map_err(e)?;
  println!("{}",serde_json::json!({"state":"UNIFIED_STANDING_POLICY_ENROLLED","project":p.project,"policy_sha256":ph,"next_sequence":1,"expires_at":p.expires_at}));Ok(())
+}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentDelegation{
+ version:u32,grant_sha256:String,repository_owner:String,adapters:Vec<ReleaseAdapter>,
+ registry_attestor_public_key_pem:String,issued_at:u64,expires_at:u64,max_registrations:u32,max_releases_per_project:u32
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentBody{
+ version:u32,delegation_sha256:String,request_id:String,policy:UnifiedPolicy,
+ source_sha:String,run_id:u64,run_attempt:u32,conclusion:String,ci_receipt_sha256:String,issued_at:u64,expires_at:u64
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentEvidence{body:EnrollmentBody,signature_base64:String}
+const ENROLL_DOMAIN:&str="ECLIPSE_UNIFIED_PROJECT_ENROLLMENT_V1";
+const ENROLL_SCHEMA:&str="CREATE TABLE IF NOT EXISTS enrollment_delegation(singleton INTEGER PRIMARY KEY CHECK(singleton=1),sha TEXT NOT NULL,body TEXT NOT NULL,used INTEGER NOT NULL,revoked INTEGER NOT NULL CHECK(revoked IN (0,1))); CREATE TABLE IF NOT EXISTS enrollment_delegation_history(sha TEXT PRIMARY KEY,body TEXT NOT NULL,used INTEGER NOT NULL,revoked INTEGER NOT NULL,replaced_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS enrollment_receipts(id TEXT PRIMARY KEY,delegation_sha TEXT NOT NULL,project TEXT NOT NULL,policy_sha TEXT NOT NULL);";
+fn enrollment_delegation_check(d:&EnrollmentDelegation,g:&Grant,gd:&str,t:u64)->R<()>{
+ if d.version!=1||d.grant_sha256!=gd||!unified_component(&d.repository_owner)||d.issued_at<g.issued_at||d.issued_at>t||t>=d.expires_at||d.expires_at>g.expires_at||!(1..=32).contains(&d.max_registrations)||!(1..=8).contains(&d.max_releases_per_project)||d.adapters.is_empty()||d.adapters.len()>2||d.adapters.iter().enumerate().any(|(i,a)|!matches!(a,ReleaseAdapter::FastpathV3Original|ReleaseAdapter::Vu3Controller)||d.adapters[..i].contains(a)){return Err("delegated enrollment scope invalid or expired".into())}
+ if public_key(&d.registry_attestor_public_key_pem)?==public_key(&g.public_key_pem)?{return Err("registry attestor must differ from transport signer".into())}Ok(())
+}
+fn enrollment_signed_bytes(b:&EnrollmentBody)->R<Vec<u8>>{let mut out=ENROLL_DOMAIN.as_bytes().to_vec();out.push(b'\n');out.extend(serde_json::to_vec(b).map_err(e)?);out.push(b'\n');Ok(out)}
+fn enrollment_row(c:&Connection)->R<(EnrollmentDelegation,String,u32,u32)>{
+ let(sha,body,used,revoked):(String,String,u32,u32)=c.query_row("SELECT sha,body,used,revoked FROM enrollment_delegation WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(e)?;
+ if hash(body.as_bytes())!=sha{return Err("delegation ledger integrity mismatch".into())}Ok((serde_json::from_str(&body).map_err(e)?,sha,used,revoked))
+}
+fn enrollment_body_check(b:&EnrollmentBody,d:&EnrollmentDelegation,dh:&str,g:&Grant,gd:&str,r:&Request,t:u64)->R<()>{
+ let p=&b.policy;
+ enrollment_delegation_check(d,g,gd,t)?;unified_policy_check(p,g,gd,t)?;
+ if b.version!=1||b.delegation_sha256!=dh||b.request_id!=r.id||!hex(&b.source_sha,40)||b.run_id==0||b.run_attempt==0||b.conclusion!="success"||!unified_digest(&b.ci_receipt_sha256)||b.issued_at<d.issued_at||b.issued_at>t||t>=b.expires_at||b.expires_at>d.expires_at||b.expires_at>r.expires_at||b.expires_at-b.issued_at>300||p.expires_at>d.expires_at||p.max_releases>d.max_releases_per_project||p.issued_at<d.issued_at||p.repository.split_once('/').map(|x|x.0)!=Some(d.repository_owner.as_str())||!d.adapters.contains(&p.adapter){return Err("delegated project scope refused".into())}
+ if public_key(&p.attestor_public_key_pem)?==public_key(&d.registry_attestor_public_key_pem)?{return Err("separate project and registry attestors required".into())}
+ // A delegated registration cannot create multiple policies targeting the
+ // same protected entrypoint. Ordinary projects need no native grant at all.
+ match p.adapter{ReleaseAdapter::FastpathV3Original if p.project=="fastpath-original"=>(),ReleaseAdapter::Vu3Controller if p.project=="vu3-new"=>(),_=>return Err("unregistered protected target".into())}
+ Ok(())
+}
+fn enrollment_delegate(root:&Path,c:&Connection,input:&Path)->R<()>{
+ let _tty=tty()?;let raw=read(input,LIMIT,true)?;let d:EnrollmentDelegation=serde_json::from_slice(&raw).map_err(e)?;
+ let graw=read(&root.join("grant.json"),LIMIT,true)?;let gd=hash(&graw);let g:Grant=serde_json::from_slice(&graw).map_err(e)?;
+ let t=now()?;grant_check(&g,t)?;enrollment_delegation_check(&d,&g,&gd,t)?;
+ let (stored,revoked):(String,u32)=c.query_row("SELECT grant,revoked FROM policy",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(e)?;
+ if stored!=gd||revoked!=0{return Err("transport authority unavailable".into())}
+ let body=serde_json::to_vec(&d).map_err(e)?;let dh=hash(&body);
+ confirm(&format!("One-time standing project registration delegation. Future eligible registrations need no foreground command. No arbitrary paths, commands, service restart or scope expansion.\nDelegation SHA256 {dh}\n{}",String::from_utf8_lossy(&body)))?;
+ let t=now()?;grant_check(&g,t)?;enrollment_delegation_check(&d,&g,&gd,t)?;
+ if read(input,LIMIT,true)?!=raw||read(&root.join("grant.json"),LIMIT,true)?!=graw{return Err("reviewed delegation changed".into())}
+ c.execute_batch(ENROLL_SCHEMA).map_err(e)?;
+ let tx=c.unchecked_transaction().map_err(e)?;
+ let old:Option<(String,String,u32,u32)>=tx.query_row("SELECT sha,body,used,revoked FROM enrollment_delegation WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(e)?;
+ if let Some((sha,text,used,revoked))=old{
+  let previous:EnrollmentDelegation=serde_json::from_str(&text).map_err(e)?;
+  if hash(text.as_bytes())!=sha||(revoked==0&&t<previous.expires_at){return Err("existing delegation active; do not replace silently".into())}
+  tx.execute("INSERT INTO enrollment_delegation_history VALUES(?1,?2,?3,?4,?5)",params![sha,text,used,revoked,t]).map_err(e)?;
+  tx.execute("DELETE FROM enrollment_delegation WHERE singleton=1",[]).map_err(e)?;
+ }
+ tx.execute("INSERT INTO enrollment_delegation VALUES(1,?1,?2,0,0)",params![dh,String::from_utf8(body).map_err(e)?]).map_err(e)?;tx.commit().map_err(e)?;
+ println!("{}",serde_json::json!({"state":"UNIFIED_ENROLLMENT_DELEGATED","delegation_sha256":dh,"repository_owner":d.repository_owner,"max_registrations":d.max_registrations,"expires_at":d.expires_at}));Ok(())
+}
+fn enrollment_status(c:&Connection)->R<()>{
+ let(d,sha,used,revoked)=enrollment_row(c)?;
+ println!("{}",serde_json::json!({"delegation_sha256":sha,"repository_owner":d.repository_owner,"adapters":d.adapters,"used":used,"max_registrations":d.max_registrations,"max_releases_per_project":d.max_releases_per_project,"expires_at":d.expires_at,"revoked":revoked!=0}));Ok(())
+}
+fn enrollment_revoke(c:&Connection)->R<()>{
+ let _tty=tty()?;let(_,sha,_,_)=enrollment_row(c)?;
+ confirm(&format!("Revoke new-project registration delegation {sha}. Existing separately enrolled projects and receipts retained."))?;
+ if c.execute("UPDATE enrollment_delegation SET revoked=1 WHERE singleton=1 AND sha=?1",[sha]).map_err(e)?!=1{return Err("delegation revoke refused".into())}
+ println!("UNIFIED_ENROLLMENT_DELEGATION_REVOKED");Ok(())
+}
+fn delegated_project_enroll(root:&Path,c:&mut Connection,g:&Grant,gd:&str,r:&Request,raw:&[u8],ev:&EnrollmentEvidence)->R<serde_json::Value>{
+ let t=now()?;let(d,dh,used,revoked)=enrollment_row(c)?;
+ enrollment_body_check(&ev.body,&d,&dh,g,gd,r,t)?;
+ if revoked!=0||used>=d.max_registrations{return Err("delegated registration revoked or exhausted".into())}
+ let mut registry=g.clone();registry.public_key_pem=d.registry_attestor_public_key_pem.clone();
+ verify_with_exe(root,&tool("openssl",&g.openssl_sha256)?,&registry,&enrollment_signed_bytes(&ev.body)?,&STANDARD.decode(&ev.signature_base64).map_err(e)?)?;
+ let p=&ev.body.policy;
+ if unified_actual_head(p)?!=p.initial_predecessor_sha256{return Err("delegated registration predecessor changed".into())}
+ c.execute_batch(UNIFIED_SCHEMA).map_err(e)?;
+ let t=now()?;grant_check(g,t)?;enrollment_body_check(&ev.body,&d,&dh,g,gd,r,t)?;
+ let body=serde_json::to_vec(p).map_err(e)?;let ph=hash(&body);
+ let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(e)?;
+ let(active,floor,global_revoked):(String,u64,u32)=tx.query_row("SELECT grant,floor,revoked FROM policy",[],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?))).map_err(e)?;
+ if active!=gd||global_revoked!=0||t<floor||hash(&read(&root.join("grant.json"),LIMIT,true)?)!=gd||unified_actual_head(p)?!=p.initial_predecessor_sha256{return Err("delegated enrollment state changed".into())}
+ let(_,d2,used2,revoked2)=enrollment_row(&tx)?;
+ if dh!=d2||used2!=used||revoked2!=0{return Err("delegation changed".into())}
+ if let Some(v)=recover_exact(&tx,r,raw)?{return Ok(v)}
+ let n:u32=tx.query_row("SELECT count(*) FROM requests WHERE grant=?1",[gd],|x|x.get(0)).map_err(e)?;
+ if n>=g.max_requests{return Err("standing grant request capacity reached".into())}
+ let existing:Option<(String,String,String,u32,Option<String>,u32)>=tx.query_row("SELECT sha,body,head,next_sequence,pending_id,revoked FROM unified_release_policies WHERE project=?1",[&p.project],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?,x.get(3)?,x.get(4)?,x.get(5)?))).optional().map_err(e)?;
+ if let Some((old_sha,old_body,old_head,old_seq,pending,revoked))=existing{
+  let old:UnifiedPolicy=serde_json::from_str(&old_body).map_err(e)?;
+  // Same-scope renewal after expiry or sequence exhaustion only; cannot
+  // re-enable an expressly revoked or unresolved project.
+  if hash(old_body.as_bytes())!=old_sha||pending.is_some()||revoked!=0||(t<old.expires_at&&old_seq<=old.max_releases)||old_head!=p.initial_predecessor_sha256||old.adapter!=p.adapter||old.repository!=p.repository||old.source_ref!=p.source_ref||old.workflow_path!=p.workflow_path||old.workflow_sha256!=p.workflow_sha256||old.attestor_public_key_pem!=p.attestor_public_key_pem||old.target_identity_sha256!=p.target_identity_sha256{return Err("active, changed, revoked or unresolved project policy refused".into())}
+  tx.execute("INSERT INTO unified_release_policy_history VALUES(?1,?2,?3,?4,?5,?6,?7)",params![old_sha,p.project,old_body,old_head,old_seq,revoked,t]).map_err(e)?;
+  tx.execute("DELETE FROM unified_release_policies WHERE project=?1 AND sha=?2",params![p.project,old_sha]).map_err(e)?;
+ }
+ tx.execute("INSERT INTO unified_release_policies VALUES(?1,?2,?3,1,?4,NULL,0)",params![p.project,ph,String::from_utf8(body).map_err(e)?,p.initial_predecessor_sha256]).map_err(e)?;
+ if tx.execute("UPDATE enrollment_delegation SET used=used+1 WHERE singleton=1 AND sha=?1 AND used=?2 AND revoked=0",params![dh,used]).map_err(e)?!=1{return Err("delegation consumption refused".into())}
+ let receipt=serde_json::json!({"id":r.id,"state":"VERIFIED","request_sha256":hash(raw),"grant_sha256":gd,"result":{"verified":"signed_delegated_project_enrollment","project":p.project,"policy_sha256":ph,"delegation_sha256":dh,"next_sequence":1,"expires_at":p.expires_at,"bridge_restart":false,"activation_performed":false},"replayed":false});
+ tx.execute("UPDATE policy SET floor=?1",[t]).map_err(e)?;
+ tx.execute("INSERT INTO requests VALUES(?1,?2,?3,'VERIFIED',?4)",params![r.id,hash(raw),gd,receipt.to_string()]).map_err(e)?;
+ tx.execute("INSERT INTO enrollment_receipts VALUES(?1,?2,?3,?4)",params![r.id,dh,p.project,ph]).map_err(e)?;
+ tx.commit().map_err(e)?;Ok(receipt)
 }
 fn unified_status(c:&Connection,project:&str)->R<()>{
  if !unified_component(project){return Err("exact project name required".into())}
@@ -790,6 +896,7 @@ fn perform(root:&Path,db:&mut Connection,raw:&[u8],sig:&[u8],daemon:bool)->R<ser
  request_check(&r,&g,&gd,t)?;
  verify_signature(root,&g,raw,sig)?;
  let t=now()?;grant_check(&g,t)?;request_check(&r,&g,&gd,t)?;
+ if let Action::EnrollUnifiedProject{evidence}=&r.action{return delegated_project_enroll(root,db,&g,&gd,&r,raw,evidence)}
  if r.standing_release.is_some(){unified_verify(root,db,&g,&r,t)?;unified_preflight(db,&g,&r,t)?;}
  else if matches!(r.action,Action::El30Release{..}|Action::HybridWakeRelease{..}|Action::FastpathV3Release{..}){
    if daemon{return Ok(serde_json::json!({"id":r.id,"state":"OWNER_NATIVE_RELEASE_REVIEW_REQUIRED","request_sha256":hash(raw),"grant_sha256":gd,"replayed":false}))}
@@ -797,7 +904,7 @@ fn perform(root:&Path,db:&mut Connection,raw:&[u8],sig:&[u8],daemon:bool)->R<ser
  }
  if matches!(r.action,Action::HybridWakeRelease{..}){return Err("hybrid wake installer not enrolled".into())}
  if let Some(v)=claim(db,&g,&gd,&r,raw,t)?{return Ok(v)}
- let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256),Action::HybridWakeRelease{..}=>Err("hybrid wake installer not enrolled".into()),Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>fastpath_execute(root,db,&g,&r,raw,sig,revision,manifest_sha256,predecessor_sha256),Action::Vu3Release{revision,manifest_sha256,predecessor_sha256}=>vu3_execute(db,&g,&r,raw,sig,revision,manifest_sha256,predecessor_sha256)};
+ let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256),Action::HybridWakeRelease{..}=>Err("hybrid wake installer not enrolled".into()),Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>fastpath_execute(root,db,&g,&r,raw,sig,revision,manifest_sha256,predecessor_sha256),Action::Vu3Release{revision,manifest_sha256,predecessor_sha256}=>vu3_execute(db,&g,&r,raw,sig,revision,manifest_sha256,predecessor_sha256),Action::EnrollUnifiedProject{..}=>Err("delegated registration admission unavailable".into())};
  let v=match result{Ok(v)=>serde_json::json!({"id":r.id,"state":"VERIFIED","request_sha256":hash(raw),"grant_sha256":gd,"result":v,"replayed":false}),Err(_)=>serde_json::json!({"id":r.id,"state":"UNCERTAIN","request_sha256":hash(raw),"grant_sha256":gd,"reason":"native operation not authoritatively verified; reconcile status only","replayed":false})};
  terminal(db,&r.id,&v)?;Ok(v)
 }
@@ -955,15 +1062,17 @@ fn rollback_self(root:&Path,current_sha:&str,backup_sha:&str,grant_sha:&str)->R<
 }
 fn run()->R<()>{
  let a:Vec<String>=std::env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | fastpath-rollback REV ID | vu3-rollback REV ID | unified-enroll PRIVATE_POLICY | unified-status PROJECT | unified-revoke PROJECT | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA | rollback-self CURRENT_SHA BACKUP_SHA GRANT_SHA. Exact version-pinned maintenance and scoped owner-reviewed releases only. Native Termux; no Bridge restart.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | fastpath-rollback REV ID | vu3-rollback REV ID | enrollment-delegate PRIVATE_POLICY | enrollment-status | enrollment-revoke | unified-enroll PRIVATE_POLICY | unified-status PROJECT | unified-revoke PROJECT | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA | rollback-self CURRENT_SHA BACKUP_SHA GRANT_SHA. Exact version-pinned maintenance and scoped owner-reviewed releases only. Native Termux; no Bridge restart.");return Ok(())}
  if !native(){return Err("native Termux UID and environment required; PRoot not accepted".into())}
  let root=Path::new(ROOT);
  if let [op,old,new,grant]=a.as_slice(){if op=="upgrade-self"{return upgrade_self(root,old,new,grant)}if op=="rollback-self"{return rollback_self(root,old,new,grant)}}
  if let [op,input]=a.as_slice(){if op=="enroll"{return enroll(root,Path::new(input))}}
  if a.as_slice()==["serve"]{return serve(root)}
+ if a.as_slice()==["enrollment-status"]{return enrollment_status(&status_db(root)?)}
  if let [op,id]=a.as_slice(){if op=="status"{println!("{}",status_receipt(&status_db(root)?,id)?);return Ok(())}if op=="unified-status"{return unified_status(&status_db(root)?,id)}}
  let _l=lock(root)?;let mut db=database(root,false)?;
- if let [op,input]=a.as_slice(){if op=="unified-enroll"{return unified_enroll(root,&db,Path::new(input))}if op=="unified-revoke"{return unified_revoke(&db,input)}}
+ if a.as_slice()==["enrollment-revoke"]{return enrollment_revoke(&db)}
+ if let [op,input]=a.as_slice(){if op=="enrollment-delegate"{return enrollment_delegate(root,&db,Path::new(input))}if op=="unified-enroll"{return unified_enroll(root,&db,Path::new(input))}if op=="unified-revoke"{return unified_revoke(&db,input)}}
  if let [op,rev,id]=a.as_slice(){if op=="fastpath-rollback"{return fastpath_restore(root,&db,rev,id)}if op=="vu3-rollback"{return vu3_restore(root,&db,rev,id)}}
  if let [op,path]=a.as_slice(){if op=="renew"{return renew(root,&mut db,Path::new(path))}}
  if let [op,id]=a.as_slice(){if op=="review"{let v=review_pending(root,&mut db,id)?;println!("{v}");if v["state"]!="VERIFIED"{return Err("native result not verified".into())}return Ok(())}}
@@ -1149,6 +1258,19 @@ mod tests{
   assert!(!plan.had_active);assert_eq!(plan.predecessor,old);assert!(!live.join(VU3_ACTIVE).exists());assert_eq!(read(&live.join("tvctl.py"),LIMIT,true).unwrap(),old);
   let mut wrong=p.clone();wrong.target_identity_sha256=Some("f".repeat(64));assert!(vu3_plan(&candidate,&live,&original,&rev,&hash(&raw),&pred,&wrong).is_err());
   let mut naked=r();naked.action=Action::Vu3Release{revision:rev,manifest_sha256:hash(&raw),predecessor_sha256:pred};assert!(request_check(&naked,&g(),&"d".repeat(64),120).is_err());
+ }
+
+ #[test] fn delegated_enrollment_exact_owner_scope_and_distinct_attestors(){
+  fn k(n:u8)->String{let mut d=vec![0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];d.extend([n;32]);format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",STANDARD.encode(d))}
+  let g=g();let digest="d".repeat(64);let d=EnrollmentDelegation{version:1,grant_sha256:digest.clone(),repository_owner:"fixture".into(),adapters:vec![ReleaseAdapter::Vu3Controller],registry_attestor_public_key_pem:k(8),issued_at:100,expires_at:190,max_registrations:4,max_releases_per_project:2};
+  let p=UnifiedPolicy{version:1,project:"vu3-new".into(),adapter:ReleaseAdapter::Vu3Controller,repository:"fixture/owned".into(),source_ref:"refs/heads/release".into(),workflow_path:".github/workflows/test.yml".into(),workflow_sha256:"a".repeat(64),attestor_public_key_pem:k(9),grant_sha256:digest.clone(),initial_predecessor_sha256:"c".repeat(64),issued_at:110,expires_at:180,max_releases:2,target_identity_sha256:Some("f".repeat(64))};
+  let r=r();let dh=hash(&serde_json::to_vec(&d).unwrap());
+  let b=EnrollmentBody{version:1,delegation_sha256:dh.clone(),request_id:r.id.clone(),policy:p,source_sha:"a".repeat(40),run_id:1,run_attempt:1,conclusion:"success".into(),ci_receipt_sha256:"b".repeat(64),issued_at:110,expires_at:130};
+  assert!(enrollment_body_check(&b,&d,&dh,&g,&digest,&r,120).is_ok());
+  for altered in [ {let mut x=b.clone();x.policy.repository="another/owned".into();x}, {let mut x=b.clone();x.policy.attestor_public_key_pem=k(8);x}, {let mut x=b.clone();x.policy.project="other".into();x}, {let mut x=b.clone();x.policy.max_releases=3;x}, {let mut x=b.clone();x.conclusion="failure".into();x}]{
+   assert!(enrollment_body_check(&altered,&d,&dh,&g,&digest,&r,120).is_err());
+  }
+  assert!(enrollment_body_check(&b,&d,&dh,&g,&digest,&r,131).is_err());
  }
 
 }
