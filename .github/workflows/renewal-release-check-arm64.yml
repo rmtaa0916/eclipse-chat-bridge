@@ -1,0 +1,44 @@
+name: Exact ARM64 registered release-check qualification
+on:
+  push:
+    branches: [verification/renewal-release-check-1d20ec4]
+    paths: [.github/workflows/renewal-release-check-arm64.yml]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1d20ec49978b42bf9278eaba66e21f63915805ec
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-experiment
+      - name: Compile exact source and run focused release-check tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 1d20ec49978b42bf9278eaba66e21f63915805ec
+          test "$(uname -m)" = aarch64
+          cargo test --locked --manifest-path rust-experiment/Cargo.toml --bin production_registered_release_check
+          cargo build --locked --manifest-path rust-experiment/Cargo.toml --bin production_registered_release_check
+          mkdir -m700 package
+          install -m700 rust-experiment/target/debug/production_registered_release_check package/production_registered_release_check
+          strip --strip-debug package/production_registered_release_check
+          readelf -h package/production_registered_release_check | grep -q AArch64
+          test "$(stat -c %s package/production_registered_release_check)" -lt 67108864
+          git rev-parse HEAD > package/SOURCE_COMMIT
+          { rustc -Vv; cargo -V; uname -m; sha256sum rust-experiment/Cargo.lock; file package/production_registered_release_check; readelf --version-info package/production_registered_release_check | grep 'Name: GLIBC_' | sort -u; } > package/BUILD_INFO
+          (cd package && sha256sum production_registered_release_check SOURCE_COMMIT BUILD_INFO > SHA256SUMS && cat SHA256SUMS && cat BUILD_INFO)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-registered-release-check-arm64
+          path: package
+          retention-days: 2
