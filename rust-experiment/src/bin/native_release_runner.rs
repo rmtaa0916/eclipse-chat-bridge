@@ -60,14 +60,14 @@ fn valid_package(p:&Package)->bool{
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Grant{version:u32, public_key_pem:String, issued_at:u64,expires_at:u64,max_requests:u32,packages:Vec<Package>,el30_release:bool,#[serde(default)] hybrid_wake_release:bool,apt_sha256:String,dpkg_sha256:String,dpkg_install_sha256:String,dpkg_deb_sha256:String,openssl_sha256:String}
+struct Grant{version:u32, public_key_pem:String, issued_at:u64,expires_at:u64,max_requests:u32,packages:Vec<Package>,el30_release:bool,#[serde(default)] hybrid_wake_release:bool,#[serde(default)] fastpath_v3_release:bool,apt_sha256:String,dpkg_sha256:String,dpkg_install_sha256:String,dpkg_deb_sha256:String,openssl_sha256:String}
 fn public_key(pem:&str)->R<Vec<u8>>{
  let lines:Vec<&str>=pem.lines().collect();if lines.len()!=3||lines[0]!="-----BEGIN PUBLIC KEY-----"||lines[2]!="-----END PUBLIC KEY-----"{return Err("exact Ed25519 PEM required".into())}
  let b=STANDARD.decode(lines[1]).map_err(e)?;
  if b.len()!=44||b[..12]!=[0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00]{return Err("Ed25519 public key required".into())}Ok(b)
 }
 fn grant_check(g:&Grant,t:u64)->R<()>{
- if g.version!=1||g.issued_at>t||t>=g.expires_at||g.expires_at-g.issued_at>30*86400||!(1..=32).contains(&g.max_requests)||g.packages.len()>2||(!g.el30_release&&!g.hybrid_wake_release&&g.packages.is_empty())||!hex(&g.apt_sha256,64)||!hex(&g.dpkg_sha256,64)||!hex(&g.dpkg_install_sha256,64)||!hex(&g.dpkg_deb_sha256,64)||!hex(&g.openssl_sha256,64){return Err("invalid or expired exact grant".into())}
+ if g.version!=1||g.issued_at>t||t>=g.expires_at||g.expires_at-g.issued_at>30*86400||!(1..=32).contains(&g.max_requests)||g.packages.len()>2||(!g.el30_release&&!g.hybrid_wake_release&&!g.fastpath_v3_release&&g.packages.is_empty())||!hex(&g.apt_sha256,64)||!hex(&g.dpkg_sha256,64)||!hex(&g.dpkg_install_sha256,64)||!hex(&g.dpkg_deb_sha256,64)||!hex(&g.openssl_sha256,64){return Err("invalid or expired exact grant".into())}
  public_key(&g.public_key_pem)?;
  for (i,p) in g.packages.iter().enumerate(){if !valid_package(p)||g.packages[..i].iter().any(|x|x.name==p.name){return Err("invalid package grant".into())}}Ok(())
 }
@@ -76,13 +76,14 @@ fn grant_check(g:&Grant,t:u64)->R<()>{
 struct Request{version:u32,id:String,grant_sha256:String,issued_at:u64,expires_at:u64,action:Action}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(tag="type",rename_all="snake_case",deny_unknown_fields)]
-enum Action{InstallDependencies{packages:Vec<Package>},El30Release{revision:String,manifest_sha256:String,helper_sha256:String},HybridWakeRelease{revision:String,manifest_sha256:String,helper_sha256:String,predecessor_sha256:String}}
+enum Action{InstallDependencies{packages:Vec<Package>},El30Release{revision:String,manifest_sha256:String,helper_sha256:String},HybridWakeRelease{revision:String,manifest_sha256:String,helper_sha256:String,predecessor_sha256:String},FastpathV3Release{revision:String,manifest_sha256:String,predecessor_sha256:String}}
 fn request_check(r:&Request,g:&Grant,digest:&str,t:u64)->R<()>{
  if r.version!=1||!valid_id(&r.id)||r.grant_sha256!=digest||r.issued_at<g.issued_at||r.issued_at>t||t>=r.expires_at||r.expires_at>g.expires_at||r.expires_at-r.issued_at>300{return Err("invalid, expired or out-of-scope request".into())}
  match &r.action{
   Action::InstallDependencies{packages}=>{if packages.is_empty()||packages.len()>2||packages.iter().enumerate().any(|(i,p)|!valid_package(p)||!g.packages.contains(p)||packages[..i].iter().any(|x|x.name==p.name)){return Err("dependency outside exact standing scope".into())}},
   Action::El30Release{revision,manifest_sha256,helper_sha256}=>if !g.el30_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("release outside scope".into())},
-  Action::HybridWakeRelease{revision,manifest_sha256,helper_sha256,predecessor_sha256}=>if !g.hybrid_wake_release||!hex(predecessor_sha256,64)||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("hybrid wake release outside scope".into())}
+  Action::HybridWakeRelease{revision,manifest_sha256,helper_sha256,predecessor_sha256}=>if !g.hybrid_wake_release||!hex(predecessor_sha256,64)||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(helper_sha256,64){return Err("hybrid wake release outside scope".into())},
+  Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>if !g.fastpath_v3_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(predecessor_sha256,64){return Err("FASTPATH release outside exact scope".into())}
  }Ok(())
 }
 fn tool(name:&str,expected:&str)->R<PathBuf>{
@@ -253,6 +254,38 @@ fn release_execute(rev:&str,manifest:&str,helper:&str)->R<serde_json::Value>{
  if hash(&actual)!=manifest||review["revision"]!=rev||review["manifest_sha256"]!=manifest||review["remote_dispatch"]!="DISABLED"||!review["owner_review_sha256"].as_str().is_some_and(|x|hex(x,64)){return Err("installed owner release not verified".into())}
  Ok(serde_json::json!({"revision":rev,"manifest_sha256":manifest,"helper_sha256":helper,"owner_review_sha256":review["owner_review_sha256"],"remote_dispatch":false,"verified":"owner_installer_and_active_marker"}))
 }
+fn fastpath_execute(root:&Path,rev:&str,manifest:&str,predecessor:&str)->R<serde_json::Value>{
+ let _tty=tty()?;
+ // Runner is the only origin of this short-lived descriptor; the parent
+ // signed request, TTY gate, and durable operation claim are already verified.
+ let base=Path::new(ELROOT).join("fastpath-v3");private_dir(&base)?;
+ let incoming=base.join("incoming");private_dir(&incoming)?;
+ let candidate=incoming.join(rev);private_dir(&candidate)?;
+ let manifest_path=candidate.join("manifest.json");
+ if hash(&read(&manifest_path,LIMIT,false)?)!=manifest{return Err("FASTPATH manifest digest mismatch".into())}
+ let doc:serde_json::Value=serde_json::from_slice(&read(&manifest_path,LIMIT,false)?).map_err(e)?;
+ if doc["format"]!="ECLIPSE_FASTPATH_V3_CANDIDATE"||doc["activation"]!="OWNER_APPROVAL_REQUIRED"||doc["source_host_sha256"]!=predecessor||doc["source_commit"]!=rev{return Err("FASTPATH candidate not bound to reviewed revision and predecessor".into())}
+ let installer=base.join("transactional_install.py");
+ let installer_bytes=read(&installer,2*1024*1024,false)?;
+ let staged_installer=read(&candidate.join("transactional_install.py"),2*1024*1024,false)?;
+ if installer_bytes!=staged_installer{return Err("FASTPATH installer mismatch".into())}
+ let live=base.join("live");private_dir(&live)?;
+ if hash(&read(&live.join("tv_mcp.py"),16*1024*1024,false)?)!=predecessor{return Err("FASTPATH live predecessor mismatch".into())}
+ let t=scratch(root)?;let approval=t.0.join("approval.json");
+ let attestation=serde_json::json!({"format":"ECLIPSE_FASTPATH_V3_OWNER_RELEASE","manifest_sha256":manifest,"predecessor_sha256":predecessor,"runner_approved":true});
+ put(&approval,&serde_json::to_vec(&attestation).map_err(e)?)?;
+ // Exact native paths and clean environment; no shell, no outside caller approval.
+ let py=Path::new(PREFIX).join("bin/python3");
+ if py.canonicalize().map_err(e)?!=py{return Err("native Python path unavailable".into())}
+ let mut child=command(&py).arg(&installer).args(["install","--candidate"]).arg(&candidate).arg("--live").arg(&live).arg("--approval").arg(&approval).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(e)?;
+ let deadline=Instant::now()+Duration::from_secs(60);
+ loop{match child.try_wait(){Ok(Some(s)) if s.success()=>break,Ok(Some(_))=>return Err("FASTPATH transactional installer refused; inspect native journal".into()),Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(80)),_=>return Err("FASTPATH install uncertain; inspect exact journal, never replay".into())}}
+ let active=base.join("live");
+ if hash(&read(&active.join("manifest.json"),LIMIT,false)?)!=manifest{return Err("FASTPATH active manifest verification failed".into())}
+ let installed:serde_json::Value=serde_json::from_slice(&read(&active.join("manifest.json"),LIMIT,false)?).map_err(e)?;
+ if installed["source_host_sha256"]!=predecessor{return Err("FASTPATH active predecessor verification failed".into())}
+ Ok(serde_json::json!({"revision":rev,"manifest_sha256":manifest,"predecessor_sha256":predecessor,"verified":"signed_foreground_native_transactional_install","bridge_restart":false,"service_restart":false}))
+}
 const RUNNER:&str="/data/data/com.termux/files/usr/bin/native_release_runner";
 const SERVICE:&str="/data/data/com.termux/files/usr/var/service/eclipse-native-release";
 const SPOOL_LIMIT:usize=1;
@@ -389,13 +422,13 @@ fn perform(root:&Path,db:&mut Connection,raw:&[u8],sig:&[u8],daemon:bool)->R<ser
  request_check(&r,&g,&gd,t)?;
  verify_signature(root,&g,raw,sig)?;
  let t=now()?;grant_check(&g,t)?;request_check(&r,&g,&gd,t)?;
- if matches!(r.action,Action::El30Release{..}|Action::HybridWakeRelease{..}){
+ if matches!(r.action,Action::El30Release{..}|Action::HybridWakeRelease{..}|Action::FastpathV3Release{..}){
    if daemon{return Ok(serde_json::json!({"id":r.id,"state":"OWNER_NATIVE_RELEASE_REVIEW_REQUIRED","request_sha256":hash(raw),"grant_sha256":gd,"replayed":false}))}
    tty()?;
  }
  if matches!(r.action,Action::HybridWakeRelease{..}){return Err("hybrid wake installer not enrolled".into())}
  if let Some(v)=claim(db,&g,&gd,&r,raw,t)?{return Ok(v)}
- let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256),Action::HybridWakeRelease{..}=>Err("hybrid wake installer not enrolled".into())};
+ let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256),Action::HybridWakeRelease{..}=>Err("hybrid wake installer not enrolled".into()),Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>fastpath_execute(root,revision,manifest_sha256,predecessor_sha256)};
  let v=match result{Ok(v)=>serde_json::json!({"id":r.id,"state":"VERIFIED","request_sha256":hash(raw),"grant_sha256":gd,"result":v,"replayed":false}),Err(_)=>serde_json::json!({"id":r.id,"state":"UNCERTAIN","request_sha256":hash(raw),"grant_sha256":gd,"reason":"native operation not authoritatively verified; reconcile status only","replayed":false})};
  terminal(db,&r.id,&v)?;Ok(v)
 }
@@ -553,7 +586,7 @@ fn rollback_self(root:&Path,current_sha:&str,backup_sha:&str,grant_sha:&str)->R<
 }
 fn run()->R<()>{
  let a:Vec<String>=std::env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA | rollback-self CURRENT_SHA BACKUP_SHA GRANT_SHA. Exact version-pinned sqlite/libsqlite and EL30 owner installer only. Native Termux; no Bridge restart.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA | rollback-self CURRENT_SHA BACKUP_SHA GRANT_SHA. Exact version-pinned maintenance and scoped owner-reviewed releases only. Native Termux; no Bridge restart.");return Ok(())}
  if !native(){return Err("native Termux UID and environment required; PRoot not accepted".into())}
  let root=Path::new(ROOT);
  if let [op,old,new,grant]=a.as_slice(){if op=="upgrade-self"{return upgrade_self(root,old,new,grant)}if op=="rollback-self"{return rollback_self(root,old,new,grant)}}
@@ -572,13 +605,22 @@ fn run()->R<()>{
 mod tests{
  use super::*;
  fn key()->String{let mut d=vec![0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];d.extend([7u8;32]);format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",STANDARD.encode(d))}
- fn g()->Grant{Grant{version:1,public_key_pem:key(),issued_at:100,expires_at:200,max_requests:3,packages:vec![Package{name:"sqlite".into(),version:"3.51.0".into()}],el30_release:true,hybrid_wake_release:false,apt_sha256:"a".repeat(64),dpkg_sha256:"b".repeat(64),dpkg_install_sha256:"d".repeat(64),dpkg_deb_sha256:"e".repeat(64),openssl_sha256:"c".repeat(64)}}
+ fn g()->Grant{Grant{version:1,public_key_pem:key(),issued_at:100,expires_at:200,max_requests:3,packages:vec![Package{name:"sqlite".into(),version:"3.51.0".into()}],el30_release:true,hybrid_wake_release:false,fastpath_v3_release:false,apt_sha256:"a".repeat(64),dpkg_sha256:"b".repeat(64),dpkg_install_sha256:"d".repeat(64),dpkg_deb_sha256:"e".repeat(64),openssl_sha256:"c".repeat(64)}}
  fn r()->Request{Request{version:1,id:"native-unit-01".into(),grant_sha256:"d".repeat(64),issued_at:101,expires_at:150,action:Action::InstallDependencies{packages:g().packages}}}
  fn temp()->Scratch{let mut n=[0;16];getrandom::getrandom(&mut n).unwrap();let p=std::env::temp_dir().join(format!("el-native-{}",hash(&n)));mkdir(&p).unwrap();Scratch(p)}
  #[test] fn exact_scope_and_expiry(){assert!(grant_check(&g(),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),151).is_err());let mut p=r();p.action=Action::InstallDependencies{packages:vec![Package{name:"curl".into(),version:"1".into()}]};assert!(request_check(&p,&g(),&"d".repeat(64),120).is_err());}
  #[test] fn reject_apt_other_package_upgrade_remove(){let p=g().packages;let good=b"0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.\nInst sqlite (3.51.0 stable [aarch64])\nConf sqlite (3.51.0 stable [aarch64])\n";assert!(simulation(good,&p).is_ok());for x in ["Inst curl (3.51.0 stable)","Inst sqlite [3.50] (3.51.0 stable)","Inst sqlite (3.52 stable)","Remv sqlite","Conf curl"]{assert!(simulation(&[good,x.as_bytes()].concat(),&p).is_err());}}
  #[test] fn durable_claim_no_replay_and_revocation(){let t=temp();let mut c=database(&t.0,true).unwrap();let d="d".repeat(64);c.execute("INSERT INTO policy VALUES(?1,100,0)",[&d]).unwrap();let r=r();let raw=serde_json::to_vec(&r).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,120).unwrap().is_none());assert_eq!(claim(&mut c,&g(),&d,&r,&raw,121).unwrap().unwrap()["state"],"UNCERTAIN");assert!(claim(&mut c,&g(),&d,&r,b"changed",121).is_err());let v=serde_json::json!({"id":r.id,"state":"VERIFIED","result":{"exit_code":0}});terminal(&c,&r.id,&v).unwrap();assert_eq!(status_receipt(&c,&r.id).unwrap(),v);let _held=lock(&t.0).unwrap();assert_eq!(status_receipt(&status_db(&t.0).unwrap(),&r.id).unwrap(),v);drop(_held);drop(c);let mut c=database(&t.0,false).unwrap();assert_eq!(claim(&mut c,&g(),&d,&r,&raw,122).unwrap(),Some(v));c.execute("UPDATE policy SET revoked=1",[]).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,123).is_err());}
  #[test] fn signed_request_envelope_identity_is_bound(){let r=r();let raw=serde_json::to_string(&r).unwrap();let env=serde_json::json!({"transport":"v3","transport_request_id":r.id,"request_json":raw,"signature_base64":STANDARD.encode([0u8;64])});assert!(transport_envelope(&serde_json::to_vec(&env).unwrap(),&r.id).is_ok());assert!(transport_envelope(&serde_json::to_vec(&env).unwrap(),"different-id").is_err());}
+ #[test] fn fastpath_scope_requires_specific_grant_and_exact_hashes(){
+  let mut r=r();r.action=Action::FastpathV3Release{revision:"a".repeat(40),manifest_sha256:"b".repeat(64),predecessor_sha256:"c".repeat(64)};
+  assert!(request_check(&r,&g(),&"d".repeat(64),120).is_err());
+  let mut g=g();g.fastpath_v3_release=true;
+  assert!(request_check(&r,&g,&"d".repeat(64),120).is_ok());
+  r.action=Action::FastpathV3Release{revision:"a".repeat(40),manifest_sha256:"b".repeat(64),predecessor_sha256:"short".into()};
+  assert!(request_check(&r,&g,&"d".repeat(64),120).is_err());
+  assert!(serde_json::from_str::<Action>(r#"{"type":"fastpath_v3_release","revision":"bad"}"#).is_err());
+ }
  #[test] fn native_release_scope_and_shell_denied(){let mut r=r();r.action=Action::El30Release{revision:"a".repeat(40),manifest_sha256:"b".repeat(64),helper_sha256:"c".repeat(64)};assert!(request_check(&r,&g(),&"d".repeat(64),120).is_ok());let mut g=g();g.el30_release=false;assert!(request_check(&r,&g,&"d".repeat(64),120).is_err());assert!(serde_json::from_str::<Action>(r#"{"type":"shell","command":"id"}"#).is_err());}
  #[test] fn receipt_rename_is_no_clobber_and_terminal_recovery_is_exact(){
    let t=temp();let out=t.0.join("outbox");mkdir(&out).unwrap();
