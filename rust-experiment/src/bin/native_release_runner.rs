@@ -1137,6 +1137,20 @@ mod tests{
    assert!(verify_with_exe(&t.0,openssl,&g,b"changed signed request",&signature).is_err());
  }
  #[test] fn revoked_clock_and_capacity_fail_closed(){let t=temp();let mut c=database(&t.0,true).unwrap();let d="d".repeat(64);c.execute("INSERT INTO policy VALUES(?1,125,0)",[&d]).unwrap();let r=r();let raw=serde_json::to_vec(&r).unwrap();assert!(claim(&mut c,&g(),&d,&r,&raw,120).is_err());}
+ #[test] fn vu3_separate_scope_exact_target_and_no_legacy_overwrite(){
+  let t=temp();let live=t.0.join("new");let original=t.0.join("old");let candidate=t.0.join("candidate");mkdir(&live).unwrap();mkdir(&original).unwrap();mkdir(&candidate).unwrap();
+  for (name,b) in [("client.pem",b"new-cert".as_slice()),("client.key",b"new-key".as_slice()),("pair.state",b"CONNECTED".as_slice()),("python.path",b"/reviewed/python".as_slice()),("tvctl.py",b"HOST='new'\nTV_SERIAL='new:5555'\n".as_slice())]{put(&live.join(name),b).unwrap();}
+  put(&original.join("client.pem"),b"old-cert").unwrap();put(&original.join("client.key"),b"old-key").unwrap();
+  let target=vu3_identity(&live,&original).unwrap();let old=read(&live.join("tvctl.py"),LIMIT,true).unwrap();let pred=hash(&old);
+  let source=b"HOST='new'\nTV_SERIAL='new:5555'\n# candidate\n";put(&candidate.join("tvctl.py"),source).unwrap();
+  let rev="a".repeat(40);let raw=serde_json::to_vec(&serde_json::json!({"format":VU3_FORMAT,"target":"VU3","target_identity_sha256":target,"source_commit":rev,"predecessor_sha256":pred,"activation":"VERSIONED_CONTROLLER_ONLY","files":{"tvctl.py":hash(source)}})).unwrap();put(&candidate.join("manifest.json"),&raw).unwrap();
+  let p=UnifiedPolicy{version:1,project:"vu3-new".into(),adapter:ReleaseAdapter::Vu3Controller,repository:"fixture/private".into(),source_ref:"refs/heads/release".into(),workflow_path:".github/workflows/test.yml".into(),workflow_sha256:"a".repeat(64),attestor_public_key_pem:key(),grant_sha256:"d".repeat(64),initial_predecessor_sha256:pred.clone(),issued_at:100,expires_at:190,max_releases:2,target_identity_sha256:Some(target)};
+  let plan=vu3_plan(&candidate,&live,&original,&rev,&hash(&raw),&pred,&p).unwrap();
+  assert!(!plan.had_active);assert_eq!(plan.predecessor,old);assert!(!live.join(VU3_ACTIVE).exists());assert_eq!(read(&live.join("tvctl.py"),LIMIT,true).unwrap(),old);
+  let mut wrong=p.clone();wrong.target_identity_sha256=Some("f".repeat(64));assert!(vu3_plan(&candidate,&live,&original,&rev,&hash(&raw),&pred,&wrong).is_err());
+  let mut naked=r();naked.action=Action::Vu3Release{revision:rev,manifest_sha256:hash(&raw),predecessor_sha256:pred};assert!(request_check(&naked,&g(),&"d".repeat(64),120).is_err());
+ }
+
 }
 fn main(){if let Err(err)=run(){eprintln!("NATIVE_RELEASE_STOPPED: {err}");std::process::exit(1)}}
 
