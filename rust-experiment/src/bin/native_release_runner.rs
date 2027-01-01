@@ -73,7 +73,7 @@ fn grant_check(g:&Grant,t:u64)->R<()>{
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request{version:u32,id:String,grant_sha256:String,issued_at:u64,expires_at:u64,action:Action}
+struct Request{version:u32,id:String,grant_sha256:String,issued_at:u64,expires_at:u64,action:Action,#[serde(default,skip_serializing_if="Option::is_none")] standing_release:Option<StandingEvidence>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(tag="type",rename_all="snake_case",deny_unknown_fields)]
 enum Action{InstallDependencies{packages:Vec<Package>},El30Release{revision:String,manifest_sha256:String,helper_sha256:String},HybridWakeRelease{revision:String,manifest_sha256:String,helper_sha256:String,predecessor_sha256:String},FastpathV3Release{revision:String,manifest_sha256:String,predecessor_sha256:String}}
@@ -86,6 +86,137 @@ fn request_check(r:&Request,g:&Grant,digest:&str,t:u64)->R<()>{
   Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>if !g.fastpath_v3_release||!hex(revision,40)||!hex(manifest_sha256,64)||!hex(predecessor_sha256,64){return Err("FASTPATH release outside exact scope".into())}
  }Ok(())
 }
+
+// Shared, project-scoped standing release controller. No policy is enrolled by
+// installing this binary. The existing remote grant is necessary, but never
+// sufficient to authorize unattended releases. A distinct enrolled CI attestor
+// signs the exact domain-separated release intent; no generic shell adapter.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+enum ReleaseAdapter{FastpathV3Original,EclipseLocal,BridgeCore,Coldwatch,Sculta,AppsScript,Render}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnifiedPolicy{
+ version:u32,project:String,adapter:ReleaseAdapter,repository:String,source_ref:String,
+ workflow_path:String,workflow_sha256:String,attestor_public_key_pem:String,
+ grant_sha256:String,initial_predecessor_sha256:String,issued_at:u64,expires_at:u64,max_releases:u32
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandingBody{
+ version:u32,policy_sha256:String,project:String,sequence:u32,request_id:String,grant_sha256:String,
+ adapter:ReleaseAdapter,repository:String,source_ref:String,source_sha:String,workflow_path:String,
+ workflow_sha256:String,run_id:u64,run_attempt:u32,conclusion:String,ci_receipt_sha256:String,
+ manifest_sha256:String,predecessor_sha256:String,issued_at:u64,expires_at:u64
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandingEvidence{body:StandingBody,signature_base64:String}
+const UNIFIED_DOMAIN:&str="ECLIPSE_UNIFIED_GITHUB_RELEASE_V1";
+const UNIFIED_SCHEMA:&str="CREATE TABLE IF NOT EXISTS unified_release_policies(project TEXT PRIMARY KEY,sha TEXT NOT NULL,body TEXT NOT NULL,next_sequence INTEGER NOT NULL,head TEXT NOT NULL,pending_id TEXT,revoked INTEGER NOT NULL CHECK(revoked IN (0,1))); CREATE TABLE IF NOT EXISTS unified_release_claims(id TEXT PRIMARY KEY,project TEXT NOT NULL,policy_sha TEXT NOT NULL,sequence INTEGER NOT NULL,manifest TEXT NOT NULL,predecessor TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(project,policy_sha,sequence)); CREATE TABLE IF NOT EXISTS unified_release_policy_history(sha TEXT PRIMARY KEY,project TEXT NOT NULL,body TEXT NOT NULL,head TEXT NOT NULL,next_sequence INTEGER NOT NULL,revoked INTEGER NOT NULL,replaced_at INTEGER NOT NULL);";
+fn unified_component(s:&str)->bool{!s.is_empty()&&s!="."&&s!=".."&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b))}
+fn unified_repo(s:&str)->bool{s.len()<=240&&s.split_once('/').is_some_and(|(a,b)|unified_component(a)&&unified_component(b))}
+fn unified_ref(s:&str)->bool{s.len()<=240&&s.strip_prefix("refs/heads/").is_some_and(|r|!r.contains("..")&&r.split('/').all(unified_component))}
+fn unified_workflow(s:&str)->bool{s.strip_prefix(".github/workflows/").is_some_and(|p|unified_component(p)&&(p.ends_with(".yml")||p.ends_with(".yaml")))}
+fn unified_digest(s:&str)->bool{hex(s,64)&&s.bytes().any(|b|b!=b'0')}
+fn unified_policy_check(p:&UnifiedPolicy,g:&Grant,grant:&str,t:u64)->R<()>{
+ if p.version!=1||!unified_component(&p.project)||!unified_repo(&p.repository)||!unified_ref(&p.source_ref)||!unified_workflow(&p.workflow_path)||!unified_digest(&p.workflow_sha256)||p.grant_sha256!=grant||!unified_digest(&p.initial_predecessor_sha256)||p.issued_at<g.issued_at||p.issued_at>t||t>=p.expires_at||p.expires_at>g.expires_at||!(1..=8).contains(&p.max_releases){return Err("unified policy exact project/repository/workflow/expiry refused".into())}
+ if public_key(&p.attestor_public_key_pem)?==public_key(&g.public_key_pem)?{return Err("release attestor must be distinct from transport signer".into())}
+ // Explicit adapters only. Additional projects require reviewed implementation
+ // and owner enrollment, not caller-selected executables or shell.
+ if p.adapter!=ReleaseAdapter::FastpathV3Original||!g.fastpath_v3_release{return Err("project adapter not qualified for unattended native release".into())}
+ Ok(())
+}
+fn unified_body_check(b:&StandingBody,p:&UnifiedPolicy,ph:&str,r:&Request,t:u64)->R<()>{
+ if b.version!=1||b.policy_sha256!=ph||b.project!=p.project||b.adapter!=p.adapter||b.request_id!=r.id||b.grant_sha256!=r.grant_sha256||b.repository!=p.repository||b.source_ref!=p.source_ref||b.workflow_path!=p.workflow_path||b.workflow_sha256!=p.workflow_sha256||!hex(&b.source_sha,40)||b.run_id==0||b.run_attempt==0||b.conclusion!="success"||!unified_digest(&b.ci_receipt_sha256)||b.issued_at<p.issued_at||b.issued_at>t||t>=b.expires_at||b.expires_at>p.expires_at||b.expires_at-b.issued_at>300||b.expires_at>r.expires_at||!(1..=p.max_releases).contains(&b.sequence){return Err("unified signed CI/provenance mismatch".into())}
+ match &r.action{Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256} if p.adapter==ReleaseAdapter::FastpathV3Original&&revision==&b.source_sha&&manifest_sha256==&b.manifest_sha256&&predecessor_sha256==&b.predecessor_sha256=>Ok(()),_=>Err("unified intent and native adapter action differ".into())}
+}
+fn unified_signed_bytes(b:&StandingBody)->R<Vec<u8>>{let mut v=UNIFIED_DOMAIN.as_bytes().to_vec();v.push(b'\n');v.extend(serde_json::to_vec(b).map_err(e)?);v.push(b'\n');Ok(v)}
+fn unified_policy_row(c:&Connection,project:&str)->R<(UnifiedPolicy,String,u32,String,Option<String>,u32)>{
+ let (body,ph,seq,head,pending,revoked):(String,String,u32,String,Option<String>,u32)=c.query_row("SELECT body,sha,next_sequence,head,pending_id,revoked FROM unified_release_policies WHERE project=?1",[project],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?,x.get(3)?,x.get(4)?,x.get(5)?))).map_err(|_|"unified project policy not enrolled")?;
+ if hash(body.as_bytes())!=ph{return Err("unified policy digest mismatch".into())}
+ Ok((serde_json::from_str(&body).map_err(e)?,ph,seq,head,pending,revoked))
+}
+fn unified_policy_for_request(c:&Connection,g:&Grant,r:&Request,t:u64)->R<UnifiedPolicy>{
+ let b=&r.standing_release.as_ref().ok_or("unified release evidence missing")?.body;
+ let (p,ph,seq,head,pending,revoked)=unified_policy_row(c,&b.project)?;
+ unified_policy_check(&p,g,&r.grant_sha256,t)?;unified_body_check(b,&p,&ph,r,t)?;
+ if revoked!=0||pending.is_some()||seq!=b.sequence||head!=b.predecessor_sha256{return Err("unified policy revoked, busy, exhausted or predecessor changed".into())}
+ Ok(p)
+}
+fn unified_verify(root:&Path,c:&Connection,g:&Grant,r:&Request,t:u64)->R<()>{
+ let p=unified_policy_for_request(c,g,r,t)?;
+ let ev=r.standing_release.as_ref().ok_or("unified evidence missing")?;
+ let sig=STANDARD.decode(&ev.signature_base64).map_err(e)?;
+ let mut attestor=g.clone();attestor.public_key_pem=p.attestor_public_key_pem;
+ verify_with_exe(root,&tool("openssl",&g.openssl_sha256)?,&attestor,&unified_signed_bytes(&ev.body)?,&sig)
+}
+fn unified_check_claimed(c:&Connection,g:&Grant,r:&Request,t:u64)->R<()>{
+ let b=&r.standing_release.as_ref().ok_or("unified evidence missing")?.body;
+ let(p,ph,seq,head,pending,revoked)=unified_policy_row(c,&b.project)?;
+ unified_policy_check(&p,g,&r.grant_sha256,t)?;unified_body_check(b,&p,&ph,r,t)?;
+ if revoked!=0||pending.as_deref()!=Some(r.id.as_str())||seq!=b.sequence||head!=b.predecessor_sha256{return Err("claimed unified authority changed".into())}
+ let cstate:String=c.query_row("SELECT state FROM unified_release_claims WHERE id=?1 AND project=?2 AND policy_sha=?3 AND sequence=?4",params![r.id,b.project,b.policy_sha256,b.sequence],|x|x.get(0)).map_err(e)?;
+ if cstate!="RUNNING"{return Err("unified release not durably claimed".into())}Ok(())
+}
+fn unified_claim(c:&Connection,g:&Grant,r:&Request,t:u64)->R<()>{
+ let p=unified_policy_for_request(c,g,r,t)?;let b=&r.standing_release.as_ref().ok_or("unified evidence missing")?.body;
+ if c.execute("UPDATE unified_release_policies SET pending_id=?1 WHERE project=?2 AND sha=?3 AND next_sequence=?4 AND head=?5 AND pending_id IS NULL AND revoked=0",params![r.id,p.project,b.policy_sha256,b.sequence,b.predecessor_sha256]).map_err(e)?!=1{return Err("unified atomic policy admission refused".into())}
+ c.execute("INSERT INTO unified_release_claims VALUES(?1,?2,?3,?4,?5,?6,'RUNNING')",params![r.id,p.project,b.policy_sha256,b.sequence,b.manifest_sha256,b.predecessor_sha256]).map_err(e)?;Ok(())
+}
+fn unified_terminal(c:&Connection,id:&str,v:&serde_json::Value)->R<()>{
+ // Manual releases and legacy databases must not require standing tables.
+ let exists:i64=c.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='unified_release_claims'",[],|x|x.get(0)).map_err(e)?;
+ if exists==0{return Ok(())}
+ let row:Option<(String,String,u32,String,String)>=c.query_row("SELECT project,policy_sha,sequence,manifest,predecessor FROM unified_release_claims WHERE id=?1 AND state='RUNNING'",[id],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?,x.get(3)?,x.get(4)?))).optional().map_err(e)?;
+ let Some((project,ph,sequence,manifest,predecessor))=row else{return Ok(())};
+ let state=v["state"].as_str().ok_or("missing unified terminal status")?;
+ if state=="VERIFIED"{
+  let result=&v["result"];let head=result["host_sha256"].as_str().filter(|s|unified_digest(s)).ok_or("verified successor head missing")?;
+  if result["verified"]!="signed_standing_native_entrypoint_installed"||result["standing_policy_sha256"]!=ph||result["standing_sequence"]!=sequence||result["manifest_sha256"]!=manifest||result["predecessor_sha256"]!=predecessor{return Err("unified terminal artifact identity mismatch".into())}
+  if c.execute("UPDATE unified_release_policies SET head=?1,next_sequence=next_sequence+1,pending_id=NULL WHERE project=?2 AND sha=?3 AND pending_id=?4 AND next_sequence=?5 AND head=?6",params![head,project,ph,id,sequence,predecessor]).map_err(e)?!=1{return Err("unified terminal chain commit refused".into())}
+ }else if state!="UNCERTAIN"{return Err("unified terminal state refused".into())}
+ // UNCERTAIN retains pending_id to block automatic successors until exact
+ // owner recovery. Neither retries nor permission renewal erase history.
+ if c.execute("UPDATE unified_release_claims SET state=?1 WHERE id=?2 AND state='RUNNING'",params![state,id]).map_err(e)?!=1{return Err("unified receipt commit refused".into())}Ok(())
+}
+fn unified_enroll(root:&Path,c:&Connection,input:&Path)->R<()>{
+ let _tty=tty()?;let raw=read(input,LIMIT,true)?;let p:UnifiedPolicy=serde_json::from_slice(&raw).map_err(e)?;
+ let graw=read(&root.join("grant.json"),LIMIT,true)?;let gd=hash(&graw);let g:Grant=serde_json::from_slice(&graw).map_err(e)?;
+ grant_check(&g,now()?)?;unified_policy_check(&p,&g,&gd,now()?)?;
+ let live=Path::new(FASTPATH_HOST);private_dir(live)?;if hash(&read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?)!=p.initial_predecessor_sha256{return Err("unified enrollment predecessor does not match actual host".into())}
+ let (active,revoked):(String,u32)=c.query_row("SELECT grant,revoked FROM policy",[],|x|Ok((x.get(0)?,x.get(1)?))).map_err(e)?;
+ if active!=gd||revoked!=0{return Err("native grant revoked or changed".into())}
+ let body=serde_json::to_vec(&p).map_err(e)?;let ph=hash(&body);
+ confirm(&format!("Enroll standing GitHub release policy for routine exact successors ONLY. No automatic service or Bridge restart. Missing or failed evidence blocks.\\nPolicy SHA256: {ph}\\n{}",String::from_utf8_lossy(&body)))?;
+ let t=now()?;grant_check(&g,t)?;unified_policy_check(&p,&g,&gd,t)?;
+ if read(input,LIMIT,true)?!=raw||read(&root.join("grant.json"),LIMIT,true)?!=graw||hash(&read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?)!=p.initial_predecessor_sha256{return Err("reviewed unified policy changed".into())}
+ c.execute_batch(UNIFIED_SCHEMA).map_err(e)?;
+ // A replacement requires a fresh genuine review, no unresolved claim, and
+ // expired/revoked old authority. Archive prior policy and sequence atomically.
+ let tx=c.unchecked_transaction().map_err(e)?;
+ let existing:Option<(String,String,String,u32,Option<String>,u32)>=tx.query_row("SELECT sha,body,head,next_sequence,pending_id,revoked FROM unified_release_policies WHERE project=?1",[&p.project],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?,x.get(3)?,x.get(4)?,x.get(5)?))).optional().map_err(e)?;
+ if let Some((old_sha,old_body,old_head,old_seq,pending,revoked))=existing{
+  let old:UnifiedPolicy=serde_json::from_str(&old_body).map_err(e)?;
+  if hash(old_body.as_bytes())!=old_sha||pending.is_some()||(revoked==0&&t<old.expires_at){return Err("existing unified policy still active or unresolved; revoke first".into())}
+  tx.execute("INSERT INTO unified_release_policy_history VALUES(?1,?2,?3,?4,?5,?6,?7)",params![old_sha,p.project,old_body,old_head,old_seq,revoked,t]).map_err(e)?;
+  tx.execute("DELETE FROM unified_release_policies WHERE project=?1 AND sha=?2",params![p.project,old_sha]).map_err(e)?;
+ }
+ tx.execute("INSERT INTO unified_release_policies VALUES(?1,?2,?3,1,?4,NULL,0)",params![p.project,ph,String::from_utf8(body).map_err(e)?,p.initial_predecessor_sha256]).map_err(e)?;tx.commit().map_err(e)?;
+ println!("{}",serde_json::json!({"state":"UNIFIED_STANDING_POLICY_ENROLLED","project":p.project,"policy_sha256":ph,"next_sequence":1,"expires_at":p.expires_at}));Ok(())
+}
+fn unified_status(c:&Connection,project:&str)->R<()>{
+ if !unified_component(project){return Err("exact project name required".into())}
+ let(p,ph,seq,head,pending,revoked)=unified_policy_row(c,project)?;
+ println!("{}",serde_json::json!({"project":p.project,"policy_sha256":ph,"adapter":p.adapter,"repository":p.repository,"source_ref":p.source_ref,"workflow_path":p.workflow_path,"workflow_sha256":p.workflow_sha256,"next_sequence":seq,"predecessor_sha256":head,"pending":pending.is_some(),"revoked":revoked!=0,"expires_at":p.expires_at}));Ok(())
+}
+fn unified_revoke(c:&Connection,project:&str)->R<()>{
+ let _tty=tty()?;let(_,ph,_,_,_,_)=unified_policy_row(c,project)?;
+ confirm(&format!("Revoke exact unattended project policy {project} {ph}. Historical releases and receipts retained."))?;
+ if c.execute("UPDATE unified_release_policies SET revoked=1 WHERE project=?1 AND sha=?2",params![project,ph]).map_err(e)?!=1{return Err("unified revoke refused".into())}
+ println!("UNIFIED_POLICY_REVOKED");Ok(())
+}
+
 fn tool(name:&str,expected:&str)->R<PathBuf>{
  let p=Path::new(PREFIX).join("bin").join(name);if p.canonicalize().map_err(e)?!=p{return Err("native tool path must be canonical".into())}
  let b=read(&p,64*1024*1024,false)?;if hash(&b)!=expected||fs::metadata(&p).map_err(e)?.mode()&0o100==0{return Err("reviewed native tool changed".into())}Ok(p)
@@ -160,12 +291,15 @@ fn claim(c:&mut Connection,g:&Grant,grant:&str,r:&Request,raw:&[u8],t:u64)->R<Op
  if let Some((d,state,receipt))=prior{if d!=digest{return Err("changed request ID refused".into())}return Ok(Some(match receipt{Some(s)=>serde_json::from_str(&s).map_err(e)?,None=>serde_json::json!({"id":r.id,"state":if state=="RUNNING"{"UNCERTAIN"}else{&state},"replayed":false})}))}
  let n:u32=tx.query_row("SELECT count(*) FROM requests WHERE grant=?1",[grant],|x|x.get(0)).map_err(e)?;
  if n>=g.max_requests{return Err("standing grant request capacity reached".into())}
+ if r.standing_release.is_some(){unified_claim(&tx,g,r,t)?;}
  tx.execute("UPDATE policy SET floor=?1",[t]).map_err(e)?;
  tx.execute("INSERT INTO requests VALUES(?1,?2,?3,'RUNNING',NULL)",params![r.id,digest,grant]).map_err(e)?;tx.commit().map_err(e)?;Ok(None)
 }
 fn terminal(c:&Connection,id:&str,v:&serde_json::Value)->R<()>{
  let state=v["state"].as_str().ok_or("missing outcome")?;
- if c.execute("UPDATE requests SET state=?1,receipt=?2 WHERE id=?3 AND state='RUNNING'",params![state,v.to_string(),id]).map_err(e)?!=1{return Err("terminal receipt commit refused".into())}Ok(())
+ let tx=c.unchecked_transaction().map_err(e)?;
+ if tx.execute("UPDATE requests SET state=?1,receipt=?2 WHERE id=?3 AND state='RUNNING'",params![state,v.to_string(),id]).map_err(e)?!=1{return Err("terminal receipt commit refused".into())}
+ unified_terminal(&tx,id,v)?;tx.commit().map_err(e)?;Ok(())
 }
 fn simulation(raw:&[u8],packages:&[Package])->R<()>{
  let t=std::str::from_utf8(raw).map_err(e)?;
@@ -320,16 +454,17 @@ fn fastpath_publish(live:&Path,rev:&str,r:&Request,raw:&[u8],sig:&[u8],plan:Fast
  if hash(&read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?)!=*predecessor_sha256{return Err("FASTPATH predecessor changed; recover without replay".into())}
  fs::rename(&entry,live.join("tv_mcp.py")).map_err(e)?;sync(live)?;
  if hash(&read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?)!=host_hash{return Err("FASTPATH active host hash mismatch".into())}
- Ok(serde_json::json!({"revision":rev,"manifest_sha256":manifest_sha256,"predecessor_sha256":predecessor_sha256,"host_sha256":host_hash,"verified":"signed_foreground_native_entrypoint_installed","bridge_restart":false,"service_restart":false,"live_playback":"NOT_RUN","service_activation":"PENDING_RELOAD","rollback_retained":true}))
+ let mut result=serde_json::json!({"revision":rev,"manifest_sha256":manifest_sha256,"predecessor_sha256":predecessor_sha256,"host_sha256":host_hash,"verified":"signed_foreground_native_entrypoint_installed","bridge_restart":false,"service_restart":false,"live_playback":"NOT_RUN","service_activation":"PENDING_RELOAD","rollback_retained":true});
+ if let Some(ev)=&r.standing_release{result["verified"]="signed_standing_native_entrypoint_installed".into();result["standing_policy_sha256"]=ev.body.policy_sha256.clone().into();result["standing_sequence"]=ev.body.sequence.into();}Ok(result)
 }
-fn fastpath_execute(root:&Path,g:&Grant,r:&Request,raw:&[u8],sig:&[u8],rev:&str,manifest:&str,predecessor:&str)->R<serde_json::Value>{
- let _tty=tty()?;
+fn fastpath_execute(root:&Path,db:&Connection,g:&Grant,r:&Request,raw:&[u8],sig:&[u8],rev:&str,manifest:&str,predecessor:&str)->R<serde_json::Value>{
+ if r.standing_release.is_none(){tty()?;}
  let base=Path::new(ELROOT).join("fastpath-v3");private_dir(&base)?;
  let incoming=base.join("incoming");private_dir(&incoming)?;
  let candidate=incoming.join(rev);
  let live=Path::new(FASTPATH_HOST);
  let before=fastpath_plan(&candidate,live,rev,manifest,predecessor)?;
- confirm(&format!("FASTPATH V3 original TV native release\nRevision: {rev}\nManifest SHA256: {manifest}\nCurrent host SHA256: {predecessor}\nArtifact count: {}\nAction: replace original TV entrypoint only; preserve pairing, credentials, services and rollback. No automatic service or Bridge restart.",before.files.len()))?;
+ if r.standing_release.is_none(){confirm(&format!("FASTPATH V3 original TV native release\nRevision: {rev}\nManifest SHA256: {manifest}\nCurrent host SHA256: {predecessor}\nArtifact count: {}\nAction: replace original TV entrypoint only; preserve pairing, credentials, services and rollback. No automatic service or Bridge restart.",before.files.len()))?;}else{unified_fastpath_contract(&before)?;}
  let after=fastpath_plan(&candidate,live,rev,manifest,predecessor)?;
  if !fastpath_plan_equal(&before,&after){return Err("FASTPATH candidate changed during review".into())}
  // Recheck exact signed grant/request time after the foreground review, before
@@ -337,8 +472,11 @@ fn fastpath_execute(root:&Path,g:&Grant,r:&Request,raw:&[u8],sig:&[u8],rev:&str,
  let t=now()?;grant_check(g,t)?;request_check(r,g,&r.grant_sha256,t)?;
  if hash(&read(&root.join("grant.json"),LIMIT,true)?)!=r.grant_sha256{return Err("FASTPATH grant changed during review".into())}
  verify_signature(root,g,raw,sig)?;
+ if r.standing_release.is_some(){unified_check_claimed(db,g,r,now()?)?;}
  fastpath_publish(live,rev,r,raw,sig,after)
 }
+fn unified_fastpath_contract(p:&FastpathPlan)->R<()>{let m:serde_json::Value=serde_json::from_slice(&p.manifest).map_err(e)?;if m["standing_release_contract"]!="ECLIPSE_UNIFIED_RELEASE_V1"{return Err("candidate adapter does not support standing lifecycle; use foreground review".into())}Ok(())}
+fn unified_preflight(r:&Request)->R<()>{let Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=&r.action else{return Err("unified adapter unavailable".into())};let base=Path::new(ELROOT).join("fastpath-v3");private_dir(&base)?;let incoming=base.join("incoming");private_dir(&incoming)?;let p=fastpath_plan(&incoming.join(revision),Path::new(FASTPATH_HOST),revision,manifest_sha256,predecessor_sha256)?;unified_fastpath_contract(&p)}
 fn fastpath_restore(root:&Path,db:&Connection,rev:&str,id:&str)->R<()>{
  let _tty=tty()?;if !hex(rev,40)||!valid_id(id){return Err("exact rollback bindings required".into())}
  let live=Path::new(FASTPATH_HOST);private_dir(live)?;
@@ -521,13 +659,14 @@ fn perform(root:&Path,db:&mut Connection,raw:&[u8],sig:&[u8],daemon:bool)->R<ser
  request_check(&r,&g,&gd,t)?;
  verify_signature(root,&g,raw,sig)?;
  let t=now()?;grant_check(&g,t)?;request_check(&r,&g,&gd,t)?;
- if matches!(r.action,Action::El30Release{..}|Action::HybridWakeRelease{..}|Action::FastpathV3Release{..}){
+ if r.standing_release.is_some(){unified_verify(root,db,&g,&r,t)?;unified_preflight(&r)?;}
+ else if matches!(r.action,Action::El30Release{..}|Action::HybridWakeRelease{..}|Action::FastpathV3Release{..}){
    if daemon{return Ok(serde_json::json!({"id":r.id,"state":"OWNER_NATIVE_RELEASE_REVIEW_REQUIRED","request_sha256":hash(raw),"grant_sha256":gd,"replayed":false}))}
    tty()?;
  }
  if matches!(r.action,Action::HybridWakeRelease{..}){return Err("hybrid wake installer not enrolled".into())}
  if let Some(v)=claim(db,&g,&gd,&r,raw,t)?{return Ok(v)}
- let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256),Action::HybridWakeRelease{..}=>Err("hybrid wake installer not enrolled".into()),Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>fastpath_execute(root,&g,&r,raw,sig,revision,manifest_sha256,predecessor_sha256)};
+ let result=match &r.action{Action::InstallDependencies{packages}=>package_execute(root,&g,packages),Action::El30Release{revision,manifest_sha256,helper_sha256}=>release_execute(revision,manifest_sha256,helper_sha256),Action::HybridWakeRelease{..}=>Err("hybrid wake installer not enrolled".into()),Action::FastpathV3Release{revision,manifest_sha256,predecessor_sha256}=>fastpath_execute(root,db,&g,&r,raw,sig,revision,manifest_sha256,predecessor_sha256)};
  let v=match result{Ok(v)=>serde_json::json!({"id":r.id,"state":"VERIFIED","request_sha256":hash(raw),"grant_sha256":gd,"result":v,"replayed":false}),Err(_)=>serde_json::json!({"id":r.id,"state":"UNCERTAIN","request_sha256":hash(raw),"grant_sha256":gd,"reason":"native operation not authoritatively verified; reconcile status only","replayed":false})};
  terminal(db,&r.id,&v)?;Ok(v)
 }
@@ -685,14 +824,15 @@ fn rollback_self(root:&Path,current_sha:&str,backup_sha:&str,grant_sha:&str)->R<
 }
 fn run()->R<()>{
  let a:Vec<String>=std::env::args().skip(1).collect();
- if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | fastpath-rollback REV ID | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA | rollback-self CURRENT_SHA BACKUP_SHA GRANT_SHA. Exact version-pinned maintenance and scoped owner-reviewed releases only. Native Termux; no Bridge restart.");return Ok(())}
+ if a.as_slice()==["--help"]{println!("native_release_runner enroll PRIVATE_GRANT | run SIGNED_JSON SIGNATURE | status ID | review ID | fastpath-rollback REV ID | unified-enroll PRIVATE_POLICY | unified-status PROJECT | unified-revoke PROJECT | renew PRIVATE_GRANT | revoke | serve | upgrade-self OLD_SHA NEW_SHA GRANT_SHA | rollback-self CURRENT_SHA BACKUP_SHA GRANT_SHA. Exact version-pinned maintenance and scoped owner-reviewed releases only. Native Termux; no Bridge restart.");return Ok(())}
  if !native(){return Err("native Termux UID and environment required; PRoot not accepted".into())}
  let root=Path::new(ROOT);
  if let [op,old,new,grant]=a.as_slice(){if op=="upgrade-self"{return upgrade_self(root,old,new,grant)}if op=="rollback-self"{return rollback_self(root,old,new,grant)}}
  if let [op,input]=a.as_slice(){if op=="enroll"{return enroll(root,Path::new(input))}}
  if a.as_slice()==["serve"]{return serve(root)}
- if let [op,id]=a.as_slice(){if op=="status"{println!("{}",status_receipt(&status_db(root)?,id)?);return Ok(())}}
+ if let [op,id]=a.as_slice(){if op=="status"{println!("{}",status_receipt(&status_db(root)?,id)?);return Ok(())}if op=="unified-status"{return unified_status(&status_db(root)?,id)}}
  let _l=lock(root)?;let mut db=database(root,false)?;
+ if let [op,input]=a.as_slice(){if op=="unified-enroll"{return unified_enroll(root,&db,Path::new(input))}if op=="unified-revoke"{return unified_revoke(&db,input)}}
  if let [op,rev,id]=a.as_slice(){if op=="fastpath-rollback"{return fastpath_restore(root,&db,rev,id)}}
  if let [op,path]=a.as_slice(){if op=="renew"{return renew(root,&mut db,Path::new(path))}}
  if let [op,id]=a.as_slice(){if op=="review"{let v=review_pending(root,&mut db,id)?;println!("{v}");if v["state"]!="VERIFIED"{return Err("native result not verified".into())}return Ok(())}}
@@ -706,7 +846,7 @@ mod tests{
  use super::*;
  fn key()->String{let mut d=vec![0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];d.extend([7u8;32]);format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",STANDARD.encode(d))}
  fn g()->Grant{Grant{version:1,public_key_pem:key(),issued_at:100,expires_at:200,max_requests:3,packages:vec![Package{name:"sqlite".into(),version:"3.51.0".into()}],el30_release:true,hybrid_wake_release:false,fastpath_v3_release:false,apt_sha256:"a".repeat(64),dpkg_sha256:"b".repeat(64),dpkg_install_sha256:"d".repeat(64),dpkg_deb_sha256:"e".repeat(64),openssl_sha256:"c".repeat(64)}}
- fn r()->Request{Request{version:1,id:"native-unit-01".into(),grant_sha256:"d".repeat(64),issued_at:101,expires_at:150,action:Action::InstallDependencies{packages:g().packages}}}
+ fn r()->Request{Request{version:1,id:"native-unit-01".into(),grant_sha256:"d".repeat(64),issued_at:101,expires_at:150,action:Action::InstallDependencies{packages:g().packages},standing_release:None}}
  fn temp()->Scratch{let mut n=[0;16];getrandom::getrandom(&mut n).unwrap();let p=std::env::temp_dir().join(format!("el-native-{}",hash(&n)));mkdir(&p).unwrap();Scratch(p)}
  #[test] fn exact_scope_and_expiry(){assert!(grant_check(&g(),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),120).is_ok());assert!(request_check(&r(),&g(),&"d".repeat(64),151).is_err());let mut p=r();p.action=Action::InstallDependencies{packages:vec![Package{name:"curl".into(),version:"1".into()}]};assert!(request_check(&p,&g(),&"d".repeat(64),120).is_err());}
  #[test] fn reject_apt_other_package_upgrade_remove(){let p=g().packages;let good=b"0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.\nInst sqlite (3.51.0 stable [aarch64])\nConf sqlite (3.51.0 stable [aarch64])\n";assert!(simulation(good,&p).is_ok());for x in ["Inst curl (3.51.0 stable)","Inst sqlite [3.50] (3.51.0 stable)","Inst sqlite (3.52 stable)","Remv sqlite","Conf curl"]{assert!(simulation(&[good,x.as_bytes()].concat(),&p).is_err());}}
@@ -795,6 +935,66 @@ mod tests{
    replace_runner_file(&current,&backups,&hash(b"old"),b"new",&hash(b"new")).unwrap();
    assert_eq!(fs::read(&current).unwrap(),b"new");assert_eq!(fs::read(backups.join(hash(b"old"))).unwrap(),b"old");
    replace_runner_file(&current,&backups,&hash(b"new"),b"old",&hash(b"old")).unwrap();assert_eq!(fs::read(&current).unwrap(),b"old");assert_eq!(fs::read(backups.join(hash(b"new"))).unwrap(),b"new");
+ }
+
+ #[test] fn unified_project_policy_requires_distinct_attestor_and_exact_scope(){
+  let mut g=g();g.fastpath_v3_release=true;
+  let mut der=vec![0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];der.extend([8u8;32]);
+  let pin=format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",STANDARD.encode(der));
+  let mut p=UnifiedPolicy{version:1,project:"fixture-tv".into(),adapter:ReleaseAdapter::FastpathV3Original,repository:"fixture/example".into(),source_ref:"refs/heads/release".into(),workflow_path:".github/workflows/test.yml".into(),workflow_sha256:"a".repeat(64),attestor_public_key_pem:pin,grant_sha256:"d".repeat(64),initial_predecessor_sha256:"c".repeat(64),issued_at:100,expires_at:190,max_releases:2};
+  assert!(unified_policy_check(&p,&g,&"d".repeat(64),120).is_ok());
+  p.attestor_public_key_pem=g.public_key_pem.clone();assert!(unified_policy_check(&p,&g,&"d".repeat(64),120).is_err());
+  p.adapter=ReleaseAdapter::AppsScript;assert!(unified_policy_check(&p,&g,&"d".repeat(64),120).is_err());
+ }
+ fn fixture_unified(g:&Grant)->(UnifiedPolicy,Request){
+  let mut der=vec![0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];der.extend([8u8;32]);
+  let pin=format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",STANDARD.encode(der));
+  let p=UnifiedPolicy{version:1,project:"fixture-tv".into(),adapter:ReleaseAdapter::FastpathV3Original,repository:"fixture/example".into(),source_ref:"refs/heads/release".into(),workflow_path:".github/workflows/test.yml".into(),workflow_sha256:"a".repeat(64),attestor_public_key_pem:pin,grant_sha256:"d".repeat(64),initial_predecessor_sha256:"c".repeat(64),issued_at:100,expires_at:190,max_releases:2};
+  assert!(unified_policy_check(&p,g,&"d".repeat(64),120).is_ok());
+  let mut req=r();req.action=Action::FastpathV3Release{revision:"b".repeat(40),manifest_sha256:"e".repeat(64),predecessor_sha256:"c".repeat(64)};
+  let body=StandingBody{version:1,policy_sha256:hash(&serde_json::to_vec(&p).unwrap()),project:p.project.clone(),sequence:1,request_id:req.id.clone(),grant_sha256:req.grant_sha256.clone(),adapter:p.adapter.clone(),repository:p.repository.clone(),source_ref:p.source_ref.clone(),source_sha:"b".repeat(40),workflow_path:p.workflow_path.clone(),workflow_sha256:p.workflow_sha256.clone(),run_id:11,run_attempt:1,conclusion:"success".into(),ci_receipt_sha256:"f".repeat(64),manifest_sha256:"e".repeat(64),predecessor_sha256:"c".repeat(64),issued_at:110,expires_at:140};
+  req.standing_release=Some(StandingEvidence{body,signature_base64:STANDARD.encode([1u8;64])});(p,req)
+ }
+ fn install_fixture_policy(c:&Connection,p:&UnifiedPolicy){c.execute_batch(UNIFIED_SCHEMA).unwrap();let body=serde_json::to_vec(p).unwrap();c.execute("INSERT INTO unified_release_policies VALUES(?1,?2,?3,1,?4,NULL,0)",params![p.project,hash(&body),String::from_utf8(body).unwrap(),p.initial_predecessor_sha256]).unwrap();}
+ #[test] fn unified_exact_provenance_and_no_enrollment_fail_closed(){
+  let t=temp();let mut c=database(&t.0,true).unwrap();let mut g=g();g.fastpath_v3_release=true;
+  c.execute("INSERT INTO policy VALUES(?1,100,0)",["d".repeat(64)]).unwrap();let(p,mut req)=fixture_unified(&g);
+  assert!(unified_policy_for_request(&c,&g,&req,120).is_err());
+  install_fixture_policy(&c,&p);assert!(unified_policy_for_request(&c,&g,&req,120).is_ok());
+  req.standing_release.as_mut().unwrap().body.repository="other/repo".into();
+  let raw=serde_json::to_vec(&req).unwrap();assert!(claim(&mut c,&g,&req.grant_sha256,&req,&raw,120).is_err());
+  assert_eq!(c.query_row("SELECT count(*) FROM requests",[],|x|x.get::<_,u32>(0)).unwrap(),0);
+ }
+ #[test] fn unified_atomic_sequence_verified_head_and_uncertain_fail_closed(){
+  let t=temp();let mut c=database(&t.0,true).unwrap();let mut g=g();g.fastpath_v3_release=true;
+  c.execute("INSERT INTO policy VALUES(?1,100,0)",["d".repeat(64)]).unwrap();let(p,req)=fixture_unified(&g);install_fixture_policy(&c,&p);
+  let raw=serde_json::to_vec(&req).unwrap();assert!(claim(&mut c,&g,&req.grant_sha256,&req,&raw,120).unwrap().is_none());
+  let ph=req.standing_release.as_ref().unwrap().body.policy_sha256.clone();
+  // Fixture exercises only atomic durable state; no native activation or owner proof.
+  assert!(unified_policy_for_request(&c,&g,&req,120).is_err());
+  let wrong=serde_json::json!({"state":"VERIFIED","result":{"verified":"signed_standing_native_entrypoint_installed","standing_policy_sha256":ph,"standing_sequence":1,"manifest_sha256":"e".repeat(64),"predecessor_sha256":"c".repeat(64),"host_sha256":"bad"}});
+  assert!(terminal(&c,&req.id,&wrong).is_err());assert_eq!(ledger_record(&c,&req.id).unwrap().unwrap().2,"RUNNING");
+  let ok=serde_json::json!({"state":"VERIFIED","result":{"verified":"signed_standing_native_entrypoint_installed","standing_policy_sha256":ph,"standing_sequence":1,"manifest_sha256":"e".repeat(64),"predecessor_sha256":"c".repeat(64),"host_sha256":"9".repeat(64)}});
+  terminal(&c,&req.id,&ok).unwrap();
+  let(_,_,seq,head,pending,_)=unified_policy_row(&c,&p.project).unwrap();assert_eq!(seq,2);assert_eq!(head,"9".repeat(64));assert!(pending.is_none());
+  let mut next=req.clone();next.id="native-unit-02".into();next.action=Action::FastpathV3Release{revision:"6".repeat(40),manifest_sha256:"7".repeat(64),predecessor_sha256:head.clone()};
+  let body=&mut next.standing_release.as_mut().unwrap().body;body.request_id=next.id.clone();body.sequence=2;body.source_sha="6".repeat(40);body.manifest_sha256="7".repeat(64);body.predecessor_sha256=head;
+  let raw=serde_json::to_vec(&next).unwrap();assert!(claim(&mut c,&g,&next.grant_sha256,&next,&raw,121).unwrap().is_none());
+  terminal(&c,&next.id,&serde_json::json!({"state":"UNCERTAIN"})).unwrap();assert!(unified_policy_row(&c,&p.project).unwrap().4.is_some());
+  assert!(unified_policy_for_request(&c,&g,&next,122).is_err());
+ }
+ #[test] fn unified_domain_separated_real_attestor_signature(){
+  let t=temp();let openssl=Path::new("/usr/bin/openssl");let key=t.0.join("key.pem");let pubkey=t.0.join("pub.pem");let msg=t.0.join("msg");let sig=t.0.join("sig");let mut g=g();g.fastpath_v3_release=true;
+  let (mut p,mut r)=fixture_unified(&g);
+  assert!(Command::new(openssl).args(["genpkey","-algorithm","ED25519","-out"]).arg(&key).status().unwrap().success());
+  assert!(Command::new(openssl).args(["pkey","-in"]).arg(&key).args(["-pubout","-out"]).arg(&pubkey).status().unwrap().success());
+  p.attestor_public_key_pem=fs::read_to_string(&pubkey).unwrap();assert!(unified_policy_check(&p,&g,&r.grant_sha256,120).is_ok());
+  r.standing_release.as_mut().unwrap().body.policy_sha256=hash(&serde_json::to_vec(&p).unwrap());
+  let b=&r.standing_release.as_ref().unwrap().body;let exact=unified_signed_bytes(b).unwrap();put(&msg,&exact).unwrap();
+  assert!(Command::new(openssl).args(["pkeyutl","-sign","-rawin","-inkey"]).arg(&key).arg("-in").arg(&msg).arg("-out").arg(&sig).status().unwrap().success());
+  let signature=fs::read(sig).unwrap();let mut attestor=g.clone();attestor.public_key_pem=p.attestor_public_key_pem;
+  assert!(verify_with_exe(&t.0,openssl,&attestor,&exact,&signature).is_ok());
+  let mut tampered=b.clone();tampered.run_id+=1;assert!(verify_with_exe(&t.0,openssl,&attestor,&unified_signed_bytes(&tampered).unwrap(),&signature).is_err());
  }
  #[test] fn actual_ed25519_signature_and_tamper_refusal(){
    let t=temp();let openssl=Path::new("/usr/bin/openssl");let private=t.0.join("private.pem");let public=t.0.join("public.pem");let msg=t.0.join("message");let sig=t.0.join("signature");
