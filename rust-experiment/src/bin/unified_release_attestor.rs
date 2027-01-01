@@ -141,12 +141,47 @@ fn attest(project:&str,id:&str,sequence:u32,q:&CiQuery,manifest:&str,predecessor
  let signature=fs::read(&sig).map_err(e)?;if signature.len()!=64{return Err("signature length mismatch".into())}
  Ok(json!({"state":"EXACT_CI_AND_ARTIFACT_ATTESTED","standing_release":{"body":body,"signature_base64":STANDARD.encode(signature)},"evidence":evidence,"activation_performed":false}))
 }
+
+fn prepare(project:&str,id:&str,sequence:u32,q:&CiQuery,predecessor:&str)->R<Value>{
+ let c=config_for(project)?;let p=&c.policy;let t=now()?;
+ if !valid_id(id)||sequence==0||sequence>p.max_releases||t<p.issued_at||t>=p.expires_at||q.repository!=p.repository||q.source_ref!=p.source_ref||q.workflow_path!=p.workflow_path||p.adapter!=ReleaseAdapter::FastpathV3Original||!hex(predecessor,64){return Err("unified prepare policy/adapter mismatch".into())}
+ let ci=ci_query(q)?;if ci["workflow_sha256"]!=p.workflow_sha256{return Err("reviewed CI changed; new policy required".into())}
+ let checkout=exact_checkout(&c,&q.source_sha)?;let source=checkout.join("tv-fast");
+ let live=Path::new("/root/.local/opt/eclipse-tv-v1/tv_mcp.py");
+ if hash(&read(live,2*1024*1024,false)?)!=predecessor{return Err("current deployed predecessor mismatch".into())}
+ let incoming=Path::new(NATIVE_HOME).join(".local/share/eclipse-local/fastpath-v3/incoming");dir(&incoming,false)?;
+ let destination=incoming.join(&q.source_sha);
+ if !destination.exists(){
+  // Fixed reviewed adapter only. GitHub CI is already verified; run the
+  // registered local critical suite, then deterministic staging. No arbitrary
+  // project command, no deployment, no mutable approval file.
+  output(PYTHON,&["-m","unittest","discover","-q"],Some(&source),35,65536,&[])?;
+  let scratch=scratch(&incoming)?;let generated=scratch.0.join("candidate");let builder=source.join("prepare_integrated_host.py");
+  output(PYTHON,&[builder.to_str().ok_or("builder path")?,live.to_str().unwrap(),generated.to_str().unwrap(),"--expected-sha256",predecessor],Some(&source),30,65536,&[("ECLIPSE_FASTPATH_SOURCE_COMMIT",&q.source_sha)])?;
+  let raw=read(&generated.join("manifest.json"),65536,false)?;let m:Value=serde_json::from_slice(&raw).map_err(e)?;
+  if m["source_commit"]!=q.source_sha||m["source_host_sha256"]!=predecessor||m["standing_release_contract"]!="ECLIPSE_UNIFIED_RELEASE_V1"{return Err("prepared candidate refused".into())}
+  let files=m["files"].as_object().ok_or("artifact inventory unavailable")?;
+  if files.len()!=FILES.len(){return Err("prepared artifact inventory differs".into())}
+  for name in FILES{let b=read(&generated.join(name),2*1024*1024,false)?;if files[*name]!=hash(&b){return Err("prepared artifact digest mismatch".into())}File::open(generated.join(name)).and_then(|f|f.sync_all()).map_err(e)?;}
+  File::open(generated.join("manifest.json")).and_then(|f|f.sync_all()).map_err(e)?;
+  File::open(&generated).and_then(|f|f.sync_all()).map_err(e)?;
+  if hash(&read(live,2*1024*1024,false)?)!=predecessor{return Err("predecessor changed during preparation".into())}
+  use std::ffi::CString;use std::os::unix::ffi::OsStrExt;
+  let a=CString::new(generated.as_os_str().as_bytes()).map_err(e)?;let b=CString::new(destination.as_os_str().as_bytes()).map_err(e)?;
+  if unsafe{libc::syscall(libc::SYS_renameat2,libc::AT_FDCWD,a.as_ptr(),libc::AT_FDCWD,b.as_ptr(),1u32)}!=0{return Err("atomic no-clobber release stage refused".into())}
+  File::open(&incoming).and_then(|f|f.sync_all()).map_err(e)?;
+ }
+ let manifest=hash(&read(&destination.join("manifest.json"),65536,false)?);
+ // Existing exact staged candidates are reverified, never overwritten or rebuilt.
+ attest(project,id,sequence,q,&manifest,predecessor)
+}
 fn query(a:&[String])->R<CiQuery>{if a.len()!=6{return Err("audit-ci requires REPO REF SHA RUN ATTEMPT WORKFLOW".into())}Ok(CiQuery{repository:a[0].clone(),source_ref:a[1].clone(),source_sha:a[2].clone(),run_id:a[3].parse().map_err(e)?,run_attempt:a[4].parse().map_err(e)?,workflow_path:a[5].clone()})}
 fn run()->R<()>{let a=std::env::args().skip(1).collect::<Vec<_>>();match a.first().map(String::as_str){
  Some("audit-ci")=>{let q=query(&a[1..])?;println!("{}",ci_query(&q)?);},
  Some("prepare-key") if a.len()==2=>{let p=key_path(&a[1],true)?;println!("{}",json!({"project":a[1],"attestor_public_key_pem":public_pin(&p)?,"state":"PUBLIC_ATTESTOR_PIN_PREPARED","authority_enrolled":false}));},
+ Some("prepare") if a.len()==11=>{let q=query(&a[4..10])?;let n=a[3].parse().map_err(e)?;println!("{}",prepare(&a[1],&a[2],n,&q,&a[10])?);},
  Some("attest") if a.len()==12=>{let q=query(&a[4..10])?;let n=a[3].parse().map_err(e)?;println!("{}",attest(&a[1],&a[2],n,&q,&a[10],&a[11])?);},
- Some("--help")=>println!("unified_release_attestor audit-ci REPO REF SHA RUN ATTEMPT WORKFLOW | prepare-key PROJECT | attest PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW MANIFEST PREDECESSOR. No deployment or generic signing."),
+ Some("--help")=>println!("unified_release_attestor audit-ci REPO REF SHA RUN ATTEMPT WORKFLOW | prepare-key PROJECT | prepare PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR | attest PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW MANIFEST PREDECESSOR. No deployment or generic signing."),
  _=>return Err("exact typed operation required; use --help".into())}Ok(())}
 fn main(){if let Err(err)=run(){eprintln!("UNIFIED_ATTESTOR_STOPPED: {err}");std::process::exit(1)}}
 #[cfg(test)]
