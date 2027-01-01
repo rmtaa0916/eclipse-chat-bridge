@@ -350,15 +350,24 @@ fn fastpath_restore(root:&Path,db:&Connection,rev:&str,id:&str)->R<()>{
  if revision!=rev||r.id!=id{return Err("rollback request identity mismatch".into())}
  let (request_sha,grant_sha,state,_)=ledger_record(db,id)?.ok_or("original admitted release absent")?;
  if request_sha!=hash(&raw)||grant_sha!=r.grant_sha256||!matches!(state.as_str(),"RUNNING"|"UNCERTAIN"|"VERIFIED"){return Err("rollback ledger mismatch".into())}
- // Require a still-valid, explicitly enrolled current FASTPATH grant. Reverify
- // original request using the pinned owner key; no new remote scope is implied.
+ // A current valid FASTPATH scope authorizes this separate foreground
+ // rollback. Recover the original signed release's exact historical grant
+ // when it was renewed, without treating expiry as new execution authority.
  let grant_raw=read(&root.join("grant.json"),LIMIT,true)?;
  let g:Grant=serde_json::from_slice(&grant_raw).map_err(e)?;
  grant_check(&g,now()?)?;
- if !g.fastpath_v3_release||hash(&grant_raw)!=grant_sha{return Err("exact FASTPATH rollback grant required".into())}
+ let current_grant=hash(&grant_raw);
+ if !g.fastpath_v3_release{return Err("current FASTPATH rollback grant required".into())}
  let (policy,revoked):(String,u32)=db.query_row("SELECT grant,revoked FROM policy",[],|x|Ok((x.get(0)?,x.get(1)?))).map_err(e)?;
- if policy!=grant_sha||revoked!=0{return Err("rollback scope revoked or changed".into())}
- verify_signature(root,&g,&raw,&sig)?;
+ if policy!=current_grant||revoked!=0{return Err("rollback scope revoked or changed".into())}
+ let historic=if current_grant==grant_sha{grant_raw.clone()}else{
+  let body:String=db.query_row("SELECT body FROM grant_history WHERE grant=?1",[&grant_sha],|x|x.get(0)).map_err(e)?;
+  body.into_bytes()
+ };
+ if hash(&historic)!=grant_sha{return Err("historical FASTPATH grant digest mismatch".into())}
+ let original_grant:Grant=serde_json::from_slice(&historic).map_err(e)?;
+ grant_check(&original_grant,r.issued_at)?;request_check(&r,&original_grant,&grant_sha,r.issued_at)?;
+ verify_with_exe(root,&tool("openssl",&g.openssl_sha256)?,&original_grant,&raw,&sig)?;
  let prior=read(&release.join("predecessor.py"),FASTPATH_FILE_LIMIT,true)?;
  let candidate=read(&release.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,true)?;
  let manifest=read(&release.join("manifest.json"),LIMIT,true)?;
@@ -370,7 +379,7 @@ fn fastpath_restore(root:&Path,db:&Connection,rev:&str,id:&str)->R<()>{
  if current!=candidate{return Err("unrelated active host change; rollback refused".into())}
  confirm(&format!("Restore original TV host only\nRevision: {rev}\nOriginal release: {id}\nRestore SHA256: {predecessor_sha256}\nNo Bridge or service restart."))?;
  grant_check(&g,now()?)?;
- if read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?!=current{return Err("active host changed during rollback approval".into())}
+ if hash(&read(&root.join("grant.json"),LIMIT,true)?)!=current_grant||read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?!=current{return Err("grant or active host changed during rollback approval".into())}
  let temp=scratch(live)?;let entry=temp.0.join("tv_mcp.py");put(&entry,&prior)?;
  fs::rename(&entry,live.join("tv_mcp.py")).map_err(e)?;sync(live)?;
  if read(&live.join("tv_mcp.py"),FASTPATH_FILE_LIMIT,false)?!=prior{return Err("rollback host verification failed".into())}
