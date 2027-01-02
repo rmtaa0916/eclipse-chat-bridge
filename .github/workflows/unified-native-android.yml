@@ -1,0 +1,51 @@
+name: Unified native Android runner
+on:
+  push:
+    branches: [development/unified-release-controller]
+    paths: ['rust-experiment/src/bin/native_release_runner.rs', 'rust-experiment/src/bin/unified_release_attestor.rs', 'rust-experiment/Cargo.lock', 'rust-experiment/Cargo.toml', '.github/workflows/unified-native-android.yml']
+permissions:
+  contents: read
+jobs:
+  android-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify exact source and pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          NDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/29.0.14206865"
+          grep -F '29.0.14206865' "$NDK/source.properties"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+          rustup toolchain install 1.97.0 --profile minimal --target aarch64-linux-android
+      - name: Run affected native owner-release and attestor tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.0 test --locked --manifest-path rust-experiment/Cargo.toml --bin native_release_runner --bin unified_release_attestor
+      - name: Cross-build exact Android ARM64 runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/29.0.14206865"
+          LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LLVM/aarch64-linux-android30-clang"
+          export CC_aarch64_linux_android="$LLVM/aarch64-linux-android30-clang"
+          export AR_aarch64_linux_android="$LLVM/llvm-ar"
+          cargo +1.97.0 build --release --locked --manifest-path rust-experiment/Cargo.toml --target aarch64-linux-android --bin native_release_runner
+          mkdir -p "$RUNNER_TEMP/runner-artifact"
+          cp rust-experiment/target/aarch64-linux-android/release/native_release_runner "$RUNNER_TEMP/runner-artifact/"
+          cd "$RUNNER_TEMP/runner-artifact"
+          file native_release_runner | tee abi.txt
+          "$LLVM/llvm-readelf" -l native_release_runner | grep -F /system/bin/linker64 | tee interpreter.txt
+          sha256sum native_release_runner > SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > SOURCE_REVISION
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unified-native-android-runner
+          path: ${{ runner.temp }}/runner-artifact/
+          if-no-files-found: error
+          retention-days: 3
