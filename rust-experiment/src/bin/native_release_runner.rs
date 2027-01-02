@@ -1678,7 +1678,7 @@ mod tests{
   assert_eq!(read(&bf1,LIMIT,false).unwrap(),b"bf1 unchanged");
  }
  #[test] fn combined_policy_identity_is_artifact_bound(){
-  let(p,_)=fixture_unified(&g());assert!(!dual_tv_combined_policy(&p));
+  let mut grant=g();grant.fastpath_v3_release=true;let(p,_)=fixture_unified(&grant);assert!(!dual_tv_combined_policy(&p));
   let mut p=p;p.adapter=ReleaseAdapter::DualTvGateway;p.project="dual-tv-gateway".into();p.max_releases=2;p.initial_predecessor_sha256=DUAL_TV_LISTENER_SHA.into();p.target_identity_sha256=Some(dual_tv_combined_identity());
   assert!(dual_tv_combined_policy(&p));p.target_identity_sha256=Some("a".repeat(64));assert!(!dual_tv_combined_policy(&p));
  }
