@@ -642,7 +642,7 @@ fn dual_tv_identity()->R<String>{
 #[derive(PartialEq,Eq)]
 struct DualTvPlan{manifest:Vec<u8>,listener:Vec<u8>,registry:Vec<u8>,predecessor:Vec<u8>}
 fn dual_tv_plan(candidate:&Path,live:&Path,rev:&str,manifest:&str,predecessor:&str)->R<DualTvPlan>{
- private_dir(candidate)?;private_dir(live)?;
+ private_dir(candidate)?;private_dir(&candidate.join("tv"))?;private_dir(live)?;
  if !hex(rev,40)||!unified_digest(manifest)||predecessor!=DUAL_TV_ORIGINAL_SHA{return Err("dual-TV exact release bindings refused".into())}
  let raw=read(&candidate.join("manifest.json"),LIMIT,true)?;
  if hash(&raw)!=manifest{return Err("dual-TV manifest changed".into())}
