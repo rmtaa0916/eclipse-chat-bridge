@@ -1,0 +1,40 @@
+name: Unified attestor Linux ARM64
+on:
+  push:
+    branches: [development/unified-release-controller]
+    paths:
+      - 'rust-experiment/src/bin/unified_release_attestor.rs'
+      - 'rust-experiment/Cargo.lock'
+      - 'rust-experiment/Cargo.toml'
+      - '.github/workflows/unified-attestor-linux-arm64.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-arm64-attestor:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and build exact native Linux ARM64 attestor
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install 1.97.0 --profile minimal
+          cargo +1.97.0 test --locked --manifest-path rust-experiment/Cargo.toml --bin unified_release_attestor
+          cargo +1.97.0 build --release --locked --manifest-path rust-experiment/Cargo.toml --bin unified_release_attestor
+          mkdir -p "$RUNNER_TEMP/attestor-artifact"
+          cp rust-experiment/target/release/unified_release_attestor "$RUNNER_TEMP/attestor-artifact/"
+          cd "$RUNNER_TEMP/attestor-artifact"
+          file unified_release_attestor | tee ABI.txt
+          readelf -h unified_release_attestor | grep -F AArch64
+          sha256sum unified_release_attestor > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > SOURCE_REVISION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unified-linux-arm64-attestor
+          path: ${{ runner.temp }}/attestor-artifact/
+          if-no-files-found: error
+          retention-days: 3
