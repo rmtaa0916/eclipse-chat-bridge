@@ -1661,11 +1661,6 @@ mod tests{
    assert!(!dual_tv_second_policy(&old,&x,DUAL_TV_LISTENER_SHA,2,false,0,120));}
  }
 
-}
-fn main(){if let Err(err)=run(){eprintln!("NATIVE_RELEASE_STOPPED: {err}");std::process::exit(1)}}
-
-#[cfg(test)]
-mod hybrid_scope_tests { use super::*; #[test] fn action_is_distinct(){let a:Action=serde_json::from_str(r#"{"type":"hybrid_wake_release","revision":"a","manifest_sha256":"b","helper_sha256":"c","predecessor_sha256":"d"}"#).unwrap();assert!(matches!(a,Action::HybridWakeRelease{..}));}
  #[test] fn combined_exact_replace_and_partial_recovery_fixture(){
   let t=temp();let listener=t.0.join("listener");let vu3=t.0.join("vu3");let bf1=t.0.join("bf1");
   put(&listener,b"old listener").unwrap();put(&vu3,b"old vu3").unwrap();put(&bf1,b"bf1 unchanged").unwrap();
@@ -1687,5 +1682,11 @@ mod hybrid_scope_tests { use super::*; #[test] fn action_is_distinct(){let a:Act
   let mut p=p;p.adapter=ReleaseAdapter::DualTvGateway;p.project="dual-tv-gateway".into();p.max_releases=2;p.initial_predecessor_sha256=DUAL_TV_LISTENER_SHA.into();p.target_identity_sha256=Some(dual_tv_combined_identity());
   assert!(dual_tv_combined_policy(&p));p.target_identity_sha256=Some("a".repeat(64));assert!(!dual_tv_combined_policy(&p));
  }
+
+}
+fn main(){if let Err(err)=run(){eprintln!("NATIVE_RELEASE_STOPPED: {err}");std::process::exit(1)}}
+
+#[cfg(test)]
+mod hybrid_scope_tests { use super::*; #[test] fn action_is_distinct(){let a:Action=serde_json::from_str(r#"{"type":"hybrid_wake_release","revision":"a","manifest_sha256":"b","helper_sha256":"c","predecessor_sha256":"d"}"#).unwrap();assert!(matches!(a,Action::HybridWakeRelease{..}));}
 }
 
