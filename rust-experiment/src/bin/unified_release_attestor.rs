@@ -47,7 +47,7 @@ fn string(tool:(&str,&str),args:&[&str],cwd:Option<&Path>,seconds:u64)->R<String
 fn api(path:&str,jq:&str)->R<Value>{serde_json::from_slice(&output(GH,&["api",path,"--jq",jq],None,15,1024*1024,&[])?).map_err(e)}
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-enum ReleaseAdapter{FastpathV3Original,Vu3Controller,EclipseLocal,BridgeCore,Coldwatch,Sculta,AppsScript,Render}
+enum ReleaseAdapter{FastpathV3Original,Vu3Controller,DualTvGateway,EclipseLocal,BridgeCore,Coldwatch,Sculta,AppsScript,Render}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnifiedPolicy{
@@ -168,6 +168,7 @@ fn prepare_vu3(c:&AttestorConfig,q:&CiQuery,predecessor:&str)->R<String>{
 }
 fn artifact_preflight(c:&AttestorConfig,source:&str,manifest:&str,predecessor:&str)->R<Value>{
  if c.policy.adapter==ReleaseAdapter::Vu3Controller{return vu3_preflight(c,source,manifest,predecessor)}
+ if c.policy.adapter==ReleaseAdapter::DualTvGateway{return dual_tv_preflight(c,source,manifest,predecessor)}
  if c.policy.adapter!=ReleaseAdapter::FastpathV3Original{return Err("project-specific artifact adapter not enrolled".into())}
  if !hex(manifest,64)||!hex(predecessor,64)||!hex(source,40){return Err("artifact binding invalid".into())}
  let p=exact_checkout(c,source)?;let src=p.join("tv-fast");if src.canonicalize().map_err(e)?!=src{return Err("source path refused".into())}
@@ -214,9 +215,10 @@ fn attest(project:&str,id:&str,sequence:u32,q:&CiQuery,manifest:&str,predecessor
 
 fn prepare(project:&str,id:&str,sequence:u32,q:&CiQuery,predecessor:&str)->R<Value>{
  let c=config_for(project)?;let p=&c.policy;let t=now()?;
- if !valid_id(id)||sequence==0||sequence>p.max_releases||t<p.issued_at||t>=p.expires_at||q.repository!=p.repository||q.source_ref!=p.source_ref||q.workflow_path!=p.workflow_path||!matches!(p.adapter,ReleaseAdapter::FastpathV3Original|ReleaseAdapter::Vu3Controller)||!hex(predecessor,64){return Err("unified prepare policy/adapter mismatch".into())}
+ if !valid_id(id)||sequence==0||sequence>p.max_releases||t<p.issued_at||t>=p.expires_at||q.repository!=p.repository||q.source_ref!=p.source_ref||q.workflow_path!=p.workflow_path||!matches!(p.adapter,ReleaseAdapter::FastpathV3Original|ReleaseAdapter::Vu3Controller|ReleaseAdapter::DualTvGateway)||!hex(predecessor,64){return Err("unified prepare policy/adapter mismatch".into())}
  let ci=ci_query(q)?;if ci["workflow_sha256"]!=p.workflow_sha256{return Err("reviewed CI changed; new policy required".into())}
  if p.adapter==ReleaseAdapter::Vu3Controller{let manifest=prepare_vu3(&c,q,predecessor)?;return attest(project,id,sequence,q,&manifest,predecessor)}
+ if p.adapter==ReleaseAdapter::DualTvGateway{let manifest=prepare_dual_tv(&c,q,predecessor)?;return attest(project,id,sequence,q,&manifest,predecessor)}
  let checkout=exact_checkout(&c,&q.source_sha)?;let source=checkout.join("tv-fast");
  let live=Path::new("/root/.local/opt/eclipse-tv-v1/tv_mcp.py");
  if hash(&read(live,2*1024*1024,false)?)!=predecessor{return Err("current deployed predecessor mismatch".into())}
@@ -286,10 +288,95 @@ fn native_ledger()->R<rusqlite::Connection>{
  if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.nlink()!=1{return Err("unsafe native ledger".into())}
  rusqlite::Connection::open_with_flags(p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(e)
 }
+// Exact binary and source-bound dual-TV Gateway release attestor.
+// This is the existing Rust release controller, not an extra signing service.
+const DUAL_TV_PROJECT:&str="dual-tv-gateway";
+const DUAL_TV_RELEASE:&str="/root/projects/eclipse-dual-tv-release-bbdb06d88149";
+const DUAL_TV_ACTIVE:&str="/root/.local/state/eclipse-https-reconnect-v1/status-admission-20261230/owner_run";
+const DUAL_TV_SOURCE_SHA:&str="bbdb06d88149da58cee8c942e527ee20e993c8d7";
+const DUAL_TV_RELEASE_SHA:&str="7fd045e6d3f7e3d6b48b9bb5b0b7560db15c1aff406f007c03d5569f80989506";
+const DUAL_TV_TOOLS_SHA:&str="d2b510322b7b79bde558f42a731cbf204ae731d16b8239725274c45ce7d65e70";
+const DUAL_TV_PREDECESSOR_SHA:&str="06421c8f398d7d271d821de16ca0fb519f7f9fcf4f0e4f1719b305b5de3c7091";
+const DUAL_TV_BF1_SHA:&str="2e60c9313bbd86e8163fb55b09ee35460ed7437e327c0be66381db8707af4dd8";
+const DUAL_TV_VU3_SHA:&str="3832d5be89bf01b8d214a1d6ab4414ab482eb1427b0235bb956c7c28d836f21c";
+const DUAL_TV_FORMAT:&str="ECLIPSE_DUAL_TV_MCP_RELEASE_CANDIDATE_V1";
+fn dual_tv_identity()->R<String>{
+ let base=Path::new("/root/projects/eclipse-bf1-browser-v1-source/gemini-stage-observer/target/release");
+ let bf=read(&base.join("bf1-browser"),32*1024*1024,false)?;
+ let vu=read(&base.join("vu3-browser"),32*1024*1024,false)?;
+ if hash(&bf)!=DUAL_TV_BF1_SHA||hash(&vu)!=DUAL_TV_VU3_SHA{return Err("dual-TV exact native controller hashes changed".into())}
+ Ok(hash(format!("ECLIPSE_DUAL_TV_GATEWAY_V1\nBF1=192.168.68.108:5555\nVU3=192.168.68.105:5555\nBF1_SHA256={DUAL_TV_BF1_SHA}\nVU3_SHA256={DUAL_TV_VU3_SHA}\n").as_bytes()))
+}
+fn dual_tv_artifact(c:&AttestorConfig,source:&str,predecessor:&str)->R<(Vec<u8>,Vec<u8>,Vec<u8>)>{
+ if c.policy.adapter!=ReleaseAdapter::DualTvGateway||c.policy.project!=DUAL_TV_PROJECT||
+    c.policy.repository!="rmtaa0916/eclipse-transport"||
+    c.policy.source_ref!="refs/heads/development/realtime-vu3-browser"||
+    c.policy.max_releases!=1||!hex(source,40)||predecessor!=DUAL_TV_PREDECESSOR_SHA||
+    c.policy.target_identity_sha256.as_deref()!=Some(dual_tv_identity()?.as_str()){return Err("dual-TV exact project, source and target policy refused".into())}
+ let checkout=exact_checkout(c,source)?;
+ // Newer documentation commits are permitted ONLY if the actual integrated
+ // dispatcher source remains byte-identical to the reviewed native build.
+ let blob=string(GIT,&["rev-parse","HEAD:gemini-stage-observer/integration/extend-native-dual-tv-dispatch.py"],Some(&checkout),5)?;
+ if blob!="caff33a448536db8ce80dd0d3e2e3ede6a5bbbe0"{return Err("dual-TV reviewed dispatcher source changed; rebuild required".into())}
+ let original=Path::new(DUAL_TV_RELEASE);
+ let source_manifest=read(&original.join("release-manifest.json"),65536,false)?;
+ if hash(&source_manifest)!="e0cf5bd15018bd46d778fe6b1d2d26c2c928aa563f45a8588c4ea9623a0b2b8b"{return Err("dual-TV original manifest changed".into())}
+ let mut m:Value=serde_json::from_slice(&source_manifest).map_err(e)?;
+ let listener=read(&original.join("owner_run"),32*1024*1024,false)?;
+ let registry=read(&original.join("tv/tools.json"),65536,false)?;
+ if hash(&listener)!=DUAL_TV_RELEASE_SHA||hash(&registry)!=DUAL_TV_TOOLS_SHA||
+    hash(&read(Path::new(DUAL_TV_ACTIVE),32*1024*1024,false)?)!=predecessor||
+    m["format"]!=DUAL_TV_FORMAT||m["source_commit"]!=DUAL_TV_SOURCE_SHA||
+    m["candidate_listener_sha256"]!=DUAL_TV_RELEASE_SHA||
+    m["candidate_registry_sha256"]!=DUAL_TV_TOOLS_SHA||
+    m["active_predecessor_sha256"]!=predecessor||
+    m["activation"]!="NOT_PERFORMED"||m["owner_grant"]!="REQUIRED"||
+    m["rollback"]!="EXACT_ACTIVE_PREDECESSOR"||
+    m["target"]["bf1"]!="192.168.68.108:5555"||
+    m["target"]["vu3"]!="192.168.68.105:5555"||
+    m["controller_sha256"]["bf1"]!=DUAL_TV_BF1_SHA||
+    m["controller_sha256"]["vu3"]!=DUAL_TV_VU3_SHA{return Err("dual-TV reviewed signed listener candidate changed".into())}
+ m["source_commit"]=source.into();
+ m["standing_release_contract"]="ECLIPSE_UNIFIED_RELEASE_V1".into();
+ Ok((serde_json::to_vec(&m).map_err(e)?,listener,registry))
+}
+fn dual_tv_preflight(c:&AttestorConfig,source:&str,manifest:&str,predecessor:&str)->R<Value>{
+ let (expected,listener,registry)=dual_tv_artifact(c,source,predecessor)?;
+ let incoming=Path::new(NATIVE_HOME).join(".local/share/eclipse-local/dual-tv-gateway/incoming").join(source);
+ dir(&incoming,false)?;dir(&incoming.join("tv"),false)?;
+ let raw=read(&incoming.join("manifest.json"),65536,true)?;
+ let stored_listener=read(&incoming.join("owner_run"),32*1024*1024,true)?;
+ let stored_registry=read(&incoming.join("tv/tools.json"),65536,true)?;
+ if raw!=expected||hash(&raw)!=manifest||stored_listener!=listener||stored_registry!=registry{return Err("dual-TV staged exact artifact differs from reviewed source".into())}
+ Ok(json!({"target":"DUAL_TV_GATEWAY","source_sha":source,"predecessor":predecessor,"manifest":manifest,"binary_sha256":DUAL_TV_RELEASE_SHA,"registry_sha256":DUAL_TV_TOOLS_SHA,"verified_files":3,"artifact_read_only":true,"activation_performed":false}))
+}
+fn prepare_dual_tv(c:&AttestorConfig,q:&CiQuery,predecessor:&str)->R<String>{
+ let (manifest,listener,registry)=dual_tv_artifact(c,&q.source_sha,predecessor)?;
+ let base=Path::new(NATIVE_HOME).join(".local/share/eclipse-local/dual-tv-gateway");
+ dir(&base,true)?;
+ let incoming=base.join("incoming");dir(&incoming,true)?;
+ let destination=incoming.join(&q.source_sha);
+ if !destination.exists(){
+  let scratch=scratch(&incoming)?;let staged=scratch.0.join("candidate");dir(&staged,true)?;
+  let tv=staged.join("tv");dir(&tv,true)?;
+  put(&staged.join("manifest.json"),&manifest)?;
+  put(&staged.join("owner_run"),&listener)?;
+  put(&tv.join("tools.json"),&registry)?;
+  File::open(&staged).and_then(|f|f.sync_all()).map_err(e)?;
+  if dual_tv_artifact(c,&q.source_sha,predecessor)?!=(manifest.clone(),listener.clone(),registry.clone()){return Err("dual-TV candidate changed during staging".into())}
+  use std::ffi::CString;use std::os::unix::ffi::OsStrExt;
+  let a=CString::new(staged.as_os_str().as_bytes()).map_err(e)?;
+  let b=CString::new(destination.as_os_str().as_bytes()).map_err(e)?;
+  if unsafe{libc::syscall(libc::SYS_renameat2,libc::AT_FDCWD,a.as_ptr(),libc::AT_FDCWD,b.as_ptr(),1u32)}!=0{return Err("dual-TV atomic no-clobber stage refused".into())}
+  File::open(&incoming).and_then(|f|f.sync_all()).map_err(e)?;
+ }
+ let digest=hash(&manifest);dual_tv_preflight(c,&q.source_sha,&digest,predecessor)?;Ok(digest)
+}
 fn registration_target(project:&str)->R<(ReleaseAdapter,String,String,Option<String>)>{
  match project{
   "fastpath-original"=>{let p=Path::new("/root/.local/opt/eclipse-tv-v1/tv_mcp.py");Ok((ReleaseAdapter::FastpathV3Original,"/root/projects/eclipse-unified-fastpath-release".into(),hash(&read(p,2*1024*1024,false)?),None))},
   "vu3-new"=>{let p=Path::new("/root/.local/opt/eclipse-tv-vu3");Ok((ReleaseAdapter::Vu3Controller,"/root/projects/eclipse-unified-vu3-release".into(),hash(&vu3_current(p)?),Some(vu3_identity(p,Path::new("/root/.local/opt/eclipse-tv-v1"))?)))},
+  DUAL_TV_PROJECT=>{let old=read(Path::new(DUAL_TV_ACTIVE),32*1024*1024,false)?;if hash(&old)!=DUAL_TV_PREDECESSOR_SHA{return Err("dual-TV native predecessor changed before enrollment".into())}Ok((ReleaseAdapter::DualTvGateway,"/root/projects/eclipse-dual-tv-source-f7153671".into(),hash(&old),Some(dual_tv_identity()?)))},
   _=>Err("no registered protected target; ordinary projects use direct authorized deployment".into())
  }
 }
@@ -366,5 +453,6 @@ mod tests{use super::*;
  fn fixture()->(CiQuery,Value,Value){let q=CiQuery{repository:"owner/repo".into(),source_ref:"refs/heads/development/release".into(),source_sha:"a".repeat(40),run_id:12,run_attempt:2,workflow_path:".github/workflows/test.yml".into()};let r=json!({"id":12,"run_attempt":2,"head_sha":q.source_sha,"head_branch":"development/release","path":q.workflow_path,"repository":q.repository,"head_repository":q.repository,"status":"completed","conclusion":"success","event":"pull_request"});let h=json!({"ref":q.source_ref,"object_type":"commit","sha":q.source_sha});(q,r,h)}
  #[test]fn actual_result_must_bind_source_run_ref_workflow(){let(q,mut r,h)=fixture();assert!(check_ci_fields(&q,&r,&h).is_ok());r["run_attempt"]=1.into();assert!(check_ci_fields(&q,&r,&h).is_err());}
  #[test]fn refuse_failed_fork_or_stale_head(){let(q,mut r,mut h)=fixture();r["conclusion"]="failure".into();assert!(check_ci_fields(&q,&r,&h).is_err());r["conclusion"]="success".into();r["head_repository"]="fork/repo".into();assert!(check_ci_fields(&q,&r,&h).is_err());r["head_repository"]=q.repository.clone().into();h["sha"]="b".repeat(40).into();assert!(check_ci_fields(&q,&r,&h).is_err());}
+ #[test]fn dual_tv_cannot_use_generic_adapter(){assert_eq!(DUAL_TV_PROJECT,"dual-tv-gateway");assert_ne!(DUAL_TV_PREDECESSOR_SHA,DUAL_TV_RELEASE_SHA);assert!(!reference("refs/heads/../evil"));}
  #[test]fn noncanonical_repo_workflow_ref_refused(){assert!(!repo("owner/repo?token=x"));assert!(!reference("refs/heads/../bad"));assert!(!workflow(".github/workflows/../a.yml"));assert!(reference("refs/heads/development/release"));}
 }
