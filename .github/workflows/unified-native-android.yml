@@ -2,7 +2,7 @@ name: Unified native Android runner
 on:
   push:
     branches: [development/unified-release-controller]
-    paths: ['rust-experiment/src/bin/native_release_runner.rs', 'rust-experiment/Cargo.lock', 'rust-experiment/Cargo.toml', '.github/workflows/unified-native-android.yml']
+    paths: ['rust-experiment/src/bin/native_release_runner.rs', 'rust-experiment/src/bin/unified_release_attestor.rs', 'rust-experiment/Cargo.lock', 'rust-experiment/Cargo.toml', '.github/workflows/unified-native-android.yml']
 permissions:
   contents: read
 jobs:
@@ -20,6 +20,11 @@ jobs:
           grep -F '29.0.14206865' "$NDK/source.properties"
           test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
           rustup toolchain install 1.97.0 --profile minimal --target aarch64-linux-android
+      - name: Run affected native owner-release and attestor tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.0 test --locked --manifest-path rust-experiment/Cargo.toml --bin native_release_runner --bin unified_release_attestor
       - name: Cross-build exact Android ARM64 runner
         shell: bash
         run: |
