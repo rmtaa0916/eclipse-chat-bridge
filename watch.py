@@ -38,6 +38,7 @@ from latest_response_slot import replace_latest_diagnostic  # noqa: E402
 from result_reader import read_result, find_result  # noqa: E402
 from context_snapshot import save_context_snapshot  # noqa: E402
 from bridge_queue import BridgeQueue  # noqa: E402
+from bridge_start_notice import StartNoticePool  # noqa: E402
 from gemini_protocol import (  # noqa: E402
     REQUEST_START_TOKEN as GEMINI_START,
     REQUEST_END_TOKEN as GEMINI_END,
@@ -291,24 +292,22 @@ def set_clipboard_reliable(text: str) -> bool:
     return False
 
 
-def notify_start(request_id: str, request: Dict[str, Any]) -> None:
+def notify_start(request_id: str, request: Dict[str, Any], start_notices=None) -> None:
     action = request.get('action', 'task')
-    toast_msg = f"ECLIPSE [RECEIVED]: {request_id[:20]} ({action})"
-    try:
-        subprocess.run([TOAST, '-s', '-g', 'top', toast_msg], capture_output=True, timeout=8)
-    except Exception:
-        pass
-    try:
-        content = f"Action: {action} | Ongoing execution in Termux..."
-        subprocess.run(
-            [NOTIFY, '-t', f'ECLIPSE: Processing {request_id[:16]}...',
-             '-c', content, '--id', request_id[:20],
-             '--priority', 'high', '--ongoing'],
-            capture_output=True,
-            timeout=8,
-        )
-    except Exception:
-        pass
+    commands = [
+        [TOAST, '-s', '-g', 'top', f"ECLIPSE [RECEIVED]: {request_id[:20]} ({action})"],
+        [NOTIFY, '-t', f'ECLIPSE: Processing {request_id[:16]}...',
+         '-c', f"Action: {action} | Ongoing execution in Termux...", '--id', request_id[:20],
+         '--priority', 'high', '--ongoing'],
+    ]
+    for command in commands:
+        try:
+            if start_notices is None:
+                subprocess.run(command, capture_output=True, timeout=8)
+            else:
+                start_notices.submit(request_id, command)
+        except Exception:
+            pass
 
 
 def deliver(request_id: str, result: Dict[str, Any], result_dir: Path, *, clipboard: bool = True, doc_synced: bool = False) -> Tuple[bool, Path]:
@@ -357,7 +356,7 @@ def _resolve_monitored_doc_ids(specified_doc_id: str, gemini_doc_id: str = "") -
     return doc_ids
 
 
-def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, last_revisions: Dict[str, str]) -> int:
+def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, last_revisions: Dict[str, str], *, start_notices=None) -> int:
     """Fetch documents, parse requests for both protocols, and enqueue into SQLite."""
     enqueued_count = 0
     for doc_id in doc_ids:
@@ -386,7 +385,7 @@ def poll_docs_and_enqueue(client: Any, doc_ids: List[str], queue: BridgeQueue, l
                     payload=req,
                 )
                 if status == 'ENQUEUED':
-                    notify_start(req_id, req)
+                    notify_start(req_id, req, start_notices=start_notices)
                     enqueued_count += 1
                 elif status == 'REJECTED':
                     print(f'Refused changed request with reused ID: {req_id}', flush=True)
@@ -415,6 +414,7 @@ def execute_next_queued_task(
     execution_mode: str,
     no_sync_doc: bool,
     housekeeping_enabled: bool,
+    *, start_notices=None,
 ) -> bool:
     """Atomically fetch and execute the next task in FIFO order."""
     from bridge_device_lifecycle import AuthenticationPending
@@ -445,6 +445,8 @@ def execute_next_queued_task(
         if user_choice != 'y':
             queue.mark_declined(req_id)
             queue.sync_legacy_state_file(state_path)
+            if start_notices is not None:
+                start_notices.cancel(req_id)
             deliver(req_id, {'status': 'declined'}, results_dir)
             return True
 
@@ -486,6 +488,8 @@ def execute_next_queued_task(
 
     queue.sync_legacy_state_file(state_path)
 
+    if start_notices is not None:
+        start_notices.cancel(req_id)
     copied, output = deliver(req_id, result, results_dir, clipboard=no_sync_doc, doc_synced=synced)
     channel = "Google Doc latest slot" if synced else ("clipboard" if copied else "local result only")
     print(f'{req_id}: {result["status"]}; delivered via {channel}; saved to {output}', flush=True)
@@ -574,6 +578,7 @@ def main() -> int:
 
         # Daemon mode: run poller in background thread, worker in main thread
         stop_event = threading.Event()
+        start_notices = StartNoticePool()
 
         def poller_loop():
             poller_client = GoogleDocsClient()
@@ -591,7 +596,8 @@ def main() -> int:
                 except Exception:
                     pass
                 try:
-                    poll_docs_and_enqueue(poller_client, doc_ids, queue, last_revisions)
+                    poll_docs_and_enqueue(poller_client, doc_ids, queue, last_revisions,
+                                          start_notices=start_notices)
                 except Exception as p_exc:
                     print(f'Poller exception: {type(p_exc).__name__}: {p_exc}', file=sys.stderr, flush=True)
                 stop_event.wait(args.interval)
@@ -608,6 +614,7 @@ def main() -> int:
         _last_mem_defer_log = 0.0
         try:
             while not stop_event.is_set():
+                start_notices.reap()
                 try:
                     from bridge_diagnostic_lanes import run_diagnostic_lanes_async
                     run_diagnostic_lanes_async(STATE_DIR, queue=queue)
@@ -634,6 +641,7 @@ def main() -> int:
                     execution_mode=args.execution,
                     no_sync_doc=args.no_sync_doc,
                     housekeeping_enabled=args.housekeeping,
+                    start_notices=start_notices,
                 )
                 if not ran:
                     try:
@@ -698,6 +706,7 @@ def main() -> int:
             return 0
         finally:
             stop_event.set()
+            start_notices.close()
             if telegram_thread is not None:
                 telegram_thread.join(timeout=16)
     return 0
