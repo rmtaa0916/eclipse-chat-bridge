@@ -21,24 +21,24 @@ fn private_dir(p:&Path)->R<()>{
 }
 fn mkdir(p:&Path)->R<()>{DirBuilder::new().mode(0o700).create(p).map_err(e)?;private_dir(p)}
 fn read(p:&Path,max:u64,private:bool)->R<Vec<u8>>{
- let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC).open(p).map_err(e)?;
+ let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC).open(p).map_err(|err| format!("open {}: {}",p.display(),err))?;
  let m=f.metadata().map_err(e)?;if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&(if private{0o077}else{0o022})!=0||m.nlink()!=1||m.len()>max{return Err("unsafe input file".into())}
  let mut b=vec![];f.take(max+1).read_to_end(&mut b).map_err(e)?;if b.len() as u64>max{return Err("input too large".into())}Ok(b)
 }
 fn put(p:&Path,b:&[u8])->R<()>{
- let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p).map_err(e)?;
+ let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p).map_err(|err| format!("open {}: {}",p.display(),err))?;
  f.write_all(b).and_then(|_|f.sync_all()).map_err(e)
 }
 fn sync(p:&Path)->R<()>{File::open(p).and_then(|f|f.sync_all()).map_err(e)}
 fn lock(root:&Path)->R<File>{
  private_dir(root)?;
- let f=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(root.join("runner.lock")).map_err(e)?;
+ let f=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(root.join("runner.lock")).map_err(|err| format!("open runner.lock: {}",err))?;
  let m=f.metadata().map_err(e)?;if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.nlink()!=1{return Err("unsafe lock".into())}
  if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err("maintenance busy; status only".into())}Ok(f)
 }
 fn tty()->R<File>{
  if !native()||!io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("native owner foreground terminal required".into())}
- let f=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open("/dev/tty").map_err(e)?;
+ let f=OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open("/dev/tty").map_err(|err| format!("open /dev/tty: {}",err))?;
  if !f.is_terminal()||unsafe{libc::tcgetpgrp(f.as_raw_fd())}!=unsafe{libc::getpgrp()}{return Err("owner foreground terminal required".into())}Ok(f)
 }
 fn confirm(description:&str)->R<()>{
@@ -388,7 +388,7 @@ fn verify_with_exe(root:&Path,exe:&Path,g:&Grant,raw:&[u8],sig:&[u8])->R<()>{
 fn database(root:&Path,create:bool)->R<Connection>{
  let p=root.join("journal.sqlite");if create{put(&p,b"")?;}else{let m=fs::symlink_metadata(&p).map_err(e)?;if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.nlink()!=1{return Err("unsafe journal".into())}}
  for n in ["journal.sqlite-journal","journal.sqlite-wal","journal.sqlite-shm"]{if let Ok(m)=fs::symlink_metadata(root.join(n)){if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.nlink()!=1{return Err("unsafe journal sidecar".into())}}}
- let c=Connection::open_with_flags(p,OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(e)?;
+ let c=Connection::open_with_flags(p,OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|err| format!("open journal.sqlite: {}",err))?;
  c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;").map_err(e)?;
  if create{c.execute_batch("CREATE TABLE policy(grant TEXT PRIMARY KEY, floor INTEGER NOT NULL, revoked INTEGER NOT NULL CHECK(revoked IN (0,1))); CREATE TABLE grant_history(grant TEXT PRIMARY KEY, body TEXT NOT NULL, replaced INTEGER NOT NULL); CREATE TABLE requests(id TEXT PRIMARY KEY, sha TEXT NOT NULL, grant TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT);").map_err(e)?;}Ok(c)
 }
