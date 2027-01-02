@@ -400,6 +400,70 @@ fn prepare_dual_tv(c:&AttestorConfig,q:&CiQuery,predecessor:&str)->R<String>{
  }
  let digest=hash(&manifest);dual_tv_preflight(c,&q.source_sha,&digest,predecessor)?;Ok(digest)
 }
+// Review-only combined transition preflight. This deliberately cannot write a policy,
+// sign a request, stage a privileged incoming package or install either artifact.
+// Existing DualTvGatewayRelease remains listener-only; a new genuine reviewed
+// transaction contract and correct attestor identity are mandatory for the pair.
+const DUAL_TV_COMBINED_SOURCE:&str="57703fa6af5f235965616771e1a313d47839ce79";
+const DUAL_TV_COMBINED_STAGE:&str="/root/projects/eclipse-dual-tv-relative-candidate-57703fa6";
+const DUAL_TV_COMBINED_MANIFEST:&str="b0f01fe023ee807c38c50c5f5a29104866383dafd7013d69de6b902c2a99d02a";
+const DUAL_TV_COMBINED_LISTENER:&str="d4e406e194fb5f1d7d853de8d8d48bc0cc81c7c56de756e569ee3ed221b1462f";
+const DUAL_TV_COMBINED_VU3:&str="ba4fd5e3e90252676d67d533bb2720284aade491ebbedba381d04ce069223f27";
+const DUAL_TV_COMBINED_VU3_PATH:&str="/root/projects/eclipse-vu3-page-selector-57703fa6/target/release/vu3-browser";
+const DUAL_TV_COMBINED_CHECKOUT:&str="/root/projects/eclipse-vu3-page-selector-57703fa6/source";
+const DUAL_TV_COMBINED_SCULTA:&str="2d506a0ed478a2ec20a57e730b20cea73a9702f8c8d179e0cf5fcf6c8acfbc70";
+const DUAL_TV_COMBINED_OLD_POLICY:&str="82966653db193e3e2178a5e52c661a5e0bd29afbd6ef5b65821119dabac5acc9";
+fn dual_tv_pair_identity_for(vu3:&str)->String{
+ hash(format!("ECLIPSE_DUAL_TV_GATEWAY_V1\nBF1=192.168.68.108:5555\nVU3=192.168.68.105:5555\nBF1_SHA256={DUAL_TV_BF1_SHA}\nVU3_SHA256={vu3}\n").as_bytes())
+}
+fn dual_tv_combined_manifest_fields(m:&Value)->bool{
+ m["kind"]=="DUAL_TV_CANDIDATE_ONLY_UNSIGNED"&&m["revision"]==DUAL_TV_COMBINED_SOURCE&&
+ m["listener_sha256"]==DUAL_TV_COMBINED_LISTENER&&m["listener_predecessor_sha256"]==DUAL_TV_RELEASE_SHA&&
+ m["prior_bf1_candidate_sha256"]==DUAL_TV_SECOND_SHA&&m["prior_bf1_candidate_manifest_sha256"]==DUAL_TV_SECOND_STAGE_MANIFEST&&
+ m["bf1_controller_unchanged_sha256"]==DUAL_TV_BF1_SHA&&m["vu3_controller_predecessor_sha256"]==DUAL_TV_VU3_SHA&&
+ m["vu3_controller_candidate_sha256"]==DUAL_TV_COMBINED_VU3&&m["tv_registry_sha256"]==DUAL_TV_TOOLS_SHA&&
+ m["sculta_registry_sha256"]==DUAL_TV_COMBINED_SCULTA&&m["activation"]=="NOT_AUTHORIZED"&&
+ m["live_qualification"]=="PENDING_NATIVE_PROOT_AND_VU3_FOREGROUND"
+}
+fn dual_tv_pair_state(listener:&str,bf1:&str,vu3:&str)->R<&'static str>{
+ if bf1!=DUAL_TV_BF1_SHA{return Err("BF1 exact immutable predecessor changed".into())}
+ match (listener,vu3){
+  (DUAL_TV_RELEASE_SHA,DUAL_TV_VU3_SHA)=>Ok("EXACT_PREDECESSORS"),
+  (DUAL_TV_COMBINED_LISTENER,DUAL_TV_COMBINED_VU3)=>Ok("CANDIDATE_PAIR_STATUS_ONLY"),
+  (DUAL_TV_COMBINED_LISTENER,DUAL_TV_VU3_SHA)|(DUAL_TV_RELEASE_SHA,DUAL_TV_COMBINED_VU3)=>Ok("PARTIAL_PAIR_STATUS_ONLY"),
+  _=>Err("unrelated artifact identity; no restore or release guessed".into())
+ }
+}
+fn dual_tv_combined_review()->R<Value>{
+ let old=config_for(DUAL_TV_PROJECT)?;let db=native_ledger()?;
+ let(sha,body,head,seq,pending,revoked):(String,String,String,u32,Option<String>,u32)=db.query_row("SELECT sha,body,head,next_sequence,pending_id,revoked FROM unified_release_policies WHERE project=?1",[DUAL_TV_PROJECT],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(e)?;
+ let p=&old.policy;
+ if sha!=DUAL_TV_COMBINED_OLD_POLICY||hash(body.as_bytes())!=sha||serde_json::to_vec(p).map_err(e)?!=body.as_bytes()||
+  p.adapter!=ReleaseAdapter::DualTvGateway||p.project!=DUAL_TV_PROJECT||p.repository!="rmtaa0916/eclipse-transport"||
+  p.source_ref!="refs/heads/development/realtime-vu3-browser"||p.max_releases!=1||p.initial_predecessor_sha256!=DUAL_TV_PREDECESSOR_SHA||
+  p.target_identity_sha256.as_deref()!=Some(dual_tv_pair_identity_for(DUAL_TV_VU3_SHA).as_str())||seq!=2||head!=DUAL_TV_RELEASE_SHA||pending.is_some()||revoked!=0||now()? >=p.expires_at{return Err("exact exhausted owner policy changed; status only".into())}
+ let stage=Path::new(DUAL_TV_COMBINED_STAGE);dir(stage,false)?;
+ let raw=read(&stage.join("candidate-manifest.json"),65536,false)?;
+ if hash(&raw)!=DUAL_TV_COMBINED_MANIFEST||!dual_tv_combined_manifest_fields(&serde_json::from_slice(&raw).map_err(e)?){return Err("exact unsigned combined manifest refused".into())}
+ for (path,want,limit) in [(stage.join("owner_run"),DUAL_TV_COMBINED_LISTENER,32*1024*1024),(PathBuf::from(DUAL_TV_COMBINED_VU3_PATH),DUAL_TV_COMBINED_VU3,32*1024*1024),(stage.join("tv/tools.json"),DUAL_TV_TOOLS_SHA,65536),(stage.join("sculta/tools.json"),DUAL_TV_COMBINED_SCULTA,65536)]{
+  if hash(&read(&path,limit,false)?)!=want{return Err("exact combined candidate artifact changed".into())}
+ }
+ let base=Path::new("/root/projects/eclipse-bf1-browser-v1-source/gemini-stage-observer/target/release");
+ let listener=hash(&read(Path::new(DUAL_TV_ACTIVE),32*1024*1024,false)?);
+ let bf=hash(&read(&base.join("bf1-browser"),32*1024*1024,false)?);let vu=hash(&read(&base.join("vu3-browser"),32*1024*1024,false)?);
+ let pair=dual_tv_pair_state(&listener,&bf,&vu)?;
+ if pair!="EXACT_PREDECESSORS"{return Ok(json!({"state":pair,"activation_performed":false,"no_signing":true,"status_only":true}))}
+ let signer_matches=key_path(DUAL_TV_PROJECT,false).and_then(|key|public_pin(&key)).is_ok_and(|pin|pin==p.attestor_public_key_pem);
+ let q=CiQuery{repository:p.repository.clone(),source_ref:p.source_ref.clone(),source_sha:DUAL_TV_COMBINED_SOURCE.into(),run_id:53321931789,run_attempt:1,workflow_path:p.workflow_path.clone()};
+ let ci=ci_query(&q)?;
+ if ci["workflow_sha256"]!=p.workflow_sha256{return Err("reviewed workflow pin changed; status only".into())}
+ let mut c=old;c.checkout=DUAL_TV_COMBINED_CHECKOUT.into();
+ let checkout_verified=exact_checkout(&c,DUAL_TV_COMBINED_SOURCE).is_ok();
+ let mut blockers=vec!["OWNER_EXACT_COMBINED_PAIR_SCOPE_REQUIRED","EXISTING_ADAPTER_LISTENER_ONLY","NATIVE_PROOT_NO_FRAME_PROOF_REQUIRED","VU3_WORKER_IDLE_LIFECYCLE_AND_RECOVERY_REQUIRED"];
+ if !signer_matches{blockers.push("ATTESTOR_PUBLIC_PIN_MISMATCH_OR_UNAVAILABLE")}
+ if !checkout_verified{blockers.push("EXACT_RELEASE_CHECKOUT_REMOTE_IDENTITY_REQUIRED")}
+ Ok(json!({"state":"COMBINED_ARTIFACTS_VERIFIED_AUTHORITY_BLOCKED","source_sha":DUAL_TV_COMBINED_SOURCE,"stage_manifest_sha256":DUAL_TV_COMBINED_MANIFEST,"old_policy_sha256":sha,"next_sequence":seq,"expires_at":c.policy.expires_at,"old_target_identity_sha256":dual_tv_pair_identity_for(DUAL_TV_VU3_SHA),"proposed_target_identity_sha256":dual_tv_pair_identity_for(DUAL_TV_COMBINED_VU3),"listener_predecessor_sha256":listener,"listener_candidate_sha256":DUAL_TV_COMBINED_LISTENER,"bf1_controller_unchanged_sha256":bf,"vu3_predecessor_sha256":vu,"vu3_candidate_sha256":DUAL_TV_COMBINED_VU3,"attestor_matches_enrolled_pin":signer_matches,"exact_release_checkout_verified":checkout_verified,"blockers":blockers,"no_signing":true,"activation_performed":false,"authority_enrolled":false}))
+}
 fn dual_tv_successor_policy_preview()->R<Value>{
  let old=config_for(DUAL_TV_PROJECT)?;let db=native_ledger()?;
  let(sha,body,head,seq,pending,revoked):(String,String,String,u32,Option<String>,u32)=db.query_row("SELECT sha,body,head,next_sequence,pending_id,revoked FROM unified_release_policies WHERE project=?1",[DUAL_TV_PROJECT],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(e)?;
@@ -513,6 +577,7 @@ fn query(a:&[String])->R<CiQuery>{if a.len()!=6{return Err("audit-ci requires RE
 fn run()->R<()>{let a=std::env::args().skip(1).collect::<Vec<_>>();match a.first().map(String::as_str){
  Some("enrollment-prepare") if a.len()==11=>{let q=query(&a[3..9])?;let max=a[10].parse().map_err(e)?;println!("{}",enrollment_prepare(&a[1],&a[2],&q,&a[9],max)?);},
  Some("enrollment-publish") if a.len()==3=>println!("{}",enrollment_publish(&a[1],&a[2])?),
+ Some("dual-tv-combined-review") if a.len()==1=>println!("{}",dual_tv_combined_review()?),
  Some("dual-tv-second-policy-preview") if a.len()==1=>println!("{}",dual_tv_successor_policy_preview()?),
  Some("dual-tv-second-policy-publish") if a.len()==1=>println!("{}",dual_tv_successor_policy_publish()?),
  Some("vu3-observe") if a.len()==1=>println!("{}",vu3_observe()?),
@@ -520,7 +585,7 @@ fn run()->R<()>{let a=std::env::args().skip(1).collect::<Vec<_>>();match a.first
  Some("prepare-key") if a.len()==2=>{let p=key_path(&a[1],true)?;println!("{}",json!({"project":a[1],"attestor_public_key_pem":public_pin(&p)?,"state":"PUBLIC_ATTESTOR_PIN_PREPARED","authority_enrolled":false}));},
  Some("prepare") if a.len()==11=>{let q=query(&a[4..10])?;let n=a[3].parse().map_err(e)?;println!("{}",prepare(&a[1],&a[2],n,&q,&a[10])?);},
  Some("attest") if a.len()==12=>{let q=query(&a[4..10])?;let n=a[3].parse().map_err(e)?;println!("{}",attest(&a[1],&a[2],n,&q,&a[10],&a[11])?);},
- Some("--help")=>println!("unified_release_attestor enrollment-prepare PROJECT ID REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR MAX_RELEASES | enrollment-publish PROJECT ID | vu3-observe | audit-ci REPO REF SHA RUN ATTEMPT WORKFLOW | prepare-key PROJECT | prepare PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR | attest PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW MANIFEST PREDECESSOR. No deployment or generic signing."),
+ Some("--help")=>println!("unified_release_attestor dual-tv-combined-review | enrollment-prepare PROJECT ID REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR MAX_RELEASES | enrollment-publish PROJECT ID | vu3-observe | audit-ci REPO REF SHA RUN ATTEMPT WORKFLOW | prepare-key PROJECT | prepare PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW PREDECESSOR | attest PROJECT REQUEST_ID SEQUENCE REPO REF SHA RUN ATTEMPT WORKFLOW MANIFEST PREDECESSOR. No deployment or generic signing."),
  _=>return Err("exact typed operation required; use --help".into())}Ok(())}
 fn main(){if let Err(err)=run(){eprintln!("UNIFIED_ATTESTOR_STOPPED: {err}");std::process::exit(1)}}
 #[cfg(test)]
@@ -537,4 +602,19 @@ mod tests{use super::*;
   assert!(!dual_tv_second_relation(2,DUAL_TV_SECOND_SOURCE,DUAL_TV_PREDECESSOR_SHA));
  }
 
+
+ #[test]fn combined_pair_never_treats_partial_install_as_success(){
+  assert_eq!(dual_tv_pair_state(DUAL_TV_RELEASE_SHA,DUAL_TV_BF1_SHA,DUAL_TV_VU3_SHA).unwrap(),"EXACT_PREDECESSORS");
+  assert_eq!(dual_tv_pair_state(DUAL_TV_COMBINED_LISTENER,DUAL_TV_BF1_SHA,DUAL_TV_COMBINED_VU3).unwrap(),"CANDIDATE_PAIR_STATUS_ONLY");
+  assert_eq!(dual_tv_pair_state(DUAL_TV_COMBINED_LISTENER,DUAL_TV_BF1_SHA,DUAL_TV_VU3_SHA).unwrap(),"PARTIAL_PAIR_STATUS_ONLY");
+  assert_eq!(dual_tv_pair_state(DUAL_TV_RELEASE_SHA,DUAL_TV_BF1_SHA,DUAL_TV_COMBINED_VU3).unwrap(),"PARTIAL_PAIR_STATUS_ONLY");
+  assert!(dual_tv_pair_state(DUAL_TV_RELEASE_SHA,DUAL_TV_COMBINED_VU3,DUAL_TV_VU3_SHA).is_err());
+  assert!(dual_tv_pair_state(DUAL_TV_SECOND_SHA,DUAL_TV_BF1_SHA,DUAL_TV_VU3_SHA).is_err());
+  assert_ne!(dual_tv_pair_identity_for(DUAL_TV_VU3_SHA),dual_tv_pair_identity_for(DUAL_TV_COMBINED_VU3));
+ }
+ #[test]fn combined_review_manifest_exact_only(){
+  let m=json!({"kind":"DUAL_TV_CANDIDATE_ONLY_UNSIGNED","revision":DUAL_TV_COMBINED_SOURCE,"listener_sha256":DUAL_TV_COMBINED_LISTENER,"listener_predecessor_sha256":DUAL_TV_RELEASE_SHA,"prior_bf1_candidate_sha256":DUAL_TV_SECOND_SHA,"prior_bf1_candidate_manifest_sha256":DUAL_TV_SECOND_STAGE_MANIFEST,"bf1_controller_unchanged_sha256":DUAL_TV_BF1_SHA,"vu3_controller_predecessor_sha256":DUAL_TV_VU3_SHA,"vu3_controller_candidate_sha256":DUAL_TV_COMBINED_VU3,"tv_registry_sha256":DUAL_TV_TOOLS_SHA,"sculta_registry_sha256":DUAL_TV_COMBINED_SCULTA,"activation":"NOT_AUTHORIZED","live_qualification":"PENDING_NATIVE_PROOT_AND_VU3_FOREGROUND"});
+  assert!(dual_tv_combined_manifest_fields(&m));
+  for key in m.as_object().unwrap().keys(){let mut wrong=m.clone();wrong[key.as_str()]=json!("changed");assert!(!dual_tv_combined_manifest_fields(&wrong));}
+ }
 }
