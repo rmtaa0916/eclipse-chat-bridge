@@ -133,7 +133,7 @@ fn unified_policy_check(p:&UnifiedPolicy,g:&Grant,grant:&str,t:u64)->R<()>{
   // The VU3 capability is granted only by its separate native owner-enrolled
   // project policy; the transport grant supplies transport identity, not BF1 authority.
   ReleaseAdapter::Vu3Controller if p.project=="vu3-new"&&p.target_identity_sha256.as_deref().is_some_and(unified_digest)=>(),
-  ReleaseAdapter::DualTvGateway if p.project=="dual-tv-gateway"&&p.repository=="rmtaa0916/eclipse-transport"&&p.source_ref=="refs/heads/development/realtime-vu3-browser"&&p.max_releases==1&&p.target_identity_sha256.as_deref().is_some_and(unified_digest)=>(),
+  ReleaseAdapter::DualTvGateway if p.project=="dual-tv-gateway"&&p.repository=="rmtaa0916/eclipse-transport"&&p.source_ref=="refs/heads/development/realtime-vu3-browser"&&((p.max_releases==1&&p.initial_predecessor_sha256==DUAL_TV_ORIGINAL_SHA)||(p.max_releases==2&&p.initial_predecessor_sha256==DUAL_TV_LISTENER_SHA))&&p.target_identity_sha256.as_deref().is_some_and(unified_digest)=>(),
   _=>return Err("project adapter not qualified for unattended native release".into())
  }
  Ok(())
@@ -198,8 +198,15 @@ fn unified_enroll(root:&Path,c:&Connection,input:&Path)->R<()>{
  if unified_actual_head(&p)?!=p.initial_predecessor_sha256{return Err("unified enrollment predecessor does not match actual host".into())}
  let (active,revoked):(String,u32)=c.query_row("SELECT grant,revoked FROM policy",[],|x|Ok((x.get(0)?,x.get(1)?))).map_err(e)?;
  if active!=gd||revoked!=0{return Err("native grant revoked or changed".into())}
+ let second=p.adapter==ReleaseAdapter::DualTvGateway&&p.max_releases==2;
+ let probe_frontend=if second{
+  let(old,_,seq,head,pending,revoked)=unified_policy_row(c,&p.project)?;
+  if !dual_tv_second_policy(&old,&p,&head,seq,pending.is_some(),revoked,now()?){return Err("exact exhausted dual-TV predecessor policy required".into())}
+  Some(dual_tv_second_native_probe()?)
+ }else{None};
  let body=serde_json::to_vec(&p).map_err(e)?;let ph=hash(&body);
- confirm(&format!("Enroll standing GitHub release policy for routine exact successors ONLY. No automatic service or Bridge restart. Missing or failed evidence blocks.\\nPolicy SHA256: {ph}\\n{}",String::from_utf8_lossy(&body)))?;
+ let description=if let Some(frontend)=probe_frontend{format!("Approve EXACT BF1 relative-socket listener successor only. Native PRoot absolute ENOENT / relative no-frame PASS verified; frontend SHA {frontend}. Original policy history, scope, expiry, VU3, registries and other projects unchanged. Source {DUAL_TV_SECOND_SOURCE}\nCurrent listener {DUAL_TV_LISTENER_SHA}\nCandidate {DUAL_TV_SECOND_SHA}\nStage manifest {DUAL_TV_SECOND_STAGE_MANIFEST}\nPolicy SHA256: {ph}\n{}",String::from_utf8_lossy(&body))}else{format!("Enroll standing GitHub release policy for routine exact successors ONLY. No automatic service or Bridge restart. Missing or failed evidence blocks.\nPolicy SHA256: {ph}\n{}",String::from_utf8_lossy(&body))};
+ confirm(&description)?;
  let t=now()?;grant_check(&g,t)?;unified_policy_check(&p,&g,&gd,t)?;
  if read(input,LIMIT,true)?!=raw||read(&root.join("grant.json"),LIMIT,true)?!=graw||unified_actual_head(&p)?!=p.initial_predecessor_sha256{return Err("reviewed unified policy changed".into())}
  c.execute_batch(UNIFIED_SCHEMA).map_err(e)?;
@@ -207,14 +214,19 @@ fn unified_enroll(root:&Path,c:&Connection,input:&Path)->R<()>{
  // expired/revoked old authority. Archive prior policy and sequence atomically.
  let tx=c.unchecked_transaction().map_err(e)?;
  let existing:Option<(String,String,String,u32,Option<String>,u32)>=tx.query_row("SELECT sha,body,head,next_sequence,pending_id,revoked FROM unified_release_policies WHERE project=?1",[&p.project],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?,x.get(3)?,x.get(4)?,x.get(5)?))).optional().map_err(e)?;
+ let mut next=1u32;
  if let Some((old_sha,old_body,old_head,old_seq,pending,revoked))=existing{
   let old:UnifiedPolicy=serde_json::from_str(&old_body).map_err(e)?;
-  if hash(old_body.as_bytes())!=old_sha||pending.is_some()||(revoked==0&&t<old.expires_at){return Err("existing unified policy still active or unresolved; revoke first".into())}
+  if hash(old_body.as_bytes())!=old_sha||pending.is_some(){return Err("existing unified policy unresolved".into())}
+  if second{
+   if !dual_tv_second_policy(&old,&p,&old_head,old_seq,false,revoked,t){return Err("reviewed exact exhausted dual-TV successor changed".into())}
+   next=2;
+  }else if revoked==0&&t<old.expires_at{return Err("existing unified policy still active; revoke first".into())}
   tx.execute("INSERT INTO unified_release_policy_history VALUES(?1,?2,?3,?4,?5,?6,?7)",params![old_sha,p.project,old_body,old_head,old_seq,revoked,t]).map_err(e)?;
   tx.execute("DELETE FROM unified_release_policies WHERE project=?1 AND sha=?2",params![p.project,old_sha]).map_err(e)?;
- }
- tx.execute("INSERT INTO unified_release_policies VALUES(?1,?2,?3,1,?4,NULL,0)",params![p.project,ph,String::from_utf8(body).map_err(e)?,p.initial_predecessor_sha256]).map_err(e)?;tx.commit().map_err(e)?;
- println!("{}",serde_json::json!({"state":"UNIFIED_STANDING_POLICY_ENROLLED","project":p.project,"policy_sha256":ph,"next_sequence":1,"expires_at":p.expires_at}));Ok(())
+ }else if second{return Err("original dual-TV policy history required".into())}
+ tx.execute("INSERT INTO unified_release_policies VALUES(?1,?2,?3,?5,?4,NULL,0)",params![p.project,ph,String::from_utf8(body).map_err(e)?,p.initial_predecessor_sha256,next]).map_err(e)?;tx.commit().map_err(e)?;
+ println!("{}",serde_json::json!({"state":"UNIFIED_STANDING_POLICY_ENROLLED","project":p.project,"policy_sha256":ph,"next_sequence":next,"expires_at":p.expires_at}));Ok(())
 }
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -632,6 +644,43 @@ const DUAL_TV_LISTENER_SHA:&str="7fd045e6d3f7e3d6b48b9bb5b0b7560db15c1aff406f007
 const DUAL_TV_REGISTRY_SHA:&str="d2b510322b7b79bde558f42a731cbf204ae731d16b8239725274c45ce7d65e70";
 const DUAL_TV_ORIGINAL_SHA:&str="06421c8f398d7d271d821de16ca0fb519f7f9fcf4f0e4f1719b305b5de3c7091";
 const DUAL_TV_FORMAT:&str="ECLIPSE_DUAL_TV_MCP_RELEASE_CANDIDATE_V1";
+const DUAL_TV_SECOND_SOURCE:&str="d70a114e9efe51477e08e26a62cf9dddc8cd361f";
+const DUAL_TV_SECOND_SHA:&str="fda5cdde803150ee434483e0ff61be317127e2eca3dca18d4fb557fc61eea2e8";
+const DUAL_TV_SECOND_STAGE_MANIFEST:&str="678789bcfdcdbda748f798db867ce49954a86a96ed06da1e5e645756d60ee590";
+fn dual_tv_release_sha(rev:&str,predecessor:&str)->R<&'static str>{
+ if predecessor==DUAL_TV_ORIGINAL_SHA&&hex(rev,40){Ok(DUAL_TV_LISTENER_SHA)}
+ else if predecessor==DUAL_TV_LISTENER_SHA&&rev==DUAL_TV_SECOND_SOURCE{Ok(DUAL_TV_SECOND_SHA)}
+ else{Err("dual-TV exact owner-reviewed successor relation refused".into())}
+}
+fn dual_tv_second_policy(old:&UnifiedPolicy,p:&UnifiedPolicy,head:&str,seq:u32,pending:bool,revoked:u32,t:u64)->bool{
+ old.adapter==ReleaseAdapter::DualTvGateway&&p.adapter==old.adapter&&old.project=="dual-tv-gateway"&&p.project==old.project&&old.max_releases==1&&p.max_releases==2&&
+ old.initial_predecessor_sha256==DUAL_TV_ORIGINAL_SHA&&head==DUAL_TV_LISTENER_SHA&&p.initial_predecessor_sha256==head&&seq==2&&!pending&&revoked==0&&t<old.expires_at&&
+ p.repository==old.repository&&p.source_ref==old.source_ref&&p.workflow_path==old.workflow_path&&p.workflow_sha256==old.workflow_sha256&&
+ p.grant_sha256==old.grant_sha256&&p.attestor_public_key_pem==old.attestor_public_key_pem&&p.target_identity_sha256==old.target_identity_sha256&&
+ p.issued_at>=old.issued_at&&p.expires_at<=old.expires_at
+}
+const DUAL_TV_PROBE:&str=r#"import os,socket
+r='/root/.local/state/eclipse-bf1-browser-v3'
+def p(x):
+ s=socket.socket(socket.AF_UNIX);s.settimeout(.5)
+ try:s.connect(x);return 'PASS_NO_FRAMES'
+ except OSError as e:return 'ERROR_'+str(e.errno)
+ finally:s.close()
+print('ABSOLUTE='+p(r+'/control.sock'))
+os.chdir(r);print('RELATIVE='+p('control.sock'))
+print('NO_TV_CONTROL_SENT')"#;
+fn dual_tv_second_native_probe()->R<String>{
+ let _tty=tty()?;let p=Path::new(PREFIX).join("bin/proot-distro");
+ if p.canonicalize().map_err(e)?!=p{return Err("native PRoot frontend identity refused".into())}
+ let bytes=read(&p,512*1024,false)?;
+ if fs::metadata(&p).map_err(e)?.mode()&0o100==0{return Err("native PRoot frontend not executable".into())}
+ let mut c=command(&p);c.args(["login","debian","--","/usr/bin/python3","-c",DUAL_TV_PROBE]);
+ let(rc,out)=bounded(c,15,true)?;
+ if rc!=0||out!=b"ABSOLUTE=ERROR_2\nRELATIVE=PASS_NO_FRAMES\nNO_TV_CONTROL_SENT\n"{return Err("actual native PRoot absolute ENOENT / relative no-frame PASS not verified; successor approval refused".into())}
+ if read(&p,512*1024,false)?!=bytes{return Err("native PRoot frontend changed during probe".into())}
+ Ok(hash(&bytes))
+}
+
 fn dual_tv_identity()->R<String>{
  let p=Path::new(DUAL_TV_ROOT).join("projects/eclipse-bf1-browser-v1-source/gemini-stage-observer/target/release");
  let b=read(&p.join("bf1-browser"),32*1024*1024,false)?;
@@ -643,23 +692,25 @@ fn dual_tv_identity()->R<String>{
 struct DualTvPlan{manifest:Vec<u8>,listener:Vec<u8>,registry:Vec<u8>,predecessor:Vec<u8>}
 fn dual_tv_plan(candidate:&Path,live:&Path,rev:&str,manifest:&str,predecessor:&str)->R<DualTvPlan>{
  private_dir(candidate)?;private_dir(&candidate.join("tv"))?;private_dir(live)?;
- if !hex(rev,40)||!unified_digest(manifest)||predecessor!=DUAL_TV_ORIGINAL_SHA{return Err("dual-TV exact release bindings refused".into())}
+ if !hex(rev,40)||!unified_digest(manifest){return Err("dual-TV exact release bindings refused".into())}
+ let expected=dual_tv_release_sha(rev,predecessor)?;
  let raw=read(&candidate.join("manifest.json"),LIMIT,true)?;
  if hash(&raw)!=manifest{return Err("dual-TV manifest changed".into())}
  let m:serde_json::Value=serde_json::from_slice(&raw).map_err(e)?;
  if m["format"]!=DUAL_TV_FORMAT||m["source_commit"]!=rev||m["activation"]!="NOT_PERFORMED"||
     m["owner_grant"]!="REQUIRED"||m["rollback"]!="EXACT_ACTIVE_PREDECESSOR"||
     m["site_publish"]!="NOT_PERFORMED"||m["active_predecessor_sha256"]!=predecessor||
-    m["candidate_listener_sha256"]!=DUAL_TV_LISTENER_SHA||
+    m["candidate_listener_sha256"]!=expected||
     m["candidate_registry_sha256"]!=DUAL_TV_REGISTRY_SHA||
     m["standing_release_contract"]!="ECLIPSE_UNIFIED_RELEASE_V1"||
     m["target"]["bf1"]!="192.168.68.108:5555"||
     m["target"]["vu3"]!="192.168.68.105:5555"||
     m["controller_sha256"]["bf1"]!=DUAL_TV_BF1_SHA||
     m["controller_sha256"]["vu3"]!=DUAL_TV_VU3_SHA{return Err("dual-TV fixed manifest and two target identities refused".into())}
+ if expected==DUAL_TV_SECOND_SHA&&(m["source_candidate_manifest_sha256"]!=DUAL_TV_SECOND_STAGE_MANIFEST||m["native_proot_probe"]!="OWNER_POLICY_VERIFIED_REQUIRED"){return Err("exact BF1 staged successor evidence refused".into())}
  let listener=read(&candidate.join("owner_run"),32*1024*1024,true)?;
  let registry=read(&candidate.join("tv").join("tools.json"),LIMIT,true)?;
- if hash(&listener)!=DUAL_TV_LISTENER_SHA||hash(&registry)!=DUAL_TV_REGISTRY_SHA||
+ if hash(&listener)!=expected||hash(&registry)!=DUAL_TV_REGISTRY_SHA||
     listener.len()<20||listener[..4]!=[0x7f,b'E',b'L',b'F']||listener[4]!=2||
     listener[18]!=0xb7||listener[19]!=0{return Err("dual-TV candidate ARM64 ELF and registry digest refused".into())}
  let current=read(&live.join("owner_run"),32*1024*1024,false)?;
@@ -667,9 +718,10 @@ fn dual_tv_plan(candidate:&Path,live:&Path,rev:&str,manifest:&str,predecessor:&s
  Ok(DualTvPlan{manifest:raw,listener,registry,predecessor:current})
 }
 fn dual_tv_execute(root:&Path,db:&Connection,g:&Grant,r:&Request,raw:&[u8],sig:&[u8],rev:&str,manifest:&str,predecessor:&str)->R<serde_json::Value>{
+ let expected=dual_tv_release_sha(rev,predecessor)?;
  let ev=r.standing_release.as_ref().ok_or("dual-TV enrolled standing policy required")?;
  let(p,_,_,_,_,_)=unified_policy_row(db,&ev.body.project)?;
- if p.adapter!=ReleaseAdapter::DualTvGateway||p.target_identity_sha256.as_deref()!=Some(dual_tv_identity()?.as_str()){return Err("dual-TV owner-bound target policy mismatch".into())}
+ if p.adapter!=ReleaseAdapter::DualTvGateway||(predecessor==DUAL_TV_ORIGINAL_SHA&&p.max_releases!=1)||(predecessor==DUAL_TV_LISTENER_SHA&&(p.max_releases!=2||ev.body.sequence!=2))||p.target_identity_sha256.as_deref()!=Some(dual_tv_identity()?.as_str()){return Err("dual-TV owner-bound target policy mismatch".into())}
  unified_check_claimed(db,g,r,now()?)?;
  let incoming=Path::new(DUAL_TV_INCOMING);private_dir(incoming)?;
  let candidate=incoming.join(rev);let live=Path::new(DUAL_TV_LISTENER);
@@ -681,7 +733,7 @@ fn dual_tv_execute(root:&Path,db:&Connection,g:&Grant,r:&Request,raw:&[u8],sig:&
  for (name,b) in [("owner_run",first.listener.as_slice()),("manifest.json",first.manifest.as_slice()),("predecessor",first.predecessor.as_slice()),("tools.json",first.registry.as_slice()),("request.json",raw),("request.sig",sig)]{
   put(&staged.0.join(name),b)?;
  }
- let txn=serde_json::json!({"format":DUAL_TV_FORMAT,"revision":rev,"id":r.id,"manifest_sha256":manifest,"predecessor_sha256":predecessor,"host_sha256":DUAL_TV_LISTENER_SHA,"registry_sha256":DUAL_TV_REGISTRY_SHA,"request_sha256":hash(raw),"activation":"ENTRYPOINT_ONLY"});
+ let txn=serde_json::json!({"format":DUAL_TV_FORMAT,"revision":rev,"id":r.id,"manifest_sha256":manifest,"predecessor_sha256":predecessor,"host_sha256":expected,"registry_sha256":DUAL_TV_REGISTRY_SHA,"request_sha256":hash(raw),"activation":"ENTRYPOINT_ONLY"});
  put(&staged.0.join("transaction.json"),&serde_json::to_vec(&txn).map_err(e)?)?;
  sync(&staged.0)?;rename_noreplace(&staged.0,&release)?;sync(&releases)?;
  // The signed runtime is one ELF. The separate tools.json is only a Site
@@ -696,9 +748,9 @@ fn dual_tv_execute(root:&Path,db:&Connection,g:&Grant,r:&Request,raw:&[u8],sig:&
  // Rename is a single-file, same-filesystem atomic switch. Current running
  // signed listeners are not signalled or restarted. Prior ELF is retained.
  fs::rename(file,live.join("owner_run")).map_err(e)?;sync(live)?;
- if hash(&read(&live.join("owner_run"),32*1024*1024,false)?)!=DUAL_TV_LISTENER_SHA||
+ if hash(&read(&live.join("owner_run"),32*1024*1024,false)?)!=expected||
     p.target_identity_sha256.as_deref()!=Some(dual_tv_identity()?.as_str()){return Err("dual-TV atomic entrypoint readback or target mismatch".into())}
- Ok(serde_json::json!({"revision":rev,"target":"DUAL_TV_GATEWAY","manifest_sha256":manifest,"predecessor_sha256":predecessor,"host_sha256":DUAL_TV_LISTENER_SHA,"registry_sha256":DUAL_TV_REGISTRY_SHA,"verified":"signed_standing_native_entrypoint_installed","standing_policy_sha256":ev.body.policy_sha256,"standing_sequence":ev.body.sequence,"rollback_retained":true,"bridge_restart":false,"listener_restart":false,"service_activation":"PENDING_LISTENER_RELOAD","site_publication":"PENDING"}))
+ Ok(serde_json::json!({"revision":rev,"target":"DUAL_TV_GATEWAY","manifest_sha256":manifest,"predecessor_sha256":predecessor,"host_sha256":expected,"registry_sha256":DUAL_TV_REGISTRY_SHA,"verified":"signed_standing_native_entrypoint_installed","standing_policy_sha256":ev.body.policy_sha256,"standing_sequence":ev.body.sequence,"rollback_retained":true,"bridge_restart":false,"listener_restart":false,"service_activation":"PENDING_LISTENER_RELOAD","site_publication":"PENDING"}))
 }
 fn dual_tv_restore(root:&Path,db:&Connection,rev:&str,id:&str)->R<()>{
  use std::os::unix::fs::PermissionsExt;
@@ -710,10 +762,11 @@ fn dual_tv_restore(root:&Path,db:&Connection,rev:&str,id:&str)->R<()>{
  let sig=read(&release.join("request.sig"),64,true)?;
  let req:Request=serde_json::from_slice(&raw).map_err(e)?;
  let Action::DualTvGatewayRelease{revision,manifest_sha256,predecessor_sha256}=&req.action else{return Err("dual-TV rollback must match signed action".into())};
+ let expected=dual_tv_release_sha(rev,predecessor_sha256)?;
  if revision!=rev||req.id!=id{return Err("dual-TV rollback identity mismatch".into())}
  let ev=req.standing_release.as_ref().ok_or("dual-TV rollback signed standing evidence absent")?;
  let (p,ph,_,head,pending,revoked)=unified_policy_row(db,&ev.body.project)?;
- if p.adapter!=ReleaseAdapter::DualTvGateway||revoked!=0||pending.is_some()||head!=DUAL_TV_LISTENER_SHA||
+ if p.adapter!=ReleaseAdapter::DualTvGateway||revoked!=0||pending.is_some()||head!=expected||
    p.target_identity_sha256.as_deref()!=Some(dual_tv_identity()?.as_str()){return Err("dual-TV rollback policy changed".into())}
  let (record_sha,record_grant,state,_)=ledger_record(db,id)?.ok_or("dual-TV release ledger missing")?;
  if record_sha!=hash(&raw)||record_grant!=req.grant_sha256||state!="VERIFIED"{return Err("dual-TV rollback release not verified".into())}
@@ -1405,6 +1458,23 @@ mod tests{
    assert!(enrollment_body_check(&altered,&d,&dh,&g,&digest,&r,120).is_err());
   }
   assert!(enrollment_body_check(&b,&d,&dh,&g,&digest,&r,131).is_err());
+ }
+
+ #[test]fn dual_tv_second_exact_relation_only(){
+  assert_eq!(dual_tv_release_sha(&"a".repeat(40),DUAL_TV_ORIGINAL_SHA).unwrap(),DUAL_TV_LISTENER_SHA);
+  assert_eq!(dual_tv_release_sha(DUAL_TV_SECOND_SOURCE,DUAL_TV_LISTENER_SHA).unwrap(),DUAL_TV_SECOND_SHA);
+  assert!(dual_tv_release_sha(&"a".repeat(40),DUAL_TV_LISTENER_SHA).is_err());
+  assert!(dual_tv_release_sha(DUAL_TV_SECOND_SOURCE,DUAL_TV_SECOND_SHA).is_err());
+ }
+ #[test]fn dual_tv_second_review_preserves_exact_exhausted_policy(){
+  let old=UnifiedPolicy{version:1,project:"dual-tv-gateway".into(),adapter:ReleaseAdapter::DualTvGateway,repository:"rmtaa0916/eclipse-transport".into(),source_ref:"refs/heads/development/realtime-vu3-browser".into(),workflow_path:".github/workflows/vu3-browser-targeted.yml".into(),workflow_sha256:"a".repeat(64),attestor_public_key_pem:"fixture-public".into(),grant_sha256:"d".repeat(64),initial_predecessor_sha256:DUAL_TV_ORIGINAL_SHA.into(),issued_at:100,expires_at:190,max_releases:1,target_identity_sha256:Some("f".repeat(64))};
+  let mut p=old.clone();p.initial_predecessor_sha256=DUAL_TV_LISTENER_SHA.into();p.max_releases=2;p.issued_at=120;
+  assert!(dual_tv_second_policy(&old,&p,DUAL_TV_LISTENER_SHA,2,false,0,120));
+  assert!(!dual_tv_second_policy(&old,&p,DUAL_TV_LISTENER_SHA,1,false,0,120));
+  assert!(!dual_tv_second_policy(&old,&p,DUAL_TV_LISTENER_SHA,2,true,0,120));
+  assert!(!dual_tv_second_policy(&old,&p,DUAL_TV_LISTENER_SHA,2,false,1,120));
+  for f in 0..7{let mut x=p.clone();match f{0=>x.expires_at=191,1=>x.grant_sha256="e".repeat(64),2=>x.attestor_public_key_pem="other".into(),3=>x.target_identity_sha256=None,4=>x.workflow_sha256="b".repeat(64),5=>x.source_ref="refs/heads/main".into(),_=>x.max_releases=3}
+   assert!(!dual_tv_second_policy(&old,&x,DUAL_TV_LISTENER_SHA,2,false,0,120));}
  }
 
 }
