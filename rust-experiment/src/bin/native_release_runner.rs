@@ -701,6 +701,7 @@ fn dual_tv_execute(root:&Path,db:&Connection,g:&Grant,r:&Request,raw:&[u8],sig:&
  Ok(serde_json::json!({"revision":rev,"target":"DUAL_TV_GATEWAY","manifest_sha256":manifest,"predecessor_sha256":predecessor,"host_sha256":DUAL_TV_LISTENER_SHA,"registry_sha256":DUAL_TV_REGISTRY_SHA,"verified":"signed_standing_native_entrypoint_installed","standing_policy_sha256":ev.body.policy_sha256,"standing_sequence":ev.body.sequence,"rollback_retained":true,"bridge_restart":false,"listener_restart":false,"service_activation":"PENDING_LISTENER_RELOAD","site_publication":"PENDING"}))
 }
 fn dual_tv_restore(root:&Path,db:&Connection,rev:&str,id:&str)->R<()>{
+ use std::os::unix::fs::PermissionsExt;
  let _tty=tty()?;
  if !hex(rev,40)||!valid_id(id){return Err("dual-TV rollback exact revision/request required".into())}
  let live=Path::new(DUAL_TV_LISTENER);private_dir(live)?;
